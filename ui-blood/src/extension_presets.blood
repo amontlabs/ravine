@@ -1,0 +1,772 @@
+/// Presets, subscription sign-in guards, host service channel rules, and secret attach needs.
+///
+/// Mirrors Swift's `ExtensionPresets`, `SubscriptionSignIn`, `ServiceChannel`, and `AttachNeeds`
+/// so Extensions, Boundary, and Secrets share one deterministic source of truth.
+namespace ravine.presets
+
+// ---------------------------------------------------------------------------------------------
+// Subscription sign-in OAuth MITM guard
+// ---------------------------------------------------------------------------------------------
+
+/// Hosts that carry consumer subscription sign-ins whose provider suspends accounts when a
+/// third-party tool reads that traffic. Presets never read them by default, and turning reading
+/// on warns before anything is sent.
+pub const SIGN_IN_HOSTS: [str; 1] = ["cloudcode-pa.googleapis.com"]
+
+priv fn ascii_lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn eq_ci_ascii(a: view str, b: view str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// Whether `host` (trimmed and lowercased) carries a consumer subscription sign-in. Allocates nothing.
+pub fn is_sign_in_host(host: str) -> bool {
+    let trimmed = std.text.trim_view(host)
+    for h in SIGN_IN_HOSTS { if eq_ci_ascii(trimmed, h) { return true } }
+    false
+}
+
+/// Whether turning reading on for `host` must warn first.
+pub fn warns_before_reading(host: str, read: bool) -> bool {
+    read && is_sign_in_host(host)
+}
+
+/// The sign-in hosts that `plan` would turn reading on for.
+pub fn plan_sign_in_reads(plan: ravine.presenter.ExtensionEnablePlan) -> Vec<str> {
+    [host.clone() for host in plan.hosts_to_read if is_sign_in_host(host)]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extension presets (hosts and secret templates)
+// ---------------------------------------------------------------------------------------------
+
+/// One extension whose presets fill the Add Host and Add Secret forms.
+@derive(Eq, Show)
+pub struct ExtensionPresetOption {
+    pub id: str
+    pub name: str
+    pub origin: ravine.presenter.ExtensionOrigin
+    pub hosts: Vec<str>
+    pub read: Vec<str>
+    pub secrets: Vec<ravine.presenter.ExtensionSecretTemplate>
+}
+
+/// A secret template offered by an extension, with origin metadata for the Add Secret picker.
+@derive(Eq, Show)
+pub struct SecretPresetOption {
+    pub id: str
+    pub extension_id: str
+    pub extension_name: str
+    pub origin: ravine.presenter.ExtensionOrigin
+    pub template: ravine.presenter.ExtensionSecretTemplate
+}
+
+/// The Add Secret form pre-filled from a template (never holds a secret value).
+@derive(Eq, Show)
+pub struct PresetSecretDraft {
+    pub name: str
+    pub env_var: str
+    pub hosts: Vec<str>
+    pub read_suggested: Vec<str>
+    pub places: Vec<str>
+    pub known_prefix: Option<str> = .None
+}
+
+pub fn SecretPresetOption.to_draft(opt: SecretPresetOption) -> PresetSecretDraft {
+    PresetSecretDraft {
+        name: opt.template.template.clone()
+        env_var: opt.template.env_var.clone()
+        hosts: opt.template.hosts.clone()
+        read_suggested: opt.template.hosts.clone()
+        places: opt.template.places.clone()
+        known_prefix: if opt.template.known_prefix.is_empty() { .None } else { .Some(opt.template.known_prefix.clone()) }
+    }
+}
+
+/// Detail line shown beside a secret preset in the Add Secret picker.
+pub fn secret_preset_detail(opt: SecretPresetOption) -> str {
+    if opt.origin == .Imported {
+        "${ravine.copy.PRESETS_IMPORTED} · ${opt.extension_name}"
+    } else {
+        opt.extension_name.clone()
+    }
+}
+
+priv fn preset_comes_before(a: ExtensionPresetOption, b: ExtensionPresetOption) -> bool {
+    let ra: u8 = if a.origin == .Shipped { 0 } else { 1 }
+    let rb: u8 = if b.origin == .Shipped { 0 } else { 1 }
+    if ra != rb { return ra < rb }
+    let na = std.text.lower(a.name)
+    let nb = std.text.lower(b.name)
+    if na != nb { return na < nb }
+    a.id < b.id
+}
+
+/// Every non-missing extension with grants, sorted shipped first then imported, alphabetically by name.
+pub fn preset_options(list: Option<view ravine.presenter.ExtensionList>) -> Vec<ExtensionPresetOption> {
+    let .Some(ext_list) = list else { return [] }
+    let out: Vec<ExtensionPresetOption> = []
+    for e in ext_list.extensions {
+        if e.origin == .Missing { continue }
+        let .Some(grants) = e.grants else { continue }
+        let name = if e.name is .Some(n) { n.clone() } else { e.id.clone() }
+        out.push(ExtensionPresetOption {
+            id: e.id.clone(), name, origin: e.origin
+            hosts: grants.hosts_to_allow.clone(), read: grants.hosts_to_read.clone()
+            secrets: grants.secret_templates.clone()
+        })
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && preset_comes_before(out[j], out[j - 1]) {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+/// Extensions that bring at least one host preset, for the Boundary Add Host picker.
+pub fn host_preset_options(list: Option<view ravine.presenter.ExtensionList>) -> Vec<ExtensionPresetOption> {
+    let out = preset_options(list)
+    out.retain { opt => !opt.hosts.is_empty() }
+    out
+}
+
+/// Every secret template offered by extensions in `list`, in shipped-then-imported order.
+pub fn secret_presets(list: Option<view ravine.presenter.ExtensionList>) -> Vec<SecretPresetOption> {
+    let out: Vec<SecretPresetOption> = []
+    for opt in preset_options(list) {
+        for t in opt.secrets {
+            out.push(SecretPresetOption {
+                id: "${opt.id}/${t.template}"
+                extension_id: opt.id.clone()
+                extension_name: opt.name.clone()
+                origin: opt.origin
+                template: t.clone()
+            })
+        }
+    }
+    out
+}
+
+/// The environment variable suggested by an extension template named `secret_name`, if any.
+pub fn template_env_var(secret_name: str, list: Option<view ravine.presenter.ExtensionList>) -> Option<str> {
+    for opt in secret_presets(list) {
+        if opt.template.template == secret_name { return .Some(opt.template.env_var.clone()) }
+    }
+    .None
+}
+
+/// Longest environment variable accepted by the engine (`api.EnvVar`).
+pub const ENV_VAR_MAX: u64 = 63
+
+priv fn is_ascii_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn has_alnum(s: view str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_letter(b) || is_ascii_digit(b) { return true }
+    }
+    false
+}
+
+/// Derives a valid uppercase `ENV_VAR` from an arbitrary secret name (`SecretsDock.envVar(named:)`).
+pub fn default_env_var(secret_name: str) -> str {
+    let letters = ""
+    for ch in secret_name.chars() {
+        let up = std.text.upper_char(ch)
+        if (up >= 'A' && up <= 'Z') || (up >= '0' && up <= '9') {
+            letters.push_char(up)
+        } else {
+            letters.push("_")
+        }
+    }
+    let base = if !letters.is_empty() && is_ascii_digit(letters.byte(0)) { "_$letters" } else { letters }
+    for suffix in ["_KEY", "_TOKEN", "_SECRET", "_PASSWORD"] {
+        if base.ends_with(suffix) && has_alnum(base[0..base.len() - suffix.len()]) {
+            let cap = std.num.min(base.len(), ENV_VAR_MAX)
+            return base[0..cap].clone()
+        }
+    }
+    let prefix_cap = std.num.min(base.len(), ENV_VAR_MAX - 4)
+    "${base[0..prefix_cap]}_KEY"
+}
+
+/// Smart `ENV_VAR` hint for attaching a secret:
+/// 1. Most frequently used variable across `attachments` for `secret_id` (ties broken alphabetically).
+/// 2. Matching extension secret template variable from `list`.
+/// 3. Derived from `secret_name` via `default_env_var`.
+pub fn env_var_hint(
+    secret_id: u64,
+    secret_name: str,
+    attachments: [ravine.presenter.AttachmentRow],
+    list: Option<view ravine.presenter.ExtensionList>,
+) -> str {
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    for a in attachments {
+        if a.secret != secret_id { continue }
+        let idx = names.find_index { existing => existing == a.env_var }
+        match idx {
+            .Some(i) => counts[i] += 1
+            .None => {
+                names.push(a.env_var.clone())
+                counts.push(1)
+            }
+        }
+    }
+    if !names.is_empty() {
+        let best: u64 = 0
+        for i in 1..names.len() {
+            if counts[i] > counts[best] || (counts[i] == counts[best] && names[i] < names[best]) {
+                best = i
+            }
+        }
+        return names[best].clone()
+    }
+    if template_env_var(secret_name, list) is .Some(v) { return v }
+    default_env_var(secret_name)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host preset batch draft
+// ---------------------------------------------------------------------------------------------
+
+/// One host row inside a `HostPresetDraft`.
+@derive(Eq, Show)
+pub struct HostPresetRow {
+    pub host: str
+    /// Whether `Read traffic` is ticked for this host.
+    pub read: bool
+    /// Whether the preset reads this host by default (never true for subscription sign-in hosts).
+    pub read_by_default: bool
+    /// Whether this host carries a subscription sign-in.
+    pub sign_in: bool
+}
+
+pub fn HostPresetRow.warns(row: HostPresetRow) -> bool { row.sign_in && row.read }
+
+/// Batch Add Host form pre-filled from an extension preset. Nothing is sent until submitted.
+@derive(Eq, Show)
+pub struct HostPresetDraft {
+    pub preset_id: str
+    pub preset_name: str
+    pub rows: Vec<HostPresetRow>
+}
+
+priv fn contains_ci_ascii(items: [str], needle: str) -> bool {
+    for item in items {
+        if eq_ci_ascii(item, needle) { return true }
+    }
+    false
+}
+
+/// Builds a preset form against `computer`: hosts the preset reads start ticked unless they carry
+/// a subscription sign-in; hosts `computer` already reads start ticked.
+pub fn HostPresetDraft.of(option: ExtensionPresetOption, computer: ravine.presenter.ComputerRow) -> HostPresetDraft {
+    let rows: Vec<HostPresetRow> = []
+    for h in option.hosts {
+        let key = std.text.lower(h)
+        let sign_in = is_sign_in_host(key)
+        let by_default = contains_ci_ascii(option.read, key) && !sign_in
+        let already_read = contains_ci_ascii(computer.read_hosts, key)
+        rows.push(HostPresetRow { host: key, read: already_read || by_default, read_by_default: by_default, sign_in })
+    }
+    HostPresetDraft { preset_id: option.id.clone(), preset_name: option.name.clone(), rows }
+}
+
+pub fn HostPresetDraft.host_allowed(host: str, computer: ravine.presenter.ComputerRow) -> bool {
+    contains_ci_ascii(computer.hosts, host)
+}
+
+pub fn HostPresetDraft.host_read(host: str, computer: ravine.presenter.ComputerRow) -> bool {
+    contains_ci_ascii(computer.read_hosts, host)
+}
+
+/// Zero-alloc check for whether applying `d` to `computer` would emit at least one call.
+pub fn HostPresetDraft.has_steps(d: HostPresetDraft, computer: ravine.presenter.ComputerRow) -> bool {
+    for row in d.rows {
+        if !HostPresetDraft.host_allowed(row.host, computer) { return true }
+    }
+    if computer.network_mode == .Closed { return false }
+    for row in d.rows {
+        if row.read != HostPresetDraft.host_read(row.host, computer) { return true }
+    }
+    false
+}
+
+pub fn HostPresetDraft.set_read(mut d: HostPresetDraft, host: str, on: bool) {
+    for row in mut d.rows {
+        if row.host == host {
+            row.read = on
+            return
+        }
+    }
+}
+
+pub fn HostPresetDraft.remove(mut d: HostPresetDraft, host: str) {
+    d.rows.retain { row => row.host != host }
+}
+
+pub fn HostPresetDraft.warns(d: HostPresetDraft) -> bool {
+    d.rows.any { row => row.warns() }
+}
+
+/// Ordered engine calls to apply `d` to `computer`: allow every unlisted host first, then update
+/// read/unread for every host whose box differs from `computer` (skipped while network is closed).
+pub fn HostPresetDraft.steps(d: HostPresetDraft, computer: ravine.presenter.ComputerRow) -> Vec<ravine.presenter.Call> {
+    let c = computer.id
+    let out: Vec<ravine.presenter.Call> = []
+    for row in d.rows {
+        if !HostPresetDraft.host_allowed(row.host, computer) {
+            out.push(.Network(.AllowHost(ravine.presenter.HostChange { computer: c, host: row.host.clone() })))
+        }
+    }
+    if computer.network_mode == .Closed { return out }
+    for row in d.rows {
+        let is_read = HostPresetDraft.host_read(row.host, computer)
+        if row.read != is_read {
+            let change = ravine.presenter.HostChange { computer: c, host: row.host.clone() }
+            out.push(.Network(if row.read { .ReadHost(move change) } else { .UnreadHost(move change) }))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Service channel rules, phrases, FNV-1a IDs, and validation
+// ---------------------------------------------------------------------------------------------
+
+pub const SERVICES_MAX: u64 = 8
+
+/// Whether a rule's path leaves no path out (empty string or only `/` bytes).
+pub fn names_no_path(path: str) -> bool {
+    for i in 0..path.len() { if path.byte(i) != '/' { return false } }
+    true
+}
+
+/// Whether `rule` decides every request to a single host (no service, no tool, no method, no path, no body field).
+pub fn is_whole_host_rule(rule: ravine.presenter.Rule) -> bool {
+    rule.service == 0 && rule.tool == .None && rule.method.is_empty() && rule.path.is_empty() && rule.field is .None && !rule.host.is_empty()
+}
+
+/// Whether `rule` lets every call to its service through (allow rule naming only the port).
+pub fn is_all_calls_rule(rule: ravine.presenter.Rule) -> bool {
+    rule.service != 0 && rule.action == .Allow && rule.method.is_empty() && names_no_path(rule.path) && rule.field is .None
+}
+
+/// The deterministic rule ID of "All calls" on `port`.
+pub fn all_calls_id(port: u16) -> str { "service-$port-all" }
+
+/// The "All calls" standing allow rule for `port`.
+pub fn all_calls_rule(port: u16) -> ravine.presenter.Rule {
+    ravine.presenter.Rule {
+        id: all_calls_id(port)
+        action: .Allow
+        host: ""
+        reason: "You let every call to this service through."
+        service: port
+    }
+}
+
+/// Human-readable comparison phrase for a body field match (`FieldOp.phrase`).
+pub fn field_op_phrase(op: ravine.presenter.FieldOp) -> str {
+    match op {
+        .Equals => ravine.copy.HOSTS_SERVICE_OP_EQUALS
+        .Prefix => ravine.copy.HOSTS_SERVICE_OP_PREFIX
+        .Suffix => ravine.copy.HOSTS_SERVICE_OP_SUFFIX
+    }
+}
+
+/// Human-readable phrase for a body field match, e.g. `model starts with llama3: or qwen3:`.
+pub fn field_match_phrase(f: ravine.presenter.FieldMatch) -> str {
+    "${f.key} ${field_op_phrase(f.op)} ${std.text.join(f.values, " or ")}"
+}
+
+/// Calls phrase from parts, matching `ServiceRuleText.callsPhrase(method:path:field:)`.
+pub fn calls_phrase_parts(method: str, path: str, field: Option<view ravine.presenter.FieldMatch>) -> str {
+    let clean_path: view str = if names_no_path(path) { "" } else { path }
+    if method.is_empty() && clean_path.is_empty() && field is .None { return "all calls" }
+    let target = if !method.is_empty() && !clean_path.is_empty() {
+        "$method $clean_path"
+    } else if !method.is_empty() {
+        method.clone()
+    } else if !clean_path.is_empty() {
+        clean_path.to_owned()
+    } else {
+        "calls"
+    }
+    if field is .Some(f) {
+        "$target when ${field_match_phrase(f)}"
+    } else {
+        target
+    }
+}
+
+/// Calls phrase for a standing service `Rule`.
+pub fn calls_phrase(rule: ravine.presenter.Rule) -> str {
+    let f: Option<view ravine.presenter.FieldMatch> = if rule.field is .Some(fm) { .Some(fm) } else { .None }
+    calls_phrase_parts(rule.method, rule.path, f)
+}
+
+pub fn rule_action_word(action: ravine.presenter.RuleAction) -> str {
+    match action {
+        .Allow => ravine.copy.HOSTS_SERVICE_ACTION_ALLOW
+        .Hold => ravine.copy.HOSTS_SERVICE_ACTION_HOLD
+        .Deny => ravine.copy.HOSTS_SERVICE_ACTION_DENY
+    }
+}
+
+/// `1 rule` or `N rules`.
+pub fn service_rules_count_text(n: u64) -> str {
+    if n == 1 {
+        ravine.copy.HOSTS_SERVICE_RULES_ONE
+    } else {
+        std.text.replace(ravine.copy.HOSTS_SERVICE_RULES_MANY, "{n}", "$n")
+    }
+}
+
+/// Adapts host-service wording mentioning `this Mac` / `your Mac` for a remote server name.
+pub fn service_copy_on_host(remote_host: Option<view str>, text: str) -> str {
+    let .Some(host_name) = remote_host else { return text.clone() }
+    let s = std.text.replace(text, "this Mac", host_name)
+    s = std.text.replace(s, "your Mac", host_name)
+    s = std.text.replace(s, "Mac service", "$host_name service")
+    std.text.replace(s, "LAN or Mac", "LAN or $host_name")
+}
+
+/// Existing rules on a port that will take effect immediately upon granting (`ServiceRulesKept`).
+@derive(Eq, Show)
+pub struct ServiceRulesKeptInfo {
+    pub text: str
+    pub all_calls: bool
+}
+
+/// Every rule of `computer` deciding calls to `port`, in order.
+pub fn service_rules_of(rules: [ravine.presenter.RuleRow], computer: u64, port: u16) -> Vec<ravine.presenter.Rule> {
+    [row.rule.clone() for row in rules if row.computer == computer && row.rule.service == port]
+}
+
+/// Whether `rules` hold an allow rule that lets every call through.
+pub fn has_all_calls(rules: [ravine.presenter.Rule]) -> bool {
+    rules.any { r => is_all_calls_rule(r) }
+}
+
+/// Whether a service with these rules refuses every call (none allows or holds one).
+pub fn service_refuses_every_call(rules: [ravine.presenter.Rule]) -> bool {
+    !rules.any { r => r.action == .Allow || r.action == .Hold }
+}
+
+/// Pre-existing rules notice for a port before granting, or `.None` when no rule exists for it.
+pub fn service_rules_kept(rules: [ravine.presenter.RuleRow], computer: u64, port: u16) -> Option<ServiceRulesKeptInfo> {
+    let here = service_rules_of(rules, computer, port)
+    if here.is_empty() { return .None }
+    let text = std.text.replace(ravine.copy.HOSTS_SERVICE_RULES_KEPT, "{rules}", service_rules_count_text(here.len()))
+    .Some(ServiceRulesKeptInfo { text, all_calls: has_all_calls(here) })
+}
+
+/// Suggests a valid service grant name (`1..=32` of `a-z`, `0-9`, `-`, starting with `a-z`) from `text`.
+pub fn service_name_suggested(text: str) -> str {
+    let lower = std.text.lower(text)
+    let out = ""
+    let pending_dash = false
+    for ch in lower.chars() {
+        let letter = ch >= 'a' && ch <= 'z'
+        let digit = ch >= '0' && ch <= '9'
+        if letter || digit {
+            if out.is_empty() && digit { continue }
+            let dash = pending_dash && !out.is_empty()
+            if out.len() + (if dash { 2 } else { 1 }) > 32 { break }
+            if dash { out.push("-") }
+            pending_dash = false
+            out.push_char(ch)
+        } else {
+            pending_dash = true
+        }
+    }
+    out
+}
+
+priv fn is_valid_service_name_ascii(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    let first = s.byte(0)
+    if !(first >= 'a' && first <= 'z') { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+/// Wire name for granting an extension service preset (`ServicePresetLines.grantName`).
+pub fn service_preset_grant_name(id: str, name: str, port: u16) -> str {
+    if is_valid_service_name_ascii(id) { return id.clone() }
+    let s1 = service_name_suggested(id)
+    if is_valid_service_name_ascii(s1) { return s1 }
+    let s2 = service_name_suggested(name)
+    if is_valid_service_name_ascii(s2) { return s2 }
+    "service-$port"
+}
+
+/// Validates a custom service grant `(port_text, name_text)` via `MacShellApi.text_check`.
+/// Returns `.Ok((port, normalized_name))` or `.Err(user_visible_refusal)`.
+pub fn validate_service_grant(
+    port_text: str,
+    name_text: str,
+    existing_services: [ravine.presenter.ServiceRow],
+) -> Result<(u16, str), str> needs { ravine.presenter.MacShellApi } {
+    let trimmed_port = port_text.trim()
+    let port_ok = ravine.presenter.MacShellApi.text_check(.ServicePort, trimmed_port).is_ok()
+    let parsed_raw: Option<u64> = if port_ok { try std.num.parse_u64(trimmed_port) } else { .None }
+    let parsed_port: Option<u16> = match parsed_raw {
+        .Some(n) if n >= 1024 && n <= 65535 => .Some(n.to_u16())
+        _ => .None
+    }
+    let .Some(port) = parsed_port else {
+        return .Err("Refused: the port is a number from 1024 to 65535")
+    }
+    let typed = std.text.lower(name_text.trim())
+    if ravine.presenter.MacShellApi.text_check(.ServiceName, typed).is_err() {
+        return .Err("Refused: the name is 1 to 32 of a-z, 0-9 and -, starting with a letter")
+    }
+    if (existing_services.any { s => s.port == port }) {
+        return .Err("Refused: port $port is granted already")
+    }
+    if existing_services.len() >= SERVICES_MAX {
+        return .Err("Refused: a computer is granted at most $SERVICES_MAX services")
+    }
+    .Ok((port, typed))
+}
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+]
+
+/// Eight lowercase zero-padded hex digits of 32-bit FNV-1a over `text`'s UTF-8 bytes.
+/// Matches `ServiceRuleDraft.fingerprint` in `ServiceChannel.swift` byte-for-byte.
+pub fn fnv1a_hex8(text: str) -> str {
+    let hash: u32 = 0x811c9dc5u32
+    for i in 0..text.len() {
+        let xored = hash ^ text.byte(i).to_u32()
+        hash = ((xored.to_u64() * 0x01000193u64) & 0xffffffffu64).to_u32()
+    }
+    let out: [u8; 8] = [0; 8]
+    for i in 0..8u64 {
+        let shift = ((7 - i) * 4).to_u32()
+        out[i] = HEX_LOWER[((hash >> shift) & 0xfu32).to_u64()]
+    }
+    std.text.from_utf8_slice(out) ?? "00000000"
+}
+
+priv fn rule_action_wire(action: ravine.presenter.RuleAction) -> str {
+    match action { .Allow => "allow", .Hold => "hold", .Deny => "deny" }
+}
+
+priv fn field_op_wire(op: ravine.presenter.FieldOp) -> str {
+    match op { .Equals => "equals", .Prefix => "prefix", .Suffix => "suffix" }
+}
+
+/// Deterministic service rule ID `service-<port>-<8hex>` matching `ServiceChannel.swift` byte-for-byte.
+pub fn service_rule_id(
+    port: u16,
+    action: ravine.presenter.RuleAction,
+    method: str,
+    path: str,
+    field_key: str,
+    field_op: ravine.presenter.FieldOp,
+    cleaned_values: [str],
+) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(rule_action_wire(action))
+    buf.push_byte('|')
+    buf.push_str(method)
+    buf.push_byte('|')
+    buf.push_str(path)
+    buf.push_byte('|')
+    buf.push_str(field_key)
+    buf.push_byte('|')
+    buf.push_str(field_op_wire(field_op))
+    buf.push_byte('|')
+    for i in 0..cleaned_values.len() {
+        if i > 0 { buf.push_byte(0x1fu8) }
+        buf.push_str(cleaned_values[i])
+    }
+    let named = std.text.from_utf8_slice(buf.view_of()) ?? ""
+    "service-$port-${fnv1a_hex8(named)}"
+}
+
+/// In-progress service rule form draft matching `ServiceRuleDraft` in `ServiceChannel.swift`.
+@derive(Eq, Show)
+pub struct ServiceRuleDraft {
+    pub action: ravine.presenter.RuleAction = .Allow
+    pub method: str = ""
+    pub path: str = ""
+    pub field_key: str = ""
+    pub field_op: ravine.presenter.FieldOp = .Equals
+    pub field_values_text: str = ""
+}
+
+pub fn ServiceRuleDraft.new() -> ServiceRuleDraft { ServiceRuleDraft {} }
+
+priv fn raw_field_values(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+pub fn ServiceRuleDraft.cleaned_values(d: ServiceRuleDraft) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw_field_values(d.field_values_text) {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() { out.push(trimmed) }
+    }
+    out
+}
+
+/// Why `d` cannot be sent as a service rule, or `.None` when valid (uses `MacShellApi.text_check`).
+pub fn ServiceRuleDraft.problem(d: ServiceRuleDraft) -> Option<str> needs { ravine.presenter.MacShellApi } {
+    let raw_vals = raw_field_values(d.field_values_text)
+    if d.field_key.is_empty() && !raw_vals.is_empty() {
+        return .Some("Name the field the values are for.")
+    }
+    let no_path = if d.action == .Allow { names_no_path(d.path) } else { d.path.is_empty() }
+    if d.method.is_empty() && no_path && d.field_key.is_empty() {
+        return .Some("Name a method, a path or a field. A rule that names none lets every call through: choose All calls for that.")
+    }
+    if !d.method.is_empty() && ravine.presenter.MacShellApi.text_check(.RuleMethod, d.method).is_err() {
+        return .Some("A method is 1 to 16 capital letters, such as GET or POST.")
+    }
+    if ravine.presenter.MacShellApi.text_check(.RulePath, d.path) is .Err(why) {
+        if why == "not_absolute" { return .Some("A path starts with /.") }
+        if why == "unseen" { return .Some("A path holds visible characters only.") }
+        if why == "too_long" { return .Some("A path is at most 256 characters.") }
+        return .Some("A path has no . or .. part, no ?, #, ;, quote, backslash or escaped slash, and each % starts an escape such as %20.")
+    }
+    if !d.field_key.is_empty() {
+        if ravine.presenter.MacShellApi.text_check(.RuleField, d.field_key).is_err() {
+            return .Some("A field name is 1 to 64 visible characters, with no quote or backslash.")
+        }
+        let cleaned = d.cleaned_values()
+        if cleaned.is_empty() || cleaned.len() > 8 {
+            return .Some("Give 1 to 8 values for the field.")
+        }
+        for v in cleaned {
+            if ravine.presenter.MacShellApi.text_check(.RuleField, v).is_err() {
+                return .Some("A value is 1 to 64 visible characters, with no quote or backslash.")
+            }
+        }
+    }
+    .None
+}
+
+/// Formats a `ServiceRuleDraft.problem` string as `"Refused: <lowercased-first-char>..."`.
+pub fn format_rule_refusal(problem: str) -> str {
+    if problem.is_empty() { return "" }
+    let first = problem.byte(0)
+    if first >= 'A' && first <= 'Z' {
+        let lower_byte: [u8; 1] = [first + 32]
+        let head = std.text.from_utf8_slice(lower_byte) ?? ""
+        return "Refused: $head${problem[1..]}"
+    }
+    "Refused: $problem"
+}
+
+/// Builds a `Rule` for `port` with its deterministic FNV-1a ID, or returns `.Err(refusal_text)`.
+pub fn ServiceRuleDraft.build_rule(d: ServiceRuleDraft, port: u16) -> Result<ravine.presenter.Rule, str> needs { ravine.presenter.MacShellApi } {
+    if d.problem() is .Some(why) { return .Err(format_rule_refusal(why)) }
+    let cleaned = d.cleaned_values()
+    let id = service_rule_id(port, d.action, d.method, d.path, d.field_key, d.field_op, cleaned)
+    let field: Option<ravine.presenter.FieldMatch> = if d.field_key.is_empty() {
+        .None
+    } else {
+        .Some(ravine.presenter.FieldMatch { key: d.field_key.clone(), op: d.field_op, values: cleaned })
+    }
+    .Ok(ravine.presenter.Rule {
+        id, action: d.action, host: "", method: d.method.clone(), path: d.path.clone(), service: port, field
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Secret attach needs (including whole-host allow rule exclusion)
+// ---------------------------------------------------------------------------------------------
+
+/// What attaching a secret to a computer needs that the computer does not have yet (`AttachNeeds.swift`).
+/// Whole-host `Allow` rules count as already allowed, matching `AttachNeeds.swift:28-31` and
+/// `presenter_actions.zig:493-497`.
+@derive(Eq, Show)
+pub struct AttachNeeds {
+    /// The secret's hosts the computer does not read, in order.
+    pub read: Vec<str>
+    /// In limited mode, the secret's hosts neither in `computer.hosts` nor allowed whole by a rule.
+    pub allow: Vec<str>
+    /// Whether the computer's network mode is closed.
+    pub closed: bool
+}
+
+pub fn AttachNeeds.is_empty(n: AttachNeeds) -> bool {
+    n.read.is_empty() && n.allow.is_empty() && !n.closed
+}
+
+/// Computes `AttachNeeds` from `secret_hosts`, `computer`, and `rules`.
+pub fn AttachNeeds.of(
+    secret_hosts: [str],
+    computer: ravine.presenter.ComputerRow,
+    rules: [ravine.presenter.RuleRow],
+) -> AttachNeeds {
+    let unique: Vec<str> = []
+    for h in secret_hosts {
+        if !unique.contains(h) { unique.push(h.clone()) }
+    }
+    let allowed: Vec<str> = computer.hosts.clone()
+    for row in rules {
+        if row.computer == computer.id && row.rule.action == .Allow && is_whole_host_rule(row.rule) {
+            if !allowed.contains(row.rule.host) { allowed.push(row.rule.host.clone()) }
+        }
+    }
+    let read: Vec<str> = [h.clone() for h in unique if !computer.read_hosts.contains(h)]
+    let allow: Vec<str> = if computer.network_mode == .Limited {
+        [h.clone() for h in unique if !allowed.contains(h)]
+    } else {
+        []
+    }
+    AttachNeeds { read, allow, closed: computer.network_mode == .Closed }
+}
+
+/// Which host boundary updates the user explicitly ticked to apply while attaching a secret.
+@derive(Copy, Eq, Show)
+pub struct AttachApply {
+    pub allow: bool = false
+    pub read: bool = false
+}
+
+/// Ordered calls to allow ticked hosts, read ticked hosts, and attach `secret` under `env_var`.
+pub fn AttachNeeds.steps(
+    n: AttachNeeds,
+    secret: u64,
+    computer: u64,
+    env_var: str,
+    apply: AttachApply,
+) -> Vec<ravine.presenter.Call> {
+    let out: Vec<ravine.presenter.Call> = []
+    if apply.allow {
+        for h in n.allow {
+            out.push(.Network(.AllowHost(ravine.presenter.HostChange { computer, host: h.clone() })))
+        }
+    }
+    if apply.read {
+        for h in n.read {
+            out.push(.Network(.ReadHost(ravine.presenter.HostChange { computer, host: h.clone() })))
+        }
+    }
+    out.push(.Secrets(.Attach(ravine.presenter.Attachment { secret, computer, env_var: env_var.clone() })))
+    out
+}

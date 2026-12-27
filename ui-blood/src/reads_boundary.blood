@@ -1,0 +1,1287 @@
+/// Read helpers and pre-formatted display models for Extensions inspection and Boundary dock.
+///
+/// Pre-formats every dynamic string once on read so warm frames of `extensions_panel` and
+/// `boundary_dock` run with zero heap allocations.
+namespace ravine.boundary_reads
+
+/// Engine refusal code when an extension's manifest changed since it was shown (`changed_since_shown`).
+pub const CHANGED_SINCE_SHOWN_CODE: i32 = 35
+/// Engine refusal code when a manifest is refused (`manifest_refused`).
+pub const MANIFEST_REFUSED_CODE: i32 = 39
+/// Maximum manifest size accepted by the engine (`ManifestFile.limit`).
+pub const MANIFEST_MAX_BYTES: u64 = 65_535
+/// How many seen-unlisted hosts show before "Show N more".
+pub const SEEN_DEFAULT_SHOWN: u64 = 10
+/// Freshness threshold for showing `"first seen HH:MM:SS"` (10 minutes).
+pub const SEEN_FRESH_NS: i64 = 10 * 60 * 1_000_000_000
+/// Clock window within which live wall time anchors freshness (1 hour).
+priv const SEEN_CLOCK_WINDOW_NS: i64 = 3_600_000_000_000
+/// Bit 3 of `Filter.kinds`: `RecordKind.HostReached`.
+priv const KIND_HOST_REACHED: u64 = 8
+/// How many unopened listener rows show before "N more".
+pub const LISTENERS_DEFAULT_SHOWN: u64 = 5
+
+// ---------------------------------------------------------------------------------------------
+// Boundary hosts, standing rules, and services
+// ---------------------------------------------------------------------------------------------
+
+/// One host row in Boundary's Hosts section: on the computer's allow list, allowed or denied whole
+/// by standing rules, and/or marked for traffic reading.
+@derive(Eq, Show)
+pub struct BoundaryHostRow {
+    pub host: str
+    pub on_list: bool = false
+    pub is_read: bool = false
+    pub allow_rules: Vec<str> = []
+    pub deny_rules: Vec<str> = []
+}
+
+pub fn BoundaryHostRow.is_denied(r: BoundaryHostRow) -> bool { !r.deny_rules.is_empty() }
+
+pub fn BoundaryHostRow.is_allowed(r: BoundaryHostRow) -> bool { r.on_list || !r.allow_rules.is_empty() }
+
+/// Calls sent when revoking `r`: removes deny rules if denied; otherwise revokes from list and
+/// removes every whole-host allow rule.
+pub fn BoundaryHostRow.revoke_calls(r: BoundaryHostRow, computer: u64) -> Vec<ravine.presenter.Call> {
+    let out: Vec<ravine.presenter.Call> = []
+    if r.is_denied() {
+        for id in r.deny_rules {
+            out.push(.Network(.RemoveRule(ravine.presenter.RuleRef { computer, id: id.clone() })))
+        }
+        return out
+    }
+    if r.on_list {
+        out.push(.Network(.RevokeHost(ravine.presenter.HostChange { computer, host: r.host.clone() })))
+    }
+    for id in r.allow_rules {
+        out.push(.Network(.RemoveRule(ravine.presenter.RuleRef { computer, id: id.clone() })))
+    }
+    out
+}
+
+/// Builds sorted host rows for `computer` from its row and whole-host allow/deny rules.
+pub fn boundary_host_rows(
+    computer: ravine.presenter.ComputerRow,
+    rules: [ravine.presenter.RuleRow],
+) -> Vec<BoundaryHostRow> {
+    let out: Vec<BoundaryHostRow> = []
+    for h in computer.hosts {
+        let idx = out.find_index { r => r.host == h }
+        match idx {
+            .Some(i) => out[i].on_list = true
+            .None => out.push(BoundaryHostRow { host: h.clone(), on_list: true })
+        }
+    }
+    for h in computer.read_hosts {
+        let idx = out.find_index { r => r.host == h }
+        match idx {
+            .Some(i) => out[i].is_read = true
+            .None => out.push(BoundaryHostRow { host: h.clone(), is_read: true })
+        }
+    }
+    for row in rules {
+        if row.computer != computer.id || !ravine.presets.is_whole_host_rule(row.rule) { continue }
+        if row.rule.action == .Hold { continue }
+        let h = row.rule.host
+        let idx = out.find_index { r => r.host == h } ?? out.len()
+        if idx == out.len() { out.push(BoundaryHostRow { host: h.clone() }) }
+        if row.rule.action == .Allow {
+            out[idx].allow_rules.push(row.rule.id.clone())
+        } else {
+            out[idx].deny_rules.push(row.rule.id.clone())
+        }
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j].host < out[j - 1].host {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+/// One scoped or hold standing rule shown beneath the host list (`BoundaryRuleRow`).
+@derive(Eq, Show)
+pub struct BoundaryRuleRow {
+    pub id: str
+    pub host: str
+    pub action: ravine.presenter.RuleAction
+    pub what: str
+    pub display: str
+}
+
+priv fn rule_what_text(rule: ravine.presenter.Rule) -> str {
+    match rule.tool {
+        .Equals { data } => data.clone()
+        .VersionedPrefix { data } => "$data…"
+        .Any => ravine.copy.HOSTS_EVERY_TOOL
+        .None => if !rule.method.is_empty() && !rule.path.is_empty() {
+            "${rule.method} ${rule.path}"
+        } else if !rule.method.is_empty() {
+            rule.method.clone()
+        } else {
+            rule.path.clone()
+        }
+    }
+}
+
+priv fn rule_row_before(a: BoundaryRuleRow, b: BoundaryRuleRow) -> bool {
+    if a.host != b.host { return a.host < b.host }
+    if a.what != b.what { return a.what < b.what }
+    a.id < b.id
+}
+
+/// Non-service, user-added rules that are either scoped or hold rules, sorted by `(host, what, id)`.
+pub fn boundary_rule_rows(computer: u64, rules: [ravine.presenter.RuleRow]) -> Vec<BoundaryRuleRow> {
+    let out: Vec<BoundaryRuleRow> = []
+    for row in rules {
+        if row.computer != computer { continue }
+        let r = row.rule
+        if r.service != 0 || !r.extension.is_empty() { continue }
+        if ravine.presets.is_whole_host_rule(r) && r.action != .Hold { continue }
+        let what = rule_what_text(r)
+        let display = if what.is_empty() {
+            r.host.clone()
+        } else if r.host.is_empty() {
+            what.clone()
+        } else {
+            "${r.host}  $what"
+        }
+        out.push(BoundaryRuleRow { id: r.id.clone(), host: r.host.clone(), action: r.action, what, display })
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && rule_row_before(out[j], out[j - 1]) {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+/// One pre-formatted limiting rule of a granted host service.
+@derive(Eq, Show)
+pub struct ServiceRuleItem {
+    pub id: str
+    pub action: ravine.presenter.RuleAction
+    pub phrase: str
+}
+
+/// Pre-formatted view of one granted host service and its rules (`ServiceView`).
+@derive(Eq, Show)
+pub struct ServiceItem {
+    pub port: u16
+    pub name: str
+    pub address: str
+    pub rules_count_text: str
+    pub all_calls: bool
+    pub refuses_every_call: bool
+    pub all_calls_rule_ids: Vec<str>
+    pub limiting_rules: Vec<ServiceRuleItem>
+}
+
+/// Builds sorted service views for `computer` by port.
+pub fn service_items_of(
+    computer: ravine.presenter.ComputerRow,
+    rules: [ravine.presenter.RuleRow],
+) -> Vec<ServiceItem> {
+    let out: Vec<ServiceItem> = []
+    for svc in computer.services {
+        let svc_rules = ravine.presets.service_rules_of(rules, computer.id, svc.port)
+        let all_ids: Vec<str> = []
+        let limiting: Vec<ServiceRuleItem> = []
+        let limiting_raw: Vec<ravine.presenter.Rule> = []
+        for r in svc_rules {
+            if ravine.presets.is_all_calls_rule(r) {
+                all_ids.push(r.id.clone())
+            } else {
+                limiting.push(ServiceRuleItem {
+                    id: r.id.clone(), action: r.action, phrase: ravine.presets.calls_phrase(r)
+                })
+                limiting_raw.push(r.clone())
+            }
+        }
+        out.push(ServiceItem {
+            port: svc.port
+            name: svc.name.clone()
+            address: "127.0.0.1:${svc.port}"
+            rules_count_text: ravine.presets.service_rules_count_text(svc_rules.len())
+            all_calls: !all_ids.is_empty()
+            refuses_every_call: ravine.presets.service_refuses_every_call(limiting_raw)
+            all_calls_rule_ids: all_ids
+            limiting_rules: limiting
+        })
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j].port < out[j - 1].port {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// BoundarySeen ("Seen, not on the list")
+// ---------------------------------------------------------------------------------------------
+
+/// Strips a trailing `:port` suffix from a hostname while leaving IPv6 literals untouched.
+pub fn bare_host(host: str) -> str {
+    let colon: Option<u64> = .None
+    let colon_count: u64 = 0
+    for i in 0..host.len() {
+        if host.byte(i) == ':' {
+            colon = .Some(i)
+            colon_count += 1
+        }
+    }
+    let .Some(at) = colon else { return host.clone() }
+    if colon_count != 1 || at + 1 >= host.len() { return host.clone() }
+    for i in at + 1..host.len() {
+        let b = host.byte(i)
+        if b < '0' || b > '9' { return host.clone() }
+    }
+    host[0..at].clone()
+}
+
+/// One seen-unlisted host row with pre-formatted summary and freshness text.
+@derive(Eq, Show)
+pub struct SeenHost {
+    pub host: str
+    pub refused: u64 = 0
+    pub reached: u64 = 0
+    pub listed_refused: bool = false
+    pub first_seen_ns: Option<i64> = .None
+    pub is_refused: bool = false
+    pub summary: str = ""
+    pub first_seen_text: str = ""
+}
+
+/// Complete pre-formatted state for Boundary's `"Seen, not on the list"` section.
+@derive(Eq, Show)
+pub struct SeenState {
+    pub hosts: Vec<SeenHost> = []
+    pub left_out: str = ""
+    pub latest_line_ns: Option<i64> = .None
+    pub is_loading: bool = false
+    pub error: str = ""
+    pub is_unread: bool = false
+    pub more_label: str = ""
+}
+
+priv fn slice_has(items: [str], needle: str) -> bool {
+    for item in items { if item == needle { return true } }
+    false
+}
+
+priv fn json_field_str(json: std.json.Value, name: str) -> str {
+    let .Object { keys, values } = json else { return "" }
+    for i in 0..keys.len() {
+        if keys[i] == name {
+            return match values[i] { .Str(s) => s.clone(), _ => "" }
+        }
+    }
+    ""
+}
+
+priv fn json_field_u64(json: std.json.Value, name: str) -> Option<u64> {
+    let .Object { keys, values } = json else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == name {
+            return match values[i] {
+                .Number(_) => (try std.num.parse_u64(std.json.encode(values[i]))).ok()
+                .Str(s) => (try std.num.parse_u64(s)).ok()
+                _ => .None
+            }
+        }
+    }
+    .None
+}
+
+priv struct TallyEntry {
+    host: str
+    reached: u64 = 0
+    refused: u64 = 0
+    first_seen_ns: Option<i64> = .None
+}
+
+priv struct OpenConn {
+    host: str
+    computer: Option<u64>
+    conn_id: u64
+}
+
+/// Tallies `host_reached` fact lines oldest-first with TLS `way: "ended"` / `"closed"` deduplication,
+/// matching `NetworkHostTally.of` in Swift.
+priv fn tally_host_lines(lines: [ravine.presenter.RecordLine]) -> Vec<TallyEntry> {
+    let out: Vec<TallyEntry> = []
+    let open_conns: Vec<OpenConn> = []
+    let open_no_id_hosts: Vec<str> = []
+    let open_no_id_counts: Vec<u64> = []
+
+    for line in lines {
+        let .Some(row) = line.row else { continue }
+        if row.query != .HostReached || row.shown != .Fact { continue }
+        let json = (try std.json.decode<std.json.Value>(line.raw)).ok() ?? std.json.Value.Null
+        let raw_host = json_field_str(json, "host")
+        if raw_host.is_empty() { continue }
+        let idx = out.find_index { e => e.host == raw_host } ?? out.len()
+        if idx == out.len() { out.push(TallyEntry { host: raw_host.clone() }) }
+        out[idx].first_seen_ns = match out[idx].first_seen_ns {
+            .Some(prev) => .Some(std.num.min(prev, row.time_ns))
+            .None => .Some(row.time_ns)
+        }
+        let outcome = row.outcome ?? .Reached
+        match outcome {
+            .Refused => out[idx].refused += 1
+            .Failed => {}
+            .Reached => {
+                let way = json_field_str(json, "way")
+                if way == "ended" {
+                    out[idx].reached += 1
+                    if json_field_u64(json, "id") is .Some(cid) {
+                        let dup = open_conns.any { c => c.host == raw_host && c.computer == line.computer && c.conn_id == cid }
+                        if !dup { open_conns.push(OpenConn { host: raw_host.clone(), computer: line.computer, conn_id: cid }) }
+                    } else {
+                        match open_no_id_hosts.find_index({ h => h == raw_host }) {
+                            .Some(ni) => open_no_id_counts[ni] += 1
+                            .None => { open_no_id_hosts.push(raw_host.clone()); open_no_id_counts.push(1) }
+                        }
+                    }
+                } else if way == "closed" {
+                    let matched = false
+                    if json_field_u64(json, "id") is .Some(cid) {
+                        if open_conns.find_index({ c => c.host == raw_host && c.computer == line.computer && c.conn_id == cid }) is .Some(ci) {
+                            open_conns.swap(ci, open_conns.len() - 1)
+                            open_conns.truncate(open_conns.len() - 1)
+                            matched = true
+                        }
+                    } else if open_no_id_hosts.find_index({ h => h == raw_host }) is .Some(ni) && open_no_id_counts[ni] > 0 {
+                        open_no_id_counts[ni] -= 1
+                        matched = true
+                    }
+                    if !matched { out[idx].reached += 1 }
+                } else {
+                    out[idx].reached += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn seen_summary(reached: u64, refused: u64, listed_refused: bool) -> str {
+    if reached > 0 && refused > 0 { return "reached $reached× · refused $refused×" }
+    if reached > 0 { return "reached $reached×" }
+    if refused > 0 { return "refused $refused×" }
+    if listed_refused { "refused" } else { "seen" }
+}
+
+priv fn seen_comes_before(a: SeenHost, b: SeenHost) -> bool {
+    match (a.first_seen_ns, b.first_seen_ns) {
+        (.Some(x), .Some(y)) if x != y => x > y
+        (.Some(_), .None) => true
+        (.None, .Some(_)) => false
+        _ => a.host < b.host
+    }
+}
+
+priv fn count_extra_unlisted(tallies: [TallyEntry], listed: [str], want_reached: bool) -> u64 {
+    let listed_bare: Vec<str> = [bare_host(h) for h in listed]
+    let unique: Vec<str> = []
+    for t in tallies {
+        let ok = if want_reached { t.reached > 0 } else { t.refused > 0 }
+        if !ok { continue }
+        let b = bare_host(t.host)
+        if listed_bare.contains(b) || unique.contains(b) { continue }
+        unique.push(b)
+    }
+    unique.len()
+}
+
+priv fn build_left_out(lists: Option<view ravine.presenter.HostLists>, tallies: [TallyEntry]) -> str {
+    let .Some(l) = lists else { return "" }
+    if l.seen_left_out == 0 && l.denied_left_out == 0 { return "" }
+    let extra_reached = count_extra_unlisted(tallies, l.seen, true)
+    let extra_refused = count_extra_unlisted(tallies, l.denied, false)
+    let reached = l.seen_left_out.to_u64().saturating_sub(extra_reached)
+    let refused = l.denied_left_out.to_u64().saturating_sub(extra_refused)
+    if reached > 0 && refused > 0 {
+        "and $reached more reached, $refused more refused, in the record"
+    } else if reached > 0 {
+        "and $reached more reached, in the record"
+    } else if refused > 0 {
+        "and $refused more refused, in the record"
+    } else {
+        ""
+    }
+}
+
+/// Builds `"Seen, not on the list"` rows from `lists` and oldest-first `lines`, excluding every
+/// host in `listed_hosts`. Pre-formats `summary`, fresh `"first seen HH:MM:SS"` (<10 min),
+/// `left_out`, and `"N more"`.
+pub fn build_seen(
+    lists: Option<view ravine.presenter.HostLists>,
+    lines: [ravine.presenter.RecordLine],
+    listed_hosts: [str],
+    now_ns: i64,
+    utc_offset_s: i64,
+) -> SeenState {
+    let latest: Option<i64> = .None
+    for line in lines {
+        if line.row is .Some(r) {
+            latest = match latest { .Some(prev) => .Some(std.num.max(prev, r.time_ns)), .None => .Some(r.time_ns) }
+        }
+    }
+    let anchor = latest ?? now_ns
+    let diff = if now_ns >= anchor { now_ns - anchor } else { anchor - now_ns }
+    let effective_now = if diff < SEEN_CLOCK_WINDOW_NS { std.num.max(now_ns, anchor) } else { anchor }
+
+    let tallies = tally_host_lines(lines)
+    let hosts: Vec<SeenHost> = []
+    for t in tallies {
+        let host = bare_host(t.host)
+        if slice_has(listed_hosts, host) { continue }
+        let idx = hosts.find_index { h => h.host == host } ?? hosts.len()
+        if idx == hosts.len() { hosts.push(SeenHost { host }) }
+        hosts[idx].reached += t.reached
+        hosts[idx].refused += t.refused
+        if t.first_seen_ns is .Some(ts) {
+            hosts[idx].first_seen_ns = match hosts[idx].first_seen_ns {
+                .Some(prev) => .Some(std.num.min(prev, ts))
+                .None => .Some(ts)
+            }
+        }
+    }
+    if lists is .Some(l) {
+        for raw in l.denied {
+            let host = bare_host(raw)
+            if slice_has(listed_hosts, host) { continue }
+            let idx = hosts.find_index { h => h.host == host } ?? hosts.len()
+            if idx == hosts.len() { hosts.push(SeenHost { host }) }
+            hosts[idx].listed_refused = true
+        }
+        for raw in l.seen {
+            let host = bare_host(raw)
+            if slice_has(listed_hosts, host) { continue }
+            if hosts.find_index({ h => h.host == host }) is .None {
+                hosts.push(SeenHost { host })
+            }
+        }
+    }
+    for h in mut hosts {
+        h.is_refused = h.refused > 0 || h.listed_refused
+        h.summary = seen_summary(h.reached, h.refused, h.listed_refused)
+        if h.first_seen_ns is .Some(ts) && effective_now >= ts && effective_now - ts < SEEN_FRESH_NS {
+            h.first_seen_text = "${ravine.copy.HOSTS_SEEN_FIRST_SEEN} ${ravine.parts.clock(ts, utc_offset_s)}"
+        }
+    }
+    for i in 1..hosts.len() {
+        let j = i
+        while j > 0 && seen_comes_before(hosts[j], hosts[j - 1]) {
+            hosts.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    let more_label = if hosts.len() > SEEN_DEFAULT_SHOWN {
+        "Show ${hosts.len() - SEEN_DEFAULT_SHOWN} ${ravine.copy.PORTS_MORE}"
+    } else {
+        ""
+    }
+    SeenState {
+        hosts
+        left_out: build_left_out(lists, tallies)
+        latest_line_ns: latest
+        more_label
+    }
+}
+
+/// Presenter read helper for `"Seen, not on the list"`: queries `RecordRows(kinds: host_reached, is: fact)`
+/// and combines it with `lists_kept`.
+pub fn read_seen(
+    host: u32,
+    computer: u64,
+    lists_kept: ravine.presenter.Kept<ravine.presenter.HostLists>,
+    listed_hosts: [str],
+    now_ns: i64,
+    utc_offset_s: i64,
+    mut scratch: std.bytes.Bytes,
+) -> SeenState needs { ravine.presenter.PresenterApi } {
+    let query = ravine.presenter.Query.RecordRows(ravine.presenter.RowsQuery {
+        host, computer, first: 0, count: 10_000
+        filter: ravine.presenter.Filter { kinds: .Some(KIND_HOST_REACHED), shown: .Fact }
+    })
+    let lines: Vec<ravine.presenter.RecordLine> = match try ravine.presenter.read<ravine.presenter.RecordRows>(query, mut scratch) {
+        .Ok(page) => {
+            let rev = page.rows
+            rev.reverse()
+            rev
+        }
+        .Err(_) => []
+    }
+    let lists_view: Option<view ravine.presenter.HostLists> = if lists_kept.value is .Some(v) { .Some(v) } else { .None }
+    let state = build_seen(lists_view, lines, listed_hosts, now_ns, utc_offset_s)
+    state.is_loading = lists_kept.is_shown && lists_kept.value is .None && lists_kept.code == 0
+    state.is_unread = lists_kept.value is .None && lists_kept.code == 0
+    state.error = if lists_kept.code != 0 { read_error_message(lists_kept.code) } else { "" }
+    state
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extensions catalog, inspection, stale-digest check, and pre-import validation
+// ---------------------------------------------------------------------------------------------
+
+/// Where an extension stands on the selected computer.
+@derive(Copy, Eq, Show)
+pub enum ExtensionStatus { Installed, Disabled, NotInstalled }
+
+pub fn ExtensionStatus.word(s: ExtensionStatus) -> str {
+    match s {
+        .Installed => ravine.copy.EXTENSIONS_INSTALLED
+        .Disabled => ravine.copy.EXTENSIONS_DISABLED
+        .NotInstalled => ravine.copy.EXTENSIONS_NOT_INSTALLED
+    }
+}
+
+/// One row of the Extensions catalog list, pre-formatted for zero-alloc rendering.
+@derive(Eq, Show)
+pub struct ExtensionCatalogItem {
+    pub id: str
+    pub name: str
+    pub origin: ravine.presenter.ExtensionOrigin
+    pub about: str
+    pub digest: str
+    pub grants: Option<ravine.presenter.ExtensionGrants> = .None
+    pub status: Option<ExtensionStatus> = .None
+    pub status_word: str = ""
+    pub installed_on: u64 = 0
+    pub enabled_on: u64 = 0
+    pub can_install: bool = false
+    pub can_enable: bool = false
+    pub can_disable: bool = false
+    pub can_remove: bool = false
+    pub makes_no_computer: bool = false
+}
+
+priv fn origin_rank(o: ravine.presenter.ExtensionOrigin) -> u8 {
+    match o { .Shipped => 0, .Imported => 1, .Missing => 2 }
+}
+
+priv fn catalog_comes_before(a: ExtensionCatalogItem, b: ExtensionCatalogItem) -> bool {
+    let (ra, rb) = (origin_rank(a.origin), origin_rank(b.origin))
+    if ra != rb { return ra < rb }
+    let (na, nb) = (std.text.lower(a.name), std.text.lower(b.name))
+    if na != nb { return na < nb }
+    a.id < b.id
+}
+
+/// Builds sorted catalog rows from `list` and `projection` for `computer`.
+pub fn extension_catalog_rows(
+    list: Option<view ravine.presenter.ExtensionList>,
+    projection: Option<view ravine.presenter.Projection>,
+    computer: Option<u64>,
+) -> Vec<ExtensionCatalogItem> {
+    let .Some(ext_list) = list else { return [] }
+    let out: Vec<ExtensionCatalogItem> = []
+    for e in ext_list.extensions {
+        let installed_on: u64 = 0
+        let enabled_on: u64 = 0
+        let here_enabled: Option<bool> = .None
+        if projection is .Some(proj) {
+            for row in proj.extensions {
+                if row.id != e.id { continue }
+                installed_on += 1
+                if row.enabled { enabled_on += 1 }
+                if computer == .Some(row.computer) { here_enabled = .Some(row.enabled) }
+            }
+        }
+        let status: Option<ExtensionStatus> = match computer {
+            .None => .None
+            .Some(_) => match here_enabled {
+                .None => .Some(.NotInstalled)
+                .Some(true) => .Some(.Installed)
+                .Some(false) => .Some(.Disabled)
+            }
+        }
+        let can_install = status == .Some(.NotInstalled) && e.origin != .Missing
+        let can_enable = status == .Some(.Disabled) && e.origin != .Missing
+        let can_disable = status == .Some(.Installed)
+        let can_remove = e.origin != .Shipped && enabled_on == 0
+        let makes_no_computer = e.origin != .Missing && match e.grants {
+            .Some(g) => !g.needs_computer
+            .None => true
+        }
+        out.push(ExtensionCatalogItem {
+            id: e.id.clone()
+            name: if e.name is .Some(n) { n.clone() } else { e.id.clone() }
+            origin: e.origin
+            about: if e.about is .Some(a) { a.clone() } else { "" }
+            digest: if e.digest is .Some(d) { d.clone() } else { "" }
+            grants: e.grants.clone()
+            status
+            status_word: if status is .Some(st) { st.word() } else { "" }
+            installed_on, enabled_on
+            can_install, can_enable, can_disable, can_remove, makes_no_computer
+        })
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && catalog_comes_before(out[j], out[j - 1]) {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+/// Formats `"N shipped · M imported"` using `ravine.copy.EXTENSIONS_COUNTS` (plus missing count if any).
+pub fn extension_counts_text(rows: [ExtensionCatalogItem]) -> str {
+    let (shipped, imported, missing): (u64, u64, u64) = (0, 0, 0)
+    for r in rows {
+        match r.origin {
+            .Shipped => shipped += 1
+            .Imported => imported += 1
+            .Missing => missing += 1
+        }
+    }
+    let s = std.text.replace(ravine.copy.EXTENSIONS_COUNTS, "{shipped}", "$shipped")
+    s = std.text.replace(s, "{imported}", "$imported")
+    if missing > 0 { "$s · $missing ${ravine.copy.EXTENSIONS_MISSING}" } else { s }
+}
+
+/// Reads `Ask.Extensions` from the presenter.
+pub fn read_extension_list(
+    host: u32,
+    mut scratch: std.bytes.Bytes,
+) -> ravine.presenter.Kept<ravine.presenter.ExtensionList> needs { ravine.presenter.PresenterApi } {
+    let q = ravine.presenter.Query.Aux(ravine.presenter.AuxQuery { host, ask: .Extensions })
+    match try ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.ExtensionList>>(q, mut scratch) {
+        .Ok(kept) => kept
+        .Err(err) => ravine.presenter.Kept<ravine.presenter.ExtensionList> { is_shown: false, code: err.code }
+    }
+}
+
+/// Reads `Ask.Extension { id, computer }` from the presenter.
+pub fn read_extension_inspect(
+    host: u32,
+    id: str,
+    computer: Option<u64>,
+    mut scratch: std.bytes.Bytes,
+) -> ravine.presenter.Kept<ravine.presenter.ExtensionInspect> needs { ravine.presenter.PresenterApi } {
+    let ask = ravine.presenter.Ask.Extension(ravine.presenter.ExtensionAsk { id: id.clone(), computer })
+    let q = ravine.presenter.Query.Aux(ravine.presenter.AuxQuery { host, ask })
+    match try ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.ExtensionInspect>>(q, mut scratch) {
+        .Ok(kept) => kept
+        .Err(err) => ravine.presenter.Kept<ravine.presenter.ExtensionInspect> { is_shown: false, code: err.code }
+    }
+}
+
+/// Details of a `changed_since_shown` (code 35) refusal for an extension action.
+@derive(Eq, Show)
+pub struct StaleRefusal {
+    pub action_id: u64
+    pub refused_digest: str
+}
+
+priv fn json_field_value(json: std.json.Value, name: str) -> Option<view std.json.Value> {
+    let .Object { keys, values } = json else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == name { return .Some(values[i]) }
+    }
+    .None
+}
+
+/// Extracts `shown_digest` from an extension `ActionRow.call` JSON (`data.data.shown_digest`), or `""`.
+pub fn action_shown_digest(a: ravine.presenter.ActionRow) -> str {
+    let parsed = (try std.json.decode<std.json.Value>(a.call)).ok() ?? std.json.Value.Null
+    let .Some(outer) = json_field_value(parsed, "data") else { return "" }
+    let .Some(inner) = json_field_value(outer, "data") else { return "" }
+    json_field_str(inner, "shown_digest")
+}
+
+/// Returns the latest non-past `changed_since_shown` (code 35) refusal for `extension_id` on
+/// `computer` (or globally), carrying its `action_id` and `refused_digest`.
+pub fn changed_since_shown_refusal(
+    actions: ravine.presenter.Actions,
+    computer: Option<u64>,
+    extension_id: str,
+) -> Option<StaleRefusal> {
+    let i = actions.ended.len()
+    while i > 0 {
+        i -= 1
+        let a = actions.ended[i]
+        let matches_on = computer is .Some(c) && a.key.what == .ExtensionOn && a.key.computer == c && a.key.name == extension_id
+        let matches_ext = a.key.what == .Extension && a.key.name == extension_id
+        if !matches_on && !matches_ext { continue }
+        if a.is_past { return .None }
+        if a.end == .Some(.Refused) && a.code == CHANGED_SINCE_SHOWN_CODE {
+            return .Some(StaleRefusal { action_id: a.id, refused_digest: action_shown_digest(a) })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Whether `extension_id` is still blocked by a `changed_since_shown` (code 35) refusal.
+/// Clears automatically as soon as `shown_digest` delivers a fresh digest differing from the
+/// refused action's `shown_digest` (preventing permanent Install/Enable deadlock).
+pub fn has_changed_since_shown(
+    actions: ravine.presenter.Actions,
+    computer: Option<u64>,
+    extension_id: str,
+    shown_digest: Option<view str>,
+) -> bool {
+    let .Some(refusal) = changed_since_shown_refusal(actions, computer, extension_id) else { return false }
+    if shown_digest is .Some(cur) && !cur.is_empty() && !refusal.refused_digest.is_empty() && cur != refusal.refused_digest {
+        return false
+    }
+    true
+}
+
+/// Returns `(problem_text, is_changed_since_shown)` for the latest failed/refused non-past action
+/// touching `extension_id` on `computer` (or globally). Clears stale code-35 refusals once
+/// `shown_digest` has moved on to a fresher digest.
+pub fn extension_action_problem(
+    actions: ravine.presenter.Actions,
+    computer: Option<u64>,
+    extension_id: str,
+    shown_digest: Option<view str>,
+) -> Option<(str, bool)> {
+    let i = actions.ended.len()
+    while i > 0 {
+        i -= 1
+        let a = actions.ended[i]
+        let matches_on = computer is .Some(c) && a.key.what == .ExtensionOn && a.key.computer == c && a.key.name == extension_id
+        let matches_ext = a.key.what == .Extension && a.key.name == extension_id
+        if !matches_on && !matches_ext { continue }
+        if a.is_past { return .None }
+        if a.end is .Some(.Refused) | .Some(.Failed) {
+            if a.end == .Some(.Refused) && a.code == CHANGED_SINCE_SHOWN_CODE {
+                let refused_digest = action_shown_digest(a)
+                if shown_digest is .Some(cur) && !cur.is_empty() && !refused_digest.is_empty() && cur != refused_digest {
+                    return .None
+                }
+                return .Some((ravine.copy.EXTENSIONS_CHANGED_SINCE_SHOWN, true))
+            }
+            return .Some((read_error_message(a.code), false))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Structured manifest import refusal carrying reason, JSON path field, and line-numbered explanation.
+@derive(Eq, Show)
+pub struct ImportRefusal {
+    pub code: i32
+    pub reason: str
+    pub field: str
+    pub about: str
+}
+
+/// Formats `r` as `"Refused: <about>"` or `"Refused: <reason> at <field>"` (`ExtensionsPanel.refusalText`).
+pub fn format_refusal_text(r: ImportRefusal) -> str {
+    if !r.about.is_empty() { return "${ravine.copy.EXTENSIONS_REFUSED}: ${r.about}" }
+    if r.field.is_empty() {
+        "${ravine.copy.EXTENSIONS_REFUSED}: ${r.reason}"
+    } else {
+        "${ravine.copy.EXTENSIONS_REFUSED}: ${r.reason} at ${r.field}"
+    }
+}
+
+@derive(std.Json)
+priv struct FileCheckRefusalJson {
+    error: str = ""
+    field: str = ""
+    file: str = ""
+    about: str = ""
+}
+
+/// Pre-import manifest & bundled-file validation via `MacShellApi.extension_files_check`.
+/// Enforces the 65,535-byte manifest cap and formats line-numbered refusals before `Do.ImportExtension`.
+pub fn check_manifest_before_import(
+    manifest_path: str,
+    manifest_json: str,
+) -> Option<ImportRefusal> needs { ravine.presenter.MacShellApi } {
+    if manifest_json.len() > MANIFEST_MAX_BYTES {
+        let about = ravine.presenter.MacShellApi.extension_refusal_about(manifest_path, "", "tooLarge", "")
+        return .Some(ImportRefusal { code: MANIFEST_REFUSED_CODE, reason: "tooLarge", field: "", about })
+    }
+    let raw = ravine.presenter.MacShellApi.extension_files_check(manifest_path, manifest_json)
+    if raw.is_empty() { return .None }
+    match try std.json.decode<FileCheckRefusalJson>(raw) {
+        .Ok(parsed) => .Some(ImportRefusal {
+            code: MANIFEST_REFUSED_CODE
+            reason: if parsed.error.is_empty() { "manifest_refused" } else { parsed.error }
+            field: parsed.field
+            about: parsed.about
+        })
+        .Err(_) => .Some(ImportRefusal {
+            code: MANIFEST_REFUSED_CODE, reason: "manifest_refused", field: "", about: raw
+        })
+    }
+}
+
+/// Enriches a `RAVINE_MANIFEST_REFUSED` refusal with line-number diagnostics via
+/// `MacShellApi.extension_refusal_about`.
+pub fn explain_import_refusal(
+    manifest_path: str,
+    manifest_json: str,
+    refusal: ImportRefusal,
+) -> ImportRefusal needs { ravine.presenter.MacShellApi } {
+    if refusal.code != MANIFEST_REFUSED_CODE { return refusal.clone() }
+    let about = ravine.presenter.MacShellApi.extension_refusal_about(
+        manifest_path, manifest_json, refusal.reason, refusal.field,
+    )
+    if about.is_empty() { return refusal.clone() }
+    ImportRefusal { code: refusal.code, reason: refusal.reason.clone(), field: refusal.field.clone(), about }
+}
+
+/// Reads an extension manifest file (`.json` / `.rvn`) with a hard read bound of
+/// `MANIFEST_MAX_BYTES + 1` (65,536 B) via `Fs.open` + `Fs.read_some_max` before UTF-8 decoding,
+/// matching `ManifestFile.read` in Swift and Zig.
+pub fn read_manifest_file_capped(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(fd) => fd
+        .Err(_) => return .Err("File could not be read.")
+    }
+    let limit = MANIFEST_MAX_BYTES + 1
+    let buf = std.bytes.Bytes.new()
+    let read_err = false
+    while buf.len() < limit {
+        let want = limit - buf.len()
+        match try std.sys.Fs.read_some_max(fd, mut buf, want) {
+            .Ok(0) => break
+            .Ok(_) => {}
+            .Err(_) => { read_err = true; break }
+        }
+    }
+    let close_err = (try std.sys.Fs.close(move fd)).is_err()
+    if read_err || close_err { return .Err("File could not be read.") }
+    if buf.len() > MANIFEST_MAX_BYTES { return .Err("tooLarge") }
+    match try std.text.from_utf8_slice(buf.view_of()) {
+        .Ok(text) => .Ok(text)
+        .Err(_) => .Err("File is not valid UTF-8.")
+    }
+}
+
+/// One pre-formatted rule row in the Extensions Inspector Grants table.
+@derive(Eq, Show)
+pub struct GrantRuleDisplay {
+    pub id: str
+    pub action: ravine.presenter.RuleAction
+    pub what_where: str
+    pub ask: str
+}
+
+/// One pre-formatted service preset card for the Extensions Inspector.
+@derive(Eq, Show)
+pub struct ServicePresetDisplay {
+    pub id: str
+    pub name: str
+    pub grant_name: str
+    pub port: u16
+    pub asks_text: str
+    pub step_text: str
+}
+
+/// Pre-formatted display snapshot of `ExtensionInspect` for zero-alloc rendering.
+@derive(Eq, Show)
+pub struct InspectDisplay {
+    pub id: str
+    pub origin: ravine.presenter.ExtensionOrigin
+    pub digest: str
+    pub digest_short: str
+    pub makes_no_computer: bool
+    pub hosts_allow_text: str
+    pub hosts_read_text: str
+    pub secret_templates: Vec<str>
+    pub rules: Vec<GrantRuleDisplay>
+    pub services_text: str
+    pub decoders_text: str
+    pub panels_text: str
+    pub has_plan: bool
+    pub plan_lines: Vec<str>
+    pub sign_in_warning: str
+    pub service_presets: Vec<ServicePresetDisplay>
+    pub files: Vec<ravine.presenter.ExtensionFile>
+    pub files_count_text: str
+}
+
+/// Formats `t` as `template → ENV_VAR` plus optional ` · known_prefix…` (`ExtensionsPanel.templateLine`).
+pub fn format_secret_template_line(t: ravine.presenter.ExtensionSecretTemplate) -> str {
+    if t.known_prefix.is_empty() {
+        "${t.template} → ${t.env_var}"
+    } else {
+        "${t.template} → ${t.env_var} · ${t.known_prefix}…"
+    }
+}
+
+/// Formats what a manifest rule matches (`ExtensionsPanel.ruleWhat`).
+pub fn format_grant_rule_what(rule: ravine.presenter.ExtensionGrantRule) -> str {
+    if rule.service != 0 {
+        let method = if rule.method is .Some(m) { m.clone() } else { "" }
+        let path = if rule.path is .Some(p) { p.clone() } else { "" }
+        let f: Option<view ravine.presenter.FieldMatch> = if rule.field is .Some(fm) { .Some(fm) } else { .None }
+        return ravine.presets.calls_phrase_parts(method, path, f)
+    }
+    if rule.equals is .Some(eq) { return eq.clone() }
+    if rule.versioned_prefix is .Some(pre) { return "$pre…" }
+    "any tool"
+}
+
+/// Formats where a manifest rule applies (`ExtensionsPanel.ruleWhere`).
+pub fn format_grant_rule_where(rule: ravine.presenter.ExtensionGrantRule) -> str {
+    if rule.service != 0 { "on port ${rule.service}" } else { "on ${rule.host}" }
+}
+
+priv fn rule_action_raw(a: ravine.presenter.RuleAction) -> str {
+    match a { .Allow => "allow", .Hold => "hold", .Deny => "deny" }
+}
+
+/// Formats `plan` as one line per change (`ExtensionPlanLines.lines`).
+pub fn format_plan_lines(
+    plan: ravine.presenter.ExtensionEnablePlan,
+    remote_host: Option<view str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in plan.hosts_to_allow { out.push("+ allow $h") }
+    for h in plan.hosts_to_read { out.push("+ read $h") }
+    let svc_tpl = ravine.presets.service_copy_on_host(remote_host, ravine.copy.EXTENSIONS_SERVICE_PRESET)
+    for svc in plan.services_to_reach {
+        let line = std.text.replace(std.text.replace(svc_tpl, "{port}", "${svc.port}"), "{name}", svc.name)
+        out.push(line)
+    }
+    for r in plan.rules_to_add {
+        let where_s = if r.service != 0 { "on port ${r.service}" } else { "on ${r.host}" }
+        out.push("+ ${rule_action_raw(r.action)} ${r.id} $where_s")
+    }
+    for rep in plan.rules_replaced {
+        out.push("~ ${rep.id} ${ravine.copy.EXTENSIONS_REPLACES} its ${rule_action_raw(rep.action)}")
+    }
+    out
+}
+
+/// Pre-formats an `ExtensionInspect` for zero-alloc display in `extensions_panel`.
+pub fn format_extension_inspect(
+    inspect: ravine.presenter.ExtensionInspect,
+    target_computer_name: str,
+    remote_host: Option<view str>,
+) -> InspectDisplay {
+    let g = inspect.grants
+    let hosts_allow_text = if g.hosts_to_allow.is_empty() { "" } else { std.text.join(g.hosts_to_allow, ", ") }
+    let hosts_read_text = if g.hosts_to_read.is_empty() { "" } else { std.text.join(g.hosts_to_read, ", ") }
+    let secret_templates: Vec<str> = [format_secret_template_line(t) for t in g.secret_templates]
+    let rules: Vec<GrantRuleDisplay> = []
+    for r in g.rules.list {
+        let what = format_grant_rule_what(r)
+        let where_s = format_grant_rule_where(r)
+        rules.push(GrantRuleDisplay {
+            id: r.id.clone(), action: r.action
+            what_where: "$what  $where_s"
+            ask: if r.ask is .Some(a) { a.clone() } else { "" }
+        })
+    }
+    let svc_tpl = ravine.presets.service_copy_on_host(remote_host, ravine.copy.EXTENSIONS_SERVICE_PRESET)
+    let step_tpl = ravine.presets.service_copy_on_host(remote_host, ravine.copy.EXTENSIONS_SERVICE_GRANT_STEP)
+    let svc_strings: Vec<str> = []
+    let service_presets: Vec<ServicePresetDisplay> = []
+    for s in g.services {
+        let asks_text = std.text.replace(std.text.replace(svc_tpl, "{port}", "${s.port}"), "{name}", s.name)
+        let step_text = std.text.replace(std.text.replace(step_tpl, "{computer}", target_computer_name), "{port}", "${s.port}")
+        svc_strings.push(asks_text.clone())
+        service_presets.push(ServicePresetDisplay {
+            id: s.id.clone()
+            name: s.name.clone()
+            grant_name: ravine.presets.service_preset_grant_name(s.id, s.name, s.port)
+            port: s.port
+            asks_text
+            step_text
+        })
+    }
+    let services_text = if svc_strings.is_empty() { "" } else { std.text.join(svc_strings, ", ") }
+    let decoders_text = if g.decoders.is_empty() { "" } else { std.text.join(g.decoders, ", ") }
+    let panels_text = if g.panels.is_empty() { "" } else { std.text.join(g.panels, ", ") }
+
+    let (has_plan, plan_lines, sign_in_warning): (bool, Vec<str>, str) = match inspect.plan {
+        .Some(plan) => {
+            let lines = format_plan_lines(plan, remote_host)
+            let sign_in = ravine.presets.plan_sign_in_reads(plan)
+            let warn = if sign_in.is_empty() {
+                ""
+            } else {
+                "${ravine.copy.PRESETS_SIGN_IN_WARNING} ${std.text.join(sign_in, ", ")}"
+            }
+            (true, lines, warn)
+        }
+        .None => (false, [], "")
+    }
+    let dlen = std.num.min(inspect.digest.len(), 16)
+    let digest_short = inspect.digest[0..inspect.digest.floor_char_boundary(dlen)].clone()
+    let files_count_text = if inspect.files.is_empty() { "" } else { "${inspect.files.len()}" }
+    InspectDisplay {
+        id: inspect.id.clone()
+        origin: inspect.origin
+        digest: inspect.digest.clone()
+        digest_short
+        makes_no_computer: inspect.origin != .Missing && !g.needs_computer
+        hosts_allow_text, hosts_read_text, secret_templates, rules, services_text, decoders_text, panels_text
+        has_plan, plan_lines, sign_in_warning, service_presets
+        files: inspect.files.clone()
+        files_count_text
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ports sorting, short addresses, granted_by labels, listener-gone detection, and pre-grants
+// ---------------------------------------------------------------------------------------------
+
+/// Pre-formatted display model for one open/opening/closing port row (`BoundaryPorts`).
+@derive(Eq, Show)
+pub struct PortDisplay {
+    pub row: ravine.presenter.PortRow
+    pub guest_text: str
+    pub short_address: str
+    pub url: str
+    pub kind_badge: str
+    pub listener_gone: bool
+    pub can_copy: bool
+    pub can_browser: bool
+    pub can_preview: bool
+}
+
+priv fn port_kind_rank(kind: ravine.presenter.PortKind) -> u8 {
+    match kind {
+        .Forward => 0
+        .Preview => 1
+        .OneshotCallback => 2
+    }
+}
+
+priv fn port_comes_before(a: ravine.presenter.PortRow, b: ravine.presenter.PortRow) -> bool {
+    let (ra, rb) = (port_kind_rank(a.kind), port_kind_rank(b.kind))
+    if ra != rb { return ra < rb }
+    if a.guest_port != b.guest_port { return a.guest_port < b.guest_port }
+    a.id < b.id
+}
+
+/// Filters `ports` to `computer` and sorts them: Forwards -> Preview -> OneshotCallback, then by port and id.
+pub fn sorted_ports(ports: [ravine.presenter.PortRow], computer: u64) -> Vec<ravine.presenter.PortRow> {
+    let out: Vec<ravine.presenter.PortRow> = [p for p in ports if p.computer == computer]
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && port_comes_before(out[j], out[j - 1]) {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+/// Short local address without scheme: `<guest_port>.c<computer>.localhost:<host_port>`.
+pub fn port_short_address(port: ravine.presenter.PortRow) -> str {
+    "${port.guest_port}.c${port.computer}.localhost:${port.host_port}"
+}
+
+/// Full local HTTP URL: `http://<guest_port>.c<computer>.localhost:<host_port>`.
+pub fn port_full_url(port: ravine.presenter.PortRow) -> str {
+    "http://${port_short_address(port)}"
+}
+
+/// Kind / `granted_by` label matching `BoundaryPorts`: `"preview"`, `"callback"`, `"pre-granted"`, `"sign-in"`, or `""`.
+pub fn port_granted_by_label(port: ravine.presenter.PortRow) -> str {
+    match port.kind {
+        .Preview => ravine.copy.PORT_KINDS_PREVIEW
+        .OneshotCallback => ravine.copy.PORT_KINDS_ONESHOT_CALLBACK
+        .Forward => match port.granted_by {
+            .PreGrant => ravine.copy.PORTS_BY_PRE_GRANT
+            .Link => ravine.copy.PORTS_BY_LINK
+            .You => ""
+        }
+    }
+}
+
+/// Whether an open forward port has no matching reported listener on `computer`.
+pub fn is_listener_gone(port: ravine.presenter.PortRow, listeners: [ravine.presenter.ListenerRow]) -> bool {
+    if port.kind != .Forward || port.state != .Open { return false }
+    !listeners.any { l => l.computer == port.computer && l.port == port.guest_port }
+}
+
+/// Builds sorted, pre-formatted `PortDisplay` rows for `computer`.
+pub fn port_displays(
+    ports: [ravine.presenter.PortRow],
+    listeners: [ravine.presenter.ListenerRow],
+    computer: u64,
+    remote_host: Option<view str>,
+) -> Vec<PortDisplay> {
+    let ordered = sorted_ports(ports, computer)
+    let is_remote = remote_host is .Some(_)
+    let out: Vec<PortDisplay> = []
+    for port in ordered {
+        let is_forward = port.kind == .Forward
+        let short_address = if !is_forward {
+            ""
+        } else if remote_host is .Some(host_name) {
+            let s = std.text.replace(ravine.copy.PORTS_ON_SERVER, "{host}", host_name)
+            std.text.replace(s, "{port}", "${port.host_port}")
+        } else {
+            port_short_address(port)
+        }
+        let url = if is_forward && !is_remote && port.guest_port != 0 && port.host_port != 0 { port_full_url(port) } else { "" }
+        let local_open_fwd = is_forward && !is_remote && port.state == .Open && port.guest_port != 0 && port.host_port != 0
+        let guest_text = if port.kind == .Preview && port.guest_port == 0 {
+            ravine.copy.PORT_KINDS_PREVIEW
+        } else {
+            "${port.guest_port}"
+        }
+        out.push(PortDisplay {
+            row: port
+            guest_text
+            short_address
+            url
+            kind_badge: port_granted_by_label(port)
+            listener_gone: is_listener_gone(port, listeners)
+            can_copy: local_open_fwd
+            can_browser: local_open_fwd
+            can_preview: local_open_fwd
+        })
+    }
+    out
+}
+
+/// Unopened reported listeners of `computer`, sorted ascending by port.
+pub fn unopened_listeners(
+    listeners: [ravine.presenter.ListenerRow],
+    ports: [ravine.presenter.PortRow],
+    computer: u64,
+) -> Vec<ravine.presenter.ListenerRow> {
+    let out: Vec<ravine.presenter.ListenerRow> = []
+    for l in listeners {
+        if l.computer != computer { continue }
+        if (ports.any { p => p.computer == computer && p.kind == .Forward && p.guest_port == l.port }) { continue }
+        out.push(l)
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j].port < out[j - 1].port {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+/// Pre-formatted listener row for zero-alloc rendering.
+@derive(Eq, Show)
+pub struct ListenerDisplay {
+    pub row: ravine.presenter.ListenerRow
+    pub port_text: str
+}
+
+pub fn listener_displays(
+    listeners: [ravine.presenter.ListenerRow],
+    ports: [ravine.presenter.PortRow],
+    computer: u64,
+) -> Vec<ListenerDisplay> {
+    [ListenerDisplay { row: l, port_text: "${l.port}" } for l in unopened_listeners(listeners, ports, computer)]
+}
+
+/// Pre-formatted port pre-grant range row for zero-alloc rendering.
+@derive(Eq, Show)
+pub struct PortGrantDisplay {
+    pub range: ravine.presenter.PortRange
+    pub range_text: str
+}
+
+pub fn port_grant_displays(grants: [ravine.presenter.PortRange], computer: u64) -> Vec<PortGrantDisplay> {
+    let out: Vec<PortGrantDisplay> = []
+    for g in grants {
+        if g.computer != computer { continue }
+        let range_text = if g.first == g.last { "${g.first}" } else { "${g.first}–${g.last}" }
+        out.push(PortGrantDisplay { range: g, range_text })
+    }
+    for i in 1..out.len() {
+        let j = i
+        while j > 0 && out[j].range.first < out[j - 1].range.first {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+    }
+    out
+}
+
+/// Why a typed port pre-grant range was refused locally (`PortGrantInput.Refusal`).
+@derive(Copy, Eq, Show)
+pub enum PortGrantError { NotPorts, Overlaps }
+
+/// Parses a typed port or range (`3000`, `5170-5180`, `5170–5180`) using `MacShellApi.text_check(.PortRange)`
+/// and checks against existing pre-grants on `computer`.
+pub fn parse_port_grant_input(
+    text: str,
+    existing_grants: [ravine.presenter.PortRange],
+    computer: u64,
+) -> Result<(u16, u16), PortGrantError> needs { ravine.presenter.MacShellApi } {
+    if ravine.presenter.MacShellApi.text_check(.PortRange, text).is_err() {
+        return .Err(.NotPorts)
+    }
+    let nums: Vec<u16> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            let start = i
+            while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1 }
+            if (try std.num.parse_u64(text[start..i])).ok() is .Some(v) && v <= 65535 {
+                nums.push(v.to_u16())
+            }
+        } else {
+            i += 1
+        }
+    }
+    if nums.is_empty() { return .Err(.NotPorts) }
+    let first = nums[0]
+    let last = nums[nums.len() - 1]
+    if first < 1024 || first > last { return .Err(.NotPorts) }
+    for g in existing_grants {
+        if g.computer == computer && first <= g.last && last >= g.first {
+            return .Err(.Overlaps)
+        }
+    }
+    .Ok((first, last))
+}
+
+/// Matches `engine/src/appcore/presenter_actions.zig` key packing for `.PortGrant`.
+pub fn port_grant_key(first: u16, last: u16) -> u64 { (first.to_u64() << 16) | last.to_u64() }
+
+/// Human-readable message for an engine/client error code.
+pub fn read_error_message(code: i32) -> str {
+    match code {
+        1 => "Ravine's engine is not running. Start it, then try again."
+        4 => "Ravine's engine refused one of the values. Check them, then try again."
+        9 => "Ravine holds as many of these as it can. Remove one, then try again."
+        10 => "The record has not caught up with the engine yet. Try again in a moment."
+        11 => "The connection dropped before Ravine's engine answered. Check the current state before trying again."
+        12 => "Ravine does not show this: it might show a secret's value."
+        16 => "The computer cannot do this in its current state. Wait for it to settle, then try again."
+        17 => "Another action is still running on this computer. Wait for it to finish, then try again."
+        20 => "This host name is not valid. Use a name such as api.example.com."
+        35 => ravine.copy.EXTENSIONS_CHANGED_SINCE_SHOWN
+        36 => "No extension has this ID."
+        37 => "This extension ships with Ravine. It cannot be removed, and its ID cannot be used by another."
+        38 => "This extension is enabled on a computer, or being changed there. Disable it there first."
+        39 => "Ravine refused this extension's manifest. Fix what it names, then import it again."
+        40 => "An extension with this ID is already imported."
+        41 => "This extension is already installed on the computer. Enable it instead."
+        42 => "This extension is not installed on the computer in a state that allows this."
+        45 => "A rule this extension brings has the ID of a rule the computer already has. Remove that rule first."
+        52 => "A service needs a port from 1024 to 65535. Choose another port."
+        53 => "This computer can already reach that port on your Mac. Revoke it first to grant it again."
+        54 => "This computer is not granted that port on your Mac."
+        56 => "These ports overlap a pre-grant the computer already has."
+        1008 => "Ravine's engine sent an answer this app cannot read. Install the same release of both."
+        1011 => "Ravine's engine started a new history. Reconnecting to read the new state."
+        _ => "Ravine failed with code $code."
+    }
+}

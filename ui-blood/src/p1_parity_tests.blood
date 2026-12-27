@@ -1,0 +1,1445 @@
+/// Headless parity, contract, layout/contrast lint, and zero-alloc warm-frame tests for Lane P1:
+/// `extension_presets`, `reads_boundary`, `extensions_panel`, and `boundary_dock`.
+namespace ravine.p1_parity_tests
+
+priv const APPEARANCES: [ravine.theme.Appearance; 4] = [
+    .Dark, .DarkHighContrast, .Light, .LightHighContrast
+]
+
+priv fn sample_computer(id: u64, name: str, mode: ravine.presenter.NetworkMode) -> ravine.presenter.ComputerRow {
+    ravine.presenter.ComputerRow {
+        id, name: name.clone(), state: .Running, network_mode: mode
+        hosts: ["api.github.com"]
+        read_hosts: ["api.github.com"]
+        ask_unlisted: true
+        services: [ravine.presenter.ServiceRow { port: 11434, name: "ollama" }]
+    }
+}
+
+priv fn sample_state(host: u32, computer: u64) -> ravine.state.State {
+    let s = ravine.state.State.new()
+    s.histories.insert(host, "000000000000000000000000000000a1")
+    s.place = .Workspace { host, computer }
+    s.dock = .Some(.Boundary)
+    s.overlay = .Some(.Extensions)
+    s.viewport_h = 800.0
+    s.breakpoint = .Wide
+    s
+}
+
+priv fn sample_projection(extensions: [ravine.presenter.ExtensionRow]) -> ravine.presenter.Projection {
+    ravine.presenter.Projection {
+        history: "000000000000000000000000000000a1", seq: 1
+        computers: [], secrets: [], attachments: [], links: [], ports: [], operations: [], ask_lines: []
+        extensions: [e.clone() for e in extensions]
+    }
+}
+
+priv fn empty_actions() -> ravine.presenter.Actions {
+    ravine.presenter.Actions {
+        under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: []
+    }
+}
+
+priv fn str_bytes(s: str) -> Vec<u8> {
+    [s.byte(i) for i in 0..s.len()]
+}
+
+priv fn sample_extension_list() -> ravine.presenter.ExtensionList {
+    ravine.presenter.ExtensionList {
+        store: ravine.presenter.ExtensionStore { loaded: true }
+        extensions: [
+            ravine.presenter.ExtensionSummary {
+                id: "com.ravine.ollama"
+                origin: .Shipped
+                name: .Some("Ollama")
+                about: .Some("Talk to local Ollama models over a host service.")
+                digest: .Some("aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66660000111122223333")
+                grants: .Some(ravine.presenter.ExtensionGrants {
+                    needs_computer: true
+                    hosts_to_allow: ["api.openai.com", "cloudcode-pa.googleapis.com"]
+                    hosts_to_read: ["api.openai.com", "cloudcode-pa.googleapis.com"]
+                    secret_templates: [
+                        ravine.presenter.ExtensionSecretTemplate {
+                            template: "openai_key", env_var: "OPENAI_API_KEY"
+                            hosts: ["api.openai.com"], places: ["header:authorization"]
+                            known_prefix: "sk-"
+                        }
+                    ]
+                    services: [ravine.presenter.ServicePresetRow { id: "ollama", name: "Ollama", port: 11434 }]
+                    decoders: ["ollama-chat"]
+                    panels: ["models"]
+                })
+            }
+            ravine.presenter.ExtensionSummary {
+                id: "org.team.helper"
+                origin: .Imported
+                name: .Some("Team Helper")
+                about: .Some("Metadata-only helper that makes no computer.")
+                digest: .Some("9999888877776666555544443333222211110000aaaabbbbccccddddeeeeffff")
+                grants: .Some(ravine.presenter.ExtensionGrants {
+                    needs_computer: false
+                    hosts_to_allow: ["internal.example.com"]
+                    hosts_to_read: []
+                    secret_templates: [
+                        ravine.presenter.ExtensionSecretTemplate {
+                            template: "team_token", env_var: "TEAM_API_TOKEN"
+                            hosts: ["internal.example.com"], places: ["header:x-token"]
+                        }
+                    ]
+                    decoders: ["team-json"]
+                })
+            }
+        ]
+    }
+}
+
+priv fn sample_inspect() -> ravine.presenter.ExtensionInspect {
+    ravine.presenter.ExtensionInspect {
+        id: "com.ravine.ollama"
+        origin: .Shipped
+        digest: "aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff66660000111122223333"
+        manifest: "{}"
+        grants: ravine.presenter.ExtensionGrants {
+            needs_computer: true
+            hosts_to_allow: ["api.openai.com", "cloudcode-pa.googleapis.com"]
+            hosts_to_read: ["api.openai.com", "cloudcode-pa.googleapis.com"]
+            secret_templates: [
+                ravine.presenter.ExtensionSecretTemplate {
+                    template: "openai_key", env_var: "OPENAI_API_KEY"
+                    hosts: ["api.openai.com"], places: ["header:authorization"]
+                    known_prefix: "sk-"
+                }
+            ]
+            rules: ravine.presenter.RuleGrants {
+                allow: 1, hold: 1
+                list: [
+                    ravine.presenter.ExtensionGrantRule {
+                        id: "allow-chat"
+                        action: .Allow
+                        service: 11434
+                        method: .Some("POST")
+                        path: .Some("/api/chat")
+                        field: .Some(ravine.presenter.FieldMatch {
+                            key: "model", op: .Prefix, values: ["llama3:", "qwen3:"]
+                        })
+                    }
+                    ravine.presenter.ExtensionGrantRule {
+                        id: "hold-delete"
+                        action: .Hold
+                        host: "api.openai.com"
+                        equals: .Some("delete_file")
+                        ask: .Some("Confirm before deleting remote files.")
+                    }
+                ]
+            }
+            services: [ravine.presenter.ServicePresetRow { id: "ollama", name: "Ollama", port: 11434 }]
+            decoders: ["ollama-chat"]
+            panels: ["models"]
+        }
+        plan: .Some(ravine.presenter.ExtensionEnablePlan {
+            computer: 7
+            hosts_to_allow: ["api.openai.com", "cloudcode-pa.googleapis.com"]
+            hosts_to_read: ["api.openai.com", "cloudcode-pa.googleapis.com"]
+            services_to_reach: [ravine.presenter.ExtensionServiceGrant { id: "ollama", name: "Ollama", port: 11434 }]
+            rules_to_add: [
+                ravine.presenter.PlannedRule { id: "allow-chat", action: .Allow, service: 11434 }
+            ]
+            rules_replaced: [
+                ravine.presenter.ReplacedRule { id: "old-rule", action: .Deny }
+            ]
+        })
+        files: [
+            ravine.presenter.ExtensionFile {
+                name: "manifest.json"
+                text: "{\n  \"id\": \"com.ravine.ollama\",\n  \"name\": \"Ollama\"\n}"
+            }
+            ravine.presenter.ExtensionFile {
+                name: "messages.rvn"
+                text: "decode ollama_chat on POST /api/chat"
+            }
+        ]
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. FNV-1a Service Rule ID parity with Swift (ServiceChannel.swift) + calls_phrase + validation
+// ---------------------------------------------------------------------------------------------
+
+test "FNV-1a service rule ID matches Swift ServiceChannel.swift test vectors byte-for-byte" {
+    assert ravine.presets.fnv1a_hex8("pad-302") == "002c164c"
+
+    assert ravine.presets.service_rule_id(11434, .Allow, "GET", "/api/tags", "", .Equals, []) == "service-11434-5c815286"
+    assert ravine.presets.service_rule_id(11434, .Allow, "POST", "/api/chat", "model", .Prefix, ["llama3:", "qwen3:"]) == "service-11434-72f63c50"
+    assert ravine.presets.service_rule_id(11434, .Deny, "GET", "/api/tags", "", .Equals, []) == "service-11434-50104da1"
+    assert ravine.presets.service_rule_id(8787, .Hold, "", "/v1/exec", "cmd", .Suffix, [".sh"]) == "service-8787-f75218f4"
+    assert ravine.presets.service_rule_id(2000, .Allow, "GET", "/api/version", "", .Equals, []) == "service-2000-a1095025"
+
+    assert ravine.presets.calls_phrase_parts("", "", .None) == "all calls"
+    assert ravine.presets.calls_phrase_parts("", "/", .None) == "all calls"
+    assert ravine.presets.calls_phrase_parts("GET", "/api/tags", .None) == "GET /api/tags"
+    let fm = ravine.presenter.FieldMatch { key: "model", op: .Prefix, values: ["llama3:", "qwen3:"] }
+    assert ravine.presets.calls_phrase_parts("POST", "/api/chat", .Some(fm)) == "POST /api/chat when model starts with llama3: or qwen3:"
+    let fm2 = ravine.presenter.FieldMatch { key: "cmd", op: .Suffix, values: [".sh"] }
+    assert ravine.presets.calls_phrase_parts("", "", .Some(fm2)) == "calls when cmd ends with .sh"
+}
+
+test "ServiceRuleDraft validates via MacShellApi.text_check and builds exact FNV-1a rule" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        // Empty rule refused
+        let empty = ravine.presets.ServiceRuleDraft.new()
+        assert empty.problem() is .Some(_)
+
+        // "/" on Allow is equivalent to all calls -> refused; "/" on Deny is allowed
+        let slash_allow = ravine.presets.ServiceRuleDraft { action: .Allow, path: "/" }
+        assert slash_allow.problem() is .Some(_)
+        let slash_deny = ravine.presets.ServiceRuleDraft { action: .Deny, path: "/" }
+        assert slash_deny.problem() is .None
+
+        // Bad method, traversal path, values without field, >8 values
+        let bad_method = ravine.presets.ServiceRuleDraft { method: "get", path: "/api" }
+        assert bad_method.problem() is .Some(_)
+        let bad_path = ravine.presets.ServiceRuleDraft { method: "GET", path: "/api/../secret" }
+        assert bad_path.problem() is .Some(_)
+        let orphan_vals = ravine.presets.ServiceRuleDraft { method: "GET", field_values_text: "a,b" }
+        assert orphan_vals.problem() is .Some(_)
+        let too_many = ravine.presets.ServiceRuleDraft {
+            method: "POST", path: "/api/chat", field_key: "model"
+            field_values_text: "1,2,3,4,5,6,7,8,9"
+        }
+        assert too_many.problem() is .Some(_)
+
+        // Valid rule produces exact Swift FNV-1a ID and cleaned values
+        let good = ravine.presets.ServiceRuleDraft {
+            action: .Allow, method: "POST", path: "/api/chat"
+            field_key: "model", field_op: .Prefix, field_values_text: " llama3: , qwen3: , "
+        }
+        let .Ok(rule) = good.build_rule(11434) else { assert false; return }
+        assert rule.id == "service-11434-72f63c50"
+        assert rule.service == 11434
+        assert rule.method == "POST"
+        assert rule.path == "/api/chat"
+        assert rule.field == .Some(ravine.presenter.FieldMatch {
+            key: "model", op: .Prefix, values: ["llama3:", "qwen3:"]
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. AttachNeeds whole-host allow rule exclusion + SubscriptionSignIn + presets + env_var_hint
+// ---------------------------------------------------------------------------------------------
+
+test "AttachNeeds excludes whole-host Allow rules, keeps scoped/non-allow rules, and keeps unread hosts when Closed" {
+    let comp = sample_computer(7, "api-refactor", .Limited)
+    let rules: Vec<ravine.presenter.RuleRow> = [
+        // Whole-host Allow -> satisfies allow need for api.openai.com
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule { id: "r-whole", action: .Allow, host: "api.openai.com" }
+        }
+        // Path-scoped Allow -> does NOT satisfy whole-host allow
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule { id: "r-scoped", action: .Allow, host: "scoped.example.com", path: "/v1" }
+        }
+        // Whole-host Deny -> does NOT satisfy allow
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule { id: "r-deny", action: .Deny, host: "denied.example.com" }
+        }
+        // Tool-scoped Allow -> does NOT satisfy whole-host allow
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule { id: "r-tool", action: .Allow, host: "tool.example.com", tool: .Any }
+        }
+        // Method-scoped Allow -> does NOT satisfy whole-host allow
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule { id: "r-method", action: .Allow, host: "method.example.com", method: "GET" }
+        }
+        // Field-scoped Allow -> does NOT satisfy whole-host allow
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule {
+                id: "r-field", action: .Allow, host: "field.example.com"
+                field: .Some(ravine.presenter.FieldMatch { key: "model", op: .Equals, values: ["gpt-4"] })
+            }
+        }
+        // Whole-host Allow on a DIFFERENT computer -> ignored
+        ravine.presenter.RuleRow {
+            computer: 8
+            rule: ravine.presenter.Rule { id: "r-other", action: .Allow, host: "other.example.com" }
+        }
+    ]
+    let secret_hosts: Vec<str> = [
+        "api.github.com", "api.openai.com", "scoped.example.com",
+        "denied.example.com", "tool.example.com", "method.example.com",
+        "field.example.com", "other.example.com", "api.openai.com"
+    ]
+    let needs = ravine.presets.AttachNeeds.of(secret_hosts, comp, rules)
+    assert !needs.closed
+    assert needs.allow == ["scoped.example.com", "denied.example.com", "tool.example.com", "method.example.com", "field.example.com", "other.example.com"]
+    assert needs.read == ["api.openai.com", "scoped.example.com", "denied.example.com", "tool.example.com", "method.example.com", "field.example.com", "other.example.com"]
+
+    let steps = needs.steps(42, 7, "MY_TOKEN", ravine.presets.AttachApply { allow: true, read: false })
+    assert steps.len() == 7
+    assert steps[0] is .Network(.AllowHost(_))
+    assert steps[6] is .Secrets(.Attach(_))
+
+    // Closed mode: closed == true, allow empty, read STILL lists unread hosts
+    let closed_comp = sample_computer(7, "api-refactor", .Closed)
+    let closed_needs = ravine.presets.AttachNeeds.of(["api.openai.com"], closed_comp, [])
+    assert closed_needs.closed
+    assert closed_needs.allow.is_empty()
+    assert closed_needs.read == ["api.openai.com"]
+}
+
+test "SubscriptionSignIn, HostPresetDraft, secret_presets, and env_var_hint match Swift rules" {
+    assert ravine.presets.is_sign_in_host("  CloudCode-PA.GoogleAPIs.com  ")
+    assert ravine.presets.warns_before_reading("cloudcode-pa.googleapis.com", true)
+    assert !ravine.presets.warns_before_reading("cloudcode-pa.googleapis.com", false)
+    assert !ravine.presets.is_sign_in_host("api.openai.com")
+
+    let list = sample_extension_list()
+    let host_opts = ravine.presets.host_preset_options(.Some(list))
+    assert host_opts.len() == 2
+    assert host_opts[0].id == "com.ravine.ollama"
+    assert host_opts[1].id == "org.team.helper"
+
+    let comp = sample_computer(7, "api-refactor", .Limited)
+    let draft = ravine.presets.HostPresetDraft.of(host_opts[0], comp)
+    // api.openai.com reads by default; cloudcode-pa.googleapis.com NEVER reads by default
+    assert draft.rows.len() == 2
+    assert draft.rows[0].host == "api.openai.com" && draft.rows[0].read && !draft.rows[0].sign_in
+    assert draft.rows[1].host == "cloudcode-pa.googleapis.com" && !draft.rows[1].read && draft.rows[1].sign_in
+    assert !draft.warns()
+    draft.set_read("cloudcode-pa.googleapis.com", true)
+    assert draft.warns()
+    let steps = draft.steps(comp)
+    assert steps.len() == 4 // 2 AllowHost + 2 ReadHost
+    assert steps[0] is .Network(.AllowHost(_))
+    assert steps[2] is .Network(.ReadHost(_))
+
+    // In Closed mode, HostPresetDraft skips ReadHost steps
+    let closed_comp = sample_computer(7, "api-refactor", .Closed)
+    let closed_steps = draft.steps(closed_comp)
+    assert closed_steps.len() == 2
+
+    // secret_presets + env_var_hint priority: attachment frequency > tie-break > template > derived
+    let sec_presets = ravine.presets.secret_presets(.Some(list))
+    assert sec_presets.len() == 2
+    assert sec_presets[0].to_draft().env_var == "OPENAI_API_KEY"
+    assert sec_presets[0].to_draft().known_prefix == .Some("sk-")
+    assert ravine.presets.secret_preset_detail(sec_presets[1]) == "imported · Team Helper"
+
+    let atts: Vec<ravine.presenter.AttachmentRow> = [
+        ravine.presenter.AttachmentRow { secret: 1, computer: 7, env_var: "Z_KEY" }
+        ravine.presenter.AttachmentRow { secret: 1, computer: 8, env_var: "A_KEY" }
+    ]
+    assert ravine.presets.env_var_hint(1, "openai_key", atts, .Some(list)) == "A_KEY"
+    assert ravine.presets.env_var_hint(9, "openai_key", atts, .Some(list)) == "OPENAI_API_KEY"
+    assert ravine.presets.env_var_hint(9, "99-my-secret", atts, .Some(list)) == "_99_MY_SECRET"
+    assert ravine.presets.env_var_hint(9, "billing", atts, .Some(list)) == "BILLING_KEY"
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. ExtensionInspect, Extensions Panel flows, stale-digest guard, and pre-import validation
+// ---------------------------------------------------------------------------------------------
+
+test "read_extension_list and read_extension_inspect decode PresenterApi.Fake answers" {
+    provide { ravine.presenter.PresenterApi.Fake } {
+        assert (try ravine.presenter.PresenterApi.open("{\"hosts\":[]}")).is_ok()
+        let list_json = "{\"v\":10,\"is_shown\":true,\"code\":0,\"value\":${std.json.encode(sample_extension_list())}}"
+        let insp_json = "{\"v\":10,\"is_shown\":true,\"code\":0,\"value\":${std.json.encode(sample_inspect())}}"
+        ravine.presenter.PresenterApi.FakeControl.set_extensions_result(.Some(list_json))
+        ravine.presenter.PresenterApi.FakeControl.set_extension_inspect_result(.Some(insp_json))
+
+        let scratch = std.bytes.Bytes.new()
+        let kept_list = ravine.boundary_reads.read_extension_list(0, mut scratch)
+        assert kept_list.is_shown && kept_list.code == 0
+        let .Some(decoded_list) = kept_list.value else { assert false; return }
+        assert decoded_list.extensions.len() == 2
+
+        let kept_insp = ravine.boundary_reads.read_extension_inspect(0, "com.ravine.ollama", .Some(7), mut scratch)
+        assert kept_insp.is_shown && kept_insp.code == 0
+        let .Some(decoded_insp) = kept_insp.value else { assert false; return }
+        assert decoded_insp.files.len() == 2
+        assert decoded_insp.plan is .Some(_)
+    }
+}
+
+test "Extensions Inspector handles 7-row grants, Change Plan + sign-in warning, stale-digest ReadAgain, service preset grant, computer picker, and Remove confirm" {
+    let list = sample_extension_list()
+    let proj = sample_projection([
+        ravine.presenter.ExtensionRow { computer: 7, id: "com.ravine.ollama", enabled: true }
+    ])
+    let rows = ravine.boundary_reads.extension_catalog_rows(.Some(list), .Some(proj), .Some(7))
+    assert rows.len() == 2
+    assert ravine.boundary_reads.extension_counts_text(rows) == "1 shipped · 1 imported"
+    assert rows[0].id == "com.ravine.ollama" && rows[0].can_disable && !rows[0].makes_no_computer
+    assert rows[1].id == "org.team.helper" && rows[1].can_install && rows[1].can_remove && rows[1].makes_no_computer
+
+    let insp = ravine.boundary_reads.format_extension_inspect(sample_inspect(), "api-refactor", .None)
+    assert insp.hosts_allow_text == "api.openai.com, cloudcode-pa.googleapis.com"
+    assert insp.hosts_read_text == "api.openai.com, cloudcode-pa.googleapis.com"
+    assert insp.secret_templates == ["openai_key → OPENAI_API_KEY · sk-…"]
+    assert insp.rules.len() == 2
+    assert insp.rules[0].what_where == "POST /api/chat when model starts with llama3: or qwen3:  on port 11434"
+    assert insp.rules[1].ask == "Confirm before deleting remote files."
+    assert insp.decoders_text == "ollama-chat"
+    assert insp.panels_text == "models"
+    assert insp.has_plan && insp.plan_lines.len() == 7
+    assert insp.sign_in_warning.contains("cloudcode-pa.googleapis.com")
+
+    // Stale-digest guard (`changed_since_shown` code 35) with real shown_digest D1 -> unlocks on fresh D2
+    let d1 = "1111111111111111111111111111111111111111111111111111111111111111"
+    let d2 = "2222222222222222222222222222222222222222222222222222222222222222"
+    let stale_call_json = std.json.encode(ravine.presenter.Call.Extensions(.Install(ravine.presenter.ExtensionInstall {
+        computer: 3, id: "org.team.helper", shown_digest: d1.clone()
+    })))
+    let stale_actions = ravine.presenter.Actions {
+        under_way: [], sequences: [], imports: [], failed: [], jobs: []
+        ended: [
+            ravine.presenter.ActionRow {
+                id: 9
+                key: ravine.presenter.ActionKey { what: .ExtensionOn, computer: 3, id: 0, name: "org.team.helper" }
+                call: stale_call_json
+                phase: .Accepted
+                end: .Some(.Refused)
+                code: ravine.boundary_reads.CHANGED_SINCE_SHOWN_CODE
+                is_past: false
+            }
+        ]
+    }
+    assert ravine.boundary_reads.has_changed_since_shown(stale_actions, .Some(3), "org.team.helper", .Some(d1))
+    assert !ravine.boundary_reads.has_changed_since_shown(stale_actions, .Some(3), "org.team.helper", .Some(d2))
+
+    let s = sample_state(0, 7)
+    s.place = .Overview // Works from Overview across multiple followed hosts
+    s.histories.insert(1, "000000000000000000000000000000b1")
+    let computers: Vec<ravine.extensions_panel.ComputerChoice> = [
+        ravine.extensions_panel.ComputerChoice { host: 0, id: 7, name: "api-refactor", mode_word: "Limited" }
+        ravine.extensions_panel.ComputerChoice { host: 1, id: 3, name: "docs-site", mode_word: "Open" }
+    ]
+    let draft = ravine.extensions_panel.Draft.new()
+    draft.selected_id = .Some("org.team.helper")
+    draft.target_computer = .Some((1, 3))
+
+    let helper_stale_insp = ravine.boundary_reads.InspectDisplay {
+        id: "org.team.helper", origin: .Imported, digest: d1.clone(), digest_short: "1111111111111111"
+        makes_no_computer: true, hosts_allow_text: "internal.example.com", hosts_read_text: ""
+        secret_templates: [], rules: [], services_text: "", decoders_text: "team-json", panels_text: ""
+        has_plan: true, plan_lines: ["+ allow internal.example.com"], sign_in_warning: ""
+        service_presets: [], files: [ravine.presenter.ExtensionFile { name: "manifest.json", text: "{\"id\":\"org.team.helper\"}" }]
+        files_count_text: "1"
+    }
+    let data_stale = ravine.extensions_panel.Data {
+        host: 0, remote_host: .None, computers, active_computer: .None
+        list_error: "", store_refused: "", counts_text: "1 shipped · 1 imported"
+        rows, inspect: .Some(helper_stale_insp), inspect_error: "", target_row: .None, target_status_line: ""
+        rules: [], actions: stale_actions, action_problem: "", service_grant_problem: ""
+        changed_since_shown: false, granting_kept_text: ""
+    }
+
+    // One-shot stale_refresh_msg emits Do.ReadAgain to TARGET host (host 1, NOT data.host 0!) and deduplicates by action_id
+    let m1 = ravine.extensions_panel.stale_refresh_msg(mut draft, data_stale)
+    assert m1 is .Some(.Act(ravine.presenter.Action { host: 1, do: .ReadAgain, .. }))
+    assert ravine.extensions_panel.stale_refresh_msg(mut draft, data_stale) is .None
+
+    // Attempting Install while stale emits ReadAgain to target_host (host 1) instead of Install
+    let pin1 = ravine.state.Pin.of(s, 1)
+    let stale_install = ravine.extensions_panel.handle_event(mut draft, s, data_stale, .Install { pin: pin1, index: 1 })
+    assert stale_install.msgs.len() == 1
+    assert stale_install.msgs[0] is .Act(ravine.presenter.Action { host: 1, do: .ReadAgain, .. })
+
+    // Once ReadAgain delivers fresh digest D2 != D1, Install unlocks immediately with shown_digest == D2!
+    let helper_fresh_insp = ravine.boundary_reads.InspectDisplay {
+        digest: d2.clone(), digest_short: "2222222222222222"
+        ..helper_stale_insp.clone()
+    }
+    let data_fresh = ravine.extensions_panel.Data {
+        host: 0, remote_host: .None, computers, active_computer: .None
+        list_error: "", store_refused: "", counts_text: "1 shipped · 1 imported"
+        rows, inspect: .Some(helper_fresh_insp), inspect_error: "", target_row: .None, target_status_line: ""
+        rules: [], actions: stale_actions, action_problem: "", service_grant_problem: ""
+        changed_since_shown: false, granting_kept_text: ""
+    }
+    assert ravine.extensions_panel.stale_refresh_msg(mut draft, data_fresh) is .None
+    let fresh_install = ravine.extensions_panel.handle_event(mut draft, s, data_fresh, .Install { pin: pin1, index: 1 })
+    assert fresh_install.msgs.len() == 1
+    let .Act(fresh_act) = fresh_install.msgs[0] else { assert false; return }
+    assert fresh_act.host == 1
+    let .Call(.Extensions(.Install(fresh_inst))) = fresh_act.do else { assert false; return }
+    assert fresh_inst.computer == 3 && fresh_inst.id == "org.team.helper" && fresh_inst.shown_digest == d2
+
+    // Computer picker switches to local computer (host 0, id 7)
+    let pick_out = ravine.extensions_panel.handle_event(mut draft, s, data_fresh, .SelectComputer(0))
+    assert draft.target_computer == .Some((0, 7))
+    assert pick_out.msgs.len() == 1 && pick_out.msgs[0] is .SelectExtensionComputer(.Some((0, 7)))
+
+    // Inline 2-step service preset grant on matching installed extension com.ravine.ollama
+    draft.selected_id = .Some("com.ravine.ollama")
+    let pin0 = ravine.state.Pin.of(s, 0)
+    let data_svc = ravine.extensions_panel.Data {
+        host: 0, remote_host: .None, computers, active_computer: .None
+        list_error: "", store_refused: "", counts_text: "1 shipped · 1 imported"
+        rows, inspect: .Some(insp), inspect_error: "", target_row: .None, target_status_line: ""
+        rules: [], actions: empty_actions(), action_problem: "", service_grant_problem: ""
+        changed_since_shown: false, granting_kept_text: ""
+    }
+    // Unchecked ConfirmGrantService without BeginGrantService is refused!
+    assert ravine.extensions_panel.handle_event(mut draft, s, data_svc, .ConfirmGrantService { pin: pin0, port: 11434 }).msgs.is_empty()
+    let _ = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .BeginGrantService(11434))
+    assert draft.granting_service is .Some(ravine.extensions_panel.PendingServiceGrant { host: 0, computer: 7, extension_id: "com.ravine.ollama", port: 11434 })
+    let grant_out = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .ConfirmGrantService { pin: pin0, port: 11434 })
+    assert draft.granting_service is .None
+    assert grant_out.msgs.len() == 1
+    assert grant_out.msgs[0] is .Act(ravine.presenter.Action {
+        host: 0, do: .Call(.Network(.GrantService(ravine.presenter.ServiceGrant { computer: 7, port: 11434, name: "ollama" })))
+        ..
+    })
+
+    // 2-step Remove confirmation + unchecked ConfirmRemove guard + Escape unwinding
+    assert ravine.extensions_panel.handle_event(mut draft, s, data_svc, .ConfirmRemove { pin: pin0, index: 1 }).msgs.is_empty()
+    let _ = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .BeginRemove(1))
+    assert draft.confirming_remove == .Some("org.team.helper")
+    assert draft.handle_escape()
+    assert draft.confirming_remove is .None
+    let _ = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .BeginRemove(1))
+    let rem_out = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .ConfirmRemove { pin: pin0, index: 1 })
+    assert rem_out.msgs.len() == 1
+    assert rem_out.msgs[0] is .Act(ravine.presenter.Action {
+        do: .Call(.Extensions(.Remove(ravine.presenter.ExtensionRef { id: "org.team.helper" }))), ..
+    })
+
+    // Tabbed file viewer: manifest.json -> .Json, messages.rvn -> .Mono; real rect passed to resolve_text_pane
+    let slot0 = ravine.extensions_panel.TextPaneSlot { file_index: 0, wrap: .Json }
+    let real_rect = ui.Rect.new(300.0, 140.0, 560.0, 240.0)
+    let .Some(pane0) = ravine.extensions_panel.resolve_text_pane(slot0, real_rect, data_svc, draft) else { assert false; return }
+    assert pane0.rect == real_rect
+    assert pane0.file_name == "manifest.json"
+    assert pane0.wrap == .Json
+    assert pane0.text.contains("com.ravine.ollama")
+
+    // Stale inspect mismatch guard (`insp.id != row.id`): resolve_text_pane returns None & SelectFile ignored!
+    draft.selected_id = .Some("org.team.helper")
+    assert ravine.extensions_panel.resolve_text_pane(slot0, real_rect, data_svc, draft) is .None
+    let _ = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .SelectFile(1))
+    assert draft.selected_file == "manifest.json"
+
+    draft.selected_id = .Some("com.ravine.ollama")
+    let _ = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .SelectFile(1))
+    assert draft.selected_file == "messages.rvn"
+    assert ravine.extensions_panel.resolved_file_index(insp, draft.selected_file) == .Some(1)
+}
+
+test "pre-import manifest check enforces bounded 65536B read and formats RAVINE_MANIFEST_REFUSED line diagnostics" {
+    // >70 KiB file containing invalid UTF-8 bytes after byte 65536: bounded read rejects tooLarge BEFORE UTF-8 decoding
+    let huge_bytes: Vec<u8> = []
+    for _ in 0..66_000u64 { huge_bytes.push('a') }
+    for _ in 0..5_000u64 { huge_bytes.push(0xffu8) }
+    let exact_limit_bytes: Vec<u8> = []
+    for _ in 0..ravine.boundary_reads.MANIFEST_MAX_BYTES { exact_limit_bytes.push('a') }
+    let over_by_one_bytes: Vec<u8> = []
+    for _ in 0..(ravine.boundary_reads.MANIFEST_MAX_BYTES + 1) { over_by_one_bytes.push('a') }
+    provide { std.sys.MemFs, ravine.presenter.MacShellApi.Fake } {
+        assert (try std.sys.Fs.make_dir_all("/ext/ok")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("/ext/huge")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("/ext/exact")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("/ext/over")).is_ok()
+        assert (try std.sys.Fs.make_dir_all("/ext/bad")).is_ok()
+        assert (try std.sys.Fs.write("/ext/ok/manifest.json", str_bytes("{\"id\":\"org.demo\",\"name\":\"Demo\"}"))).is_ok()
+        assert (try std.sys.Fs.write("/ext/huge/manifest.json", huge_bytes)).is_ok()
+        assert (try std.sys.Fs.write("/ext/exact/manifest.json", exact_limit_bytes)).is_ok()
+        assert (try std.sys.Fs.write("/ext/over/manifest.json", over_by_one_bytes)).is_ok()
+        assert (try std.sys.Fs.write("/ext/bad/manifest.json", str_bytes("{\"id\":\"BAD\"}"))).is_ok()
+        // Direct bounded reader boundary checks: 65,535B ok, 65,536B tooLarge, >70KiB with trailing invalid UTF-8 tooLarge
+        let exact_ok = ravine.boundary_reads.read_manifest_file_capped("/ext/exact/manifest.json")
+        assert exact_ok is .Ok(_)
+        assert ravine.boundary_reads.read_manifest_file_capped("/ext/over/manifest.json") == .Err("tooLarge")
+        assert ravine.boundary_reads.read_manifest_file_capped("/ext/huge/manifest.json") == .Err("tooLarge")
+        // Missing file formats EXTENSIONS_UNREADABLE prefix
+        let missing = ravine.extensions_panel.prepare_import_file("/ext/missing/manifest.json")
+        assert missing == .Err(.Unreadable { text: "File not read: File could not be read." })
+        // Valid file passes
+        let ok = ravine.extensions_panel.prepare_import_file("/ext/ok/manifest.json")
+        assert ok is .Ok(_)
+
+        // Oversized manifest refused before Do.ImportExtension
+        ravine.presenter.MacShellApi.FakeControl.set_extension_refusal_about(.Some("manifest.json: file exceeds 65,535 bytes"))
+        let big = ravine.extensions_panel.prepare_import_file("/ext/huge/manifest.json")
+        assert big == .Err(.Refused { text: "Refused: manifest.json: file exceeds 65,535 bytes" })
+
+        // Pre-import files check refusal JSON with line number
+        ravine.presenter.MacShellApi.FakeControl.set_extension_files_check(
+            "{\"error\":\"bad_id\",\"field\":\"id\",\"about\":\"manifest.json line 1: id must be lowercase\"}"
+        )
+        let bad = ravine.extensions_panel.prepare_import_file("/ext/bad/manifest.json")
+        assert bad == .Err(.Refused { text: "Refused: manifest.json line 1: id must be lowercase" })
+
+        // Post-import engine refusal enrichment via extension_refusal_about
+        ravine.presenter.MacShellApi.FakeControl.set_extension_refusal_about(.Some("manifest.json line 4: unknown grant"))
+        let raw_ref = ravine.boundary_reads.ImportRefusal {
+            code: ravine.boundary_reads.MANIFEST_REFUSED_CODE, reason: "unknown_field", field: "grants.foo", about: ""
+        }
+        let explained = ravine.boundary_reads.explain_import_refusal("/ext/bad/manifest.json", "{}", raw_ref)
+        assert ravine.boundary_reads.format_refusal_text(explained) == "Refused: manifest.json line 4: unknown grant"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Boundary Dock: Services, Host Presets, Open-mode ReadHost, BoundarySeen, Ports, Secrets
+// ---------------------------------------------------------------------------------------------
+
+test "BoundarySeen combines HostLists + RecordRows(host_reached, fact), deduplicates TLS ended/closed, caps at 10, formats freshness & left_out" {
+    provide { ravine.presenter.PresenterApi.Fake } {
+        assert (try ravine.presenter.PresenterApi.open("{\"hosts\":[]}")).is_ok()
+        let lists = ravine.presenter.HostLists {
+            allowed: ["api.github.com"]
+            read: []
+            seen: ["api.github.com", "fresh.example.com", "z-extra.example.com"]
+            denied: ["registry.npmjs.org"]
+            seen_left_out: 3
+            denied_left_out: 1
+        }
+        let kept = ravine.presenter.Kept<ravine.presenter.HostLists> { is_shown: true, code: 0, value: .Some(lists) }
+        let scratch = std.bytes.Bytes.new()
+        let read_state = ravine.boundary_reads.read_seen(0, 7, kept, ["api.github.com"], 10_000_000_000, 0, mut scratch)
+        // Fake host 0 has registry.npmjs.org refused + fresh.example.com + z-extra.example.com
+        assert !read_state.hosts.is_empty()
+        assert !read_state.hosts.any { h => h.host == "api.github.com" }
+    }
+
+    // Direct unit check of TLS ended/closed deduplication, freshness <10min, 10-row cap, and left_out
+    let base_ns: i64 = 1_700_000_000_000_000_000
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        // TLS connection id 10 & interleaved id 11: each ended + closed pair counts as 1 reach; unmatched closed id 12 counts as 1 -> total 3
+        ravine.presenter.RecordLine {
+            computer: .Some(7), seq: 1
+            row: .Some(ravine.presenter.RecordRow { seq: 1, time_ns: base_ns - 60_000_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Reached) })
+            raw: "{\"host\":\"alpha.example.com:443\",\"way\":\"ended\",\"id\":10}"
+        }
+        ravine.presenter.RecordLine {
+            computer: .Some(7), seq: 2
+            row: .Some(ravine.presenter.RecordRow { seq: 2, time_ns: base_ns - 55_000_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Reached) })
+            raw: "{\"host\":\"alpha.example.com:443\",\"way\":\"ended\",\"id\":11}"
+        }
+        ravine.presenter.RecordLine {
+            computer: .Some(7), seq: 3
+            row: .Some(ravine.presenter.RecordRow { seq: 3, time_ns: base_ns - 50_000_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Reached) })
+            raw: "{\"host\":\"alpha.example.com:443\",\"way\":\"closed\",\"id\":10}"
+        }
+        ravine.presenter.RecordLine {
+            computer: .Some(7), seq: 4
+            row: .Some(ravine.presenter.RecordRow { seq: 4, time_ns: base_ns - 45_000_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Reached) })
+            raw: "{\"host\":\"alpha.example.com:443\",\"way\":\"closed\",\"id\":11}"
+        }
+        ravine.presenter.RecordLine {
+            computer: .Some(7), seq: 5
+            row: .Some(ravine.presenter.RecordRow { seq: 5, time_ns: base_ns - 40_000_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Reached) })
+            raw: "{\"host\":\"alpha.example.com:443\",\"way\":\"closed\",\"id\":12}"
+        }
+        // Old refused host (>10 min old -> no fresh badge)
+        ravine.presenter.RecordLine {
+            computer: .Some(7), seq: 6
+            row: .Some(ravine.presenter.RecordRow { seq: 6, time_ns: base_ns - 900_000_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Refused) })
+            raw: "{\"host\":\"old-refused.example.com\"}"
+        }
+    ]
+    let seen_list: Vec<str> = [
+        "h01.example.com", "h02.example.com", "h03.example.com", "h04.example.com", "h05.example.com",
+        "h06.example.com", "h07.example.com", "h08.example.com", "h09.example.com", "h10.example.com",
+        "listed.example.com"
+    ]
+    let lists = ravine.presenter.HostLists {
+        allowed: [], read: [], seen: seen_list, denied: ["old-refused.example.com"]
+        seen_left_out: 4, denied_left_out: 2
+    }
+    let state = ravine.boundary_reads.build_seen(.Some(lists), lines, ["listed.example.com"], base_ns, 0)
+    // 12 total unlisted hosts: alpha (newest first_seen), old-refused (older first_seen), then 10 alphabetical h01..h10
+    assert state.hosts.len() == 12
+    assert state.hosts[0].host == "alpha.example.com"
+    assert state.hosts[0].reached == 3 && state.hosts[0].summary == "reached 3×"
+    assert state.hosts[0].first_seen_text.starts_with("first seen ")
+    assert state.hosts[1].host == "old-refused.example.com"
+    assert state.hosts[1].is_refused && state.hosts[1].summary == "refused 1×"
+    assert state.hosts[1].first_seen_text.is_empty()
+    assert state.more_label == "Show 2 more"
+    // alpha was extra reached not in lists.seen (4 - 1 = 3); old-refused was in lists.denied (2 - 0 = 2)
+    assert state.left_out == "and 3 more reached, 2 more refused, in the record"
+}
+
+test "PortRow sorting (Forwards -> Preview -> Oneshot), short address, granted_by, listener_gone, stopped disable, and pre-grant overlap" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let ports: Vec<ravine.presenter.PortRow> = [
+            ravine.presenter.PortRow { id: 3, computer: 7, guest_port: 8888, host_port: 49999, kind: .OneshotCallback, state: .Open, granted_by: .Link }
+            ravine.presenter.PortRow { id: 2, computer: 7, guest_port: 0, host_port: 49200, kind: .Preview, state: .Open, granted_by: .You }
+            ravine.presenter.PortRow { id: 4, computer: 7, guest_port: 5173, host_port: 49153, kind: .Forward, state: .Open, granted_by: .Link }
+            ravine.presenter.PortRow { id: 1, computer: 7, guest_port: 3000, host_port: 49152, kind: .Forward, state: .Open, granted_by: .PreGrant }
+        ]
+        let listeners: Vec<ravine.presenter.ListenerRow> = [
+            ravine.presenter.ListenerRow { computer: 7, port: 3000, loopback_only: true }
+            ravine.presenter.ListenerRow { computer: 7, port: 8080, loopback_only: false }
+            ravine.presenter.ListenerRow { computer: 7, port: 4000, loopback_only: true }
+        ]
+        let displays = ravine.boundary_reads.port_displays(ports, listeners, 7, .None)
+        assert displays.len() == 4
+        assert displays[0].row.id == 1 && displays[0].row.kind == .Forward
+        assert displays[0].short_address == "3000.c7.localhost:49152"
+        assert displays[0].url == "http://3000.c7.localhost:49152"
+        assert displays[0].kind_badge == "pre-granted"
+        assert !displays[0].listener_gone
+
+        assert displays[1].row.id == 4 && displays[1].kind_badge == "sign-in"
+        assert displays[1].listener_gone // port 5173 absent from listeners
+
+        assert displays[2].row.kind == .Preview && displays[2].kind_badge == "preview" && displays[2].guest_text == "preview"
+        assert displays[3].row.kind == .OneshotCallback && displays[3].kind_badge == "callback"
+
+        let unopened = ravine.boundary_reads.unopened_listeners(listeners, ports, 7)
+        assert unopened.len() == 2
+        assert unopened[0].port == 4000 && unopened[1].port == 8080
+
+        // Pre-grant validation & overlap detection
+        let existing: Vec<ravine.presenter.PortRange> = [
+            ravine.presenter.PortRange { computer: 7, first: 5170, last: 5180 }
+        ]
+        assert ravine.boundary_reads.parse_port_grant_input("3000", existing, 7) == .Ok((3000, 3000))
+        assert ravine.boundary_reads.parse_port_grant_input("5175-5190", existing, 7) == .Err(.Overlaps)
+        assert ravine.boundary_reads.parse_port_grant_input("80", existing, 7) == .Err(.NotPorts)
+    }
+}
+
+priv struct FlowFixture {
+    host_rows: Vec<ravine.boundary_reads.BoundaryHostRow>
+    host_presets: Vec<ravine.presets.ExtensionPresetOption>
+    seen: ravine.boundary_reads.SeenState
+    ports: Vec<ravine.boundary_reads.PortDisplay>
+    services: Vec<ravine.boundary_reads.ServiceItem>
+    rules: Vec<ravine.presenter.RuleRow>
+    secrets: Vec<ravine.presenter.SecretSummary>
+    ext_list: ravine.presenter.ExtensionList
+    actions: ravine.presenter.Actions
+}
+
+priv fn run_flow(
+    mut d: ravine.boundary_dock.Draft,
+    s: ravine.state.State,
+    f: FlowFixture,
+    c: ravine.presenter.ComputerRow,
+    move e: ravine.boundary_dock.Event,
+) -> ravine.boundary_dock.ActionOutcome needs { ravine.presenter.MacShellApi } {
+    let data = ravine.boundary_dock.Data {
+        host: 0, remote_host: .None, offline_text: "", held_text: ""
+        computer: .Some(c), highlighted_host: .None, host_rows: f.host_rows
+        rule_rows: [], pending_host_ghosts: [], host_presets: f.host_presets, hosts_problem: "", seen: f.seen
+        ports: f.ports, port_grants: [], listeners: [], listeners_more_label: "", opening_port_ghosts: [], ports_problem: ""
+        services_title: ravine.copy.HOSTS_SERVICE_TITLE, services_none: ravine.copy.HOSTS_SERVICE_NONE
+        services: f.services, service_ghosts: [], services_problem: "", rules: f.rules
+        secrets: f.secrets, attachments: [], attachment_ghosts: []
+        attach_needs: .None, attach_allow_label: "", attach_read_label: ""
+        all_attachments: [], extension_list: .Some(f.ext_list), secrets_problem: ""
+        installed_extensions: [
+            ravine.boundary_dock.InstalledExtensionItem {
+                id: "com.ravine.ollama", name: "Ollama", digest: "aaaa", origin: .Shipped, is_enabled: true
+                presets: [
+                    ravine.boundary_reads.ServicePresetDisplay {
+                        id: "ollama", name: "Ollama", grant_name: "ollama", port: 11434
+                        asks_text: "Asks to reach port 11434", step_text: "Let api-refactor reach port 11434"
+                    }
+                ]
+            }
+        ]
+        preset_grant_kept_text: "", extensions_problem: "", actions: f.actions
+    }
+    ravine.boundary_dock.handle_event(mut d, s, data, move e)
+}
+
+test "Boundary Dock event flows: Services (2-step grant + All calls <-> Only rules sequence + FNV-1a RuleForm), Host Presets, Open-mode ReadHost, Closed read lock, Browser URL, Seen jump, Secrets attach" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let s = sample_state(0, 7)
+        let pin = ravine.state.Pin.of(s, 0)
+        let comp = sample_computer(7, "api-refactor", .Limited)
+        let ext_list = sample_extension_list()
+        let host_presets = ravine.presets.host_preset_options(.Some(ext_list))
+        let rules: Vec<ravine.presenter.RuleRow> = [
+            ravine.presenter.RuleRow { computer: 7, rule: ravine.presets.all_calls_rule(11434) }
+            ravine.presenter.RuleRow { computer: 7, rule: ravine.presenter.Rule { id: "cli-slash", action: .Allow, path: "/", service: 11434 } }
+            ravine.presenter.RuleRow { computer: 7, rule: ravine.presenter.Rule { id: "keep-deny", action: .Deny, method: "DELETE", service: 11434 } }
+        ]
+        let services = ravine.boundary_reads.service_items_of(comp, rules)
+        assert services.len() == 1 && services[0].all_calls && services[0].all_calls_rule_ids.len() == 2
+
+        let ports = ravine.boundary_reads.port_displays(
+            [ravine.presenter.PortRow { id: 1, computer: 7, guest_port: 3000, host_port: 49152, kind: .Forward, state: .Open, granted_by: .PreGrant }],
+            [], 7, .None,
+        )
+        let seen = ravine.boundary_reads.SeenState {
+            hosts: [ravine.boundary_reads.SeenHost { host: "new.example.com", reached: 2, summary: "reached 2×" }]
+        }
+        let secrets: Vec<ravine.presenter.SecretSummary> = [
+            ravine.presenter.SecretSummary { id: 5, name: "openai_key", allowed_hosts: ["api.openai.com"], attached_computers: [] }
+        ]
+        let fx = FlowFixture {
+            host_rows: ravine.boundary_reads.boundary_host_rows(comp, rules)
+            host_presets, seen, ports, services, rules, secrets, ext_list, actions: empty_actions()
+        }
+        let draft = ravine.boundary_dock.Draft.new()
+
+        // 1. Custom service grant 2-step confirmation with ServiceRulesKept
+        draft.service_port_input = "8080"
+        draft.service_name_input = "My-Api"
+        let _ = run_flow(mut draft, s, fx, comp, .AskGrantService)
+        let .Some(pending) = draft.service_grant_confirm else { assert false; return }
+        assert pending.port == 8080 && pending.name == "my-api"
+        let grant_res = run_flow(mut draft, s, fx, comp, .ConfirmGrantService { pin })
+        assert draft.service_grant_confirm is .None && draft.expanded_service == .Some(8080)
+        assert grant_res.msgs.len() == 1
+        assert grant_res.msgs[0] is .Act(ravine.presenter.Action {
+            do: .Call(.Network(.GrantService(ravine.presenter.ServiceGrant { computer: 7, port: 8080, name: "my-api" }))), ..
+        })
+
+        // 2. Switching "All calls" -> "Only listed rules" emits ONE Do.Sequence removing BOTH all_calls rules
+        let only_res = run_flow(mut draft, s, fx, comp, .SwitchToOnlyRules { pin, port: 11434 })
+        assert only_res.msgs.len() == 1
+        let .Act(only_act) = only_res.msgs[0] else { assert false; return }
+        let .Sequence(seq_calls) = only_act.do else { assert false; return }
+        assert seq_calls.len() == 2
+
+        // 3. RequestAllCalls does NOT arm when all_calls is already true; arms & confirms when false
+        let _ = run_flow(mut draft, s, fx, comp, .RequestAllCalls(11434))
+        assert draft.confirming_all_calls is .None
+        // Unchecked ConfirmAllCalls without matching pending emits nothing
+        assert run_flow(mut draft, s, fx, comp, .ConfirmAllCalls { pin, port: 11434 }).msgs.is_empty()
+
+        let only_rules: Vec<ravine.presenter.RuleRow> = [
+            ravine.presenter.RuleRow { computer: 7, rule: ravine.presenter.Rule { id: "keep-deny", action: .Deny, method: "DELETE", service: 11434 } }
+        ]
+        let fx_only = FlowFixture {
+            host_rows: fx.host_rows.clone(), host_presets: fx.host_presets.clone(), seen: fx.seen.clone()
+            ports: fx.ports.clone(), services: ravine.boundary_reads.service_items_of(comp, only_rules)
+            rules: only_rules, secrets: fx.secrets.clone(), ext_list: fx.ext_list.clone(), actions: empty_actions()
+        }
+        let _ = run_flow(mut draft, s, fx_only, comp, .RequestAllCalls(11434))
+        assert draft.confirming_all_calls == .Some((7, 11434))
+        let all_res = run_flow(mut draft, s, fx_only, comp, .ConfirmAllCalls { pin, port: 11434 })
+        assert all_res.msgs.len() == 1
+        assert all_res.msgs[0] is .Act(ravine.presenter.Action {
+            do: .Call(.Network(.AddRule(ravine.presenter.RuleAdd {
+                computer: 7, rule: ravine.presenter.Rule { id: "service-11434-all", action: .Allow, service: 11434, .. }
+            }))), ..
+        })
+
+        // 4. ServiceRuleForm -> NetworkCall.AddRule with exact FNV-1a ID
+        draft.rule_draft = ravine.presets.ServiceRuleDraft {
+            action: .Allow, method: "POST", path: "/api/chat"
+            field_key: "model", field_op: .Prefix, field_values_text: "llama3:, qwen3:"
+        }
+        let rule_res = run_flow(mut draft, s, fx, comp, .SubmitServiceRule { pin, port: 11434 })
+        assert rule_res.msgs.len() == 1
+        assert rule_res.msgs[0] is .Act(ravine.presenter.Action {
+            do: .Call(.Network(.AddRule(ravine.presenter.RuleAdd {
+                computer: 7, rule: ravine.presenter.Rule { id: "service-11434-72f63c50", .. }
+            }))), ..
+        })
+
+        // 5. HostPresetForm batch sequence
+        let _ = run_flow(mut draft, s, fx, comp, .SelectHostPreset(0))
+        let preset_res = run_flow(mut draft, s, fx, comp, .SubmitHostPreset { pin })
+        assert preset_res.msgs.len() == 1
+        assert preset_res.msgs[0] is .Act(ravine.presenter.Action { do: .Sequence(_), .. })
+
+        // 6. Open-mode typed host sends ReadHost & blocks unconfirmed sign-in host
+        let open_comp = sample_computer(7, "api-refactor", .Open)
+        draft.host_input = "cloudcode-pa.googleapis.com"
+        let blocked = run_flow(mut draft, s, fx, open_comp, .SubmitHost { pin, read: true, confirmed: false })
+        assert blocked.msgs.is_empty()
+        let confirmed_read = run_flow(mut draft, s, fx, open_comp, .SubmitHost { pin, read: true, confirmed: true })
+        assert confirmed_read.msgs.len() == 1
+        assert confirmed_read.msgs[0] is .Act(ravine.presenter.Action {
+            do: .Call(.Network(.ReadHost(ravine.presenter.HostChange { computer: 7, host: "cloudcode-pa.googleapis.com" }))), ..
+        })
+
+        // 7. Closed mode disables read toggle
+        let closed_comp = sample_computer(7, "api-refactor", .Closed)
+        let closed_toggle = run_flow(mut draft, s, fx, closed_comp, .ToggleReadHost { pin, index: 0 })
+        assert closed_toggle.msgs.is_empty()
+
+        // 8. Open in browser returns URL when running, None when paused/stopped; Preview disabled when paused
+        let open_browser = run_flow(mut draft, s, fx, comp, .OpenInBrowser(0))
+        assert open_browser.open_url == .Some("http://3000.c7.localhost:49152")
+        let paused_base = sample_computer(7, "api-refactor", .Limited)
+        let paused_comp = ravine.presenter.ComputerRow { state: .Paused, ..paused_base }
+        let paused_browser = run_flow(mut draft, s, fx, paused_comp, .OpenInBrowser(0))
+        assert paused_browser.open_url is .None
+        let paused_preview = run_flow(mut draft, s, fx, paused_comp, .PreviewPort { pin, guest_port: 3000 })
+        assert paused_preview.msgs.is_empty()
+
+        // 9. Click Seen host -> jump in Network lens
+        let jump_res = run_flow(mut draft, s, fx, comp, .JumpToNetworkHost(0))
+        assert jump_res.jump_network_host == .Some("new.example.com")
+        assert jump_res.msgs.len() == 1 && jump_res.msgs[0] is .Lens(.Network)
+
+        // 10. Secrets attach uses env_var_hint, emits Do.Attach, and preserves typed field until accepted
+        let _ = run_flow(mut draft, s, fx, comp, .PickAttachSecret(5))
+        assert draft.attach_env_var == "OPENAI_API_KEY"
+        let att_res = run_flow(mut draft, s, fx, comp, .SubmitAttach { pin })
+        assert att_res.msgs.len() == 1
+        assert att_res.msgs[0] is .Act(ravine.presenter.Action {
+            do: .Attach(ravine.presenter.AttachSecret { secret: 5, computer: 7, env_var: "OPENAI_API_KEY", .. }), ..
+        })
+
+        // 11. Unchecked ConfirmReadSignIn and ConfirmPresetGrant emit nothing; InspectExtension opens Extensions overlay
+        assert run_flow(mut draft, s, fx, comp, .ConfirmReadSignIn { pin, index: 0 }).msgs.is_empty()
+        assert run_flow(mut draft, s, fx, comp, .ConfirmPresetGrant { pin, ext_index: 0, port: 11434 }).msgs.is_empty()
+        let s_closed_ext = sample_state(0, 7)
+        s_closed_ext.overlay = .None
+        let insp_res = run_flow(mut draft, s_closed_ext, fx, comp, .InspectExtension(0))
+        assert insp_res.msgs.len() == 2
+        assert insp_res.msgs[0] is .SelectExtension(.Some("com.ravine.ollama"))
+        assert insp_res.msgs[1] is .Toggle(.Extensions)
+    }
+}
+
+test "cross-computer and cross-host settle wipes all Boundary & Extensions pending confirmations and handle_escape unwinds cleanly" {
+    let s = sample_state(0, 7)
+    let c7 = sample_computer(7, "api-refactor", .Limited)
+    let c8 = sample_computer(8, "api-refactor-try", .Limited)
+
+    // Seed every pending confirmation on (host 0, computer 7)
+    let bd = ravine.boundary_dock.Draft.new()
+    bd.settle(s, 0, .Some(c7))
+    bd.host_input = "example.com"
+    bd.confirming_read_host = .Some((7, "cloudcode-pa.googleapis.com"))
+    bd.preset_picker_open = true
+    bd.service_grant_confirm = .Some(ravine.boundary_dock.ServiceGrantPending {
+        computer: 7, port: 8080, name: "api", sentence: "Let api-refactor reach 8080"
+    })
+    bd.confirming_all_calls = .Some((7, 11434))
+    bd.preset_grant_port = .Some((7, "com.ravine.ollama", 11434))
+    bd.attach_secret = .Some(5)
+    bd.attach_env_var = "KEY"
+    bd.expanded_service = .Some(11434)
+
+    // Switching computer (7 -> 8) on same host wipes ENTIRE draft!
+    bd.settle(s, 0, .Some(c8))
+    assert bd.host_input.is_empty()
+    assert bd.confirming_read_host is .None
+    assert !bd.preset_picker_open
+    assert bd.service_grant_confirm is .None
+    assert bd.confirming_all_calls is .None
+    assert bd.preset_grant_port is .None
+    assert bd.attach_secret is .None
+    assert bd.expanded_service is .None
+
+    // Switching host (0 -> 1) with SAME computer id 8 ALSO wipes ENTIRE draft!
+    bd.confirming_all_calls = .Some((8, 11434))
+    bd.service_grant_confirm = .Some(ravine.boundary_dock.ServiceGrantPending {
+        computer: 8, port: 8080, name: "api", sentence: "Let c8 reach 8080"
+    })
+    bd.settle(s, 1, .Some(c8))
+    assert bd.confirming_all_calls is .None
+    assert bd.service_grant_confirm is .None
+
+    // handle_escape unwinds confirmations step by step
+    bd.confirming_read_host = .Some((8, "cloudcode-pa.googleapis.com"))
+    bd.confirming_all_calls = .Some((8, 11434))
+    bd.expanded_service = .Some(11434)
+    assert bd.handle_escape() && bd.confirming_read_host is .None
+    assert bd.handle_escape() && bd.confirming_all_calls is .None
+    assert bd.handle_escape() && bd.expanded_service is .None
+    assert !bd.handle_escape()
+
+    // Extensions panel settle clears BOTH granting_service and confirming_remove when dropped computer falls back!
+    let list = sample_extension_list()
+    let proj = sample_projection([ravine.presenter.ExtensionRow { computer: 7, id: "com.ravine.ollama", enabled: true }])
+    let rows = ravine.boundary_reads.extension_catalog_rows(.Some(list), .Some(proj), .Some(7))
+    let ed = ravine.extensions_panel.Draft.new()
+    ed.selected_id = .Some("org.team.helper")
+    ed.target_computer = .Some((1, 3))
+    ed.confirming_remove = .Some("org.team.helper")
+    ed.granting_service = .Some(ravine.extensions_panel.PendingServiceGrant {
+        host: 1, computer: 3, extension_id: "org.team.helper", port: 11434
+    })
+    let only_local: Vec<ravine.extensions_panel.ComputerChoice> = [
+        ravine.extensions_panel.ComputerChoice { host: 0, id: 7, name: "api-refactor", mode_word: "Limited" }
+    ]
+    let edata = ravine.extensions_panel.Data {
+        host: 0, remote_host: .None, computers: only_local, active_computer: .Some((0, 7))
+        list_error: "", store_refused: "", counts_text: "1 shipped · 1 imported"
+        rows, inspect: .None, inspect_error: "", target_row: .None, target_status_line: ""
+        rules: [], actions: empty_actions(), action_problem: "", service_grant_problem: ""
+        granting_kept_text: ""
+    }
+    ed.settle(s, edata)
+    assert ed.target_computer == .Some((0, 7))
+    assert ed.granting_service is .None
+    assert ed.confirming_remove is .None
+
+    // SelectComputer also clears confirming_remove so a pending Remove never crosses hosts/computers!
+    let two_comps: Vec<ravine.extensions_panel.ComputerChoice> = [
+        ravine.extensions_panel.ComputerChoice { host: 0, id: 7, name: "api-refactor", mode_word: "Limited" }
+        ravine.extensions_panel.ComputerChoice { host: 1, id: 3, name: "build-box", mode_word: "Limited" }
+    ]
+    let edata_two = ravine.extensions_panel.Data {
+        host: 0, remote_host: .None, computers: two_comps, active_computer: .Some((0, 7))
+        list_error: "", store_refused: "", counts_text: "1 shipped · 1 imported"
+        rows, inspect: .None, inspect_error: "", target_row: .None, target_status_line: ""
+        rules: [], actions: empty_actions(), action_problem: "", service_grant_problem: ""
+        granting_kept_text: ""
+    }
+    ed.confirming_remove = .Some("org.team.helper")
+    let _ = ravine.extensions_panel.handle_event(mut ed, s, edata_two, .SelectComputer(1))
+    assert ed.target_computer == .Some((1, 3))
+    assert ed.confirming_remove is .None
+
+    // Closing overlay resets selected_id & target_computer; reopening adopts active_computer and State.selected_extension!
+    let s_closed = sample_state(0, 7)
+    s_closed.overlay = .None
+    ed.settle(s_closed, edata_two)
+    assert ed.selected_id is .None
+    assert ed.target_computer is .None
+
+    // Boundary Inspect sets State.selected_extension to the SECOND extension and opens the panel:
+    let s_inspected = sample_state(0, 7)
+    s_inspected.overlay = .Some(.Extensions)
+    s_inspected.selected_extension = .Some("org.team.helper")
+    ed.settle(s_inspected, edata_two)
+    assert ed.selected_id == .Some("org.team.helper")
+    assert ed.target_computer == .Some((0, 7))
+}
+
+test "Boundary PreviewPort obeys preview_is_busy and shared-port extension presets stay extension-scoped" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let s = sample_state(0, 7)
+        let c7 = sample_computer(7, "api-refactor", .Limited)
+        let pin = ravine.state.Pin.of(s, 0)
+        let d = ravine.boundary_dock.Draft.new()
+
+        // Preview is refused while PreviewKey job is under way
+        let busy_actions = empty_actions()
+        busy_actions.jobs.push(ravine.presenter.JobRow {
+            id: 55, host: .Some(0), what: .PreviewKey, state: .UnderWay, code: 0
+        })
+        let seen_empty = ravine.boundary_reads.SeenState { hosts: [] }
+        let busy_data = ravine.boundary_dock.Data {
+            host: 0, is_live: true, remote_host: .None, offline_text: "", held_text: ""
+            computer: .Some(c7), highlighted_host: .None
+            host_rows: [], rule_rows: [], pending_host_ghosts: [], host_presets: [], hosts_problem: ""
+            seen: seen_empty, ports: [], port_grants: [], listeners: [], listeners_more_label: ""
+            opening_port_ghosts: [], ports_problem: "", services_title: "", services_none: ""
+            services: [], service_ghosts: [], services_problem: "", rules: []
+            secrets: [], attachments: [], attachment_ghosts: [], attach_needs: .None
+            attach_allow_label: "", attach_read_label: "", all_attachments: []
+            extension_list: .None, secrets_problem: ""
+            installed_extensions: [
+                ravine.boundary_dock.InstalledExtensionItem {
+                    id: "com.ravine.alpha", name: "Alpha", digest: "aaa", origin: .Shipped, is_enabled: true
+                    presets: [ravine.boundary_reads.ServicePresetDisplay {
+                        id: "alpha", port: 8080, name: "Alpha", grant_name: "Alpha API"
+                        asks_text: "Asks 8080", step_text: "Grant Alpha"
+                    }]
+                }
+                ravine.boundary_dock.InstalledExtensionItem {
+                    id: "com.ravine.beta", name: "Beta", digest: "bbb", origin: .Imported, is_enabled: true
+                    presets: [ravine.boundary_reads.ServicePresetDisplay {
+                        id: "beta", port: 8080, name: "Beta", grant_name: "Beta API"
+                        asks_text: "Asks 8080", step_text: "Grant Beta"
+                    }]
+                }
+            ]
+            preset_grant_kept_text: "", extensions_problem: "", actions: busy_actions
+        }
+        assert ravine.boundary_dock.handle_event(mut d, s, busy_data, .PreviewPort { pin, guest_port: 3000 }).msgs.is_empty()
+
+        // Shared port 8080: arming Beta (ext_index 1) rejects Alpha confirm (ext_index 0) and sends Beta API!
+        let _ = ravine.boundary_dock.handle_event(mut d, s, busy_data, .BeginPresetGrant { ext_index: 1, port: 8080 })
+        assert d.preset_grant_port == .Some((7, "com.ravine.beta", 8080))
+        assert ravine.boundary_dock.handle_event(mut d, s, busy_data, .ConfirmPresetGrant { pin, ext_index: 0, port: 8080 }).msgs.is_empty()
+        let ok = ravine.boundary_dock.handle_event(mut d, s, busy_data, .ConfirmPresetGrant { pin, ext_index: 1, port: 8080 })
+        assert ok.msgs.len() == 1
+        assert d.preset_grant_port is .None
+        assert ok.msgs[0] is .Act(ravine.presenter.Action {
+            do: .Call(.Network(.GrantService(ravine.presenter.ServiceGrant {
+                computer: 7, port: 8080, name: "Beta API"
+            }))), ..
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Strict Layout Lint + Contrast Lint (4 Appearances) + @budget(max_heap_allocs: 0) Warm Frames
+// ---------------------------------------------------------------------------------------------
+
+priv struct ExtHarness {
+    look: ravine.parts.Look
+    state: ravine.state.State
+    computers: Vec<ravine.extensions_panel.ComputerChoice>
+    rows: Vec<ravine.boundary_reads.ExtensionCatalogItem>
+    inspect: ravine.boundary_reads.InspectDisplay
+    target_row: ravine.presenter.ComputerRow
+    rules: Vec<ravine.presenter.RuleRow>
+    actions: ravine.presenter.Actions
+    draft: ravine.extensions_panel.Draft
+}
+
+priv enum HarnessMsg { Ext(ravine.extensions_panel.Event), Dock(ravine.boundary_dock.Event) }
+
+priv fn build_ext_harness(appearance: ravine.theme.Appearance, bp: ravine.state.Breakpoint) -> ExtHarness {
+    let list = sample_extension_list()
+    let proj = sample_projection([
+        ravine.presenter.ExtensionRow { computer: 7, id: "com.ravine.ollama", enabled: true }
+    ])
+    let rows = ravine.boundary_reads.extension_catalog_rows(.Some(list), .Some(proj), .Some(7))
+    let inspect = ravine.boundary_reads.format_extension_inspect(sample_inspect(), "api-refactor", .None)
+    let state = sample_state(0, 7)
+    state.breakpoint = bp
+    let draft = ravine.extensions_panel.Draft.new()
+    draft.selected_id = .Some("com.ravine.ollama")
+    draft.list_scroller.on_scroll(1_000_000_000u64)
+    draft.detail_scroller.on_scroll(1_000_000_000u64)
+    ExtHarness {
+        look: ravine.parts.Look.of(appearance)
+        state
+        computers: [
+            ravine.extensions_panel.ComputerChoice { host: 0, id: 7, name: "api-refactor", mode_word: "Limited" }
+            ravine.extensions_panel.ComputerChoice { host: 1, id: 3, name: "docs-site", mode_word: "Open" }
+        ]
+        rows, inspect
+        target_row: sample_computer(7, "api-refactor", .Limited)
+        rules: [], actions: empty_actions()
+        draft
+    }
+}
+
+priv fn draw_ext_harness(h: ExtHarness, mut v: ui.View<HarnessMsg>) {
+    let data = ravine.extensions_panel.Data {
+        host: 0, is_live: true, remote_host: .None
+        computers: h.computers, active_computer: .Some((0, 7))
+        list_loaded: true, list_error: "", store_loaded: true, store_refused: ""
+        counts_text: "1 shipped · 1 imported"
+        rows: h.rows, inspect: .Some(h.inspect), inspect_loading: false, inspect_error: ""
+        target_row: .Some(h.target_row)
+        target_status_line: "Installed on api-refactor"
+        rules: h.rules, actions: h.actions
+        action_problem: "", service_grant_problem: "", changed_since_shown: false
+        granting_kept_text: "", granting_kept_all_calls: false
+        list_scroll_metrics: ravine.extensions_panel.ScrollMetrics { offset: 0.0, viewport_h: 400.0, content_h: 800.0 }
+        detail_scroll_metrics: ravine.extensions_panel.ScrollMetrics { offset: 0.0, viewport_h: 440.0, content_h: 900.0 }
+        now_ns: 1_000_000_000u64
+    }
+    v.col("host", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(h.look.palette.e0) }) }) { mut v =>
+        let _ = ravine.extensions_panel.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Ext(move ev) }
+    }
+}
+
+priv fn lint_all<Msg>(w: ui.Scene<Msg>, appearance: ravine.theme.Appearance) -> str {
+    let out = ""
+    for f in ui.lint_layout(w, ui.LayoutLintConfig.strict()) { out.push("layout:${f.rule.slug()}: ${f.detail}\n") }
+    let contrast_out: Vec<ui.LayoutFinding> = []
+    let theme: ui.tokens.Theme = if appearance.is_dark() { .Dark } else { .Light }
+    ui.lint_contrast(w, ui.ContrastConfig { theme }, mut contrast_out)
+    for f in contrast_out { out.push("contrast:${f.rule.slug()}: ${f.detail}\n") }
+    out
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_ext_frames(mut w: ui.Scene<HarnessMsg>, h: ExtHarness, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_ext_harness)
+    }
+}
+
+test "extensions_panel passes strict layout & contrast lint across all 4 appearances at narrow & wide widths with 0 warm heap allocs" {
+    let sizes: [(f32, f32, ravine.state.Breakpoint); 2] = [
+        (680.0, 600.0, .Narrow)
+        (960.0, 640.0, .Wide)
+    ]
+    for appearance in APPEARANCES {
+        for (vw, vh, bp) in sizes {
+            let h = build_ext_harness(appearance, bp)
+            let w = ui.Scene.open<HarnessMsg>(1024, vw, vh)
+            w.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_ext_harness)
+            assert lint_all(w, appearance) == ""
+            for _ in 0..3u64 {
+                w.invalidate()
+                let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_ext_harness)
+            }
+            warm_ext_frames(mut w, h, mut shell)
+        }
+    }
+}
+
+priv struct DockHarness {
+    look: ravine.parts.Look
+    state: ravine.state.State
+    computer: ravine.presenter.ComputerRow
+    host_rows: Vec<ravine.boundary_reads.BoundaryHostRow>
+    rule_rows: Vec<ravine.boundary_reads.BoundaryRuleRow>
+    host_presets: Vec<ravine.presets.ExtensionPresetOption>
+    seen: ravine.boundary_reads.SeenState
+    ports: Vec<ravine.boundary_reads.PortDisplay>
+    port_grants: Vec<ravine.boundary_reads.PortGrantDisplay>
+    listeners: Vec<ravine.boundary_reads.ListenerDisplay>
+    services: Vec<ravine.boundary_reads.ServiceItem>
+    rules: Vec<ravine.presenter.RuleRow>
+    secrets: Vec<ravine.presenter.SecretSummary>
+    attachments: Vec<ravine.boundary_dock.AttachmentItem>
+    installed: Vec<ravine.boundary_dock.InstalledExtensionItem>
+    actions: ravine.presenter.Actions
+    draft: ravine.boundary_dock.Draft
+}
+
+priv fn build_dock_harness(appearance: ravine.theme.Appearance, vw: f32) -> DockHarness {
+    let comp = sample_computer(7, "api-refactor", .Limited)
+    let rules: Vec<ravine.presenter.RuleRow> = [
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule {
+                id: "service-11434-5c815286", action: .Allow, method: "GET", path: "/api/tags", service: 11434
+            }
+        }
+        ravine.presenter.RuleRow {
+            computer: 7
+            rule: ravine.presenter.Rule {
+                id: "scoped-1", action: .Hold, host: "api.github.com", method: "POST", path: "/repos"
+            }
+        }
+    ]
+    let list = sample_extension_list()
+    let ports = ravine.boundary_reads.port_displays(
+        [
+            ravine.presenter.PortRow { id: 1, computer: 7, guest_port: 3000, host_port: 49152, kind: .Forward, state: .Open, granted_by: .PreGrant }
+            ravine.presenter.PortRow { id: 2, computer: 7, guest_port: 5173, host_port: 49153, kind: .Forward, state: .Open, granted_by: .Link }
+        ],
+        [ravine.presenter.ListenerRow { computer: 7, port: 3000, loopback_only: true }],
+        7, .None,
+    )
+    let listeners = ravine.boundary_reads.listener_displays(
+        [
+            ravine.presenter.ListenerRow { computer: 7, port: 3000, loopback_only: true }
+            ravine.presenter.ListenerRow { computer: 7, port: 8080, loopback_only: true }
+        ],
+        [ravine.presenter.PortRow { id: 1, computer: 7, guest_port: 3000, host_port: 49152, kind: .Forward, state: .Open, granted_by: .PreGrant }],
+        7,
+    )
+    let port_grants = ravine.boundary_reads.port_grant_displays(
+        [ravine.presenter.PortRange { computer: 7, first: 5170, last: 5180 }], 7,
+    )
+    let seen = ravine.boundary_reads.SeenState {
+        hosts: [
+            ravine.boundary_reads.SeenHost {
+                host: "registry.npmjs.org", refused: 2, is_refused: true
+                summary: "refused 2×", first_seen_text: "first seen 12:04:05"
+            }
+        ]
+        left_out: "and 2 more reached, in the record"
+    }
+    let state = sample_state(0, 7)
+    state.viewport_h = 840.0
+    let draft = ravine.boundary_dock.Draft.new()
+    draft.expanded_service = .Some(11434)
+    draft.scroller.on_scroll(1_000_000_000u64)
+
+    DockHarness {
+        look: ravine.parts.Look.of(appearance)
+        state, computer: comp
+        host_rows: ravine.boundary_reads.boundary_host_rows(comp, rules)
+        rule_rows: ravine.boundary_reads.boundary_rule_rows(7, rules)
+        host_presets: ravine.presets.host_preset_options(.Some(list))
+        seen, ports, port_grants, listeners
+        services: ravine.boundary_reads.service_items_of(comp, rules)
+        rules
+        secrets: [
+            ravine.presenter.SecretSummary { id: 1, name: "GITHUB_TOKEN", allowed_hosts: ["api.github.com"], attached_computers: [7] }
+            ravine.presenter.SecretSummary { id: 2, name: "OPENAI_KEY", allowed_hosts: ["api.openai.com"], attached_computers: [] }
+        ]
+        attachments: [
+            ravine.boundary_dock.AttachmentItem { secret: 1, secret_name: "GITHUB_TOKEN", env_var: "GITHUB_TOKEN" }
+        ]
+        installed: [
+            ravine.boundary_dock.InstalledExtensionItem {
+                id: "com.ravine.ollama", name: "Ollama"
+                digest: "aaaa1111", origin: .Shipped, is_enabled: true
+            }
+        ]
+        actions: empty_actions()
+        draft
+    }
+}
+
+priv fn draw_dock_harness(h: DockHarness, mut v: ui.View<HarnessMsg>) {
+    let data = ravine.boundary_dock.Data {
+        host: 0, is_live: true, remote_host: .None, offline_text: "", held_text: ""
+        computer: .Some(h.computer), highlighted_host: .None
+        host_rows: h.host_rows, rule_rows: h.rule_rows, pending_host_ghosts: []
+        host_presets: h.host_presets, hosts_problem: "", seen: h.seen
+        ports: h.ports, port_grants: h.port_grants, listeners: h.listeners
+        listeners_more_label: "", opening_port_ghosts: [], ports_problem: ""
+        services_title: ravine.copy.HOSTS_SERVICE_TITLE, services_none: ravine.copy.HOSTS_SERVICE_NONE
+        services: h.services, service_ghosts: [], services_problem: "", rules: h.rules
+        secrets: h.secrets, attachments: h.attachments, attachment_ghosts: []
+        attach_needs: .None, attach_allow_label: "", attach_read_label: ""
+        all_attachments: [], extension_list: .None, secrets_problem: ""
+        installed_extensions: h.installed
+        preset_grant_kept_text: "", preset_grant_kept_all_calls: false, extensions_problem: ""
+        actions: h.actions
+        scroll_metrics: ravine.extensions_panel.ScrollMetrics { offset: 0.0, viewport_h: 800.0, content_h: 1600.0 }
+        now_ns: 1_000_000_000u64
+    }
+    ravine.boundary_dock.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Dock(move ev) }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_dock_frames(mut w: ui.Scene<HarnessMsg>, h: DockHarness, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_dock_harness)
+    }
+}
+
+test "boundary_dock passes strict layout & contrast lint across all 4 appearances at narrow & wide widths with 0 warm heap allocs" {
+    let widths: [f32; 2] = [320.0, 420.0]
+    for appearance in APPEARANCES {
+        for vw in widths {
+            let h = build_dock_harness(appearance, vw)
+            let w = ui.Scene.open<HarnessMsg>(1024, vw, 840.0)
+            w.prefer(.Instant)
+            let shell = ui.FakeShell {}
+            let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_dock_harness)
+            assert lint_all(w, appearance) == ""
+            for _ in 0..3u64 {
+                w.invalidate()
+                let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_dock_harness)
+            }
+            warm_dock_frames(mut w, h, mut shell)
+        }
+    }
+}
+
+test "extensions_panel and boundary_dock expose semantic Role.Heading and selectable copyable hostnames" {
+    // Extensions panel heading + file pane id
+    let eh = build_ext_harness(.Dark, .Wide)
+    let ew = ui.Scene.open<HarnessMsg>(1024, 960.0, 640.0)
+    ew.prefer(.Instant)
+    let _ = ew.step_with(eh, mut ui.FakeShell {}, ui.OutlineText {}, draw_ext_harness)
+    let panel_root = ui.key("host").child("extensions_inspector")
+    let title_id = panel_root.child("head").child("title_col").child("title")
+    let .Some(title_node) = ew.a11y.node(title_id) else { assert false; return }
+    assert title_node.role is .Heading && title_node.pos_in_set == 2u32
+    let pane_id = ravine.extensions_panel.file_pane_id(panel_root)
+    let .Some(pane_rect) = ew.rect_of(pane_id) else { assert false; return }
+    assert pane_rect.h == ravine.extensions_panel.FILE_PANE_HEIGHT
+
+    // Boundary dock heading + copyable hostname Cmd+A selection
+    let dh = build_dock_harness(.Dark, 360.0)
+    let dw = ui.Scene.open<HarnessMsg>(1024, 360.0, 840.0)
+    dw.prefer(.Instant)
+    let _ = dw.step_with(dh, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
+    let dock_root = ui.key("boundary_dock")
+    let dock_title = dock_root.child("head").child("title_col").child("title")
+    let .Some(dnode) = dw.a11y.node(dock_title) else { assert false; return }
+    assert dnode.role is .Heading && dnode.pos_in_set == 2u32
+
+    let host_copy_id = dock_root.child("body_wrap").child("body").child("hosts_sec").child("host").index(0u64).child("line").child("name")
+    let .Some(hnode) = dw.a11y.node(host_copy_id) else { assert false; return }
+    assert hnode.role is .Label
+    let r = dw.rect_of(host_copy_id) ?? ui.Rect.zero()
+    let (cx, cy) = (r.x + 8.0, r.y + r.h / 2.0)
+    let _ = ui.Tape { steps: [
+        .Move { x: cx, y: cy }, .Down { x: cx, y: cy }, .Up { x: cx, y: cy }
+        .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }
+    ] }.run_with(mut dw, mut dh, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness) { _, move _, move c => c }
+    assert dw.selected_text() == .Some("api.github.com")
+}
+
+priv fn draw_ext_modal_states(h: ExtHarness, mut v: ui.View<HarnessMsg>) {
+    let data = ravine.extensions_panel.Data {
+        host: 0, is_live: true, remote_host: .None
+        computers: h.computers, active_computer: .Some((0, 7))
+        list_loaded: true, list_error: "", store_loaded: false, store_refused: "Store could not be read"
+        counts_text: "1 shipped · 1 imported"
+        rows: h.rows, inspect: .Some(h.inspect), inspect_loading: false, inspect_error: ""
+        target_row: .Some(h.target_row)
+        target_status_line: "Installed on api-refactor"
+        rules: h.rules, actions: h.actions
+        action_problem: "Refused: manifest changed since shown"
+        service_grant_problem: "Refused: service port already taken"
+        changed_since_shown: true
+        granting_kept_text: "1 rule on port 11434 will apply immediately."
+        granting_kept_all_calls: true
+        now_ns: 1_000_000_000u64
+    }
+    v.col("host", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(h.look.palette.e0) }) }) { mut v =>
+        let _ = ravine.extensions_panel.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Ext(move ev) }
+    }
+}
+
+priv fn draw_dock_modal_states(h: DockHarness, mut v: ui.View<HarnessMsg>) {
+    let needs = ravine.presets.AttachNeeds { read: ["api.openai.com"], allow: ["api.openai.com"], closed: true }
+    let data = ravine.boundary_dock.Data {
+        host: 0, is_live: true, remote_host: .None, offline_text: "", held_text: ""
+        computer: .Some(h.computer), highlighted_host: .Some("api.github.com")
+        host_rows: h.host_rows, rule_rows: h.rule_rows, pending_host_ghosts: []
+        host_presets: h.host_presets, hosts_problem: "Host error sample", seen: h.seen
+        ports: h.ports, port_grants: h.port_grants, listeners: h.listeners
+        listeners_more_label: "3 more", opening_port_ghosts: [], ports_problem: ""
+        services_title: ravine.copy.HOSTS_SERVICE_TITLE, services_none: ravine.copy.HOSTS_SERVICE_NONE
+        services: h.services, service_ghosts: [], services_problem: "", rules: h.rules
+        secrets: h.secrets, attachments: h.attachments, attachment_ghosts: []
+        attach_needs: .Some(needs), attach_allow_label: "Allow api.openai.com", attach_read_label: "Read api.openai.com"
+        all_attachments: [], extension_list: .None, secrets_problem: ""
+        installed_extensions: h.installed
+        preset_grant_kept_text: "1 rule applies.", preset_grant_kept_all_calls: true, extensions_problem: ""
+        actions: h.actions, now_ns: 1_000_000_000u64
+    }
+    ravine.boundary_dock.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Dock(move ev) }
+}
+
+test "interactive confirmation, warning, error, preset states, and 45-line scrollable manifest pass strict layout & contrast lint across all 4 appearances" {
+    let tall_manifest = "{\n"
+    for i in 0..45u64 { tall_manifest.push("  \"line_$i\": \"value_$i\",\n") }
+    tall_manifest.push("  \"id\": \"com.ravine.ollama\"\n}")
+
+    for appearance in APPEARANCES {
+        // Extensions inspector with 45-line tall manifest, picker, refusal, stale banner, 2-step service confirm, and footer problem
+        let eh = build_ext_harness(appearance, .Wide)
+        eh.inspect.files[0].text = tall_manifest.clone()
+        eh.target_row.services = []
+        eh.draft.computer_picker_open = true
+        eh.draft.granting_service = .Some(ravine.extensions_panel.PendingServiceGrant {
+            host: 0, computer: 7, extension_id: "com.ravine.ollama", port: 11434
+        })
+        eh.draft.confirming_remove = .Some("com.ravine.ollama")
+        eh.draft.import_status = .Refused { text: "Refused: manifest.json line 4: unknown grant" }
+        let ew = ui.Scene.open<HarnessMsg>(1024, 960.0, 640.0)
+        ew.prefer(.Instant)
+        let _ = ew.step_with(eh, mut ui.FakeShell {}, ui.OutlineText {}, draw_ext_modal_states)
+        assert lint_all(ew, appearance) == ""
+
+        // Boundary dock with preset form + sign-in warning, paused ports, seen error, attach needs, and 2-step service confirm
+        let dh = build_dock_harness(appearance, 340.0)
+        dh.computer.state = .Paused
+        dh.seen.error = "The record has not caught up with the engine yet."
+        dh.draft.preset_picker_open = true
+        let preset_draft = ravine.presets.HostPresetDraft.of(dh.host_presets[0], dh.computer)
+        preset_draft.set_read("cloudcode-pa.googleapis.com", true)
+        dh.draft.host_preset = .Some(preset_draft)
+        dh.draft.service_grant_confirm = .Some(ravine.boundary_dock.ServiceGrantPending {
+            computer: 7, port: 8080, name: "local-api"
+            sentence: "Let api-refactor reach port 8080 on this Mac (local-api)"
+            kept_text: "1 rule on port 8080 will apply immediately."
+            kept_all_calls: true
+        })
+        dh.draft.confirming_all_calls = .Some((7, 11434))
+        dh.draft.attach_secret = .Some(2)
+        dh.draft.attach_env_var = "OPENAI_KEY"
+        let dw = ui.Scene.open<HarnessMsg>(1024, 340.0, 900.0)
+        dw.prefer(.Instant)
+        let _ = dw.step_with(dh, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_modal_states)
+        assert lint_all(dw, appearance) == ""
+    }
+}

@@ -1,0 +1,1155 @@
+/// 880×560 Master-Detail Extensions Inspector (`ExtensionsPanel.swift` parity + responsive W1 UX).
+///
+/// Zero baked window-derived widths, zero warm heap allocations in `draw`, copyable hostnames,
+/// IDs, and digests via `ravine.parts.copyable`, semantic headings via `ravine.parts.heading`,
+/// and smooth overlay scrollbars via `ravine.parts.scroller`.
+namespace ravine.extensions_panel
+
+pub const PANEL_WIDTH: f32 = 880.0
+pub const PANEL_HEIGHT: f32 = 560.0
+pub const LEFT_WIDTH: f32 = 268.0
+pub const FILE_PANE_HEIGHT: f32 = 240.0
+
+/// One followed computer selectable as the target of Install / Enable / Disable from any view.
+@derive(Eq, Show)
+pub struct ComputerChoice {
+    pub host: u32
+    pub id: u64
+    pub name: str
+    pub mode_word: str
+}
+
+/// Progress or outcome of the most recent manifest import in the panel.
+@derive(Eq, Show)
+pub enum ImportStatus {
+    Idle
+    Importing
+    Imported { id: str, digest: str }
+    /// Pre-formatted refusal text (including file & line-number diagnostics).
+    Refused { text: str }
+    Failed { message: str }
+    /// Pre-formatted `"File not read: <reason>"` notice text.
+    Unreadable { text: str }
+}
+
+/// Service preset 2-step confirmation scoped to one `(host, computer, extension_id, port)`.
+@derive(Eq, Show)
+pub struct PendingServiceGrant {
+    pub host: u32
+    pub computer: u64
+    pub extension_id: str
+    pub port: u16
+}
+
+/// Measured scroll metrics populated by the caller from `Scene.scroll_of` / `Scene.scroll_range_for`.
+@derive(Copy, Eq, Show)
+pub struct ScrollMetrics {
+    pub offset: f32 = 0.0
+    pub viewport_h: f32 = 0.0
+    pub content_h: f32 = 0.0
+}
+
+/// Zero-alloc handle returned by `draw` identifying the native file viewer slot to host over the
+/// tabbed `.rvn` / `manifest.json` pane. Pass together with `Scene.rect_of(file_pane_id(root))`
+/// to `resolve_text_pane` in `after_frame`.
+@derive(Copy, Eq, Show)
+pub struct TextPaneSlot {
+    pub file_index: u64
+    pub wrap: ravine.presenter.TextPaneWrap
+}
+
+/// Resolved native text pane placement and content for `MacShellApi.text_pane_show`.
+@derive(Eq)
+pub struct TextPaneContent {
+    pub rect: ui.Rect
+    pub file_name: str
+    pub text: str
+    pub wrap: ravine.presenter.TextPaneWrap
+}
+
+/// Mutable UI draft state owned by the caller across frames.
+pub struct Draft {
+    pub selected_id: Option<str> = .None
+    pub target_computer: Option<(u32, u64)> = .None
+    pub selected_file: str = "manifest.json"
+    pub filter: str = ""
+    pub computer_picker_open: bool = false
+    /// Service preset awaiting 2-step confirmation, bound to `(host, computer, extension_id, port)`.
+    pub granting_service: Option<PendingServiceGrant> = .None
+    /// Extension ID awaiting 2-step Remove confirmation.
+    pub confirming_remove: Option<str> = .None
+    pub import_status: ImportStatus = .Idle
+    /// Refused `ActionRow.id` for which automatic `ReadAgain` was already emitted after `changed_since_shown`.
+    pub stale_refresh_action_id: u64 = 0
+    pub list_scroll: f32 = 0.0
+    pub list_scroller: ui.kit.ScrollerState = ui.kit.ScrollerState.new()
+    pub detail_scroll: f32 = 0.0
+    pub detail_scroller: ui.kit.ScrollerState = ui.kit.ScrollerState.new()
+}
+
+pub fn Draft.new() -> Draft { Draft {} }
+
+/// Pre-formatted panel input data. All display strings are prepared once on read so warm frames
+/// allocate zero heap memory.
+pub struct Data {
+    pub host: u32
+    pub is_live: bool = true
+    pub remote_host: Option<view str>
+    pub computers: [ComputerChoice]
+    pub active_computer: Option<(u32, u64)> = .None
+    pub list_loaded: bool = true
+    pub list_error: view str
+    pub store_loaded: bool = true
+    pub store_refused: view str
+    pub counts_text: view str
+    pub rows: [ravine.boundary_reads.ExtensionCatalogItem]
+    pub inspect: Option<view ravine.boundary_reads.InspectDisplay>
+    pub inspect_loading: bool = false
+    pub inspect_error: view str
+    pub target_row: Option<view ravine.presenter.ComputerRow>
+    pub target_status_line: view str
+    pub rules: [ravine.presenter.RuleRow]
+    pub actions: view ravine.presenter.Actions
+    pub action_problem: view str
+    pub service_grant_problem: view str
+    pub changed_since_shown: bool = false
+    /// Pre-formatted `ServiceRulesKept` notice for `draft.granting_service` (if any).
+    pub granting_kept_text: view str
+    pub granting_kept_all_calls: bool = false
+    pub list_scroll_metrics: ScrollMetrics = ScrollMetrics {}
+    pub detail_scroll_metrics: ScrollMetrics = ScrollMetrics {}
+    pub now_ns: u64 = 0
+}
+
+/// Interactive events emitted by the Extensions Inspector. Every variant emitted during `draw`
+/// except `Filter` carries strictly `Copy` data so warm frames perform zero allocations.
+pub enum Event {
+    State(ravine.state.Msg)
+    SelectExtension(u64)
+    SelectComputer(u64)
+    ToggleComputerPicker
+    Filter(str)
+    SelectFile(u64)
+    BeginGrantService(u16)
+    CancelGrantService
+    ConfirmGrantService { pin: ravine.state.Pin, port: u16 }
+    BeginRemove(u64)
+    CancelRemove
+    Install { pin: ravine.state.Pin, index: u64 }
+    Enable { pin: ravine.state.Pin, index: u64 }
+    Disable { pin: ravine.state.Pin, index: u64 }
+    ConfirmRemove { pin: ravine.state.Pin, index: u64 }
+    ImportFile
+    ReadAgain
+    ListScroll(ui.kit.ScrollerEvent)
+    DetailScroll(ui.kit.ScrollerEvent)
+    ListWheel(f32)
+    DetailWheel(f32)
+}
+
+/// Resolved target `(host, computer)` shown in the inspector: explicit pick if still present,
+/// else active workspace computer, else first followed computer.
+pub fn resolved_computer(data: Data, draft: Draft) -> Option<(u32, u64)> {
+    if draft.target_computer is .Some((h, c)) {
+        if (data.computers.any { ch => ch.host == h && ch.id == c }) { return .Some((h, c)) }
+    }
+    if data.active_computer is .Some((h, c)) {
+        if (data.computers.any { ch => ch.host == h && ch.id == c }) { return .Some((h, c)) }
+    }
+    if !data.computers.is_empty() { return .Some((data.computers[0].host, data.computers[0].id)) }
+    .None
+}
+
+/// Resolved selected extension index in `data.rows`: `draft.selected_id` if present, else first row.
+pub fn resolved_row_index(data: Data, draft: Draft) -> Option<u64> {
+    if draft.selected_id is .Some(id) {
+        for i in 0..data.rows.len() {
+            if data.rows[i].id == id { return .Some(i) }
+        }
+    }
+    if !data.rows.is_empty() { return .Some(0) }
+    .None
+}
+
+/// Active file index within `inspect.files` (`draft.selected_file` if found, else `0`).
+pub fn resolved_file_index(inspect: ravine.boundary_reads.InspectDisplay, selected_file: str) -> Option<u64> {
+    if inspect.files.is_empty() { return .None }
+    for i in 0..inspect.files.len() {
+        if inspect.files[i].name == selected_file { return .Some(i) }
+    }
+    .Some(0)
+}
+
+/// Returns the node `ui.Id` of the left extension list scroll container inside `panel_root`.
+pub fn list_scroll_id(panel_root: ui.Id) -> ui.Id {
+    panel_root.child("ext_body").child("left").child("list_wrap").child("list_scroll")
+}
+
+/// Returns the node `ui.Id` of the right extension detail scroll container inside `panel_root`.
+pub fn detail_scroll_id(panel_root: ui.Id) -> ui.Id {
+    panel_root.child("ext_body").child("right").child("detail_wrap").child("detail_scroll")
+}
+
+/// Returns the node `ui.Id` of the tabbed file viewer pane inside `panel_root`, for exact layout
+/// rect lookup via `Scene.rect_of` after stepping.
+pub fn file_pane_id(panel_root: ui.Id) -> ui.Id {
+    detail_scroll_id(panel_root).child("files_pane")
+}
+
+/// Resolves a zero-alloc `TextPaneSlot` + measured `rect` (from `Scene.rect_of(file_pane_id(...))`)
+/// into `TextPaneContent` for `MacShellApi.text_pane_show`, verifying `inspect.id` matches the
+/// currently selected extension row.
+pub fn resolve_text_pane(slot: TextPaneSlot, rect: ui.Rect, data: Data, draft: Draft) -> Option<TextPaneContent> {
+    let row_idx = resolved_row_index(data, draft)?
+    let .Some(inspect) = data.inspect else { return .None }
+    if inspect.id != data.rows[row_idx].id { return .None }
+    if slot.file_index >= inspect.files.len() { return .None }
+    .Some(TextPaneContent {
+        rect
+        file_name: inspect.files[slot.file_index].name.clone()
+        text: inspect.files[slot.file_index].text.clone()
+        wrap: slot.wrap
+    })
+}
+
+priv fn is_row_stale(data: Data, target_comp: Option<u64>, row_id: str) -> bool {
+    let shown_digest: Option<view str> = if data.inspect is .Some(insp) && insp.id == row_id {
+        .Some(insp.digest)
+    } else {
+        .None
+    }
+    if ravine.boundary_reads.changed_since_shown_refusal(data.actions, target_comp, row_id) is .Some(_) {
+        return ravine.boundary_reads.has_changed_since_shown(data.actions, target_comp, row_id, shown_digest)
+    }
+    data.changed_since_shown
+}
+
+/// Emits a one-shot `Do.ReadAgain` message on `target_host` when `changed_since_shown` (code 35)
+/// is active for the shown extension, keyed by the refused `ActionRow.id` so it never loops and
+/// unlocks immediately once a fresh digest arrives.
+pub fn stale_refresh_msg(mut d: Draft, data: Data) -> Option<ravine.state.Msg> {
+    let target = resolved_computer(data, d)
+    let target_host = if target is .Some((h, _)) { h } else { data.host }
+    let target_comp: Option<u64> = if target is .Some((_, c)) { .Some(c) } else { .None }
+    let idx = resolved_row_index(data, d)?
+    let row = data.rows[idx]
+    let shown_digest: Option<view str> = if data.inspect is .Some(insp) && insp.id == row.id {
+        .Some(insp.digest)
+    } else {
+        .None
+    }
+    let .Some(refusal) = ravine.boundary_reads.changed_since_shown_refusal(data.actions, target_comp, row.id) else {
+        d.stale_refresh_action_id = 0
+        return .None
+    }
+    if !ravine.boundary_reads.has_changed_since_shown(data.actions, target_comp, row.id, shown_digest) {
+        d.stale_refresh_action_id = 0
+        return .None
+    }
+    if d.stale_refresh_action_id == refusal.action_id { return .None }
+    d.stale_refresh_action_id = refusal.action_id
+    .Some(.Act(ravine.presenter.Action { host: target_host, do: .ReadAgain }))
+}
+
+/// Outcome of handling an `Event`, separating state messages from host-level file import requests.
+pub struct EventOutcome {
+    pub msgs: Vec<ravine.state.Msg> = []
+    pub request_import_file: bool = false
+}
+
+priv fn is_ext_busy(actions: ravine.presenter.Actions, computer: Option<u64>, id: str) -> bool {
+    let on_busy = if computer is .Some(c) { actions.is_named_under_way(.ExtensionOn, c, id) } else { false }
+    on_busy || actions.is_named_under_way(.Extension, 0, id)
+}
+
+/// Translates `e` into `ravine.state.Msg`s without mutating `Draft`.
+pub fn Event.msgs(e: Event, s: ravine.state.State, data: Data, draft: Draft) -> Vec<ravine.state.Msg> {
+    let target = resolved_computer(data, draft)
+    let target_host = if target is .Some((h, _)) { h } else { data.host }
+    let target_comp: Option<u64> = if target is .Some((_, c)) { .Some(c) } else { .None }
+    match e {
+        .State(msg) => [msg.clone()]
+        .SelectExtension(idx) => if idx < data.rows.len() {
+            [.SelectExtension(.Some(data.rows[idx].id.clone()))]
+        } else { [] }
+        .SelectComputer(idx) => if idx < data.computers.len() {
+            let c = data.computers[idx]
+            [.SelectExtensionComputer(.Some((c.host, c.id)))]
+        } else { [] }
+        .ReadAgain => [.Act(ravine.presenter.Action { host: target_host, do: .ReadAgain })]
+        .ConfirmGrantService { pin, port } => {
+            if !data.is_live { return [] }
+            let .Some(computer) = target_comp else { return [] }
+            let .Some(row_idx) = resolved_row_index(data, draft) else { return [] }
+            let row = data.rows[row_idx]
+            let .Some(inspect) = data.inspect else { return [] }
+            if inspect.id != row.id || row.status != .Some(.Installed) { return [] }
+            let .Some(pending) = draft.granting_service else { return [] }
+            if pending.host != target_host || pending.computer != computer || pending.extension_id != row.id || pending.port != port {
+                return []
+            }
+            if data.actions.is_under_way(.Service, computer, port.to_u64()) { return [] }
+            for preset in inspect.service_presets {
+                if preset.port != port { continue }
+                let call = ravine.presenter.Call.Network(.GrantService(ravine.presenter.ServiceGrant {
+                    computer, port, name: preset.grant_name.clone()
+                }))
+                if pin.action(s, target_host, .Call(move call)) is .Some(action) {
+                    return [.Act(action)]
+                }
+            }
+            []
+        }
+        .Install { pin, index } => {
+            if index >= data.rows.len() || !data.is_live { return [] }
+            let row = data.rows[index]
+            if is_row_stale(data, target_comp, row.id) {
+                return [.Act(ravine.presenter.Action { host: target_host, do: .ReadAgain })]
+            }
+            let .Some(computer) = target_comp else { return [] }
+            let .Some(inspect) = data.inspect else { return [] }
+            if row.id != inspect.id || !row.can_install || is_ext_busy(data.actions, target_comp, row.id) { return [] }
+            let call = ravine.presenter.Call.Extensions(.Install(ravine.presenter.ExtensionInstall {
+                computer, id: row.id.clone(), shown_digest: inspect.digest.clone()
+            }))
+            if pin.action(s, target_host, .Call(move call)) is .Some(action) { [.Act(action)] } else { [] }
+        }
+        .Enable { pin, index } => {
+            if index >= data.rows.len() || !data.is_live { return [] }
+            let row = data.rows[index]
+            if is_row_stale(data, target_comp, row.id) {
+                return [.Act(ravine.presenter.Action { host: target_host, do: .ReadAgain })]
+            }
+            let .Some(computer) = target_comp else { return [] }
+            let .Some(inspect) = data.inspect else { return [] }
+            if row.id != inspect.id || !row.can_enable || is_ext_busy(data.actions, target_comp, row.id) { return [] }
+            let call = ravine.presenter.Call.Extensions(.Enable(ravine.presenter.ExtensionInstall {
+                computer, id: row.id.clone(), shown_digest: inspect.digest.clone()
+            }))
+            if pin.action(s, target_host, .Call(move call)) is .Some(action) { [.Act(action)] } else { [] }
+        }
+        .Disable { pin, index } => {
+            if index >= data.rows.len() || !data.is_live { return [] }
+            let .Some(computer) = target_comp else { return [] }
+            let row = data.rows[index]
+            if !row.can_disable || is_ext_busy(data.actions, target_comp, row.id) { return [] }
+            let call = ravine.presenter.Call.Extensions(.Disable(ravine.presenter.ExtensionOn {
+                computer, id: row.id.clone()
+            }))
+            if pin.action(s, target_host, .Call(move call)) is .Some(action) { [.Act(action)] } else { [] }
+        }
+        .ConfirmRemove { pin, index } => {
+            if index >= data.rows.len() || !data.is_live { return [] }
+            let row = data.rows[index]
+            if !(draft.confirming_remove is .Some(cid) && cid == row.id) { return [] }
+            if !row.can_remove || is_ext_busy(data.actions, target_comp, row.id) { return [] }
+            let call = ravine.presenter.Call.Extensions(.Remove(ravine.presenter.ExtensionRef { id: row.id.clone() }))
+            if pin.action(s, target_host, .Call(move call)) is .Some(action) { [.Act(action)] } else { [] }
+        }
+        .ToggleComputerPicker | .Filter(_) | .SelectFile(_) | .BeginGrantService(_) | .CancelGrantService
+        | .BeginRemove(_) | .CancelRemove | .ImportFile | .ListScroll(_) | .DetailScroll(_)
+        | .ListWheel(_) | .DetailWheel(_) => []
+    }
+}
+
+/// Applies `e` to `d` after `Event.msgs` has been evaluated with `sent`.
+pub fn Draft.apply(mut d: Draft, data: Data, move e: Event, sent: bool) {
+    match move e {
+        .SelectExtension(idx) => if idx < data.rows.len() {
+            d.selected_id = .Some(data.rows[idx].id.clone())
+            d.selected_file = "manifest.json"
+            d.granting_service = .None
+            d.confirming_remove = .None
+            d.detail_scroll = 0.0
+        }
+        .SelectComputer(idx) => if idx < data.computers.len() {
+            let c = data.computers[idx]
+            d.target_computer = .Some((c.host, c.id))
+            d.computer_picker_open = false
+            d.granting_service = .None
+            d.confirming_remove = .None
+        }
+        .ToggleComputerPicker => d.computer_picker_open = !d.computer_picker_open
+        .Filter(text) => {
+            d.filter = text
+            d.list_scroll = 0.0
+        }
+        .SelectFile(idx) => if resolved_row_index(data, d) is .Some(row_idx) {
+            if data.inspect is .Some(insp) && insp.id == data.rows[row_idx].id && idx < insp.files.len() {
+                d.selected_file = insp.files[idx].name.clone()
+            }
+        }
+        .BeginGrantService(port) => {
+            if resolved_computer(data, d) is .Some((th, tc)) && resolved_row_index(data, d) is .Some(row_idx) {
+                d.granting_service = .Some(PendingServiceGrant {
+                    host: th, computer: tc, extension_id: data.rows[row_idx].id.clone(), port
+                })
+            }
+        }
+        .CancelGrantService => d.granting_service = .None
+        .ConfirmGrantService { .. } => if sent { d.granting_service = .None }
+        .BeginRemove(idx) => if idx < data.rows.len() && data.rows[idx].can_remove {
+            d.confirming_remove = .Some(data.rows[idx].id.clone())
+        }
+        .CancelRemove => d.confirming_remove = .None
+        .ConfirmRemove { .. } => if sent { d.confirming_remove = .None }
+        .ListScroll(ev) => if d.list_scroller.apply(ev) is .Some(next) { d.list_scroll = next }
+        .DetailScroll(ev) => if d.detail_scroller.apply(ev) is .Some(next) { d.detail_scroll = next }
+        .ListWheel(dy) => if std.f32.is_finite(dy) {
+            d.list_scroll = ui.nonneg_f32(d.list_scroll + dy)
+            d.list_scroller.on_scroll(data.now_ns)
+        }
+        .DetailWheel(dy) => if std.f32.is_finite(dy) {
+            d.detail_scroll = ui.nonneg_f32(d.detail_scroll + dy)
+            d.detail_scroller.on_scroll(data.now_ns)
+        }
+        .State(_) | .Install { .. } | .Enable { .. } | .Disable { .. } | .ImportFile | .ReadAgain => {}
+    }
+}
+
+/// Synchronizes scroller activity with live scroll offsets read from `Scene.scroll_of`.
+pub fn Draft.sync_scroll(mut d: Draft, list_offset: f32, detail_offset: f32, now_ns: u64) {
+    if list_offset != d.list_scroll {
+        d.list_scroll = list_offset
+        d.list_scroller.on_scroll(now_ns)
+    }
+    if detail_offset != d.detail_scroll {
+        d.detail_scroll = detail_offset
+        d.detail_scroller.on_scroll(now_ns)
+    }
+}
+
+/// Convenience coordinator: computes messages, updates `d`, and signals if caller should open the
+/// `.json`/`.rvn` file picker (`request_import_file`).
+pub fn handle_event(mut d: Draft, s: ravine.state.State, data: Data, move e: Event) -> EventOutcome {
+    let request_import_file = e is .ImportFile
+    let msgs = e.msgs(s, data, d)
+    let sent = !msgs.is_empty()
+    d.apply(data, move e, sent)
+    EventOutcome { msgs, request_import_file }
+}
+
+/// Handles Escape inside the Extensions panel: cancels an open computer picker, pending service
+/// grant confirmation, or pending remove confirmation before closing the panel.
+pub fn Draft.handle_escape(mut d: Draft) -> bool {
+    if d.computer_picker_open {
+        d.computer_picker_open = false
+        return true
+    }
+    if d.granting_service is .Some(_) {
+        d.granting_service = .None
+        return true
+    }
+    if d.confirming_remove is .Some(_) {
+        d.confirming_remove = .None
+        return true
+    }
+    false
+}
+
+/// Keeps `d` aligned with live state after fleet/projection updates, clearing pending service
+/// confirmations on ANY computer or selected-extension change and resetting scrollers on close.
+pub fn Draft.settle(mut d: Draft, s: ravine.state.State, data: Data) {
+    if s.overlay != .Some(.Extensions) {
+        d.selected_id = .None
+        d.target_computer = .None
+        d.computer_picker_open = false
+        d.granting_service = .None
+        d.confirming_remove = .None
+        d.import_status = .Idle
+        d.stale_refresh_action_id = 0
+        d.list_scroll = 0.0
+        d.detail_scroll = 0.0
+        d.list_scroller.reset()
+        d.detail_scroller.reset()
+        return
+    }
+    let next_target = resolved_computer(data, d)
+    if next_target != d.target_computer {
+        d.target_computer = next_target
+        d.granting_service = .None
+        d.confirming_remove = .None
+    }
+    if d.confirming_remove is .Some(rem_id) {
+        if !(data.rows.any { r => r.id == rem_id && r.can_remove }) { d.confirming_remove = .None }
+    }
+    let prev_selected = d.selected_id.clone()
+    if s.selected_extension is .Some(want) && (data.rows.any { r => r.id == want }) {
+        d.selected_id = .Some(want.clone())
+    }
+    if d.selected_id is .Some(sel) {
+        if !(data.rows.any { r => r.id == sel }) {
+            d.selected_id = if !data.rows.is_empty() { .Some(data.rows[0].id.clone()) } else { .None }
+        }
+    } else if !data.rows.is_empty() {
+        d.selected_id = .Some(data.rows[0].id.clone())
+    }
+    if d.selected_id != prev_selected {
+        d.selected_file = "manifest.json"
+        d.granting_service = .None
+        d.confirming_remove = .None
+        d.detail_scroll = 0.0
+    }
+    if d.granting_service is .Some(pg) {
+        let same_target = d.target_computer == .Some((pg.host, pg.computer))
+        let same_ext = d.selected_id is .Some(sel) && sel == pg.extension_id
+        if !same_target || !same_ext { d.granting_service = .None }
+    }
+}
+
+/// Pre-import manifest check and refusal diagnostic helper for caller's `.json`/`.rvn` file picker.
+/// Returns `Ok(manifest_json)` when ready to send `Do.ImportExtension`, or `Err(ImportStatus)`.
+pub fn prepare_import_file(path: str) -> Result<str, ImportStatus> needs { std.sys.Fs, ravine.presenter.MacShellApi } {
+    let manifest_json = match ravine.boundary_reads.read_manifest_file_capped(path) {
+        .Ok(text) => text
+        .Err(why) => {
+            if why == "tooLarge" {
+                let about = ravine.presenter.MacShellApi.extension_refusal_about(path, "", "tooLarge", "")
+                let refusal = ravine.boundary_reads.ImportRefusal {
+                    code: ravine.boundary_reads.MANIFEST_REFUSED_CODE, reason: "tooLarge", field: "", about
+                }
+                return .Err(.Refused { text: ravine.boundary_reads.format_refusal_text(refusal) })
+            }
+            return .Err(.Unreadable { text: "${ravine.copy.EXTENSIONS_UNREADABLE}: $why" })
+        }
+    }
+    if ravine.boundary_reads.check_manifest_before_import(path, manifest_json) is .Some(refusal) {
+        return .Err(.Refused { text: ravine.boundary_reads.format_refusal_text(refusal) })
+    }
+    .Ok(manifest_json)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing (responsive, zero-alloc warm frames, full contrast & layout lint parity)
+// ---------------------------------------------------------------------------------------------
+
+priv const HEAD_H: f32 = 40.0
+priv const FOOT_H: f32 = 44.0
+priv const LIST_ROW_H: f32 = 34.0
+priv const GRANT_LABEL_W: f32 = 112.0
+
+priv fn origin_badge_word(origin: ravine.presenter.ExtensionOrigin) -> str {
+    match origin {
+        .Shipped => ravine.copy.EXTENSIONS_SHIPPED
+        .Imported => ravine.copy.EXTENSIONS_IMPORTED_ORIGIN
+        .Missing => ravine.copy.EXTENSIONS_MISSING
+    }
+}
+
+priv fn rule_action_badge(action: ravine.presenter.RuleAction) -> (str, ravine.parts.BadgeTone) {
+    match action {
+        .Allow => ("ALLOW", .Quiet)
+        .Hold => ("HOLD", .Waiting)
+        .Deny => ("DENY", .Damaged)
+    }
+}
+
+priv fn key_state(ready: bool) -> ravine.parts.ButtonState { if ready { .Ready } else { .Disabled } }
+
+priv fn draw_notice_box<Msg>(mut v: ui.View<Msg>, key: str, text: view str, is_danger: bool, ax_id: str, look: ravine.parts.Look) {
+    let p = look.palette
+    let (bg, border, accent) = if is_danger {
+        (p.carmine_wash, p.bad, p.bad)
+    } else {
+        (p.amber_wash, p.amber, p.amber)
+    }
+    let body_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    v.row(key, ui.Box {
+        gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0)
+        style: v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(border), radius: ravine.theme.RADIUS_CONTROL })
+    }) { mut v =>
+        if !ax_id.is_empty() { v.identify(ax_id) }
+        v.rect("accent", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(accent), radius: 1.0 }) })
+        v.text_box("words", text, .Fill, .Hug, v.style(ui.Style { color: .Some(p.ink), font: body_font }))
+    }
+}
+
+priv fn draw_grant_pair<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: view str,
+    look: ravine.parts.Look,
+) {
+    let p = look.palette
+    let label_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
+    v.row(key, ui.Box { gap: 10.0, align: .Start }) { mut v =>
+        v.text_box("label", label, .Fixed(GRANT_LABEL_W), .Hug, label_ink)
+        if value.is_empty() {
+            v.text_box("none", ravine.copy.EXTENSIONS_NONE, .Fill, .Hug, v.style(ui.Style { color: .Some(p.ink2), font: mono_font }))
+        } else {
+            ravine.parts.copyable(mut v, "val", value, mono_font, p.ink, look, .Fill, .None)
+        }
+    }
+}
+
+priv fn draw_header<Msg>(
+    mut v: ui.View<Msg>,
+    data: Data,
+    draft: Draft,
+    target: Option<(u32, u64)>,
+    look: ravine.parts.Look,
+    send: |move Event| -> Msg,
+) {
+    let p = look.palette
+    let title_font = ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face)
+    let count_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.mono_face)
+    let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let is_importing = draft.import_status is .Importing
+    let import_state: ravine.parts.ButtonState = if is_importing { .InFlight } else { key_state(data.is_live) }
+    let comp_label: view str = if target is .Some((h, c)) {
+        let found: view str = ""
+        for ch in data.computers { if ch.host == h && ch.id == c { found = ch.name; break } }
+        if found.is_empty() { ravine.copy.EXTENSIONS_PICK_COMPUTER } else { found }
+    } else {
+        ravine.copy.EXTENSIONS_PICK_COMPUTER
+    }
+    v.row("head", ui.Box { h: .Fixed(HEAD_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+        v.col("title_col", ui.Box { w: .Hug }) { mut v =>
+            ravine.parts.heading(mut v, "title", ravine.copy.EXTENSIONS_TITLE, 2u32, title_font, p.ink)
+        }
+        if !data.counts_text.is_empty() {
+            v.text("counts", data.counts_text, count_ink)
+        }
+        v.spacer("room", .Fill, .Fixed(0.0))
+        if !data.computers.is_empty() {
+            v.text("on_lbl", ravine.copy.EXTENSIONS_ON, quiet_ink)
+            let held: ravine.parts.Held = if draft.computer_picker_open { .Open } else { .Off }
+            ravine.parts.flat_button_id(
+                mut v, "comp_pick", comp_label, held, "ravine.panel.extensions.computerPicker",
+                send(.ToggleComputerPicker), look,
+            )
+        }
+        ravine.parts.optical_button_id(
+            mut v, "import", ravine.copy.EXTENSIONS_IMPORT_FILE, .Raised, import_state,
+            "ravine.panel.extensions.import", send(.ImportFile), look,
+        )
+        ravine.parts.close_button_id(
+            mut v, "close", "Close", "ravine.panel.extensions.close", send(.State(.Escape)), look,
+        )
+    }
+    if draft.computer_picker_open && !data.computers.is_empty() {
+        v.row("comp_bar", ui.Box {
+            gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0)
+            style: v.style(ui.Style { bg: .Some(p.e1) })
+        }) { mut v =>
+            v.text("pick_lbl", ravine.copy.EXTENSIONS_PICK_COMPUTER, quiet_ink)
+            for i in 0..data.computers.len() {
+                let ch = data.computers[i]
+                let picked = target == .Some((ch.host, ch.id))
+                v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                    ravine.parts.optical_choice(mut v, "c", ch.name, picked, .Ready, send(.SelectComputer(i)), look)
+                }
+            }
+        }
+        ravine.parts.rule(mut v, "comp_bar_edge", p.line_on_e2)
+    }
+}
+
+priv fn draw_left_column<Msg>(
+    mut v: ui.View<Msg>,
+    data: Data,
+    draft: Draft,
+    selected_idx: Option<u64>,
+    left_w: f32,
+    look: ravine.parts.Look,
+    send: |move Event| -> Msg,
+) {
+    let p = look.palette
+    let small_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    let caption_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let err_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let filter_style = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0)
+        border_w: 1.0, border: .Some(p.line_on_e0)
+        color: .Some(if draft.filter.is_empty() { p.ink2 } else { p.ink })
+        caret_ink: .Some(p.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    })
+    let row_plain = v.style(ui.Style {
+        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e1)
+        hover_bg: .Some(p.e2), pressed_bg: .Some(p.e3), font: ravine.parts.unseen_font()
+    })
+    let row_picked = v.style(ui.Style {
+        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e3)
+        hover_bg: .Some(p.e3), pressed_bg: .Some(p.e3), font: ravine.parts.unseen_font()
+    })
+
+    v.col("left", ui.Box {
+        w: .Fixed(left_w), h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0)
+        style: v.style(ui.Style { bg: .Some(p.e1) })
+    }) { mut v =>
+        v.field("filter", "Filter extensions", draft.filter, ui.FieldSpec {
+            w: .Fill, h: .Fixed(26.0), style: filter_style
+        }) { move text => send(.Filter(move text)) }
+
+        match draft.import_status {
+            .Idle | .Importing => {}
+            .Imported { .. } => {
+                v.text_box("imp_ok", ravine.copy.EXTENSIONS_IMPORTED, .Fill, .Hug, quiet_ink)
+            }
+            .Refused { text } => {
+                v.col("imp_refused", ui.Box {
+                    gap: 4.0, pad: ui.Insets.all(6.0)
+                    style: v.style(ui.Style { bg: .Some(p.carmine_wash), border_w: 1.0, border: .Some(p.bad), radius: ravine.theme.RADIUS_CONTROL })
+                }) { mut v =>
+                    v.identify("ravine.panel.extensions.importRefusal")
+                    ravine.parts.copyable(mut v, "text", text, err_font, p.ink, look, .Fill, .None)
+                }
+            }
+            .Failed { message } => {
+                draw_notice_box(mut v, "imp_fail", message, true, "", look)
+            }
+            .Unreadable { text } => {
+                v.col("imp_unread", ui.Box {
+                    gap: 4.0, pad: ui.Insets.all(6.0)
+                    style: v.style(ui.Style { bg: .Some(p.carmine_wash), border_w: 1.0, border: .Some(p.bad), radius: ravine.theme.RADIUS_CONTROL })
+                }) { mut v =>
+                    ravine.parts.copyable(mut v, "text", text, err_font, p.ink, look, .Fill, .None)
+                }
+            }
+        }
+
+        if !data.store_loaded {
+            let msg: view str = if !data.store_refused.is_empty() { data.store_refused } else { ravine.copy.EXTENSIONS_STORE_REFUSED }
+            draw_notice_box(mut v, "store_err", msg, false, "", look)
+        }
+
+        let visible_count: u64 = 0
+        for row in data.rows {
+            let matches = !ravine.workspace.has_search(draft.filter)
+                || ravine.workspace.contains_ci(row.name, draft.filter)
+                || ravine.workspace.contains_ci(row.id, draft.filter)
+            if matches { visible_count += 1 }
+        }
+        let lm = data.list_scroll_metrics
+
+        v.stack("list_wrap", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("list_scroll", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { right: 10.0 } }) { mut v =>
+                if !data.list_loaded && !data.list_error.is_empty() {
+                    v.text_box("list_err", ravine.copy.EXTENSIONS_NOT_READ, .Fill, .Hug, quiet_ink)
+                } else if !data.list_loaded {
+                    v.text_box("loading", ravine.copy.EXTENSIONS_LOADING, .Fill, .Hug, quiet_ink)
+                } else if data.rows.is_empty() {
+                    v.text_box("empty", ravine.copy.EXTENSIONS_EMPTY, .Fill, .Hug, quiet_ink)
+                } else if visible_count == 0 {
+                    v.text_box("no_match", "No matching extensions.", .Fill, .Hug, quiet_ink)
+                } else {
+                    for i in 0..data.rows.len() {
+                        let row = data.rows[i]
+                        let matches = !ravine.workspace.has_search(draft.filter)
+                            || ravine.workspace.contains_ci(row.name, draft.filter)
+                            || ravine.workspace.contains_ci(row.id, draft.filter)
+                        if !matches { continue }
+                        let is_picked = selected_idx == .Some(i)
+                        let dot_color = match row.status {
+                            .Some(.Installed) => p.emerald
+                            .Some(.Disabled) => p.amber
+                            .Some(.NotInstalled) | .None => p.ink3
+                        }
+                        v.stack_at("ext", i, ui.Box { h: .Fixed(LIST_ROW_H) }) { mut v =>
+                            v.button_box("pick", row.name, .Fill, .Fill, if is_picked { row_picked } else { row_plain }, send(.SelectExtension(i)))
+                            v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, row.status_word)
+                            v.row("words", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                                v.decorative()
+                                if is_picked {
+                                    v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(p.clay), radius: 1.0 }) })
+                                }
+                                v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(dot_color), radius: 3.0 }) })
+                                ravine.parts.text_line(mut v, "name", row.name, small_font, p.ink, .End)
+                                if row.origin != .Shipped {
+                                    let tone: ravine.parts.BadgeTone = if row.origin == .Missing { .Waiting } else { .Quiet }
+                                    ravine.parts.optical_badge(mut v, "origin", origin_badge_word(row.origin), tone, look)
+                                }
+                                if !row.status_word.is_empty() {
+                                    v.text("status", row.status_word, v.style(ui.Style { color: .Some(p.ink2), font: caption_font }))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ravine.parts.scroller(
+                mut v, "list_bar", draft.list_scroller, lm.offset,
+                lm.viewport_h, lm.content_h, data.now_ns, look,
+            ) { ev => send(.ListScroll(ev)) }
+        }
+    }
+}
+
+priv fn draw_service_presets<Msg>(
+    mut v: ui.View<Msg>,
+    data: Data,
+    draft: Draft,
+    target_host: u32,
+    row: ravine.boundary_reads.ExtensionCatalogItem,
+    inspect: ravine.boundary_reads.InspectDisplay,
+    target_row: ravine.presenter.ComputerRow,
+    pin: ravine.state.Pin,
+    look: ravine.parts.Look,
+    send: |move Event| -> Msg,
+) {
+    let p = look.palette
+    let sec_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    let body_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let mono_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let is_enabled = row.status == .Some(.Installed)
+
+    ravine.parts.heading(mut v, "svc_head", ravine.copy.EXTENSIONS_SERVICES, 4u32, sec_font, p.ink2)
+    for i in 0..inspect.service_presets.len() {
+        let preset = inspect.service_presets[i]
+        let port = preset.port
+        let is_granted = target_row.services.any { s => s.port == port }
+        let is_busy = data.actions.is_under_way(.Service, target_row.id, port.to_u64())
+        let is_confirming = is_enabled && match draft.granting_service {
+            .Some(pg) => pg.host == target_host && pg.computer == target_row.id && pg.extension_id == row.id && pg.port == port
+            .None => false
+        }
+        v.col_at("svc_preset", i, ui.Box { gap: 4.0 }) { mut v =>
+            v.text_box("asks", preset.asks_text, .Fill, .Hug, body_ink)
+            if is_granted {
+                v.text("granted", ravine.copy.EXTENSIONS_SERVICE_GRANTED_ALREADY, mono_ink)
+            } else if is_confirming {
+                v.col("confirm", ui.Box {
+                    gap: 6.0, pad: ui.Insets.all(10.0)
+                    style: v.style(ui.Style { bg: .Some(p.e1), border_w: 1.0, border: .Some(p.line), radius: ravine.theme.RADIUS_CONTROL })
+                }) { mut v =>
+                    v.text_box("why", ravine.copy.EXTENSIONS_SERVICE_GRANT_STEP_WHY, .Fill, .Hug, quiet_ink)
+                    if !data.granting_kept_text.is_empty() {
+                        v.text_box("kept", data.granting_kept_text, .Fill, .Hug, body_ink)
+                        if data.granting_kept_all_calls {
+                            draw_notice_box(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, false, "", look)
+                        }
+                    }
+                    v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
+                        ravine.parts.optical_button(mut v, "cancel", ravine.copy.HOSTS_SERVICE_CANCEL, .Raised, .Ready, send(.CancelGrantService), look)
+                        let grant_state: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(data.is_live) }
+                        ravine.parts.optical_button(mut v, "grant", ravine.copy.HOSTS_SERVICE_GRANT, .Primary, grant_state, send(.ConfirmGrantService { pin, port }), look)
+                    }
+                }
+            } else if is_enabled {
+                v.row("step_row", ui.Box {}) { mut v =>
+                    let step_state: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(data.is_live) }
+                    ravine.parts.optical_button(mut v, "step", preset.step_text, .Raised, step_state, send(.BeginGrantService(port)), look)
+                }
+            }
+        }
+    }
+    if !data.service_grant_problem.is_empty() {
+        draw_notice_box(mut v, "svc_prob", data.service_grant_problem, true, "", look)
+    }
+}
+
+priv fn draw_detail_right<Msg>(
+    mut v: ui.View<Msg>,
+    s: ravine.state.State,
+    data: Data,
+    draft: Draft,
+    selected_idx: Option<u64>,
+    target: Option<(u32, u64)>,
+    look: ravine.parts.Look,
+    send: |move Event| -> Msg,
+) -> Option<TextPaneSlot> {
+    let p = look.palette
+    let h3_font = ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face)
+    let h4_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    let body_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
+    let caption_mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let target_host = if target is .Some((h, _)) { h } else { data.host }
+    let target_comp: Option<u64> = if target is .Some((_, c)) { .Some(c) } else { .None }
+    let pin = ravine.state.Pin.of(s, target_host)
+    let pane_slot: Option<TextPaneSlot> = .None
+
+    v.col("right", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.e2) }) }) { mut v =>
+        if !data.list_loaded && !data.list_error.is_empty() {
+            v.col("list_err", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+                v.text("title", ravine.copy.EXTENSIONS_NOT_READ, body_ink)
+                v.text_box("detail", data.list_error, .Fill, .Hug, quiet_ink)
+                ravine.parts.optical_button(mut v, "again", ravine.copy.EXTENSIONS_READ_AGAIN, .Raised, .Ready, send(.ReadAgain), look)
+            }
+            return
+        }
+        let .Some(row_idx) = selected_idx else {
+            v.col("no_ext", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+                let msg = if !data.list_loaded { ravine.copy.EXTENSIONS_LOADING } else { ravine.copy.EXTENSIONS_EMPTY }
+                v.text("msg", msg, quiet_ink)
+            }
+            return
+        }
+        let row = data.rows[row_idx]
+        let is_missing = row.origin == .Missing
+        let row_is_stale = is_row_stale(data, target_comp, row.id)
+        let dm = data.detail_scroll_metrics
+
+        v.stack("detail_wrap", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("detail_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 16.0, right: 18.0, top: 12.0, bottom: 16.0 } }) { mut v =>
+                // Extension header: name, copyable id, origin badge, "Makes no computer" badge.
+                v.row("ext_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.col("name_col", ui.Box { w: .Hug }) { mut v =>
+                        ravine.parts.heading(mut v, "name", row.name, 3u32, h3_font, p.ink)
+                    }
+                    ravine.parts.copyable(mut v, "id", row.id, mono_font, p.ink2, look, .Fill, .End)
+                    let origin_tone: ravine.parts.BadgeTone = if is_missing { .Waiting } else { .Quiet }
+                    ravine.parts.optical_badge(mut v, "origin", origin_badge_word(row.origin), origin_tone, look)
+                    if row.makes_no_computer {
+                        ravine.parts.optical_badge(mut v, "no_comp", ravine.copy.EXTENSIONS_NO_COMPUTER, .Quiet, look)
+                    }
+                }
+                if !row.about.is_empty() {
+                    v.text_box("about", row.about, .Fill, .Hug, quiet_ink)
+                }
+                if is_missing {
+                    draw_notice_box(mut v, "missing_why", ravine.copy.EXTENSIONS_MISSING_WHY, false, "", look)
+                } else {
+                    if row_is_stale {
+                        v.col("stale_box", ui.Box { gap: 6.0 }) { mut v =>
+                            draw_notice_box(mut v, "stale_msg", ravine.copy.EXTENSIONS_CHANGED_SINCE_SHOWN, false, "ravine.panel.extensions.changedSinceShown", look)
+                            v.row("stale_btn", ui.Box { justify: .End }) { mut v =>
+                                ravine.parts.optical_button(mut v, "refresh", ravine.copy.EXTENSIONS_READ_AGAIN, .Raised, .Ready, send(.ReadAgain), look)
+                            }
+                        }
+                    }
+
+                    if data.inspect is .Some(insp) && insp.id == row.id {
+                        // Copyable manifest digest row.
+                        v.row("digest_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                            v.text("lbl", "Digest", quiet_ink)
+                            ravine.parts.copyable(mut v, "digest", insp.digest, caption_mono, p.ink2, look, .Fill, .Middle)
+                        }
+
+                        // 7-row Grants table.
+                        ravine.parts.heading(mut v, "grants_head", ravine.copy.EXTENSIONS_GRANTS, 4u32, h4_font, p.ink2)
+                        v.col("grants_table", ui.Box {
+                            gap: 6.0, pad: ui.Insets.all(10.0)
+                            style: v.style(ui.Style { bg: .Some(p.e1), border_w: 1.0, border: .Some(p.line), radius: ravine.theme.RADIUS_CONTROL })
+                        }) { mut v =>
+                            draw_grant_pair(mut v, "g_allow", ravine.copy.EXTENSIONS_HOSTS_TO_ALLOW, insp.hosts_allow_text, look)
+                            draw_grant_pair(mut v, "g_read", ravine.copy.EXTENSIONS_HOSTS_TO_READ, insp.hosts_read_text, look)
+
+                            // Row 3: Secret templates
+                            v.row("g_secrets", ui.Box { gap: 10.0, align: .Start }) { mut v =>
+                                v.text_box("label", ravine.copy.EXTENSIONS_SECRET_TEMPLATES, .Fixed(GRANT_LABEL_W), .Hug, quiet_ink)
+                                v.col("vals", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                                    if insp.secret_templates.is_empty() {
+                                        v.text("none", ravine.copy.EXTENSIONS_NONE, v.style(ui.Style { color: .Some(p.ink2), font: mono_font }))
+                                    } else {
+                                        for si in 0..insp.secret_templates.len() {
+                                            v.row_ix(si, ui.Box {}) { mut v =>
+                                                ravine.parts.copyable(mut v, "tpl", insp.secret_templates[si], mono_font, p.ink, look, .Fill, .None)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Row 4: Rules (action badge + calls_phrase/what_where + ask badge)
+                            v.row("g_rules", ui.Box { gap: 10.0, align: .Start }) { mut v =>
+                                v.text_box("label", ravine.copy.EXTENSIONS_RULES, .Fixed(GRANT_LABEL_W), .Hug, quiet_ink)
+                                v.col("vals", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+                                    if insp.rules.is_empty() {
+                                        v.text("none", ravine.copy.EXTENSIONS_NONE, v.style(ui.Style { color: .Some(p.ink2), font: mono_font }))
+                                    } else {
+                                        for ri in 0..insp.rules.len() {
+                                            let r = insp.rules[ri]
+                                            let (act_lbl, act_tone) = rule_action_badge(r.action)
+                                            v.col_at("rule", ri, ui.Box { gap: 2.0 }) { mut v =>
+                                                v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                                                    ravine.parts.optical_badge(mut v, "act", act_lbl, act_tone, look)
+                                                    ravine.parts.copyable(mut v, "what", r.what_where, mono_font, p.ink, look, .Fill, .None)
+                                                    if !r.ask.is_empty() {
+                                                        ravine.parts.optical_badge(mut v, "ask_tag", "ASK", .Waiting, look)
+                                                    }
+                                                }
+                                                if !r.ask.is_empty() {
+                                                    v.text_box("ask_words", r.ask, .Fill, .Hug, quiet_ink)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Rows 5-7: Services, Reading maps (Decoders), Panels
+                            draw_grant_pair(mut v, "g_services", ravine.copy.EXTENSIONS_SERVICES, insp.services_text, look)
+                            draw_grant_pair(mut v, "g_decoders", ravine.copy.EXTENSIONS_DECODERS, insp.decoders_text, look)
+                            draw_grant_pair(mut v, "g_panels", ravine.copy.EXTENSIONS_PANELS, insp.panels_text, look)
+                        }
+
+                        // Computed Change Plan + SubscriptionSignIn OAuth MITM warning
+                        ravine.parts.heading(mut v, "plan_head", ravine.copy.EXTENSIONS_CHANGES, 4u32, h4_font, p.ink2)
+                        v.col("plan_box", ui.Box { gap: 4.0 }) { mut v =>
+                            if target_comp is .None {
+                                v.text_box("pick_c", ravine.copy.EXTENSIONS_PICK_COMPUTER, .Fill, .Hug, quiet_ink)
+                            } else if insp.has_plan {
+                                if insp.plan_lines.is_empty() {
+                                    v.text("nothing", ravine.copy.EXTENSIONS_NOTHING_CHANGES, v.style(ui.Style { color: .Some(p.ink2), font: mono_font }))
+                                } else {
+                                    for pi in 0..insp.plan_lines.len() {
+                                        v.row_ix(pi, ui.Box {}) { mut v =>
+                                            ravine.parts.copyable(mut v, "line", insp.plan_lines[pi], mono_font, p.ink, look, .Fill, .None)
+                                        }
+                                    }
+                                }
+                                if !insp.sign_in_warning.is_empty() {
+                                    draw_notice_box(mut v, "signin_warn", insp.sign_in_warning, false, "ravine.panel.extensions.signInWarning", look)
+                                }
+                            } else if !data.inspect_error.is_empty() {
+                                draw_notice_box(mut v, "plan_err", data.inspect_error, true, "", look)
+                            } else {
+                                v.text("loading", ravine.copy.EXTENSIONS_LOADING, quiet_ink)
+                            }
+                        }
+
+                        // Inline 2-step Service Preset granting
+                        if !insp.service_presets.is_empty() && data.target_row is .Some(trow) {
+                            draw_service_presets(mut v, data, draft, target_host, row, insp, trow, pin, look, send)
+                        }
+
+                        // Tabbed .rvn / manifest.json viewer (240pt tall scrollable pane)
+                        v.row("files_head_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.col("fh", ui.Box { w: .Hug }) { mut v =>
+                                ravine.parts.heading(mut v, "files_head", ravine.copy.EXTENSIONS_FILES, 4u32, h4_font, p.ink2)
+                            }
+                            if !insp.files_count_text.is_empty() {
+                                v.text("fcount", insp.files_count_text, v.style(ui.Style { color: .Some(p.ink2), font: caption_mono }))
+                            }
+                        }
+                        if insp.files.is_empty() {
+                            v.text("no_files", ravine.copy.EXTENSIONS_NONE, v.style(ui.Style { color: .Some(p.ink2), font: mono_font }))
+                        } else {
+                            let active_fi = resolved_file_index(insp, draft.selected_file) ?? 0
+                            v.row("file_tabs", ui.Box { gap: 4.0 }) { mut v =>
+                                for fi in 0..insp.files.len() {
+                                    let held: ravine.parts.Held = if fi == active_fi { .On } else { .Off }
+                                    v.row_ix(fi, ui.Box { w: .Hug }) { mut v =>
+                                        ravine.parts.flat_button(mut v, "tab", insp.files[fi].name, held, send(.SelectFile(fi)), look)
+                                    }
+                                }
+                            }
+                            let cur_file = insp.files[active_fi]
+                            let wrap: ravine.presenter.TextPaneWrap = if cur_file.name.ends_with(".json") { .Json } else { .Mono }
+                            pane_slot = .Some(TextPaneSlot { file_index: active_fi, wrap })
+                            v.scroll("files_pane", ui.Box {
+                                h: .Fixed(FILE_PANE_HEIGHT), pad: ui.Insets.all(10.0)
+                                style: v.style(ui.Style {
+                                    bg: .Some(p.e0), border_w: 1.0, border: .Some(p.line_on_e0), radius: ravine.theme.RADIUS_CONTROL
+                                })
+                            }) { mut v =>
+                                v.identify("ravine.panel.extensions.fileViewer")
+                                ravine.parts.copyable(mut v, "preview", cur_file.text, caption_mono, p.ink2, look, .Fill, .None)
+                            }
+                        }
+                    } else if !data.inspect_error.is_empty() {
+                        draw_notice_box(mut v, "insp_err", data.inspect_error, true, "", look)
+                        v.row("insp_again", ui.Box {}) { mut v =>
+                            ravine.parts.optical_button(mut v, "again", ravine.copy.EXTENSIONS_READ_AGAIN, .Raised, .Ready, send(.ReadAgain), look)
+                        }
+                    } else {
+                        v.text("loading", ravine.copy.EXTENSIONS_LOADING, quiet_ink)
+                    }
+                }
+            }
+            ravine.parts.scroller(
+                mut v, "detail_bar", draft.detail_scroller, dm.offset,
+                dm.viewport_h, dm.content_h, data.now_ns, look,
+            ) { ev => send(.DetailScroll(ev)) }
+        }
+
+        // Pinned footer: Install / Enable / Disable / Remove (with confirmation for Remove)
+        ravine.parts.rule(mut v, "foot_edge", p.line_on_e2)
+        let is_busy = is_ext_busy(data.actions, target_comp, data.rows[row_idx].id)
+        let is_confirming_remove = draft.confirming_remove is .Some(cid) && cid == data.rows[row_idx].id
+        let foot_bg = v.style(ui.Style { bg: .Some(p.e2) })
+        let prob_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+        v.row("foot", ui.Box {
+            h: .Fixed(FOOT_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: foot_bg
+        }) { mut v =>
+            let foot_row = data.rows[row_idx]
+            v.col("status_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                if !data.target_status_line.is_empty() {
+                    ravine.parts.text_line(mut v, "status", data.target_status_line, caption_mono, p.ink2, .End)
+                }
+                if !data.action_problem.is_empty() {
+                    ravine.parts.text_line(mut v, "problem", data.action_problem, prob_font, p.bad, .End)
+                }
+            }
+            if is_confirming_remove {
+                ravine.parts.optical_button(mut v, "cancel_rem", ravine.copy.HOSTS_SERVICE_CANCEL, .Raised, .Ready, send(.CancelRemove), look)
+                ravine.parts.optical_button_id(
+                    mut v, "confirm_rem", ravine.copy.EXTENSIONS_REMOVE, .Danger,
+                    if is_busy { .InFlight } else { key_state(data.is_live) },
+                    "ravine.panel.extensions.remove.confirm", send(.ConfirmRemove { pin, index: row_idx }), look,
+                )
+            } else {
+                if foot_row.can_remove {
+                    ravine.parts.optical_button_id(
+                        mut v, "remove", ravine.copy.EXTENSIONS_REMOVE, .Raised,
+                        if is_busy { .InFlight } else { key_state(data.is_live) },
+                        "ravine.panel.extensions.remove", send(.BeginRemove(row_idx)), look,
+                    )
+                }
+                let has_fresh_inspect = data.inspect is .Some(insp) && insp.id == foot_row.id && !row_is_stale
+                if foot_row.can_install {
+                    let st: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(data.is_live && target_comp is .Some(_) && has_fresh_inspect) }
+                    ravine.parts.optical_button_id(
+                        mut v, "install", ravine.copy.EXTENSIONS_INSTALL, .Primary, st,
+                        "ravine.panel.extensions.install", send(.Install { pin, index: row_idx }), look,
+                    )
+                } else if foot_row.can_enable {
+                    let st: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(data.is_live && target_comp is .Some(_) && has_fresh_inspect) }
+                    ravine.parts.optical_button_id(
+                        mut v, "enable", ravine.copy.EXTENSIONS_ENABLE, .Primary, st,
+                        "ravine.panel.extensions.enable", send(.Enable { pin, index: row_idx }), look,
+                    )
+                } else if foot_row.can_disable {
+                    let st: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(data.is_live && target_comp is .Some(_)) }
+                    ravine.parts.optical_button_id(
+                        mut v, "disable", ravine.copy.EXTENSIONS_DISABLE, .Raised, st,
+                        "ravine.panel.extensions.disable", send(.Disable { pin, index: row_idx }), look,
+                    )
+                }
+            }
+        }
+    }
+    pane_slot
+}
+
+/// Draws the Master-Detail Extensions Inspector card into the open parent container (fills
+/// available width up to `PANEL_WIDTH` × `PANEL_HEIGHT` cleanly at narrow and wide viewports).
+pub fn draw<Msg>(
+    mut v: ui.View<Msg>,
+    s: ravine.state.State,
+    data: Data,
+    draft: Draft,
+    look: ravine.parts.Look,
+    send: |move Event| -> Msg,
+) -> Option<TextPaneSlot> {
+    let p = look.palette
+    let target = resolved_computer(data, draft)
+    let selected_idx = resolved_row_index(data, draft)
+    let left_w: f32 = if s.breakpoint <= .Narrow { 216.0 } else { LEFT_WIDTH }
+    let pane_slot: Option<TextPaneSlot> = .None
+
+    v.col("extensions_inspector", ui.Box {
+        w: .Fill, max_w: PANEL_WIDTH, h: .Fill, max_h: PANEL_HEIGHT
+        style: v.style(ui.Style {
+            bg: .Some(p.e2), radius: ravine.theme.RADIUS_POPOVER
+            border_w: 1.0, border: .Some(p.line2_on_e2)
+        })
+    }) { mut v =>
+        v.identify("ravine.panel.extensions")
+        v.describe_dialog()
+        draw_header(mut v, data, draft, target, look, send)
+        ravine.parts.rule(mut v, "head_edge", p.line_on_e2)
+        v.row("ext_body", ui.Box { h: .Fill }) { mut v =>
+            draw_left_column(mut v, data, draft, selected_idx, left_w, look, send)
+            v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line_on_e2) }) })
+            pane_slot = draw_detail_right(mut v, s, data, draft, selected_idx, target, look, send)
+        }
+    }
+    pane_slot
+}
