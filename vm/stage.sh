@@ -389,20 +389,21 @@ refuse_foreign_out() {
 atomic_replace_dir() {
   local staged="$1"
   local dest="$2"
-  local parent backup
+  local parent backup_dir backup
   parent="$(dirname "$dest")"
   mkdir -p "$parent"
-  backup="$parent/.vm-out.old.$$"
-  rm -rf "$backup"
+  backup_dir="$(mktemp -d "$parent/.vm-out.old.XXXXXX")"
+  backup="$backup_dir/prev"
   if [[ -e "$dest" ]]; then
     mv "$dest" "$backup"
   fi
   if mv "$staged" "$dest"; then
-    rm -rf "$backup"
+    rm -rf "$backup_dir"
   else
     if [[ -e "$backup" ]]; then
       mv "$backup" "$dest" || true
     fi
+    rm -rf "$backup_dir"
     return 1
   fi
 }

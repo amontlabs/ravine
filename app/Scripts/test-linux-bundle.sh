@@ -155,13 +155,37 @@ if "$stage" --optimize fast --bins-only --out "$tmp/unused" >"$tmp/optimize.log"
   exit 1
 fi
 
-# 7. bundle-app.sh release fails fast when Linux server bundle is missing (even if Mac VM runtime exists).
+# 7. A copy of the scripts in a tree of its own, so that what a release refuses is tried with
+# staged directories of the test's and nothing of this checkout is built or replaced.
 fake_vm="$tmp/fake-vm"
 mkdir -p "$fake_vm"
 printf 'x' >"$fake_vm/libkrun.dylib"
 printf '#!/bin/sh\n' >"$fake_vm/gvproxy"
 chmod +x "$fake_vm/gvproxy"
 printf 'x' >"$fake_vm/Image"
+printf 'config\n' >"$fake_vm/config"
+
+tree="$tmp/tree"
+mkdir -p "$tree/app/Scripts" "$tree/app/Resources" "$tree/app/.vm-out" "$tree/engine" "$tree/extensions" "$tree/vm"
+cp "$here/bundle-app.sh" "$here/stage-linux-server.sh" "$here/signing-common.sh" "$here/release-dmg.sh" "$tree/app/Scripts/"
+cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$here/../Resources/Info.plist" "$tree/app/Resources/"
+cp "$here/../../engine/build.zig.zon" "$tree/engine/"
+cp "$here/../../vm/stage.sh" "$tree/vm/"
+cp -R "$here/../../vm/kernel" "$here/../../vm/libkrun" "$here/../../vm/gvproxy" "$tree/vm/"
+printf 'engine one\n' >"$tree/engine/source.zig"
+git -C "$tree" init -q
+bundle="$tree/app/Scripts/bundle-app.sh"
+
+# Package and extract a valid darwin-arm64 VM runtime matching $tree's vm/ hash.
+valid_mac_vm="$tmp/valid-mac-vm"
+mkdir -p "$valid_mac_vm"
+"$tree/vm/stage.sh" --target darwin-arm64 --package "$fake_vm" "$tmp/mac-vm-release" >/dev/null
+tar -C "$valid_mac_vm" -xJf "$tmp/mac-vm-release/"*.tar.xz
+restore_mac_vm() {
+  rm -rf "$tree/app/.vm-out"
+  cp -R "$valid_mac_vm" "$tree/app/.vm-out"
+}
+restore_mac_vm
 
 # refused_for MESSAGE FAULT VAR=VALUE... CONFIG: bundle-app.sh must fail, and for the guard that
 # says MESSAGE: it also fails at later steps, which would hide a guard that no longer holds.
@@ -179,10 +203,27 @@ refused_for() {
   fi
 }
 
+# 7a. RAVINE_BUNDLE_* overrides are forbidden in release builds (and release-dmg.sh) so
+# vm/stage.sh --target darwin-arm64 --check can never be bypassed.
+for override in \
+  "RAVINE_BUNDLE_LIBKRUN=$fake_vm/libkrun.dylib" \
+  "RAVINE_BUNDLE_GVPROXY=$fake_vm/gvproxy" \
+  "RAVINE_BUNDLE_KERNEL=$fake_vm/Image" \
+  "RAVINE_BUNDLE_BASE_DISK=$fake_vm/Image"; do
+  refused_for 'is not allowed in release builds' "accepted $override in release" \
+    "$override" \
+    RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
+    release
+done
+if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" "$tree/app/Scripts/release-dmg.sh" \
+  --skip-build --skip-notarize --identity fake >"$tmp/dmg-override.log" 2>&1 ||
+  ! grep -q 'is not allowed for release DMGs' "$tmp/dmg-override.log"; then
+  echo "test-linux-bundle.sh: release-dmg.sh accepted RAVINE_BUNDLE_LIBKRUN" >&2
+  exit 1
+fi
+
+# 7b. bundle-app.sh release fails fast when Linux server bundle is missing (even if Mac VM runtime exists).
 refused_for 'missing Linux x86_64 server bundle directory' 'did not require a Linux server bundle' \
-  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
   RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
   release
 
@@ -192,37 +233,22 @@ refused_for 'incomplete Linux x86_64 server bundle' 'silently skipped an incompl
 refused_for 'disallowed dynamic dependencies' 'accepted a Linux bundle with disallowed DT_NEEDED' \
   RAVINE_LINUX_BUNDLE_DIR="$bad_dep" debug
 
-# A copy of the scripts in a tree of its own, so that what a release refuses is tried with
-# staged directories of the test's and nothing of this checkout is built or replaced.
-tree="$tmp/tree"
-mkdir -p "$tree/app/Scripts" "$tree/app/Resources" "$tree/app/.vm-out" "$tree/engine" "$tree/extensions" "$tree/vm"
-cp "$here/bundle-app.sh" "$here/stage-linux-server.sh" "$here/signing-common.sh" "$tree/app/Scripts/"
-cp "$here/../Resources/THIRD_PARTY_NOTICES.txt" "$here/../Resources/Info.plist" "$tree/app/Resources/"
-cp "$here/../../engine/build.zig.zon" "$tree/engine/"
-cp "$here/../../vm/stage.sh" "$tree/vm/"
-cp -R "$here/../../vm/kernel" "$here/../../vm/libkrun" "$here/../../vm/gvproxy" "$tree/vm/"
-printf 'engine one\n' >"$tree/engine/source.zig"
-git -C "$tree" init -q
-bundle="$tree/app/Scripts/bundle-app.sh"
-
 # A VM runtime that was not staged from this vm/ tree is not released.
+rm -rf "$tree/app/.vm-out"
+mkdir -p "$tree/app/.vm-out"
 cp "$fake_vm/libkrun.dylib" "$fake_vm/gvproxy" "$fake_vm/Image" "$tree/app/.vm-out/"
 refused_for 'does not match vm tree hash' 'took a VM runtime that was not staged from this tree' \
   RAVINE_LINUX_BUNDLE_DIR="$valid" release
+restore_mac_vm
 
-# A Linux server payload that was not staged from this engine is not released either. The runtime
-# is named here, so that only the payload is at fault.
+# A Linux server payload that was not staged from this engine is not released either.
 refused_for 'was not staged from this source tree' 'took a Linux server payload of another source' \
-  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
   RAVINE_LINUX_BUNDLE_DIR="$valid" release
 # One staged from it passes that guard, and one staged before a change to the engine does not.
 stamped="$tmp/stamped"
 cp -R "$valid" "$stamped"
 "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
-if RAVINE_VERSION="$engine_version" RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
+if RAVINE_VERSION="$engine_version" \
   RAVINE_LINUX_BUNDLE_DIR="$stamped" RAVINE_SKIP_ENGINE_LIB=1 \
   "$bundle" release >"$tmp/bundle.log" 2>&1 || grep -q 'was not staged' "$tmp/bundle.log" ||
   ! grep -q 'run Scripts/build-engine-lib.sh' "$tmp/bundle.log"; then
@@ -232,9 +258,6 @@ if RAVINE_VERSION="$engine_version" RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dyli
 fi
 printf 'engine two\n' >"$tree/engine/source.zig"
 refused_for 'was not staged from this source tree' 'took a payload staged before the engine changed' \
-  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
   RAVINE_LINUX_BUNDLE_DIR="$stamped" release
 
 # The programs say the version of engine/build.zig.zon, by which a server is found to be older than
@@ -248,9 +271,6 @@ rm "$tree/engine/build.zig.zon.bak" "$tree/app/Resources/Info.plist.bak"
 for asked in '' 3.1.0; do
   refused_for 'missing Linux x86_64 server bundle directory' "refused its programs' own version" \
     RAVINE_VERSION="$asked" \
-    RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-    RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-    RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
     RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" release
 done
 tree_commit() { git -C "$tree" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m "$1"; }
@@ -258,9 +278,6 @@ tree_commit one
 git -C "$tree" -c tag.gpgsign=false tag v3.1.0
 refused_for 'missing Linux x86_64 server bundle directory' 'refused the commit its version is tagged at' \
   RAVINE_VERSION=3.1.0 \
-  RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-  RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-  RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
   RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" release
 tree_commit two
 refused_for 'was released from another commit' 'took the version of an earlier release' \
@@ -268,22 +285,51 @@ refused_for 'was released from another commit' 'took the version of an earlier r
 git -C "$tree" tag -d v3.1.0 >/dev/null
 
 # release-dmg.sh --skip-build packages the bundle as it is: a version or build number asked for
-# that is not the bundle's is refused. Signing and the disk image are faked, so nothing is signed;
-# reading Info.plist takes a Mac.
+# that is not the bundle's is refused, and verify_hardened_bundle enforces all core macOS binaries,
+# VM runtime assets, and forbidden entitlements. Signing and the disk image are faked, so nothing
+# is signed; reading Info.plist takes a Mac.
 if [[ -x /usr/libexec/PlistBuddy ]]; then
-  cp "$here/release-dmg.sh" "$tree/app/Scripts/"
   app_bundle="$tree/app/.build/Ravine.app"
-  mkdir -p "$app_bundle/Contents/Resources" "$tmp/signers"
+  mkdir -p \
+    "$app_bundle/Contents/MacOS" \
+    "$app_bundle/Contents/Helpers/RavineEngine.app/Contents/MacOS" \
+    "$app_bundle/Contents/Frameworks" \
+    "$app_bundle/Contents/Resources" \
+    "$tmp/signers"
   cp -R "$valid" "$app_bundle/Contents/Resources/linux_x86_64"
   chmod 0644 "$app_bundle/Contents/Resources/linux_x86_64/"*
   printf '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.1.0</string><key>CFBundleVersion</key><string>7</string><key>RavineConfiguration</key><string>release</string></dict></plist>\n' \
     >"$app_bundle/Contents/Info.plist"
-  mkdir -p "$app_bundle/Contents/Helpers"
   programs_of() { printf '#!/bin/sh\necho "ravine %s, protocol 10"\n' "$1" >"$app_bundle/Contents/Helpers/ravine"; }
   programs_of 0.1.0
-  chmod +x "$app_bundle/Contents/Helpers/ravine"
+  for exec_bin in \
+    "$app_bundle/Contents/MacOS/Ravine" \
+    "$app_bundle/Contents/MacOS/ravine-helper" \
+    "$app_bundle/Contents/MacOS/gvproxy" \
+    "$app_bundle/Contents/Helpers/ravine" \
+    "$app_bundle/Contents/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine"; do
+    [[ -f "$exec_bin" ]] || printf '#!/bin/sh\nexit 0\n' >"$exec_bin"
+    chmod +x "$exec_bin"
+  done
+  printf 'x' >"$app_bundle/Contents/Helpers/RavineEngine.app/Contents/embedded.provisionprofile"
+  printf 'x' >"$app_bundle/Contents/Frameworks/libkrun.dylib"
+  printf 'x' >"$app_bundle/Contents/Resources/Image"
   # Asked about a program, it says what the hardened runtime, a timestamp and the entitlements say.
-  printf '#!/bin/sh\n[ "$1" != -dvv ] || printf "flags=0x10000(runtime)\\nTimestamp=now\\n"\n[ "$1" != -d ] || echo com.apple.security.hypervisor keychain-access-groups com.apple.application-identifier\n' >"$tmp/signers/codesign"
+  cat >"$tmp/signers/codesign" <<'SH'
+#!/bin/sh
+if [ "$1" = -dvv ]; then
+  printf "flags=0x10000(runtime)\nTimestamp=now\n"
+  exit 0
+fi
+if [ "$1" = -d ]; then
+  if [ -n "${FAKE_CODESIGN_D_FAIL:-}" ]; then
+    exit 1
+  fi
+  printf '%s\n' "com.apple.security.hypervisor keychain-access-groups com.apple.application-identifier ${FAKE_EXTRA_ENTITLEMENT:-}"
+  exit 0
+fi
+exit 0
+SH
   printf '#!/bin/sh\nexit 0\n' >"$tmp/signers/security"
   printf '#!/bin/sh\nfor last; do :; done\nprintf dmg >"$last"\n' >"$tmp/signers/hdiutil"
   chmod +x "$tmp/signers/"*
@@ -293,6 +339,51 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
   }
   release --version 0.1.0 --build-number 7 ||
     { echo "test-linux-bundle.sh: release-dmg.sh refused the bundle's own version" >&2; cat "$tmp/release.log" >&2; exit 1; }
+  # Planted faults (F-02): missing any required core binary or VM runtime asset fails verification.
+  for req_rel in \
+    Contents/MacOS/Ravine \
+    Contents/MacOS/ravine-helper \
+    Contents/MacOS/gvproxy \
+    Contents/Helpers/ravine \
+    Contents/Helpers/RavineEngine.app/Contents/MacOS/ravine-engine \
+    Contents/Frameworks/libkrun.dylib \
+    Contents/Resources/Image; do
+    rm -f "$tmp/release.dmg"
+    mv "$app_bundle/$req_rel" "$tmp/stashed-asset"
+    if release || [[ -e "$tmp/release.dmg" ]] || ! grep -q 'bundle is missing required' "$tmp/release.log"; then
+      echo "test-linux-bundle.sh: release-dmg.sh packaged a bundle missing $req_rel" >&2
+      cat "$tmp/release.log" >&2
+      exit 1
+    fi
+    mv "$tmp/stashed-asset" "$app_bundle/$req_rel"
+  done
+  # Planted faults (F-02): codesign -d failure and newly blocked forbidden entitlements fail verification.
+  rm -f "$tmp/release.dmg"
+  if FAKE_CODESIGN_D_FAIL=1 release || [[ -e "$tmp/release.dmg" ]] || ! grep -q 'failed to inspect entitlements' "$tmp/release.log"; then
+    echo "test-linux-bundle.sh: verify_hardened_bundle swallowed codesign -d --entitlements failure" >&2
+    exit 1
+  fi
+  for bad_ent in \
+    com.apple.security.cs.disable-executable-page-protection \
+    com.apple.security.cs.allow-unsigned-executable-memory \
+    com.apple.security.cs.debugger; do
+    rm -f "$tmp/release.dmg"
+    if FAKE_EXTRA_ENTITLEMENT="$bad_ent" release || [[ -e "$tmp/release.dmg" ]] || ! grep -q "forbidden entitlement $bad_ent" "$tmp/release.log"; then
+      echo "test-linux-bundle.sh: verify_hardened_bundle accepted forbidden entitlement $bad_ent" >&2
+      exit 1
+    fi
+  done
+  # Planted fault (F-02): write_engine_entitlements refuses invalid Team ID / XML injection.
+  for bad_team in '' 'short' 'lowercase1' 'BAD</string><key>x</key><string>'; do
+    if bash -c 'source "$1"; write_engine_entitlements "$2" "$3" "$4"' _ \
+      "$tree/app/Scripts/signing-common.sh" "$bad_team" "${bad_team}.com.amontlabs.ravine.engine" "$tmp/bad-ent.plist" 2>/dev/null; then
+      echo "test-linux-bundle.sh: write_engine_entitlements accepted invalid team_id: $bad_team" >&2
+      exit 1
+    fi
+  done
+  bash -c 'source "$1"; write_engine_entitlements "AB12CD34EF" "AB12CD34EF.com.amontlabs.ravine.engine" "$2"' _ \
+    "$tree/app/Scripts/signing-common.sh" "$tmp/good-ent.plist" ||
+    { echo "test-linux-bundle.sh: write_engine_entitlements refused valid team_id" >&2; exit 1; }
   # A debug bundle may hold a base disk and the key that signs in to it: neither is released.
   for extra in disk.raw id_ed25519; do
     rm -f "$tmp/release.dmg"
@@ -340,8 +431,7 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
     rm -f "$tmp/release.dmg"
     PATH="$tmp/signers:$PATH" RAVINE_SIGN_IDENTITY=- RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 \
       RAVINE_SWIFT_BIN_DIR="$tmp/swift" RAVINE_LINUX_BUNDLE_DIR="$stamped" \
-      RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-      RAVINE_BUNDLE_KERNEL="$fake_vm/Image" "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
+      "$bundle" "$config" >"$tmp/bundle.log" 2>&1 ||
       { echo "test-linux-bundle.sh: bundle-app.sh $config made no bundle of stand-ins" >&2; tail -n 5 "$tmp/bundle.log" >&2; exit 1; }
     # A real Developer ID bundle holds its provisioning profile; one signed ad hoc has none.
     printf 'x' >"$app_bundle/Contents/Helpers/RavineEngine.app/Contents/embedded.provisionprofile"
@@ -357,6 +447,18 @@ if [[ -x /usr/libexec/PlistBuddy ]]; then
       exit 1
     fi
   done
+
+  # Planted fault (F-11): debug build with a stale .source hash must NOT bundle Contents/Resources/linux_x86_64.
+  printf 'stale-hash\n' >"$stamped/.source"
+  PATH="$tmp/signers:$PATH" RAVINE_SIGN_IDENTITY=- RAVINE_SKIP_ENGINE_LIB=1 RAVINE_SKIP_SWIFT_BUILD=1 \
+    RAVINE_SWIFT_BIN_DIR="$tmp/swift" RAVINE_LINUX_BUNDLE_DIR="$stamped" \
+    "$bundle" debug >"$tmp/bundle-stale-debug.log" 2>&1 ||
+    { echo "test-linux-bundle.sh: bundle-app.sh debug failed on stale Linux server bundle" >&2; cat "$tmp/bundle-stale-debug.log" >&2; exit 1; }
+  if [[ -e "$app_bundle/Contents/Resources/linux_x86_64" ]]; then
+    echo "test-linux-bundle.sh: bundle-app.sh debug bundled stale linux_x86_64 despite .source mismatch" >&2
+    exit 1
+  fi
+  "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped/.source"
 fi
 
 # 9. A build of the static boundary libraries that stops part way leaves no folder behind. The
@@ -407,11 +509,12 @@ fi
 # 11. bundle-app.sh release refuses a libkrun that vm/stage.sh --local-libkrun staged, and takes the
 # pinned one: it then stops at the missing Linux server bundle.
 for source in local pinned; do
-  printf '{\n  "libkrun_source": "%s"\n}\n' "$source" >"$fake_vm/MANIFEST.json"
-  if RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-     RAVINE_BUNDLE_GVPROXY="$fake_vm/gvproxy" \
-     RAVINE_BUNDLE_KERNEL="$fake_vm/Image" \
-     RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
+  restore_mac_vm
+  if [[ "$source" == "local" ]]; then
+    sed -i.bak 's/"libkrun_source": "pinned"/"libkrun_source": "local"/' "$tree/app/.vm-out/MANIFEST.json"
+    rm -f "$tree/app/.vm-out/MANIFEST.json.bak"
+  fi
+  if RAVINE_LINUX_BUNDLE_DIR="$tmp/does-not-exist" \
      "$bundle" release >/dev/null 2>"$tmp/err-$source"; then
     echo "test-linux-bundle.sh: bundle-app.sh release succeeded with a $source libkrun and no Linux bundle" >&2
     exit 1
@@ -419,13 +522,15 @@ for source in local pinned; do
 done
 if ! grep -Fq 'is a local libkrun build' "$tmp/err-local"; then
   echo "test-linux-bundle.sh: bundle-app.sh release did not refuse a local libkrun" >&2
+  cat "$tmp/err-local" >&2
   exit 1
 fi
 if ! grep -Fq 'missing Linux x86_64 server bundle' "$tmp/err-pinned"; then
   echo "test-linux-bundle.sh: bundle-app.sh release refused a pinned libkrun" >&2
+  cat "$tmp/err-pinned" >&2
   exit 1
 fi
-rm -f "$fake_vm/MANIFEST.json"
+restore_mac_vm
 
 # The whole of a staging with nothing compiled: sources that hold one or two files each, a `zig cc`
 # that notes what it was given, a `zig ar` that lists its objects in the library, and a `zig build`
@@ -526,6 +631,19 @@ fi
 if marked --runtime-dir "$old_runtime"; then
   echo "test-linux-bundle.sh: a payload with a VM runtime of another tree was marked as one of this source" >&2
   exit 1
+fi
+
+# 14. launch-traced.sh refuses nested symbolic links anywhere inside --data (F-13).
+if [[ -x "$here/launch-traced.sh" ]]; then
+  nested_data="$tmp/nested-data"
+  mkdir -p "$nested_data/computers/vm1"
+  ln -s /tmp "$nested_data/computers/vm1/escape"
+  if "$here/launch-traced.sh" --data "$nested_data" >"$tmp/launch.out" 2>"$tmp/launch.err" ||
+    ! grep -Fq 'holds a symbolic link at computers/vm1/escape' "$tmp/launch.err"; then
+    echo "test-linux-bundle.sh: launch-traced.sh did not refuse nested symlink inside --data" >&2
+    cat "$tmp/launch.err" >&2
+    exit 1
+  fi
 fi
 
 echo "test-linux-bundle.sh: all checks passed"

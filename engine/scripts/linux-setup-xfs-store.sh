@@ -46,17 +46,130 @@ need_root() {
 
 # A size as bytes: 64G, 500M, 1073741824.
 bytes_of() {
-  local size="${1^^}"
+  local size
+  size="$(printf '%s' "$1" | LC_ALL=C tr 'a-z' 'A-Z')"
   [[ "$size" =~ ^[0-9]+[KMGT]?$ ]] || die "$1 is not a size: a number of bytes, or one with K, M, G or T (64G)"
   numfmt --from=iec "$size"
 }
 
+# Rejects empty paths and control characters (newlines, CR, tabs, etc.) so paths can never inject
+# lines or fields into /etc/fstab or tool invocations.
+check_path() {
+  local label="$1" path="$2"
+  [ -n "$path" ] || die "$label is empty"
+  local LC_ALL=C
+  case "$path" in
+    *$'\n'* | *$'\r'* | *[[:cntrl:]]*)
+      die "$label must not contain control characters"
+      ;;
+  esac
+}
+
+# Refuses a path whose final component is a symbolic link (even with trailing slashes).
+refuse_symlink() {
+  local label="$1" path="$2"
+  while [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; do
+    path="${path%/}"
+  done
+  [ ! -L "$path" ] || die "$label ($path) must not be a symbolic link"
+}
+
 # A path as a field of /etc/fstab, whose fields blanks separate: a backslash, a space and a tab
-# are written in octal.
+# are written in octal. Control characters are refused up front so no newline can inject a mount.
 fstab_field() {
+  check_path "fstab path" "$1"
   local path="${1//\\/\\134}"
   path="${path// /\\040}"
   printf '%s' "${path//$'\t'/\\011}"
+}
+
+# Sets ownership and mode on an existing directory without following symlinks (O_DIRECTORY|O_NOFOLLOW
+# + fchown/fchmod when python3 is available, else verified chown -h / chmod fallback).
+set_dir_owner_mode() {
+  local dir="$1" owner="$2" group="$3" mode="$4"
+  check_path "DIR" "$dir"
+  refuse_symlink "DIR" "$dir"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$dir" "$owner" "$group" "$mode" <<'PY' || return 1
+import errno
+import fcntl
+import os
+import stat
+import sys
+
+path, uid_s, gid_s, mode_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+uid, gid, mode = int(uid_s), int(gid_s), int(mode_s, 8)
+expected = os.path.realpath(path)
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, "not a directory", path)
+    if sys.platform.startswith("linux"):
+        fd_path = os.readlink(f"/proc/self/fd/{fd}")
+    elif sys.platform == "darwin":
+        buf = fcntl.fcntl(fd, 50, b"\x00" * 1024)  # F_GETPATH
+        fd_path = os.fsdecode(buf.split(b"\x00", 1)[0])
+    else:
+        fd_path = expected
+    if fd_path != expected:
+        raise OSError(errno.ELOOP, f"path changed during open ({fd_path} != {expected})", path)
+    os.fchown(fd, uid, gid)
+    os.fchmod(fd, mode)
+finally:
+    os.close(fd)
+PY
+    return 0
+  fi
+  [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
+  chown -h "$owner:$group" "$dir" || return 1
+  [ ! -L "$dir" ] && [ -d "$dir" ] || return 1
+  chmod "$mode" "$dir"
+}
+
+# Sets ownership and mode on an existing regular file without following symlinks.
+set_file_owner_mode() {
+  local file="$1" owner="$2" group="$3" mode="$4"
+  check_path "FILE" "$file"
+  refuse_symlink "FILE" "$file"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" "$owner" "$group" "$mode" <<'PY' || return 1
+import errno
+import fcntl
+import os
+import stat
+import sys
+
+path, uid_s, gid_s, mode_s = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+uid, gid, mode = int(uid_s), int(gid_s), int(mode_s, 8)
+expected = os.path.realpath(path)
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(path, flags)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", path)
+    if sys.platform.startswith("linux"):
+        fd_path = os.readlink(f"/proc/self/fd/{fd}")
+    elif sys.platform == "darwin":
+        buf = fcntl.fcntl(fd, 50, b"\x00" * 1024)  # F_GETPATH
+        fd_path = os.fsdecode(buf.split(b"\x00", 1)[0])
+    else:
+        fd_path = expected
+    if fd_path != expected:
+        raise OSError(errno.ELOOP, f"path changed during open ({fd_path} != {expected})", path)
+    os.fchown(fd, uid, gid)
+    os.fchmod(fd, mode)
+finally:
+    os.close(fd)
+PY
+    return 0
+  fi
+  [ ! -L "$file" ] && [ -f "$file" ] || return 1
+  chown -h "$owner:$group" "$file" || return 1
+  [ ! -L "$file" ] && [ -f "$file" ] || return 1
+  chmod "$mode" "$file"
 }
 
 # How a store is mounted. Root mounts it, and what is in it is a user's: nothing of it is ever run as
@@ -73,7 +186,9 @@ folder() {
 # alone, and mounted with `nosuid` and `nodev`, now and after a restart.
 secure() {
   local file="$1" dir="$2" fstab new
-  chown 0:0 "$file" && chmod 600 "$file" || return 1
+  check_path "FILE" "$file"
+  check_path "DIR" "$dir"
+  set_file_owner_mode "$file" 0 0 0600 || return 1
   # The path's octal escapes would be read as such in a variable given to awk with -v.
   new="$(FIELDS="$(fstab_field "$file") $(fstab_field "$dir") " awk '
     index($0, ENVIRON["FIELDS"]) == 1 {
@@ -104,7 +219,10 @@ loop_of() {
 
 status() {
   local dir="$1" source fstype
+  check_path "DIR" "$dir"
   need findmnt df
+  dir="$(realpath "$dir")"
+  check_path "DIR" "$dir"
   [ -d "$dir" ] || die "$dir is not a directory"
   source="$(findmnt -n -o SOURCE --target "$dir")"
   fstype="$(findmnt -n -o FSTYPE --target "$dir")"
@@ -122,29 +240,43 @@ status() {
 }
 
 init() {
-  local dir="$1" file owner group bytes
+  local dir="$1" file="${3:-}" owner group bytes
+  check_path "DIR" "$dir"
+  refuse_symlink "DIR" "$dir"
+  if [ -n "$file" ]; then
+    check_path "FILE" "$file"
+    refuse_symlink "FILE" "$file"
+  fi
   need_root "making"
   need mkfs.xfs losetup findmnt fallocate numfmt mount setpriv awk
   bytes="$(bytes_of "$2")"
   # A computer's disk is 8G: a smaller store holds none.
   [ "$bytes" -ge $((8 * 1024 * 1024 * 1024)) ] || die "a store is 8G at least, the size of one computer's disk: $2 is less"
   dir="$(realpath -m "$dir")"
-  file="$(realpath -m "${3:-$dir.xfs}")"
+  file="$(realpath -m "${file:-$dir.xfs}")"
+  check_path "DIR" "$dir"
+  check_path "FILE" "$file"
+  refuse_symlink "DIR" "$dir"
+  refuse_symlink "FILE" "$file"
   owner="${SUDO_UID:-$(id -u)}"
   group="${SUDO_GID:-$(id -g)}"
 
-  [ ! -e "$file" ] || die "$file is already there: a store is never made over a file"
-  if [ -d "$dir" ]; then
+  [ ! -L "$file" ] && [ ! -e "$file" ] || die "$file is already there: a store is never made over a file"
+  if [ -L "$dir" ]; then
+    die "$dir is a symbolic link"
+  elif [ -d "$dir" ]; then
     [ "$(findmnt -n -o TARGET --target "$dir")" != "$dir" ] || die "$dir already has a file system mounted on it"
     [ -z "$(ls -A "$dir")" ] || die "$dir holds files: move them away, make the store, and move them back"
   else
     [ ! -e "$dir" ] || die "$dir is not a directory"
     folder "$dir" "$owner" "$group"
   fi
+  [ ! -L "$dir" ] && [ -d "$dir" ] || die "$dir is not a directory"
   folder "$(dirname "$file")" "$owner" "$group"
 
   # Root's, and private from its first moment: whoever opens it before it is reads the whole store,
   # keys and all, for as long as they hold it open. Nothing put at that name meanwhile is taken for it.
+  [ ! -L "$file" ] || die "$file is a symbolic link"
   (umask 077 && set -C && : >"$file") || die "$file could not be made"
   # The whole size is allocated now: the store never finds the drive full under it later.
   fallocate -l "$bytes" "$file" || { rm -f "$file"; die "the drive has no room for a store of $2"; }
@@ -160,10 +292,16 @@ init() {
     echo "$fields xfs $mount_options 0 0" >>/etc/fstab
   fi
   mount "$dir" || die "the store was made at $file and could not be mounted on $dir"
+  refuse_symlink "DIR" "$dir"
+  [ "$(findmnt -n -o TARGET --mountpoint "$dir" 2>/dev/null || true)" = "$dir" ] ||
+    die "$dir is not where the store is mounted"
+  [ "$(findmnt -n -o FSTYPE --mountpoint "$dir" 2>/dev/null || true)" = xfs ] ||
+    die "$dir is not mounted as xfs"
   # The line may be there from an earlier store at the same place.
   secure "$file" "$dir" || die "the store is mounted on $dir, and not with nosuid and nodev"
-  chown "$owner:$group" "$dir"
-  chmod 700 "$dir"
+  # Keep the mounted root private to root while probing reflink, then hand it to owner:group
+  # without following symlinks.
+  set_dir_owner_mode "$dir" 0 0 0700 || die "could not lock permissions on $dir"
 
   # Asked of the file system itself, as the engine asks it.
   : >"$dir/.ravine-reflink-probe.src"
@@ -171,6 +309,8 @@ init() {
   cp --reflink=always "$dir/.ravine-reflink-probe.src" "$dir/.ravine-reflink-probe.dst" ||
     die "the store is mounted on $dir and shares no blocks: this kernel's XFS has no reflink"
   rm -f "$dir/.ravine-reflink-probe.src" "$dir/.ravine-reflink-probe.dst"
+
+  set_dir_owner_mode "$dir" "$owner" "$group" 0700 || die "could not set ownership on $dir"
 
   echo "made a store of $bytes bytes at $file, mounted on $dir"
   status "$dir"
@@ -185,12 +325,16 @@ store_bytes() {
 
 grow() {
   local dir size loop file before after target now length held room
+  check_path "DIR" "$1"
+  refuse_symlink "DIR" "$1"
   need_root "growing"
   need xfs_growfs xfs_info losetup blockdev findmnt fallocate truncate flock numfmt df awk mount
   dir="$(realpath "$1")"
+  check_path "DIR" "$dir"
   loop="$(loop_of "$dir")"
   file="$(cat "/sys/block/${loop#/dev/}/loop/backing_file")"
-  [ -f "$file" ] || die "the store's file $file is not there"
+  check_path "FILE" "$file"
+  [ ! -L "$file" ] && [ -f "$file" ] || die "the store's file $file is not there"
   # The lock `ravine store grow` takes, held to the end: one growth measures and changes the file at a
   # time.
   exec 9<"$file"
@@ -229,10 +373,12 @@ grow() {
   echo "the file system:  $before -> $after bytes"
 }
 
-[ $# -ge 2 ] || usage
-case "$1" in
-  init) [ $# -eq 3 ] || [ $# -eq 4 ] || usage; init "$2" "$3" "${4:-}" ;;
-  grow) [ $# -eq 3 ] || usage; grow "$2" "$3" ;;
-  status) [ $# -eq 2 ] || usage; status "$(realpath "$2")" ;;
-  *) usage ;;
-esac
+if [ "${BASH_SOURCE[0]:-$0}" = "$0" ]; then
+  [ $# -ge 2 ] || usage
+  case "$1" in
+    init) [ $# -eq 3 ] || [ $# -eq 4 ] || usage; init "$2" "$3" "${4:-}" ;;
+    grow) [ $# -eq 3 ] || usage; grow "$2" "$3" ;;
+    status) [ $# -eq 2 ] || usage; status "$2" ;;
+    *) usage ;;
+  esac
+fi
