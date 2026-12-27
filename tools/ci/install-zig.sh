@@ -21,10 +21,28 @@ case "$host" in
 esac
 
 zig_dir="$HOME/.cache/ravine/tools/zig"
-if [ ! -x "$zig_dir/zig" ]; then
-  tarball="zig-$host-$ZIG_VERSION.tar.xz"
-  archive="$RUNNER_TEMP/$tarball"
-  extract_dir="$RUNNER_TEMP/zig-extract"
+archive_dir="$HOME/.cache/ravine/tools/zig-archives"
+tarball="zig-$host-$ZIG_VERSION.tar.xz"
+cached_archive="$archive_dir/$tarball"
+archive="$RUNNER_TEMP/$tarball"
+extract_dir="$RUNNER_TEMP/zig-extract"
+
+verify_archive() {
+  local target=$1
+  [ -f "$target" ] && [ ! -L "$target" ] || return 1
+  echo "$sha256  $target" | "${sha256_check[@]}" >/dev/null 2>&1
+}
+
+# Always verify SHA-256 unconditionally, including on cache hits: a poisoned or tampered cache
+# archive or unpacked toolchain is never trusted.
+source_archive=""
+if verify_archive "$cached_archive"; then
+  source_archive="$cached_archive"
+else
+  if [ -e "$cached_archive" ] || [ -L "$cached_archive" ]; then
+    echo "Cached $tarball failed SHA-256 check; deleting and re-downloading" >&2
+    rm -f "$cached_archive"
+  fi
   urls=()
   seen=" "
   add_mirror() {
@@ -81,11 +99,19 @@ if [ ! -x "$zig_dir/zig" ]; then
     echo "error: failed to download and verify $tarball from all mirrors" >&2
     exit 1
   fi
-  rm -rf "$zig_dir" "$extract_dir"
-  mkdir -p "$extract_dir" "$(dirname "$zig_dir")"
-  tar -xJf "$archive" -C "$extract_dir" --strip-components=1
-  rm -f "$archive"
-  mv "$extract_dir" "$zig_dir"
+  mkdir -p "$archive_dir"
+  mv "$archive" "$cached_archive"
+  verify_archive "$cached_archive" || {
+    rm -f "$cached_archive"
+    echo "error: cached archive $cached_archive failed verification" >&2
+    exit 1
+  }
+  source_archive="$cached_archive"
 fi
+
+rm -rf "$zig_dir" "$extract_dir"
+mkdir -p "$extract_dir" "$(dirname "$zig_dir")"
+tar -xJf "$source_archive" -C "$extract_dir" --strip-components=1
+mv "$extract_dir" "$zig_dir"
 test -x "$zig_dir/zig"
 echo "$zig_dir" >> "$GITHUB_PATH"

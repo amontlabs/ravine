@@ -7,7 +7,7 @@ import { ruledKeysDiffer } from '../check/index.js';
 import { HISTORY_ENV, decidedVerdicts, ownerVerdicts, readVersions, resolveExec } from '../history/index.js';
 import { ID_PATTERN } from '../model/names.js';
 import { isHidden, loadDir, loadRef } from '../read/index.js';
-import { verdictSubject } from '../write/index.js';
+import { take, verdictSubject } from '../write/index.js';
 import { Refused } from './args.js';
 
 /**
@@ -269,12 +269,17 @@ export const ownerRuledIn = (root, ref) => {
 };
 
 /**
- * The plan before and after each commit since the base `ref` named `docs(plan): owner take <id>`, on any
- * merged branch, parents before children: what each of the owner's takes changed in the lists.
- * "Before" is the commit's first parent; a root commit's is empty. A plan that cannot be read at
- * one of them, or git failing, gives no take, so every change since the base reads as made by hand.
+ * The plan before and after each verified commit since the base `ref` named
+ * `docs(plan): owner take <id>`, on any merged branch, parents before children: what each of the
+ * owner's takes changed in the lists. "Before" is the commit's first parent (non-merge commits
+ * only; a root commit's is empty). Each candidate commit is replayed with `take(before, id)`:
+ * a commit is accepted only when `take(before, id)` succeeds (`status === 'done'`) and every file
+ * in `take(before, id).changed` matches the commit's tree byte-for-byte, and only those exact
+ * replayed changes advance the Rule 11 statement baseline (blocking hand-edited list statements
+ * smuggled under a `docs(plan): owner take <id>` subject). A plan that cannot be read at one of
+ * them, or git failing, gives no take, so every change since the base reads as made by hand.
  * @param {string} root @param {string} ref the base
- * @returns {{ commit: string, before: Map<string, string>, after: Map<string, string> }[]}
+ * @returns {{ commit: string, id: string, before: Map<string, string>, after: Map<string, string>, changedFiles: ReadonlySet<string> }[]}
  */
 export function ownerTakesSince(root, ref) {
   const log = git(root, ['log', '-z', '--reverse', '--topo-order', '--format=%H %P%x09%s', `${ref}..HEAD`]);
@@ -283,18 +288,37 @@ export function ownerTakesSince(root, ref) {
   const cache = new Map();
   const readAt = (/** @type {string} */ sha) => {
     let files = cache.get(sha);
-    if (!files) cache.set(sha, (files = loadRef(root, sha, 'plan', JSON_REF_FILTER)));
+    if (!files) cache.set(sha, (files = loadRef(root, sha, 'plan')));
     return files;
   };
   const takes = [];
   const prefix = 'docs(plan): owner take ';
   for (const record of log.split('\0').filter(Boolean)) {
     const tab = record.indexOf('\t');
-    const [commit, parent] = record.slice(0, tab).split(' ');
+    const [commit, ...parents] = record.slice(0, tab).split(' ').filter(Boolean);
     const subject = record.slice(tab + 1);
-    if (!subject.startsWith(prefix) || !ID_PATTERN.test(subject.slice(prefix.length))) continue;
+    if (!subject.startsWith(prefix)) continue;
+    const id = subject.slice(prefix.length);
+    if (!ID_PATTERN.test(id)) continue;
+    // `plan take` always produces a single-parent commit, never a merge commit.
+    if (parents.length > 1) continue;
+    const parent = parents[0];
     try {
-      takes.push({ commit, before: parent ? readAt(parent) : new Map(), after: readAt(commit) });
+      const before = parent ? readAt(parent) : new Map();
+      const after = readAt(commit);
+      const outcome = take(before, id);
+      if (outcome.status !== 'done') continue;
+      let matches = true;
+      for (const [name, text] of outcome.changed) {
+        if (after.get(name) !== text) {
+          matches = false;
+          break;
+        }
+      }
+      if (!matches) continue;
+      const replayedAfter = new Map(before);
+      for (const [name, text] of outcome.changed) replayedAfter.set(name, text);
+      takes.push({ commit, id, before, after: replayedAfter, changedFiles: new Set(outcome.changed.keys()) });
     } catch {
       return [];
     }

@@ -152,7 +152,10 @@ test('planted fault: commented-out test declaration is rejected', () => {
   assert.equal(hasTestDeclaration('a.zig', commentedZig, 'secret stays out', 'a.zig::secret stays out'), false);
   const commentedSwift = '// @Test func modeToggleWorks() {}\n/* @Test func modeToggleWorks() {} */\n';
   assert.equal(hasTestDeclaration('a.swift', commentedSwift, 'modeToggleWorks', 'a.swift::modeToggleWorks'), false);
-  assert.equal(stripComments('const x = "// not comment"; // real comment\n').includes('// not comment'), true);
+  const stripped = stripComments('const x = "// not comment"; const y = 1; // real comment\n', '.mjs');
+  assert.equal(stripped.includes('const y = 1;'), true, 'comment delimiter inside string does not swallow code after string');
+  assert.equal(stripped.includes('// not comment'), false, 'string-literal interior is blanked');
+  assert.equal(stripped.includes('real comment'), false, 'line comment is stripped');
 
   // Zig-specific lexical rules: multiline `\\` strings with unbalanced quotes/backticks/`/*` do not corrupt following `//` comments or real tests.
   const zigMultiline = [
@@ -170,6 +173,39 @@ test('planted fault: commented-out test declaration is rejected', () => {
     assert.equal(res.ok, false);
     assert.match(res.errors[0].message, /no uncommented test named "secret stays out"/);
   });
+});
+
+test('planted fault (F-06): fake test declarations inside string literals and unsupported extensions are rejected', () => {
+  // JS/TS: single, double, and template string literals containing fake test()/it() calls.
+  assert.equal(hasTestDeclaration('a.mjs', 'const s = "test(\'foo\', () => {})";\n', 'foo', 'a.mjs::foo'), false);
+  assert.equal(hasTestDeclaration('a.ts', "const s = 'it(\"foo\", () => {})';\n", 'foo', 'a.ts::foo'), false);
+  assert.equal(hasTestDeclaration('a.mjs', 'const s = `test("foo", () => {})`;\n', 'foo', 'a.mjs::foo'), false);
+  assert.equal(hasTestDeclaration('a.mjs', 'test(`real template test`, () => {});\n', 'real template test', 'a.mjs::real template test'), true);
+
+  // Zig: fake declarations inside double-quoted and multiline `\\` strings.
+  assert.equal(hasTestDeclaration('a.zig', 'const s = "test \\"foo\\" {}";\n', 'foo', 'a.zig::foo'), false);
+  assert.equal(hasTestDeclaration('a.zig', 'const s = \\\\test "foo" {}\n;\n', 'foo', 'a.zig::foo'), false);
+  assert.equal(hasTestDeclaration('a.zig', 'const s = \\\\.name = "foo"\n;\n', 'foo', 'a.zig::foo'), false);
+
+  // Swift: fake declarations inside "...", """...""", #"..."#, and #"""..."""#.
+  assert.equal(hasTestDeclaration('a.swift', 'let s = "@Test func foo() {}"\n', 'foo', 'a.swift::foo'), false);
+  assert.equal(hasTestDeclaration('a.swift', 'let s = """\n@Test func foo() {}\n"""\n', 'foo', 'a.swift::foo'), false);
+  assert.equal(hasTestDeclaration('a.swift', 'let s = #"@Test("foo") func x() {}"#\n', 'foo', 'a.swift::foo'), false);
+  assert.equal(hasTestDeclaration('a.swift', 'let s = #"""\nfinal class C: XCTestCase { func testFoo() {} }\n"""#\n', 'testFoo', 'a.swift::testFoo'), false);
+  // Real Swift test after raw/multiline strings with unbalanced quotes still matches.
+  const swiftAfterRaw = [
+    'let r = #"unbalanced " quote and /* comment"#',
+    'let m = """',
+    '  @Test func fakeInsideMultiline() {}',
+    '"""',
+    '@Test func realAfterStrings() {}',
+  ].join('\n');
+  assert.equal(hasTestDeclaration('a.swift', swiftAfterRaw, 'fakeInsideMultiline', 'a.swift::fakeInsideMultiline'), false);
+  assert.equal(hasTestDeclaration('a.swift', swiftAfterRaw, 'realAfterStrings', 'a.swift::realAfterStrings'), true);
+
+  // Unsupported extension: never falls back to raw quoted-string matching.
+  assert.equal(hasTestDeclaration('a.txt', 'just "foo" in a text file\n', 'foo', 'a.txt::foo'), false);
+  assert.equal(hasTestDeclaration('a.md', '"foo"\n', 'foo', 'a.md::foo'), false);
 });
 
 test('CLI flag bounds check exits 2 on missing flag value and parseManifest conservatively merges duplicate at records', () => {

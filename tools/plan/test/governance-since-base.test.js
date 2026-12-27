@@ -53,3 +53,43 @@ test('a statement an owner\'s take added since the base is not removed by hand',
     await refused(root, '"every-loss-is-a-gap", added by the owner\'s take, removed by hand');
   });
 });
+
+test('forged "docs(plan): owner take <id>" commits cannot smuggle hand-edited list statements past Rule 11', async () => {
+  // 1. Naming an already-taken entry (`the-design`) alongside a hand-edited principle.
+  await withRepo(async (root) => {
+    const principles = readJson(root, 'principles.json');
+    principles[0].says = 'Hand-edited principle smuggled under an already-taken id.';
+    writeJson(root, 'principles.json', principles);
+    commit(root, 'docs(plan): owner take the-design');
+    await refused(root, 'hand-edited principle under forged owner take of already-taken id', principles[0].id);
+  });
+
+  // 2. Taking a real untaken entry (`linux-vm-engine`) while piggybacking a hand edit to principles.json.
+  await withRepo(async (root) => {
+    const vm = 'engine/decisions/linux-vm-engine.json';
+    writeJson(root, vm, { ...readJson(root, vm), verdict: 'take' });
+    const principles = readJson(root, 'principles.json');
+    principles[0].says = 'Piggybacked hand edit inside a real take commit.';
+    writeJson(root, 'principles.json', principles);
+    commit(root, 'docs(plan): owner take linux-vm-engine');
+    await refused(root, 'piggybacked hand-edited principle inside untaken entry take commit', principles[0].id);
+  });
+
+  // 3. Altering the word text differently from what the entry's `sets` declared.
+  await withRepo(async (root) => {
+    writeJson(root, NO_DETOUR, {
+      ...readJson(root, NO_DETOUR),
+      answer: 'A rule reads facts only.',
+      sets: [{ in: 'words', word: 'rule', means: 'Declared by sets.' }],
+    });
+    commit(root, 'Plan: no-detour answered');
+    // Manually apply verdict/adds but smuggle a different word definition into words.json.
+    const { sets: _sets, ...detour } = readJson(root, NO_DETOUR);
+    writeJson(root, NO_DETOUR, { ...detour, verdict: 'take', adds: ['rule'] });
+    const design = readJson(root, DESIGN);
+    writeJson(root, DESIGN, { ...design, adds: design.adds.filter((id) => id !== 'rule') });
+    writeJson(root, 'words.json', readJson(root, 'words.json').map((w) => (w.word === 'rule' ? { ...w, means: 'Smuggled different text.' } : w)));
+    commit(root, 'docs(plan): owner take no-detour');
+    await refused(root, 'smuggled list text differing from take(before, id)', 'rule');
+  });
+});

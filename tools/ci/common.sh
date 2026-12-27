@@ -344,7 +344,7 @@ prefer_direct_git() {
   local real_git bin_dir
   real_git=$(xcrun -f git 2>/dev/null) || return 0
   [ -x "$real_git" ] || return 0
-  bin_dir=$(mktemp -d /tmp/ravine-git-bin.XXXXXX 2>/dev/null) || return 0
+  bin_dir=$(mktemp -d "${TMPDIR:-/tmp}/ravine-git-bin.XXXXXX" 2>/dev/null) || return 0
   if ln -s "$real_git" "$bin_dir/git" 2>/dev/null; then
     RAVINE_TEMP_DIRS+=("$bin_dir")
     export PATH="$bin_dir:$PATH"

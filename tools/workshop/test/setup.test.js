@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { chmodSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { Failure } from '../github/errors.js';
-import { vercelEnvPath } from '../github/setup.js';
+import { readVercelEnv, vercelEnvPath } from '../github/setup.js';
 import { startFake } from './fake-github.js';
 import { assertNoSecrets, fakeKeychain, run, sandbox, secretsOf } from './setup-helpers.js';
 
@@ -348,4 +348,31 @@ test('doctor: sources only, the App public and installed, its permissions, the l
   assert.doesNotMatch(withoutContents.problems.join('\n'), /contents/);
   fake.public = false;
   assert.match((await run(['doctor'], { fake, box })).stdout, /Public: no/);
+});
+
+test('F-12: readVercelEnv refuses symlinks and setup refuses unsafe installUrl schemes', async (t) => {
+  const box = sandbox(t);
+  const realEnv = `${vercelEnvPath(box.home)}.real`;
+  mkdirSync(dirname(realEnv), { recursive: true, mode: 0o700 });
+  writeFileSync(realEnv, 'WORKSHOP_APP_ID="1"\n', { mode: 0o600 });
+  symlinkSync(realEnv, vercelEnvPath(box.home));
+  assert.throws(() => readVercelEnv(vercelEnvPath(box.home)), (err) => err instanceof Failure && /symbolic link/.test(err.message));
+
+  const fake = await startFake();
+  t.after(fake.stop);
+  const box2 = sandbox(t);
+  const keychain = fakeKeychain();
+  const maliciousFetch = async (input, init) => {
+    const resp = await globalThis.fetch(input, init);
+    if (new URL(String(input)).pathname.endsWith('/conversions') && resp.ok) {
+      const data = await resp.json();
+      data.html_url = 'javascript:alert(1)';
+      return new Response(JSON.stringify(data), { status: 201, headers: { 'content-type': 'application/json' } });
+    }
+    return resp;
+  };
+  const { result, callbackStatus } = await driveSetup({ fake, box: box2, keychain, overrides: { fetch: maliciousFetch } });
+  assert.equal(callbackStatus, 502);
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /unsafe scheme/);
 });

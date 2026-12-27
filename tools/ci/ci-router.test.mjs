@@ -341,7 +341,7 @@ test('run_fast is always true across all valid events and even empty diffs', () 
   }
 });
 
-test('non-engine docs/plan/website/films/vm-kernel edits skip engine-tests, engine-sims, and app-macos', () => {
+test('non-engine docs/plan/website/films edits skip engine-tests, engine-sims, and app-macos', () => {
   const nonEngineFiles = [
     'plan/README.md',
     'plan/features/some-feature.json',
@@ -350,11 +350,6 @@ test('non-engine docs/plan/website/films/vm-kernel edits skip engine-tests, engi
     'website/src/pages/index.tsx',
     'website/package-lock.json',
     'films/overview.mp4',
-    'vm/kernel/ravine-arm64.config',
-    'vm/kernel/build.sh',
-    'vm/libkrun/PIN',
-    'vm/gvproxy/verify-patches.sh',
-    'vm/stage.sh',
     'tools/plan/bin/plan',
     'tools/workshop/bin/workshop',
     '.github/workflows/vm-runtime.yml',
@@ -377,6 +372,50 @@ test('non-engine docs/plan/website/films/vm-kernel edits skip engine-tests, engi
       );
     }
   }
+});
+
+test('vm/stage.sh, vm/kernel/, vm/libkrun/, and vm/gvproxy/ trigger app-macos on PR/dispatch/schedule', () => {
+  const vmRuntimeFiles = [
+    'vm/stage.sh',
+    'vm/kernel/ravine-arm64.config',
+    'vm/kernel/build.sh',
+    'vm/libkrun/PIN',
+    'vm/gvproxy/verify-patches.sh',
+  ];
+  for (const file of vmRuntimeFiles) {
+    for (const event of ['pull_request', 'workflow_dispatch', 'schedule']) {
+      assert.deepEqual(
+        classifyChangedFiles([file], event),
+        {
+          run_fast: true,
+          run_engine_tests: false,
+          run_engine_sims: false,
+          run_app_macos: true,
+        },
+        `${file} on ${event}`,
+      );
+    }
+    assert.deepEqual(
+      classifyChangedFiles([file], 'push'),
+      {
+        run_fast: true,
+        run_engine_tests: false,
+        run_engine_sims: false,
+        run_app_macos: false,
+      },
+      `${file} on push skips app-macos`,
+    );
+  }
+  // vm/gvproxy/patches/ triggers both engine-tests and app-macos on pull_request.
+  assert.deepEqual(
+    classifyChangedFiles(['vm/gvproxy/patches/01-deny.patch'], 'pull_request'),
+    {
+      run_fast: true,
+      run_engine_tests: true,
+      run_engine_sims: false,
+      run_app_macos: true,
+    },
+  );
 });
 
 test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {

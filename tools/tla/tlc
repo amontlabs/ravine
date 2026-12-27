@@ -8,10 +8,13 @@
 #
 # Defaults: deadlock checking on, -cleanup, -difftrace, -coverage 1, -workers auto,
 # sandbox-safe temp dir ($ATELIER_TMP or /tmp), and a zero-dead-actions gate on passing runs.
-# A run in which TLC reported an error fails even when TLC exits 0, as it does under -continue.
+# -continue and -tool are always refused (together they can exit 0 on violated invariants without
+# human-readable Error lines), and any TLC error line (`^Error: ` or `@!@!@STARTMSG <code>:1 @!@!@`)
+# fails the run even if TLC exits 0.
 #
 # A run that can count as a trial's pass is refused before TLC starts when it passes -deadlock,
-# -simulate or -dfid, or when its .cfg sets CHECK_DEADLOCK or lacks an INVARIANT or a PROPERTY.
+# -simulate, -dfid, --allow-dead-actions, or an unverified TLC_JAR, or when its .cfg sets
+# CHECK_DEADLOCK, CONSTRAINT, ACTION_CONSTRAINT, or lacks an INVARIANT or a PROPERTY.
 # --fault-run is for a planted-fault or diagnostic run: it lifts those refusals and the
 # zero-dead-actions gate, and such a run never counts as a pass.
 #
@@ -76,12 +79,20 @@ sha256_of() {
 }
 
 find_jar() {
+  local fault_run=${1:-0} actual
   if [ -n "${TLC_JAR:-}" ]; then
     [ -r "$TLC_JAR" ] || die "TLC_JAR=$TLC_JAR is not readable"
+    actual=$(sha256_of "$TLC_JAR")
+    if [ "$actual" != "$TLA_SHA256" ]; then
+      if [ "$fault_run" -eq 0 ]; then
+        die "TLC_JAR=$TLC_JAR has sha256 $actual, expected $TLA_SHA256 (tla2tools.jar v${TLA_VERSION}); pass --fault-run to run with an unverified jar"
+      fi
+      echo "tlc: warning: TLC_JAR=$TLC_JAR has unverified sha256 $actual (expected $TLA_SHA256); this run does not count as a trial's pass" >&2
+    fi
     printf '%s\n' "$TLC_JAR"
     return 0
   fi
-  local candidate actual
+  local candidate
   for candidate in \
     /opt/homebrew/share/tla/tla2tools.jar \
     /usr/local/share/tla/tla2tools.jar \
@@ -89,7 +100,7 @@ find_jar() {
     if [ -r "$candidate" ]; then
       actual=$(sha256_of "$candidate")
       if [ "$actual" != "$TLA_SHA256" ]; then
-        die "$candidate has sha256 $actual, expected $TLA_SHA256 (tla2tools.jar v${TLA_VERSION}); reinstall or override with TLC_JAR"
+        die "$candidate has sha256 $actual, expected $TLA_SHA256 (tla2tools.jar v${TLA_VERSION}); reinstall or pass --fault-run with TLC_JAR"
       fi
       printf '%s\n' "$candidate"
       return 0
@@ -231,16 +242,43 @@ cfg_sections() {
       my $next = $k < $#t ? $t[$k + 1] : "";
       my $named = $next =~ /^[A-Za-z0-9_]*[A-Za-z][A-Za-z0-9_]*$/ && !$keyword{$next};
       if ($t[$k] eq "CHECK_DEADLOCK") { print "CHECK_DEADLOCK\n"; }
+      elsif ($t[$k] =~ /^CONSTRAINTS?$/) { print "CONSTRAINT\n"; }
+      elsif ($t[$k] =~ /^ACTION_CONSTRAINTS?$/) { print "ACTION_CONSTRAINT\n"; }
       elsif ($t[$k] =~ /^INVARIANTS?$/ && $named) { print "INVARIANT\n"; }
       elsif ($t[$k] =~ /^PROPERT(Y|IES)$/ && $named) { print "PROPERTY\n"; }
     }
   ' "$1"
 }
 
+# log_has_tlc_error LOG: true if TLC emitted a human error line (`^Error: `) or a tool-mode
+# error message (`@!@!@STARTMSG <code>:1 @!@!@`, message class 1 = MP.ERROR in tla2tools.jar).
+log_has_tlc_error() {
+  grep -qE '(^Error: |@!@!@STARTMSG [0-9]+:1 @!@!@)' "$1"
+}
+
+# refuse_forbidden_flags ARG...: refuses flags that undermine TLC error detection on EVERY run,
+# even under --fault-run (`-continue` and `-tool` together exit 0 on violated safety invariants
+# without printing a `^Error: ` prefix).
+refuse_forbidden_flags() {
+  local arg problems=()
+  for arg in "$@"; do
+    case "$arg" in
+      -continue) problems+=("-continue continues past invariant violations and can exit 0") ;;
+      -tool) problems+=("-tool switches TLC to machine-framed output that hides human error prefixes") ;;
+    esac
+  done
+  if [ "${#problems[@]}" -gt 0 ]; then
+    echo "tlc: refused, forbidden TLC option(s):" >&2
+    printf '  %s\n' "${problems[@]}" >&2
+    exit 2
+  fi
+}
+
 # refuse_unsound_run ARG...: refuses, before TLC starts, a run that cannot show the trial holds.
 # -deadlock turns deadlock checking off, as CHECK_DEADLOCK FALSE does in the .cfg. -simulate and
-# -dfid check random or depth-bounded behaviours, not every state. A .cfg with no INVARIANT checks
-# no safety, and one with no PROPERTY no liveness, so TLC passes it without checking either.
+# -dfid check random or depth-bounded behaviours, not every state. CONSTRAINT and ACTION_CONSTRAINT
+# prune states/transitions. A .cfg with no INVARIANT checks no safety, and one with no PROPERTY no
+# liveness, so TLC passes it without checking either.
 refuse_unsound_run() {
   local arg cfg sections problems=()
   for arg in "$@"; do
@@ -248,6 +286,8 @@ refuse_unsound_run() {
       -deadlock) problems+=("-deadlock turns deadlock checking off") ;;
       -simulate) problems+=("-simulate checks random behaviours, not every state") ;;
       -dfid) problems+=("-dfid checks states only to a bounded depth") ;;
+      -continue) problems+=("-continue continues past invariant violations and can exit 0") ;;
+      -tool) problems+=("-tool switches TLC to machine-framed output that hides human error prefixes") ;;
     esac
   done
   if ! cfg=$(config_of "$@"); then
@@ -258,6 +298,8 @@ refuse_unsound_run() {
     problems+=("$cfg cannot be read, so its INVARIANT and PROPERTY cannot be checked")
   else
     grep -qx CHECK_DEADLOCK <<<"$sections" && problems+=("$cfg sets CHECK_DEADLOCK; any CHECK_DEADLOCK line is refused so deadlock checking stays on")
+    grep -qx CONSTRAINT <<<"$sections" && problems+=("$cfg sets CONSTRAINT; state-space constraints prune reachable states and require --fault-run")
+    grep -qx ACTION_CONSTRAINT <<<"$sections" && problems+=("$cfg sets ACTION_CONSTRAINT; action constraints prune transitions and require --fault-run")
     grep -qx INVARIANT <<<"$sections" || problems+=("$cfg names no INVARIANT, so no safety property is checked")
     grep -qx PROPERTY <<<"$sections" || problems+=("$cfg names no PROPERTY (a trial must check at least one temporal liveness property)")
   fi
@@ -335,7 +377,18 @@ run_tlc() {
   done
 
   if [ "${#args[@]}" -eq 0 ]; then
-    die "usage: tools/tla/tlc [--allow-dead-actions | --fault-run] [tlc-options...] SPEC.tla"
+    die "usage: tools/tla/tlc [--fault-run] [tlc-options...] SPEC.tla"
+  fi
+
+  if [ "$has_help" -eq 0 ]; then
+    refuse_forbidden_flags "${args[@]}"
+  fi
+
+  if [ "$allow_dead" -eq 1 ] && [ "$fault_run" -eq 0 ] && [ "$has_help" -eq 0 ]; then
+    echo "tlc: refused, this run cannot count as a trial's pass:" >&2
+    echo "  --allow-dead-actions skips the zero-dead-actions gate and requires --fault-run" >&2
+    echo "tlc: pass --fault-run only for a planted-fault or diagnostic run" >&2
+    exit 2
   fi
 
   if [ "$fault_run" -eq 0 ] && [ "$has_help" -eq 0 ]; then
@@ -355,7 +408,7 @@ run_tlc() {
 
   local java_bin jar_path tmp_base
   java_bin=$(find_java) || exit $?
-  jar_path=$(find_jar) || exit $?
+  jar_path=$(find_jar "$fault_run") || exit $?
   tmp_base=${ATELIER_TMP:-/tmp}
   WORKDIR=$(mktemp -d "${tmp_base}/ravine-tlc.XXXXXX") || die "cannot create temp dir under $tmp_base"
 
@@ -381,11 +434,10 @@ run_tlc() {
     return "$status"
   fi
 
-  # Under -continue, TLC goes on past a violated invariant, prints it and exits 0. TLC starts each
-  # error it reports with "Error: "; a spec's own Print and PrintT output is quoted, so no line it
-  # prints starts so.
-  if grep -q '^Error: ' "$log"; then
-    echo "tlc: TLC reported an error and still exited 0, as it does under -continue after a violated invariant; the run does not pass" >&2
+  # Defense in depth: catch both human-readable `^Error: ` and tool-mode `@!@!@STARTMSG <code>:1 @!@!@`
+  # error outputs even if TLC exited 0.
+  if log_has_tlc_error "$log"; then
+    echo "tlc: TLC reported an error and still exited 0; the run does not pass" >&2
     return 1
   fi
 
@@ -565,17 +617,12 @@ EOF
   # 6a. The same violation as a planted-fault run: --fault-run does not hide what TLC finds.
   caught_by_tlc BadSafety 'Invariant TypeOK is violated' --fault-run
 
-  # 6b. The same violation under -continue, with every action named and firing: TLC goes on past the
-  # violated invariant, prints it, and exits 0. Refused because TLC reported an error.
-  cp "$workdir/BadSafety.tla" "$workdir/Continued.tla"
-  sed -i.orig 's/MODULE BadSafety/MODULE Continued/' "$workdir/Continued.tla"
-  cat >"$workdir/Continued.cfg" <<'EOF'
-SPECIFICATION Spec
-\* ACTIONS: Inc Reset
-INVARIANT TypeOK
-PROPERTY Bounded
-EOF
-  refused_by_gate Continued 'TLC reported an error' -continue
+  # 6b. -continue and -tool (and -tool -continue) are refused up front (even under --fault-run),
+  # and log_has_tlc_error catches both human Error: lines and tool-mode STARTMSG error frames.
+  printf '%s\n' '@!@!@STARTMSG 2110:1 @!@!@' 'Invariant TypeOK is violated.' '@!@!@ENDMSG 2110 @!@!@' >"$workdir/tool-err.log"
+  log_has_tlc_error "$workdir/tool-err.log" || die "selfcheck: log_has_tlc_error missed STARTMSG error frame"
+  printf '%s\n' '@!@!@STARTMSG 2262:0 @!@!@' 'Model checking completed.' '@!@!@ENDMSG 2262 @!@!@' >"$workdir/tool-ok.log"
+  ! log_has_tlc_error "$workdir/tool-ok.log" || die "selfcheck: log_has_tlc_error false-positived on info STARTMSG"
 
   # 7. Planted liveness cycle (livelock): must fail.
   cat >"$workdir/Livelock.tla" <<'EOF'
@@ -620,9 +667,33 @@ EOF
   refused_up_front deadlock-flag '-deadlock turns deadlock checking off' -deadlock "$workdir/Clean.tla"
   refused_up_front simulate-flag '-simulate checks random behaviours' -simulate num=1 "$workdir/Clean.tla"
   refused_up_front dfid-flag '-dfid checks states only to a bounded depth' -dfid 5 "$workdir/Clean.tla"
+  refused_up_front continue-flag '-continue continues past invariant violations' -continue "$workdir/Clean.tla"
+  refused_up_front tool-flag '-tool switches TLC to machine-framed output' -tool "$workdir/Clean.tla"
+  refused_up_front tool-continue-fault '-continue continues past invariant violations' --fault-run -tool -continue "$workdir/Clean.tla"
+  refused_up_front allow-dead-flag '--allow-dead-actions skips the zero-dead-actions gate' --allow-dead-actions "$workdir/Clean.tla"
 
-  # 9. Configurations that turn deadlock checking off or omit INVARIANT or PROPERTY. INVARIANT and
-  # PROPERTY inside comments or quoted strings, or a bare INVARIANT with no name, do not count.
+  # 8a. Unverified TLC_JAR is refused without --fault-run, and warns under --fault-run.
+  printf 'not a real jar\n' >"$workdir/fake.jar"
+  TLC_JAR="$workdir/fake.jar" refused_up_front unverified-jar 'expected .*tla2tools\.jar.*pass --fault-run' "$workdir/Clean.tla"
+
+  # 9. Configurations that turn deadlock checking off, prune states with CONSTRAINT/ACTION_CONSTRAINT,
+  # or omit INVARIANT or PROPERTY. Keywords inside comments or quoted strings do not count.
+  cat >"$workdir/WithConstraint.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: Inc, Reset
+INVARIANT TypeOK
+PROPERTY Liveness
+CONSTRAINT TypeOK
+EOF
+  refused_up_front cfg-constraint 'sets CONSTRAINT' -config "$workdir/WithConstraint.cfg" "$workdir/Clean.tla"
+  cat >"$workdir/WithActionConstraint.cfg" <<'EOF'
+SPECIFICATION Spec
+\* ACTIONS: Inc, Reset
+INVARIANT TypeOK
+PROPERTY Liveness
+ACTION_CONSTRAINT TypeOK
+EOF
+  refused_up_front cfg-action-constraint 'sets ACTION_CONSTRAINT' -config "$workdir/WithActionConstraint.cfg" "$workdir/Clean.tla"
   cat >"$workdir/NoDeadlockCheck.cfg" <<'EOF'
 SPECIFICATION Spec
 \* ACTIONS: Inc, Reset

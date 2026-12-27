@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { test } from 'node:test';
 import { appCredentials, credentialsFile, lookup } from '../github/credentials.js';
@@ -108,4 +108,27 @@ test('GitHub client parses HTTP-date Retry-After safely and refuses cross-origin
     (err) => err instanceof Unavailable && /cross-origin Link pagination/.test(err.message) && !err.message.includes('secret-install-token'),
   );
   assert.equal(calls, 1);
+});
+
+test('F-12: credentials file refuses symlinks and GitHub client validates WORKSHOP_REPO', (t) => {
+  const box = sandbox(t);
+  const realPath = writeCredentials(box.home, { WORKSHOP_APP_ID: 'id', WORKSHOP_PRIVATE_KEY: 'key' }, 0o600);
+  const target = `${realPath}.real`;
+  writeFileSync(target, JSON.stringify({ WORKSHOP_APP_ID: 'id', WORKSHOP_PRIVATE_KEY: 'key' }), { mode: 0o600 });
+  const box2 = sandbox(t);
+  const linkPath = credentialsFile(box2.home);
+  mkdirSync(dirname(linkPath), { recursive: true });
+  symlinkSync(target, linkPath);
+  assert.throws(
+    () => appCredentials({ env: {}, home: box2.home, keychain: fakeKeychain() }),
+    (err) => err instanceof Failure && /symbolic link/.test(err.message),
+  );
+
+  for (const badRepo of ['../other', 'owner/repo/extra', 'owner/..', 'owner/repo?x=1', 'owner/repo#frag', 'just-owner']) {
+    assert.throws(
+      () => new GitHub({ api: 'https://api.github.com', repo: badRepo }),
+      (err) => err instanceof Failure && /invalid repository/.test(err.message),
+      badRepo,
+    );
+  }
 });
