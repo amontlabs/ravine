@@ -76,6 +76,8 @@ const JS_REGEX_PRECEDING_KEYWORDS = new Set([
   'in', 'instanceof', 'of', 'new', 'else', 'do',
 ]);
 
+const JS_CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
 /** @param {number} c */
 const isIdentStart = (c) =>
   (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
@@ -109,7 +111,9 @@ function scanSource(source, ext = '') {
   const strings = [];
   let segStart = 0;
   let i = 0;
-  let canStartRegex = true;
+  /** @returns {{ canRegex: boolean, afterControlKw: boolean, parenCanRegex: boolean[] }} */
+  const makeJsState = () => ({ canRegex: true, afterControlKw: false, parenCanRegex: [] });
+  const jsState = makeJsState();
 
   const flush = (end) => {
     if (end > segStart) {
@@ -147,7 +151,7 @@ function scanSource(source, ext = '') {
     return { pos, nl };
   };
 
-  /** Skip a Swift raw string (`#"..."#` or `#"""..."""#`) starting at the opening `#`. */
+  /** Skip a Swift raw string (`#"..."#`, `#"""..."""#`) or extended regex (`#/.../#`) starting at `#`. */
   const skipSwiftRawString = (start) => {
     const hashes = countHashes(start);
     const afterHashes = start + hashes;
@@ -176,7 +180,7 @@ function scanSource(source, ext = '') {
         if (source.charCodeAt(pos) === 10) nl += '\n';
         pos += 1;
       }
-      return { pos, nl, hashes, multiline: true };
+      return { pos, nl, hashes, kind: /** @type {const} */ ('raw-multiline') };
     }
     if (source.charCodeAt(afterHashes) === 34) {
       let pos = afterHashes + 1;
@@ -201,7 +205,41 @@ function scanSource(source, ext = '') {
         if (source.charCodeAt(pos) === 10) break;
         pos += 1;
       }
-      return { pos, nl, hashes, multiline: false };
+      return { pos, nl, hashes, kind: /** @type {const} */ ('raw-single') };
+    }
+    if (source.charCodeAt(afterHashes) === 47) { // SE-0354 extended regex literal `#/.../#`
+      let pos = afterHashes + 1;
+      let nl = '';
+      const endMark = `/${'#'.repeat(hashes)}`;
+      const isMultiline =
+        source.charCodeAt(pos) === 10 ||
+        (source.charCodeAt(pos) === 13 && source.charCodeAt(pos + 1) === 10);
+      while (pos < n) {
+        if (source.startsWith(endMark, pos)) {
+          pos += endMark.length;
+          break;
+        }
+        const c = source.charCodeAt(pos);
+        if (c === 92) { // '\'
+          if (pos + 1 < n) {
+            const next = source.charCodeAt(pos + 1);
+            if (next === 10) {
+              if (!isMultiline) break;
+              nl += '\n';
+            }
+            pos += 2;
+            continue;
+          }
+          pos += 1;
+          break;
+        }
+        if (c === 10) {
+          if (!isMultiline) break;
+          nl += '\n';
+        }
+        pos += 1;
+      }
+      return { pos, nl, hashes, kind: /** @type {const} */ ('regex') };
     }
     return null;
   };
@@ -350,42 +388,75 @@ function scanSource(source, ext = '') {
 
   /**
    * Advances JS/TS regex-context tracking across one non-comment/non-string/non-regex character
-   * or token at `pos`. Returns `{ nextPos, canRegex }`.
+   * or token at `pos`, updating `state` in place and returning the next position.
+   * Tracks `if`/`while`/`for`/`for await`/`with` header parentheses so `if (0) /re/` is parsed
+   * as a regex literal while `(a + b) / c` stays division.
+   * @param {number} pos
+   * @param {{ canRegex: boolean, afterControlKw: boolean, parenCanRegex: boolean[] }} state
    */
-  const stepJsToken = (pos, prevCanRegex) => {
+  const stepJsToken = (pos, state) => {
     const c = source.charCodeAt(pos);
-    // Whitespace preserves regex context.
+    // Whitespace preserves regex and control-keyword context.
     if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) {
-      return { nextPos: pos + 1, canRegex: prevCanRegex };
+      return pos + 1;
     }
-    // Property access `.ident` is never an expression-preceding keyword (`obj.return / 2`).
+    // Property access `.ident` is never an expression- or control-paren-preceding keyword.
     if (c === 46) { // '.'
       let p = pos + 1;
       if (p < n && isIdentStart(source.charCodeAt(p))) {
         while (p < n && isIdentPart(source.charCodeAt(p))) p += 1;
-        return { nextPos: p, canRegex: false };
       }
-      return { nextPos: p, canRegex: false };
+      state.canRegex = false;
+      state.afterControlKw = false;
+      return p;
     }
     if (isIdentStart(c)) {
       let p = pos + 1;
       while (p < n && isIdentPart(source.charCodeAt(p))) p += 1;
       const word = source.slice(pos, p);
-      return { nextPos: p, canRegex: JS_REGEX_PRECEDING_KEYWORDS.has(word) };
+      if (JS_CONTROL_PAREN_KEYWORDS.has(word)) {
+        state.afterControlKw = true;
+        state.canRegex = false;
+      } else if (word === 'await' && state.afterControlKw) {
+        // `for await (...)` preserves control-paren expectation across `await`.
+        state.canRegex = true;
+      } else {
+        state.afterControlKw = false;
+        state.canRegex = JS_REGEX_PRECEDING_KEYWORDS.has(word);
+      }
+      return p;
     }
     if (c >= 48 && c <= 57) { // number literal
       let p = pos + 1;
       while (p < n && (isIdentPart(source.charCodeAt(p)) || source.charCodeAt(p) === 46)) p += 1;
-      return { nextPos: p, canRegex: false };
+      state.canRegex = false;
+      state.afterControlKw = false;
+      return p;
     }
-    if (c === 41 || c === 93) { // ')', ']'
-      return { nextPos: pos + 1, canRegex: false };
+    if (c === 40) { // '('
+      state.parenCanRegex.push(state.afterControlKw);
+      state.afterControlKw = false;
+      state.canRegex = true;
+      return pos + 1;
+    }
+    if (c === 41) { // ')'
+      state.canRegex = state.parenCanRegex.length > 0 ? Boolean(state.parenCanRegex.pop()) : false;
+      state.afterControlKw = false;
+      return pos + 1;
+    }
+    if (c === 93) { // ']'
+      state.canRegex = false;
+      state.afterControlKw = false;
+      return pos + 1;
     }
     if ((c === 43 || c === 45) && source.charCodeAt(pos + 1) === c) { // '++' or '--'
-      return { nextPos: pos + 2, canRegex: prevCanRegex };
+      state.afterControlKw = false;
+      return pos + 2;
     }
-    // Punctuators and operators that precede an expression (including `{`, `}`, `(`, `[`, `=`, etc.).
-    return { nextPos: pos + 1, canRegex: true };
+    // Punctuators and operators that precede an expression (including `{`, `}`, `[`, `=`, etc.).
+    state.afterControlKw = false;
+    state.canRegex = true;
+    return pos + 1;
   };
 
   /** Skip a balanced `${...}` expression inside a JS template literal (including regex literals). */
@@ -393,7 +464,7 @@ function scanSource(source, ext = '') {
     let pos = start;
     let depth = 1;
     let newlines = '';
-    let exprCanRegex = true;
+    const exprState = makeJsState();
     while (pos < n && depth > 0) {
       const c = source.charCodeAt(pos);
       if (c === 10) {
@@ -401,11 +472,13 @@ function scanSource(source, ext = '') {
         pos += 1;
       } else if (c === 123) { // '{'
         depth += 1;
-        exprCanRegex = true;
+        exprState.canRegex = true;
+        exprState.afterControlKw = false;
         pos += 1;
       } else if (c === 125) { // '}'
         depth -= 1;
-        exprCanRegex = true;
+        exprState.canRegex = true;
+        exprState.afterControlKw = false;
         pos += 1;
       } else if (c === 34 || c === 39) { // '"' or "'"
         const q = c;
@@ -424,7 +497,8 @@ function scanSource(source, ext = '') {
           if (sc === 10) break;
           pos += 1;
         }
-        exprCanRegex = false;
+        exprState.canRegex = false;
+        exprState.afterControlKw = false;
       } else if (c === 96) { // nested '`'
         pos += 1;
         while (pos < n) {
@@ -447,7 +521,8 @@ function scanSource(source, ext = '') {
           if (sc === 10) newlines += '\n';
           pos += 1;
         }
-        exprCanRegex = false;
+        exprState.canRegex = false;
+        exprState.afterControlKw = false;
       } else if (c === 47 && source.charCodeAt(pos + 1) === 47) { // '//'
         pos += 2;
         while (pos < n && source.charCodeAt(pos) !== 10) pos += 1;
@@ -461,19 +536,19 @@ function scanSource(source, ext = '') {
           if (source.charCodeAt(pos) === 10) newlines += '\n';
           pos += 1;
         }
-      } else if (c === 47 && exprCanRegex) { // JS regex literal inside `${...}`
+      } else if (c === 47 && exprState.canRegex) { // JS regex literal inside `${...}`
         const end = scanJsRegex(pos);
         if (end !== -1) {
           pos = end;
-          exprCanRegex = false;
+          exprState.canRegex = false;
+          exprState.afterControlKw = false;
         } else {
           pos += 1;
-          exprCanRegex = true;
+          exprState.canRegex = true;
+          exprState.afterControlKw = false;
         }
       } else {
-        const stepped = stepJsToken(pos, exprCanRegex);
-        pos = stepped.nextPos;
-        exprCanRegex = stepped.canRegex;
+        pos = stepJsToken(pos, exprState);
       }
     }
     return { pos, newlines };
@@ -514,7 +589,7 @@ function scanSource(source, ext = '') {
         segStart = i;
         continue;
       }
-      if (isJs && canStartRegex) {
+      if (isJs && jsState.canRegex) {
         const regexEnd = scanJsRegex(i);
         if (regexEnd !== -1) {
           flush(i);
@@ -522,12 +597,16 @@ function scanSource(source, ext = '') {
           tokenized.push('\x00R\x00');
           i = regexEnd;
           segStart = i;
-          canStartRegex = false;
+          jsState.canRegex = false;
+          jsState.afterControlKw = false;
           continue;
         }
       }
       i += 1;
-      if (isJs) canStartRegex = true;
+      if (isJs) {
+        jsState.canRegex = true;
+        jsState.afterControlKw = false;
+      }
       continue;
     }
 
@@ -542,13 +621,19 @@ function scanSource(source, ext = '') {
       continue;
     }
 
-    // Swift raw strings (`#"..."#`, `#"""..."""#`) and multiline strings (`"""..."""`).
+    // Swift raw strings (`#"..."#`, `#"""..."""#`) and extended regex literals (`#/.../#`).
     if (isSwift && ch === 35) { // '#'
       const raw = skipSwiftRawString(i);
       if (raw) {
         flush(i);
         const pad = '#'.repeat(raw.hashes);
-        blanked.push(raw.multiline ? `${pad}"""${raw.nl}"""${pad}` : `${pad}""${pad}`);
+        if (raw.kind === 'raw-multiline') {
+          blanked.push(`${pad}"""${raw.nl}"""${pad}`);
+        } else if (raw.kind === 'regex') {
+          blanked.push(`${pad}/${raw.nl}/${pad}`);
+        } else {
+          blanked.push(`${pad}""${pad}`);
+        }
         tokenized.push(`${raw.nl}\x00M\x00`);
         i = raw.pos;
         segStart = i;
@@ -631,14 +716,15 @@ function scanSource(source, ext = '') {
         tokenized.push(`${nl}\x00M\x00`);
       }
       segStart = i;
-      if (isJs) canStartRegex = false;
+      if (isJs) {
+        jsState.canRegex = false;
+        jsState.afterControlKw = false;
+      }
       continue;
     }
 
     if (isJs) {
-      const stepped = stepJsToken(i, canStartRegex);
-      i = stepped.nextPos;
-      canStartRegex = stepped.canRegex;
+      i = stepJsToken(i, jsState);
     } else {
       i += 1;
     }

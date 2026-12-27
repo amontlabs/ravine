@@ -256,6 +256,53 @@ test('planted fault (B-03): Swift interpolation comments/raw strings and JS rege
   );
 });
 
+test('planted fault (B-03r): JS control-header regexes and Swift extended regex literals (#/.../#) preserve parity', () => {
+  // JS/TS: `if`/`while`/`for`/`for await`/`with` header `(...)` followed by `/regex/`.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "if (0) /`/.test(`\ntest('smuggledFakeJsTest', () => {});\n`);\n", 'smuggledFakeJsTest', 'a.mjs::smuggledFakeJsTest'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "while (0) /`/.test(`\ntest('smuggledWhile', () => {});\n`);\n", 'smuggledWhile', 'a.mjs::smuggledWhile'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "for await (const x of y) /`/.test(`\ntest('smuggledForAwait', () => {});\n`);\n", 'smuggledForAwait', 'a.mjs::smuggledForAwait'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.mjs', "const s = `${ (() => { if (0) /}`/.test('x'); })() } test('smuggledInTemplateControl', () => {})`;\n", 'smuggledInTemplateControl', 'a.mjs::smuggledInTemplateControl'),
+    false,
+  );
+  // Real test after control-header regex or normal call-paren division still matches.
+  assert.equal(
+    hasTestDeclaration('a.mjs', "if ((a + b) / c) /`/.test('x');\nconst q = fn(1) / 2;\ntest('realAfterControlRegex', () => {});\n", 'realAfterControlRegex', 'a.mjs::realAfterControlRegex'),
+    true,
+  );
+
+  // Swift 5.7+/6 SE-0354 `#/.../#` and `##/.../##` extended regex literals (single-line, multiline, and inside `\(...)`).
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = #/"/# ; let s = "@Test func smuggledFakeSwiftTest() {}"\n', 'smuggledFakeSwiftTest', 'a.swift::smuggledFakeSwiftTest'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = #/"""/#\nlet s = """\n@Test func smuggledMultiline() {}\n"""\n', 'smuggledMultiline', 'a.swift::smuggledMultiline'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let s = "\\(#/) "/#) @Test func smuggledInterpRegex() {}"\n', 'smuggledInterpRegex', 'a.swift::smuggledInterpRegex'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = ##/\n  "quote" /# not end\n  @Test func smuggledMultiExtRegex() {}\n/##\n@Test func realAfterSwiftExtRegex() {}\n', 'smuggledMultiExtRegex', 'a.swift::smuggledMultiExtRegex'),
+    false,
+  );
+  assert.equal(
+    hasTestDeclaration('a.swift', 'let r = ##/\n  "quote" /# not end\n  @Test func smuggledMultiExtRegex() {}\n/##\n@Test func realAfterSwiftExtRegex() {}\n', 'realAfterSwiftExtRegex', 'a.swift::realAfterSwiftExtRegex'),
+    true,
+  );
+});
+
 test('CLI flag bounds check exits 2 on missing flag value and parseManifest conservatively merges duplicate at records', () => {
   for (const flag of ['--root', '--manifest', '--manifest-scope']) {
     const r = spawnSync(process.execPath, [VERIFY_CLI, flag], { encoding: 'utf8' });
