@@ -256,6 +256,20 @@ const Reader = struct {
             receipts.tap.Taps.reads(line.kind_name, line.is_report) or
             (index.added == null and !line.is_report and std.mem.eql(u8, line.kind_name, "computer_added"));
         if (!interesting) {
+            if (!line.read_whole) {
+                _ = r.arena.reset(.retain_capacity);
+                const lines = receipts.parseLines(r.arena.allocator(), line.bytes) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Damaged => {
+                        index.unreadable = true;
+                        return false;
+                    },
+                };
+                if (lines.len != 1) {
+                    index.unreadable = true;
+                    return false;
+                }
+            }
             if (receipts.tap.Tag.of(line.bytes)) |tag| try index.taps.fact(r.gpa, line.at.seq, tag);
             if (index.first_time_ns == null) index.first_time_ns = line.time_ns;
             index.upto = line.at.seq;
@@ -581,4 +595,26 @@ test "a host that a line since taken back made go is in the list again" {
     try std.testing.expect(index.seen.has("h0.example") and !index.seen.has("one-more.example"));
     try std.testing.expectEqual(2001, index.seen.items.get("h2000.example").?.last);
     try std.testing.expect(index.taps.of.values[0].expected);
+}
+
+test "LOW-5: damaged non-interesting record line with duplicate keys sets index.unreadable" {
+    const gpa = std.testing.allocator;
+    const at = 1_764_288_000_000_000_000;
+    for ([_][]const u8{
+        "a=1;a=2",
+        "x={\"k\":1,\"k\":2}",
+    }) |bad_fields| {
+        var sim: io.sim_sys.SimSys = .init(gpa, .{});
+        defer sim.deinit();
+        sim.mkdirDurable("/rec");
+        const ops = sim.ops();
+        var scope = try recorder.Scope.openWithSys(gpa, &ops, "/rec/c1", 1);
+        defer scope.close();
+        try scope.append(at, "model_call", .{ .outside_fact = .boundary }, RawText{ .text = bad_fields });
+        try scope.commit();
+        var index: Index = .{};
+        defer index.deinit(gpa);
+        try index.refresh(gpa, &scope);
+        try std.testing.expect(index.unreadable);
+    }
 }

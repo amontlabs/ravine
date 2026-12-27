@@ -62,6 +62,11 @@ pub fn open(path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     return openUnder(c.AT.FDCWD, path, mode);
 }
 
+/// `open` of a path under an already-open directory descriptor `dir`, without following symlinks.
+pub fn openAt(dir: Fd, name: [:0]const u8, mode: OpenMode) OpenError!Fd {
+    return openUnder(dir, name, mode);
+}
+
 /// `open` of a path under the directory `dir`.
 fn openUnder(dir: Fd, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
     var flags: c.O = .{ .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = mode != .create_exclusive };
@@ -115,7 +120,7 @@ fn openUnder(dir: Fd, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
 /// closed and refused. Status flags are set directly without a redundant `F_GETFL`.
 fn regularFile(fd: Fd, append: bool) OpenError!Fd {
     errdefer close(fd);
-    const st = statAt(fd, null) catch |err| switch (err) {
+    const st = rawStatAt(fd, null) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.NameTooLong, error.StatFailed => return error.OpenFailed,
     };
     if (st.mode & c.S.IFMT != c.S.IFREG) return error.AccessDenied;
@@ -126,6 +131,12 @@ fn regularFile(fd: Fd, append: bool) OpenError!Fd {
 
 pub fn openDir(path: [:0]const u8) OpenError!Fd {
     return openDirAs(c.AT.FDCWD, path, false);
+}
+
+/// Opens the directory `name` under an already-open directory descriptor `dir`, with
+/// `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
+pub fn openDirAt(dir: Fd, name: [:0]const u8) OpenError!Fd {
+    return openDirUnder(dir, name);
 }
 
 /// Opens the directory `name` of the directory `dir`, which is no link.
@@ -316,7 +327,7 @@ pub fn flushDir(path: [:0]const u8) WriteError!void {
     return flushDirFd(fd);
 }
 
-fn flushDirFd(fd: Fd) WriteError!void {
+pub fn flushDirFd(fd: Fd) WriteError!void {
     if (is_darwin) return flush(fd);
     while (true) {
         if (c.fsync(fd) != -1) return;
@@ -411,7 +422,7 @@ fn statError(e: c.E) StatError {
 
 /// The file `path` names under the directory `dir`, without following a link at its end; the
 /// file `dir` is open on when `path` is null.
-fn statAt(dir: Fd, path: ?[*:0]const u8) StatError!Stat {
+fn rawStatAt(dir: Fd, path: ?[*:0]const u8) StatError!Stat {
     if (builtin.os.tag == .linux) return statxAt(dir, path);
     var st: c.Stat = undefined;
     const rc = if (path) |p| c.fstatat(dir, p, &st, c.AT.SYMLINK_NOFOLLOW) else c.fstat(dir, &st);
@@ -456,8 +467,13 @@ pub fn stat(path: [:0]const u8) OpenError!Info {
     return statUnder(c.AT.FDCWD, path);
 }
 
+/// `stat` of `name` under an already-open directory descriptor `dir`, without following symlinks.
+pub fn statAt(dir: Fd, name: [:0]const u8) OpenError!Info {
+    return statUnder(dir, name);
+}
+
 fn statUnder(dir: Fd, path: [:0]const u8) OpenError!Info {
-    const st = statAt(dir, path.ptr) catch |err| switch (err) {
+    const st = rawStatAt(dir, path.ptr) catch |err| switch (err) {
         error.NotFound => return error.NotFound,
         error.AccessDenied => return error.AccessDenied,
         error.NameTooLong => return error.NameTooLong,
@@ -469,7 +485,7 @@ fn statUnder(dir: Fd, path: [:0]const u8) OpenError!Info {
 }
 
 pub fn fstat(fd: Fd) ReadError!Info {
-    const st = statAt(fd, null) catch |err| switch (err) {
+    const st = rawStatAt(fd, null) catch |err| switch (err) {
         error.NotFound, error.AccessDenied, error.NameTooLong, error.StatFailed => return error.ReadFailed,
     };
     return infoOf(st) catch |err| switch (err) {
@@ -496,12 +512,41 @@ pub fn mkdirExclusive(path: [:0]const u8) WriteError!void {
     if (c.mkdir(path.ptr, 0o700) != 0) return error.WriteFailed;
 }
 
+/// `mkdirExclusive` of `name` under an already-open directory descriptor `dir`.
+pub fn mkdirExclusiveAt(dir: Fd, name: [:0]const u8) WriteError!void {
+    if (c.mkdirat(dir, name.ptr, 0o700) != 0) return error.WriteFailed;
+}
+
 pub fn chmod(path: [:0]const u8, mode: c.mode_t) WriteError!void {
     if (c.fchmodat(c.AT.FDCWD, path.ptr, mode, 0) != 0) return error.WriteFailed;
 }
 
 pub fn rename(from: [:0]const u8, to: [:0]const u8) WriteError!void {
     if (c.rename(from.ptr, to.ptr) != 0) return error.WriteFailed;
+}
+
+/// Renames `from` under `from_dir` to `to` under `to_dir`.
+pub fn renameAt(from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) WriteError!void {
+    if (c.renameat(from_dir, from.ptr, to_dir, to.ptr) != 0) return error.WriteFailed;
+}
+
+/// Renames `from` under `from_dir` to `to` under `to_dir`, refusing to overwrite an existing entry.
+pub fn renamePreserveAt(from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) (WriteError || error{AlreadyExists})!void {
+    if (is_darwin) {
+        const rc = renameatx_np(from_dir, from.ptr, to_dir, to.ptr, RENAME_EXCL);
+        if (rc == 0) return;
+        return switch (errnoOf(rc)) {
+            .EXIST => error.AlreadyExists,
+            else => error.WriteFailed,
+        };
+    } else {
+        const rc = std.os.linux.renameat2(from_dir, from.ptr, to_dir, to.ptr, .{ .NOREPLACE = true });
+        return switch (std.os.linux.errno(rc)) {
+            .SUCCESS => {},
+            .EXIST => error.AlreadyExists,
+            else => error.WriteFailed,
+        };
+    }
 }
 
 /// Removes a file; one that is not there is not a failure.
@@ -513,6 +558,11 @@ pub fn unlink(path: [:0]const u8) WriteError!void {
     }
 }
 
+/// `unlink` of `name` under an already-open directory descriptor `dir`.
+pub fn unlinkAt(dir: Fd, name: [:0]const u8) WriteError!void {
+    return unlinkUnder(dir, name, 0);
+}
+
 /// Removes an empty directory; one that is not there is not a failure, and one that holds
 /// anything is.
 pub fn rmdir(path: [:0]const u8) WriteError!void {
@@ -521,6 +571,11 @@ pub fn rmdir(path: [:0]const u8) WriteError!void {
         .NOENT => return,
         else => return error.WriteFailed,
     }
+}
+
+/// `rmdir` of `name` under an already-open directory descriptor `dir`.
+pub fn rmdirAt(dir: Fd, name: [:0]const u8) WriteError!void {
+    return unlinkUnder(dir, name, c.AT.REMOVEDIR);
 }
 
 pub const LockError = error{ AlreadyLocked, LockFailed };
@@ -811,7 +866,7 @@ fn removeDirUnder(gpa: std.mem.Allocator, dir: Fd, name: [:0]const u8, depth: u8
 
 /// What `name` is under the directory `dir`, a link read as itself; null when nothing is there.
 fn kindUnder(dir: Fd, name: [:0]const u8) error{ WriteFailed, NameTooLong }!?Info.Kind {
-    const st = statAt(dir, name.ptr) catch |err| return switch (err) {
+    const st = rawStatAt(dir, name.ptr) catch |err| return switch (err) {
         error.NotFound => null,
         error.NameTooLong => error.NameTooLong,
         error.AccessDenied, error.StatFailed => error.WriteFailed,
@@ -1064,7 +1119,9 @@ pub fn writeFileNew(dir: [:0]const u8, name: []const u8, bytes: []const u8) (Wri
 pub const Placed = enum { renamed, swapped };
 
 extern "c" fn renamex_np(from: [*:0]const u8, to: [*:0]const u8, flags: c_uint) c_int;
+extern "c" fn renameatx_np(fromfd: Fd, from: [*:0]const u8, tofd: Fd, to: [*:0]const u8, flags: c_uint) c_int;
 const RENAME_SWAP: c_uint = 0x2;
+const RENAME_EXCL: c_uint = 0x4;
 
 /// Puts `from` at `to` in one step: renamed when `to` is not there, else the two swapped, so that
 /// the old content is then at `from`. A reader of `to` sees the old or the new, never a mix.
@@ -1080,6 +1137,25 @@ pub fn renameOrSwap(from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
         if (renamex_np(from.ptr, to.ptr, RENAME_SWAP) != 0) return error.WriteFailed;
     } else {
         const rc = std.os.linux.renameat2(c.AT.FDCWD, from.ptr, c.AT.FDCWD, to.ptr, .{ .EXCHANGE = true });
+        if (std.os.linux.errno(rc) != .SUCCESS) return error.WriteFailed;
+    }
+    return .swapped;
+}
+
+/// `renameOrSwap` of two names strictly under an already-open directory descriptor `dir`:
+/// tries non-overwriting rename first (`RENAME_EXCL` / `RENAME_NOREPLACE`), and if `to` already
+/// exists swaps them atomically (`RENAME_SWAP` / `RENAME_EXCHANGE`).
+pub fn renameOrSwapAt(dir: Fd, from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
+    if (renamePreserveAt(dir, from, dir, to)) |_| {
+        return .renamed;
+    } else |err| switch (err) {
+        error.AlreadyExists => {},
+        error.WriteFailed => return error.WriteFailed,
+    }
+    if (is_darwin) {
+        if (renameatx_np(dir, from.ptr, dir, to.ptr, RENAME_SWAP) != 0) return error.WriteFailed;
+    } else {
+        const rc = std.os.linux.renameat2(dir, from.ptr, dir, to.ptr, .{ .EXCHANGE = true });
         if (std.os.linux.errno(rc) != .SUCCESS) return error.WriteFailed;
     }
     return .swapped;
@@ -1154,8 +1230,14 @@ fn namesOf(gpa: std.mem.Allocator, dir: *c.DIR) error{ OpenFailed, OutOfMemory }
 /// one. The read stops at the first entry that is not one of `names`, so a directory of any size
 /// costs at most `names.len + 1` entries read, and nothing is allocated.
 pub fn filesAmong(path: [:0]const u8, names: []const []const u8) OpenError!?u32 {
+    return filesAmongAt(c.AT.FDCWD, path, names);
+}
+
+/// `filesAmong` of the directory `name` under an already-open directory descriptor `dir_fd`,
+/// opened without following a link.
+pub fn filesAmongAt(dir_fd: Fd, name: [:0]const u8, names: []const []const u8) OpenError!?u32 {
     std.debug.assert(names.len <= 32);
-    const fd = try openDir(path);
+    const fd = try openDirUnder(dir_fd, name);
     const dir = c.fdopendir(fd) orelse {
         close(fd);
         return error.OpenFailed;
@@ -1171,14 +1253,14 @@ pub fn filesAmong(path: [:0]const u8, names: []const []const u8) OpenError!?u32 
             return held;
         };
         const name_z: [*:0]const u8 = @ptrCast(&entry.name);
-        const name = std.mem.sliceTo(name_z, 0);
-        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const entry_name = std.mem.sliceTo(name_z, 0);
+        if (std.mem.eql(u8, entry_name, ".") or std.mem.eql(u8, entry_name, "..")) continue;
         const i = for (names, 0..) |n, i| {
-            if (std.mem.eql(u8, n, name)) break i;
+            if (std.mem.eql(u8, n, entry_name)) break i;
         } else return null;
         const bit = @as(u32, 1) << @intCast(i);
         if (held & bit != 0) return null;
-        const st = statAt(fd, name_z) catch |err| switch (err) {
+        const st = rawStatAt(fd, name_z) catch |err| switch (err) {
             error.AccessDenied => return error.AccessDenied,
             error.NotFound, error.NameTooLong, error.StatFailed => return error.OpenFailed,
         };
@@ -1380,7 +1462,9 @@ pub const Sys = struct {
 
     pub const VTable = struct {
         open: *const fn (ctx: *anyopaque, path: [:0]const u8, mode: OpenMode) OpenError!Fd,
+        openAt: *const fn (ctx: *anyopaque, dir: Fd, name: [:0]const u8, mode: OpenMode) OpenError!Fd,
         openDir: *const fn (ctx: *anyopaque, path: [:0]const u8) OpenError!Fd,
+        openDirAt: *const fn (ctx: *anyopaque, dir: Fd, name: [:0]const u8) OpenError!Fd,
         close: *const fn (ctx: *anyopaque, fd: Fd) void,
         writeAll: *const fn (ctx: *anyopaque, fd: Fd, bytes: []const u8) WriteError!void,
         pwriteAll: *const fn (ctx: *anyopaque, fd: Fd, bytes: []const u8, offset: u64) WriteError!void,
@@ -1388,17 +1472,26 @@ pub const Sys = struct {
         preadFull: *const fn (ctx: *anyopaque, fd: Fd, buf: []u8, offset: u64) ReadError!usize,
         flush: *const fn (ctx: *anyopaque, fd: Fd) WriteError!void,
         flushDir: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        flushDirFd: *const fn (ctx: *anyopaque, fd: Fd) WriteError!void,
         truncate: *const fn (ctx: *anyopaque, fd: Fd, len: u64) WriteError!void,
         unlink: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        unlinkAt: *const fn (ctx: *anyopaque, dir: Fd, name: [:0]const u8) WriteError!void,
         rmdir: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        rmdirAt: *const fn (ctx: *anyopaque, dir: Fd, name: [:0]const u8) WriteError!void,
         rename: *const fn (ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!void,
+        renameAt: *const fn (ctx: *anyopaque, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) WriteError!void,
+        renamePreserveAt: *const fn (ctx: *anyopaque, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) (WriteError || error{AlreadyExists})!void,
         renameOrSwap: *const fn (ctx: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!Placed,
+        renameOrSwapAt: *const fn (ctx: *anyopaque, dir: Fd, from: [:0]const u8, to: [:0]const u8) WriteError!Placed,
         mkdirPrivate: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
         mkdirExclusive: *const fn (ctx: *anyopaque, path: [:0]const u8) WriteError!void,
+        mkdirExclusiveAt: *const fn (ctx: *anyopaque, dir: Fd, name: [:0]const u8) WriteError!void,
         stat: *const fn (ctx: *anyopaque, path: [:0]const u8) OpenError!Info,
+        statAt: *const fn (ctx: *anyopaque, dir: Fd, name: [:0]const u8) OpenError!Info,
         fstat: *const fn (ctx: *anyopaque, fd: Fd) ReadError!Info,
         listDir: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, path: [:0]const u8) ListError![][]u8,
         filesAmong: *const fn (ctx: *anyopaque, path: [:0]const u8, names: []const []const u8) OpenError!?u32,
+        filesAmongAt: *const fn (ctx: *anyopaque, dir: Fd, name: [:0]const u8, names: []const []const u8) OpenError!?u32,
         lockExclusive: *const fn (ctx: *anyopaque, fd: Fd) LockError!void,
         realpath: *const fn (ctx: *anyopaque, path: [:0]const u8, buf: *[path_max]u8) OpenError![]const u8,
         geteuid: *const fn (ctx: *anyopaque) Uid,
@@ -1424,8 +1517,16 @@ pub const Sys = struct {
         return s.vtable.open(s.ctx, path, mode);
     }
 
+    pub fn openAt(s: *const Sys, dir: Fd, name: [:0]const u8, mode: OpenMode) OpenError!Fd {
+        return s.vtable.openAt(s.ctx, dir, name, mode);
+    }
+
     pub fn openDir(s: *const Sys, path: [:0]const u8) OpenError!Fd {
         return s.vtable.openDir(s.ctx, path);
+    }
+
+    pub fn openDirAt(s: *const Sys, dir: Fd, name: [:0]const u8) OpenError!Fd {
+        return s.vtable.openDirAt(s.ctx, dir, name);
     }
 
     pub fn close(s: *const Sys, fd: Fd) void {
@@ -1456,6 +1557,10 @@ pub const Sys = struct {
         return s.vtable.flushDir(s.ctx, path);
     }
 
+    pub fn flushDirFd(s: *const Sys, fd: Fd) WriteError!void {
+        return s.vtable.flushDirFd(s.ctx, fd);
+    }
+
     pub fn handOver(s: *const Sys, fd: Fd) WriteError!void {
         return if (s.vtable.handOver) |f| f(s.ctx, fd) else s.flush(fd);
     }
@@ -1468,16 +1573,36 @@ pub const Sys = struct {
         return s.vtable.unlink(s.ctx, path);
     }
 
+    pub fn unlinkAt(s: *const Sys, dir: Fd, name: [:0]const u8) WriteError!void {
+        return s.vtable.unlinkAt(s.ctx, dir, name);
+    }
+
     pub fn rmdir(s: *const Sys, path: [:0]const u8) WriteError!void {
         return s.vtable.rmdir(s.ctx, path);
+    }
+
+    pub fn rmdirAt(s: *const Sys, dir: Fd, name: [:0]const u8) WriteError!void {
+        return s.vtable.rmdirAt(s.ctx, dir, name);
     }
 
     pub fn rename(s: *const Sys, from: [:0]const u8, to: [:0]const u8) WriteError!void {
         return s.vtable.rename(s.ctx, from, to);
     }
 
+    pub fn renameAt(s: *const Sys, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) WriteError!void {
+        return s.vtable.renameAt(s.ctx, from_dir, from, to_dir, to);
+    }
+
+    pub fn renamePreserveAt(s: *const Sys, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) (WriteError || error{AlreadyExists})!void {
+        return s.vtable.renamePreserveAt(s.ctx, from_dir, from, to_dir, to);
+    }
+
     pub fn renameOrSwap(s: *const Sys, from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
         return s.vtable.renameOrSwap(s.ctx, from, to);
+    }
+
+    pub fn renameOrSwapAt(s: *const Sys, dir: Fd, from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
+        return s.vtable.renameOrSwapAt(s.ctx, dir, from, to);
     }
 
     pub fn mkdirPrivate(s: *const Sys, path: [:0]const u8) WriteError!void {
@@ -1488,8 +1613,16 @@ pub const Sys = struct {
         return s.vtable.mkdirExclusive(s.ctx, path);
     }
 
+    pub fn mkdirExclusiveAt(s: *const Sys, dir: Fd, name: [:0]const u8) WriteError!void {
+        return s.vtable.mkdirExclusiveAt(s.ctx, dir, name);
+    }
+
     pub fn stat(s: *const Sys, path: [:0]const u8) OpenError!Info {
         return s.vtable.stat(s.ctx, path);
+    }
+
+    pub fn statAt(s: *const Sys, dir: Fd, name: [:0]const u8) OpenError!Info {
+        return s.vtable.statAt(s.ctx, dir, name);
     }
 
     pub fn fstat(s: *const Sys, fd: Fd) ReadError!Info {
@@ -1502,6 +1635,10 @@ pub const Sys = struct {
 
     pub fn filesAmong(s: *const Sys, path: [:0]const u8, names: []const []const u8) OpenError!?u32 {
         return s.vtable.filesAmong(s.ctx, path, names);
+    }
+
+    pub fn filesAmongAt(s: *const Sys, dir: Fd, name: [:0]const u8, names: []const []const u8) OpenError!?u32 {
+        return s.vtable.filesAmongAt(s.ctx, dir, name, names);
     }
 
     pub fn lockExclusive(s: *const Sys, fd: Fd) LockError!void {
@@ -1636,6 +1773,74 @@ pub const Sys = struct {
         try s.flushDir(dir);
     }
 
+    /// `writeFileAtomic`, strictly under an already-open directory descriptor `dir`.
+    pub fn writeFileAtomicAt(s: *const Sys, dir: Fd, name: [:0]const u8, bytes: []const u8) (WriteError || error{NameTooLong})!void {
+        var tmp_buf: PathBuf = undefined;
+        const new = try s.newFileAt(&tmp_buf, new_file_prefix, dir);
+        errdefer s.unlinkAt(dir, new.name) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        {
+            defer s.close(new.fd);
+            try s.writeAll(new.fd, bytes);
+            try s.flush(new.fd);
+        }
+        try s.renameAt(dir, new.name, dir, name);
+        try s.flushDirFd(dir);
+    }
+
+    /// `writeFileAtomicWith`, strictly under an already-open directory descriptor `dir`.
+    pub fn writeFileAtomicAtWith(s: *const Sys, dir: Fd, name: [:0]const u8, ctx: anytype, comptime write: anytype) !void {
+        var tmp_buf: PathBuf = undefined;
+        const new = try s.newFileAt(&tmp_buf, new_file_prefix, dir);
+        errdefer s.unlinkAt(dir, new.name) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        {
+            defer s.close(new.fd);
+            var buf: [64 << 10]u8 = undefined;
+            var fw: FdWriter = .{ .sys = s, .fd = new.fd, .interface = .{ .vtable = &.{ .drain = FdWriter.drain }, .buffer = &buf } };
+            try write(ctx, &fw.interface);
+            try fw.interface.flush();
+            try s.flush(new.fd);
+        }
+        try s.renameAt(dir, new.name, dir, name);
+        try s.flushDirFd(dir);
+    }
+
+    /// Writes `bytes` as `name` strictly under `dir`, creating a temp file with
+    /// `O_CREAT | O_EXCL | O_NOFOLLOW`, flushing it, placing it with `renamePreserveAt`
+    /// (refusing to overwrite any existing entry), and flushing `dir`.
+    pub fn writeFileExclusiveAt(s: *const Sys, dir: Fd, name: [:0]const u8, bytes: []const u8) (WriteError || error{ AlreadyExists, NameTooLong })!void {
+        var tmp_buf: PathBuf = undefined;
+        const new = try s.newFileAt(&tmp_buf, new_file_prefix, dir);
+        errdefer s.unlinkAt(dir, new.name) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        {
+            defer s.close(new.fd);
+            try s.writeAll(new.fd, bytes);
+            try s.flush(new.fd);
+        }
+        try s.renamePreserveAt(dir, new.name, dir, name);
+        try s.flushDirFd(dir);
+    }
+
+    /// Makes an empty file under `dir`, under a name that begins with `prefix` and no other file has.
+    fn newFileAt(s: *const Sys, name_buf: *PathBuf, prefix: []const u8, dir: Fd) (WriteError || error{NameTooLong})!struct { name: [:0]const u8, fd: Fd } {
+        var raw_buf: [96]u8 = undefined;
+        const raw_name = s.uniqueName(&raw_buf, prefix) catch |err| switch (err) {
+            error.EntropyFailed => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        const name = try pathZ(name_buf, "{s}", .{raw_name});
+        const fd = s.openAt(dir, name, .create_exclusive) catch |err| switch (err) {
+            error.NotFound, error.AccessDenied, error.OpenFailed, error.AlreadyExists => return error.WriteFailed,
+            error.NameTooLong => return error.NameTooLong,
+        };
+        return .{ .name = name, .fd = fd };
+    }
+
     /// Makes an empty file in `dir`, under a name that begins with `prefix` and no other file has.
     fn newFile(s: *const Sys, path_buf: *PathBuf, prefix: []const u8, dir: [:0]const u8) (WriteError || error{NameTooLong})!struct { path: [:0]const u8, fd: Fd } {
         var name_buf: [96]u8 = undefined;
@@ -1699,7 +1904,9 @@ var real_ctx: u8 = 0;
 
 const real_vtable: Sys.VTable = .{
     .open = Real.open,
+    .openAt = Real.openAt,
     .openDir = Real.openDir,
+    .openDirAt = Real.openDirAt,
     .close = Real.close,
     .writeAll = Real.writeAll,
     .pwriteAll = Real.pwriteAll,
@@ -1707,17 +1914,26 @@ const real_vtable: Sys.VTable = .{
     .preadFull = Real.preadFull,
     .flush = Real.flush,
     .flushDir = Real.flushDir,
+    .flushDirFd = Real.flushDirFd,
     .truncate = Real.truncate,
     .unlink = Real.unlink,
+    .unlinkAt = Real.unlinkAt,
     .rmdir = Real.rmdir,
+    .rmdirAt = Real.rmdirAt,
     .rename = Real.rename,
+    .renameAt = Real.renameAt,
+    .renamePreserveAt = Real.renamePreserveAt,
     .renameOrSwap = Real.renameOrSwap,
+    .renameOrSwapAt = Real.renameOrSwapAt,
     .mkdirPrivate = Real.mkdirPrivate,
     .mkdirExclusive = Real.mkdirExclusive,
+    .mkdirExclusiveAt = Real.mkdirExclusiveAt,
     .stat = Real.stat,
+    .statAt = Real.statAt,
     .fstat = Real.fstat,
     .listDir = Real.listDir,
     .filesAmong = Real.filesAmong,
+    .filesAmongAt = Real.filesAmongAt,
     .lockExclusive = Real.lockExclusive,
     .realpath = Real.realpath,
     .geteuid = Real.geteuid,
@@ -1768,8 +1984,14 @@ const Real = struct {
     fn open(_: *anyopaque, path: [:0]const u8, mode: OpenMode) OpenError!Fd {
         return file.open(path, mode);
     }
+    fn openAt(_: *anyopaque, dir: Fd, name: [:0]const u8, mode: OpenMode) OpenError!Fd {
+        return file.openAt(dir, name, mode);
+    }
     fn openDir(_: *anyopaque, path: [:0]const u8) OpenError!Fd {
         return file.openDir(path);
+    }
+    fn openDirAt(_: *anyopaque, dir: Fd, name: [:0]const u8) OpenError!Fd {
+        return file.openDirAt(dir, name);
     }
     fn close(_: *anyopaque, fd: Fd) void {
         file.close(fd);
@@ -1792,6 +2014,9 @@ const Real = struct {
     fn flushDir(_: *anyopaque, path: [:0]const u8) WriteError!void {
         return file.flushDir(path);
     }
+    fn flushDirFd(_: *anyopaque, fd: Fd) WriteError!void {
+        return file.flushDirFd(fd);
+    }
     fn handOver(_: *anyopaque, fd: Fd) WriteError!void {
         return file.handOver(fd);
     }
@@ -1801,14 +2026,29 @@ const Real = struct {
     fn unlink(_: *anyopaque, path: [:0]const u8) WriteError!void {
         return file.unlink(path);
     }
+    fn unlinkAt(_: *anyopaque, dir: Fd, name: [:0]const u8) WriteError!void {
+        return file.unlinkAt(dir, name);
+    }
     fn rmdir(_: *anyopaque, path: [:0]const u8) WriteError!void {
         return file.rmdir(path);
+    }
+    fn rmdirAt(_: *anyopaque, dir: Fd, name: [:0]const u8) WriteError!void {
+        return file.rmdirAt(dir, name);
     }
     fn rename(_: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!void {
         return file.rename(from, to);
     }
+    fn renameAt(_: *anyopaque, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) WriteError!void {
+        return file.renameAt(from_dir, from, to_dir, to);
+    }
+    fn renamePreserveAt(_: *anyopaque, from_dir: Fd, from: [:0]const u8, to_dir: Fd, to: [:0]const u8) (WriteError || error{AlreadyExists})!void {
+        return file.renamePreserveAt(from_dir, from, to_dir, to);
+    }
     fn renameOrSwap(_: *anyopaque, from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
         return file.renameOrSwap(from, to);
+    }
+    fn renameOrSwapAt(_: *anyopaque, dir: Fd, from: [:0]const u8, to: [:0]const u8) WriteError!Placed {
+        return file.renameOrSwapAt(dir, from, to);
     }
     fn mkdirPrivate(_: *anyopaque, path: [:0]const u8) WriteError!void {
         return file.mkdirPrivate(path);
@@ -1816,8 +2056,14 @@ const Real = struct {
     fn mkdirExclusive(_: *anyopaque, path: [:0]const u8) WriteError!void {
         return file.mkdirExclusive(path);
     }
+    fn mkdirExclusiveAt(_: *anyopaque, dir: Fd, name: [:0]const u8) WriteError!void {
+        return file.mkdirExclusiveAt(dir, name);
+    }
     fn stat(_: *anyopaque, path: [:0]const u8) OpenError!Info {
         return file.stat(path);
+    }
+    fn statAt(_: *anyopaque, dir: Fd, name: [:0]const u8) OpenError!Info {
+        return file.statAt(dir, name);
     }
     fn fstat(_: *anyopaque, fd: Fd) ReadError!Info {
         return file.fstat(fd);
@@ -1827,6 +2073,9 @@ const Real = struct {
     }
     fn filesAmong(_: *anyopaque, path: [:0]const u8, names: []const []const u8) OpenError!?u32 {
         return file.filesAmong(path, names);
+    }
+    fn filesAmongAt(_: *anyopaque, dir: Fd, name: [:0]const u8, names: []const []const u8) OpenError!?u32 {
+        return file.filesAmongAt(dir, name, names);
     }
     fn lockExclusive(_: *anyopaque, fd: Fd) LockError!void {
         return file.lockExclusive(fd);

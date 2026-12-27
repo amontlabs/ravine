@@ -33,6 +33,16 @@ pub fn write(s: *const Sys, dir: [:0]const u8, m: Machine) WriteError!void {
     s.writeFileAtomic(dir, file_name, text) catch return error.IoFailed;
 }
 
+/// Writes `m` in the already-open folder `dir_fd`, refusing to overwrite an existing `machine.json`.
+pub fn writeExclusiveAt(s: *const Sys, dir_fd: sys.Fd, m: Machine) (WriteError || error{AlreadyExists})!void {
+    var buf: [text_max]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{{\"cpus\":{d},\"memory_mib\":{d}}}\n", .{ m.cpus, m.memory_mib }) catch return error.IoFailed;
+    s.writeFileExclusiveAt(dir_fd, file_name, text) catch |err| return switch (err) {
+        error.AlreadyExists => error.AlreadyExists,
+        error.WriteFailed, error.NameTooLong => error.IoFailed,
+    };
+}
+
 pub const ReadError = error{
     IoFailed,
     /// The file is there and holds no CPUs and memory a recipe may ask for.

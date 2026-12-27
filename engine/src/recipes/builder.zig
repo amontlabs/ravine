@@ -724,21 +724,35 @@ pub const Stamped = struct {
     disk_bytes: u64,
 };
 
-/// Makes the disk of a new computer in `computer_dir`, which is there and holds no disk: a
-/// copy of the kept disk of `key`, as large as `asked` when the kept disk is smaller, which its file
-/// system then grows to as the computer starts (`nix.writeBuildScript`), the CPUs and the memory
-/// asked for (`machine`), and a new `fork.token`. The token is durable before the disk appears, and the disk appears whole.
+/// Makes the disk of a new computer in `computer_dir`, which is there and holds no disk, token or
+/// machine config: a copy of the kept disk of `key`, as large as `asked` when the kept disk is
+/// smaller, which its file system then grows to as the computer starts (`nix.writeBuildScript`),
+/// the CPUs and the memory asked for (`machine`), and a new `fork.token`. Pins `computer_dir`
+/// once via `O_DIRECTORY | O_NOFOLLOW` and delegates to `stampAt`.
 pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.CacheKey, computer_dir: []const u8, asked: Asked) Error!Stamped {
     const s = cfg.s;
     if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
-
     var dir_buf: sys.PathBuf = undefined;
     const computer = sys.pathZ(&dir_buf, "{s}", .{computer_dir}) catch return error.IoFailed;
-    var final_buf: sys.PathBuf = undefined;
-    const final = sys.pathZ(&final_buf, "{s}/{s}", .{ computer_dir, store.disk_file }) catch return error.IoFailed;
-    if (s.stat(final)) |_| return error.AlreadyThere else |err| switch (err) {
-        error.NotFound => {},
-        error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.IoFailed,
+    const dest_fd = s.openDir(computer) catch return error.IoFailed;
+    defer s.close(dest_fd);
+    return stampAt(gpa, cfg, key, dest_fd, asked);
+}
+
+/// `stamp` strictly relative to an already-open, pinned directory descriptor `dest_fd`.
+/// Verifies `disk.raw`, `fork.token`, and `machine.json` are all absent via `fstatat(dest_fd, ...)`,
+/// writes `machine.json` and `fork.token` exclusively relative to `dest_fd`, and publishes
+/// `disk.raw` via non-overwriting `renamePreserveAt`. The token is durable before the disk
+/// appears, and the disk appears whole.
+pub fn stampAt(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.CacheKey, dest_fd: sys.Fd, asked: Asked) Error!Stamped {
+    const s = cfg.s;
+    if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
+
+    for ([_][:0]const u8{ store.disk_file, fork_token_file, machine.file_name }) |existing| {
+        if (s.statAt(dest_fd, existing)) |_| return error.AlreadyThere else |err| switch (err) {
+            error.NotFound => {},
+            error.AccessDenied, error.OpenFailed, error.NameTooLong, error.AlreadyExists => return error.IoFailed,
+        }
     }
 
     var held = try takeLock(cfg, key);
@@ -747,10 +761,14 @@ pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.Cache
     if (!try isPublished(cfg, gpa, key, 0)) return error.NotBuilt;
     try sweepEntry(cfg, gpa, key);
 
+    var entry_dir_buf: sys.PathBuf = undefined;
+    const entry_dir = try entryPath(&entry_dir_buf, cfg, key, "");
     var disk_buf: sys.PathBuf = undefined;
     const disk = try entryPath(&disk_buf, cfg, key, store.disk_file);
     var name_buf: [64]u8 = undefined;
     const copy_name = s.uniqueName(&name_buf, stamp_prefix) catch return error.IoFailed;
+    var copy_name_z_buf: sys.PathBuf = undefined;
+    const copy_name_z = sys.pathZ(&copy_name_z_buf, "{s}", .{copy_name}) catch return error.IoFailed;
     var copy_buf: sys.PathBuf = undefined;
     const copy = try entryPath(&copy_buf, cfg, key, copy_name);
 
@@ -761,13 +779,37 @@ pub fn stamp(gpa: std.mem.Allocator, cfg: *const Config, key: *const store.Cache
     try flushFile(s, copy);
     const info = s.stat(copy) catch return error.IoFailed;
 
-    machine.write(s, computer, asked.machine) catch return error.IoFailed;
+    var disk_placed = false;
+    var wrote_machine = false;
+    errdefer if (!disk_placed and wrote_machine) s.unlinkAt(dest_fd, machine.file_name) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    machine.writeExclusiveAt(s, dest_fd, asked.machine) catch |err| return switch (err) {
+        error.AlreadyExists => error.AlreadyThere,
+        error.IoFailed => error.IoFailed,
+    };
+    wrote_machine = true;
+
     var raw: [token_len / 2]u8 = undefined;
     s.randomBytes(&raw) catch return error.IoFailed;
     const token = std.fmt.bytesToHex(raw, .lower);
-    s.writeFileAtomic(computer, fork_token_file, &token) catch return error.IoFailed;
+    var wrote_token = false;
+    errdefer if (!disk_placed and wrote_token) s.unlinkAt(dest_fd, fork_token_file) catch |err| switch (err) {
+        error.WriteFailed => {},
+    };
+    s.writeFileExclusiveAt(dest_fd, fork_token_file, &token) catch |err| return switch (err) {
+        error.AlreadyExists => error.AlreadyThere,
+        error.WriteFailed, error.NameTooLong => error.IoFailed,
+    };
+    wrote_token = true;
 
-    s.rename(copy, final) catch return error.IoFailed;
-    s.flushDir(computer) catch return error.IoFailed;
+    const entry_fd = s.openDir(entry_dir) catch return error.IoFailed;
+    defer s.close(entry_fd);
+    s.renamePreserveAt(entry_fd, copy_name_z, dest_fd, store.disk_file) catch |err| return switch (err) {
+        error.AlreadyExists => error.AlreadyThere,
+        error.WriteFailed => error.IoFailed,
+    };
+    disk_placed = true;
+    s.flushDirFd(dest_fd) catch return error.IoFailed;
     return .{ .token = token, .disk_bytes = info.size };
 }

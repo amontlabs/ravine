@@ -1409,27 +1409,117 @@ const KernelReportSummary = struct {
         return null;
     }
 
-    /// Tries to fold a canonical `{"inside":"kernel_ring"}` report line (`file`, `process`, or
-    /// `connection`) into the summary. Returns false for every other report so it prints verbatim.
+    /// Tries to fold a top-level `{"inside":"kernel_ring"}` report line (`file`, `process`, or
+    /// `connection`) into the summary. Anchored strictly to the top-level envelope and top-level
+    /// `"op"` field so nested payloads cannot hide non-`kernel_ring` reports or forge counts.
     fn takeRaw(self: *KernelReportSummary, raw: []const u8, src: anytype) !bool {
-        const marker = "\"source\":{\"inside\":\"kernel_ring\"},\"is\":\"report\",\"kind\":\"";
-        const pos = std.mem.indexOf(u8, raw, marker) orelse return false;
-        const after_kind = raw[pos + marker.len ..];
-        const kind_end = std.mem.indexOfScalar(u8, after_kind, '"') orelse return false;
-        const kind = after_kind[0..kind_end];
-        const ki = kindIndex(kind) orelse return false;
-
-        // Fast-path `"op":"..."`, falling back to parsed fields if formatted unusually.
-        const op_val: ?[]const u8 = blk: {
-            const op_key = "\"op\":\"";
-            if (std.mem.indexOf(u8, after_kind[kind_end..], op_key)) |op_at| {
-                const rest = after_kind[kind_end + op_at + op_key.len ..];
-                if (std.mem.indexOfScalar(u8, rest, '"')) |end| break :blk rest[0..end];
-            }
-            const parsed = try src.parseRaw(raw);
-            break :blk strField(parsed.object, "op");
+        if (try takeCanonical(raw)) |matched| {
+            const ki = matched.kind_idx orelse return false;
+            const op_val = if (matched.op_known) matched.op else strField((try src.parseRaw(raw)).object, "op");
+            self.record(ki, op_val);
+            return true;
+        }
+        const parsed = try src.parseRaw(raw);
+        if (parsed.is_fact) return false;
+        const source_obj = switch (parsed.object.get("source") orelse return false) {
+            .object => |o| o,
+            else => return false,
         };
+        if (source_obj.count() != 1) return false;
+        const inside = strField(source_obj, "inside") orelse return false;
+        if (!std.mem.eql(u8, inside, "kernel_ring")) return false;
+        const ki = kindIndex(parsed.kind) orelse return false;
+        self.record(ki, strField(parsed.object, "op"));
+        return true;
+    }
 
+    const Canonical = struct {
+        kind_idx: ?usize,
+        op_known: bool = false,
+        op: ?[]const u8 = null,
+    };
+
+    /// Zero-alloc anchored parser for canonical recorder envelopes (`{"v":1|2,"seq":...}`).
+    /// Returns `null` if the line does not follow canonical layout (caller falls back to DOM).
+    fn takeCanonical(raw: []const u8) error{}!?Canonical {
+        var pos: usize = 0;
+        if (!consumeLit(raw, &pos, "{\"v\":1,\"seq\":") and !consumeLit(raw, &pos, "{\"v\":2,\"seq\":")) return null;
+        pos += scanSimpleUintLen(raw[pos..]) orelse return null;
+        if (!consumeLit(raw, &pos, ",\"prev\":\"")) return null;
+        pos += (scanSimpleJsonStr(raw[pos..]) orelse return null).len + 1;
+        if (!consumeLit(raw, &pos, ",\"time\":\"")) return null;
+        pos += (scanSimpleJsonStr(raw[pos..]) orelse return null).len + 1;
+        if (!consumeLit(raw, &pos, ",\"computer\":\"")) return null;
+        pos += (scanSimpleJsonStr(raw[pos..]) orelse return null).len + 1;
+        if (!consumeLit(raw, &pos, ",\"source\":{")) return null;
+        const is_kernel_ring = if (consumeLit(raw, &pos, "\"inside\":\"kernel_ring\"}"))
+            true
+        else if (consumeLit(raw, &pos, "\"engine_event\":")) blk: {
+            pos += scanSimpleUintLen(raw[pos..]) orelse return null;
+            if (consumeLit(raw, &pos, ",\"history\":\"")) {
+                pos += (scanSimpleJsonStr(raw[pos..]) orelse return null).len + 1;
+            }
+            if (!consumeLit(raw, &pos, "}")) return null;
+            break :blk false;
+        } else if (consumeLit(raw, &pos, "\"outside\":\"") or consumeLit(raw, &pos, "\"inside\":\"")) blk: {
+            pos += (scanSimpleJsonStr(raw[pos..]) orelse return null).len + 1;
+            if (!consumeLit(raw, &pos, "}")) return null;
+            break :blk false;
+        } else return null;
+        if (!is_kernel_ring) return .{ .kind_idx = null };
+
+        if (!consumeLit(raw, &pos, ",\"is\":\"")) return null;
+        if (consumeLit(raw, &pos, "fact\"")) return .{ .kind_idx = null };
+        if (!consumeLit(raw, &pos, "report\"")) return null;
+        if (!consumeLit(raw, &pos, ",\"kind\":\"")) return null;
+        const kind = scanSimpleJsonStr(raw[pos..]) orelse return null;
+        pos += kind.len + 1;
+        const ki = kindIndex(kind) orelse return .{ .kind_idx = null };
+
+        // Scan only top-level flat tail fields for `"op":"..."`. On any nested value or escape,
+        // return `op_known = false` so `takeRaw` extracts top-level `"op"` from `src.parseRaw`.
+        if (consumeLit(raw, &pos, ",\"count\":{\"id\":")) {
+            pos += scanSimpleUintLen(raw[pos..]) orelse return .{ .kind_idx = ki };
+            if (!consumeLit(raw, &pos, ",\"n\":")) return .{ .kind_idx = ki };
+            pos += scanSimpleUintLen(raw[pos..]) orelse return .{ .kind_idx = ki };
+            if (!consumeLit(raw, &pos, "}")) return .{ .kind_idx = ki };
+        }
+        var op_val: ?[]const u8 = null;
+        while (pos < raw.len and raw[pos] == ',') {
+            pos += 1;
+            if (pos >= raw.len or raw[pos] != '"') return .{ .kind_idx = ki };
+            pos += 1;
+            const k = scanSimpleJsonStr(raw[pos..]) orelse return .{ .kind_idx = ki };
+            pos += k.len + 1;
+            if (pos >= raw.len or raw[pos] != ':') return .{ .kind_idx = ki };
+            pos += 1;
+            if (pos >= raw.len) return .{ .kind_idx = ki };
+            switch (raw[pos]) {
+                '"' => {
+                    pos += 1;
+                    const v = scanSimpleJsonStr(raw[pos..]) orelse return .{ .kind_idx = ki };
+                    pos += v.len + 1;
+                    if (std.mem.eql(u8, k, "op")) op_val = v;
+                },
+                '0'...'9' => {
+                    pos += scanSimpleUintLen(raw[pos..]) orelse return .{ .kind_idx = ki };
+                },
+                '-' => {
+                    pos += 1;
+                    if (pos >= raw.len or raw[pos] < '1' or raw[pos] > '9') return .{ .kind_idx = ki };
+                    pos += scanSimpleUintLen(raw[pos..]) orelse return .{ .kind_idx = ki };
+                },
+                't' => if (!consumeLit(raw, &pos, "true")) return .{ .kind_idx = ki },
+                'f' => if (!consumeLit(raw, &pos, "false")) return .{ .kind_idx = ki },
+                'n' => if (!consumeLit(raw, &pos, "null")) return .{ .kind_idx = ki },
+                else => return .{ .kind_idx = ki },
+            }
+        }
+        if (pos + 1 != raw.len or raw[pos] != '}') return .{ .kind_idx = ki };
+        return .{ .kind_idx = ki, .op_known = true, .op = op_val };
+    }
+
+    fn record(self: *KernelReportSummary, ki: usize, op_val: ?[]const u8) void {
         self.total += 1;
         self.by_kind[ki] += 1;
         if (op_val) |op| {
@@ -1437,7 +1527,6 @@ const KernelReportSummary = struct {
         } else {
             self.other_op += 1;
         }
-        return true;
     }
 
     fn writeMd(self: *const KernelReportSummary, w: *std.Io.Writer, include_record: bool) std.Io.Writer.Error!void {
@@ -3371,4 +3460,42 @@ test "intField, idField, causalMarks, and parseLines accept u64 values >= 2^63" 
     const causals = try causalMarks(arena.allocator(), lines);
     try std.testing.expectEqual(@as(usize, 2), causals.len);
     try std.testing.expectEqual(@as(?u64, big1), causals[1].parent);
+}
+
+test "MEDIUM-3: non-kernel_ring report embedding kernel_ring marker stays visible and does not forge summary counts" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\{"v":1,"seq":1,"prev":"00","time":"2026-11-28T10:00:00.000000000Z","computer":"c1","source":{"inside":"cli_report"},"is":"report","kind":"note","text":"must-stay-visible","x":{"source":{"inside":"kernel_ring"},"is":"report","kind":"process","op":"ptrace"}}
+        \\{"v":1,"seq":2,"prev":"00","time":"2026-11-28T10:00:01.000000000Z","computer":"c1","source":{"inside":"kernel_ring"},"is":"report","kind":"process","nested":{"op":"ptrace"},"op":"exec","pid":12}
+        \\{"v":1,"seq":3,"prev":"00","time":"2026-11-28T10:00:02.000000000Z","computer":"c1","source":{"engine_event":1},"is":"fact","kind":"computer_checkpoint","computer_id":1,"checkpoint":1,"parent":null,"taken":true}
+        \\
+    ;
+    const lines = try parseLines(arena, text);
+    const r: Receipt = .{ .id = 1, .computer = "main", .from_checkpoint = null, .to_checkpoint = 1, .from_time = null, .to_time = "2026-11-28T10:00:02.000000000Z", .from_time_ns = null, .to_time_ns = 0, .lines = lines };
+    const md = try render(arena, &r, .markdown, false, false);
+    const reports_at = std.mem.indexOf(u8, md, "## Reports (unverified)").?;
+    const reports = md[reports_at..];
+    try std.testing.expect(std.mem.indexOf(u8, reports, "must-stay-visible") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reports, "`kernel_ring` 1 report (`process`: 1; `exec`: 1; export with `--include-record`, JSONL, or bundle for every line)") != null);
+}
+
+test "LOW-5: Tap.fact caps spans cleanly without unbounded growth" {
+    const gpa = std.testing.allocator;
+    var taps: tap.Taps = .init(true);
+    defer taps.deinit(gpa);
+    const total: usize = tap.Tap.spans_max + 256;
+    for (0..total) |i| {
+        const since: u64 = @intCast(total - i);
+        try taps.fact(gpa, @intCast(i + 1), .{ .which = .disk_tap, .since = since });
+    }
+    const disk = taps.of.getPtrConst(.disk_tap);
+    try std.testing.expectEqual(tap.Tap.spans_max, disk.spans.items.len);
+    try std.testing.expect(disk.spans_cut);
+    // Overflowed lines (seq spans_max+1 .. total) remain covered by Tap.window (fail-closed).
+    const stretch: tap.Stretch = .{ .id = 10, .seq = total + 1, .before = 0, .restored = false };
+    const win = taps.window(&stretch, null).?;
+    try std.testing.expect(win[0] <= tap.Tap.spans_max);
+    try std.testing.expectEqual(@as(u64, total), win[1]);
 }
