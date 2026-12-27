@@ -2082,14 +2082,8 @@ test "HIGH-2: builder.stamp does not overwrite disk.raw created mid-stamp or fol
 
     // 2. Mid-stamp parent symlink swap: parent renamed away and replaced with symlink to victim dir.
     {
-        var rnd: [8]u8 = undefined;
-        try sys.randomBytes(&rnd);
-        var raw_buf: sys.PathBuf = undefined;
-        const raw = try sys.pathZ(&raw_buf, "/tmp/ravine-stamp-swap-{x}", .{std.mem.readInt(u64, &rnd, .little)});
-        try sys.mkdirExclusive(raw);
-        defer sys.removeTreeQuiet(gpa, raw, 6);
         var real_buf: [sys.path_max]u8 = undefined;
-        const base = try sys.realpath(raw, &real_buf);
+        const base = try sys.realpath(h.tmp.path(), &real_buf);
         var parent_buf: sys.PathBuf = undefined;
         const parent = try sys.pathZ(&parent_buf, "{s}/parent", .{base});
         var moved_buf: sys.PathBuf = undefined;
