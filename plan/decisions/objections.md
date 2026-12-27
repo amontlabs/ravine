@@ -69,3 +69,23 @@ traffic, disk diffs, and automatic whole-machine rollback.
 ## Checked against harness-scoped host credential proxies, 9 December 2026
 
 An agent's part, 9 December 2026. Distinguished Ravine from harness-scoped host credential proxies that intercept tokens for a single agent CLI on the host: moving credentials into one harness's proxy still leaves arbitrary shell commands, build scripts, and other agent programs running on the host without virtual-machine isolation, without untamperable disk and network facts recorded outside the machine, and without whole-machine checkpoints and rollback.
+
+## Checked against host-process sandboxes (`nono` and `sandlock`), 27 December 2026
+
+An agent's part, 27 December 2026. Checked `nono` (`nolabs-ai/nono`) and `sandlock`
+(`multikernel/sandlock`, arXiv:2605.26298) from their public docs, repositories, issues and paper
+(neither binary was run or audited line by line). Both are Apache-2.0 open-source local engines
+with no account gate, making the prior "open-source local engine with no mandatory account" claim
+too broad on its own. `nono` runs on macOS (deprecated Seatbelt `sandbox_init`) and Linux/WSL2
+(Landlock), with proxy credential injection, L7 HTTP rules, project-directory rollback snapshots,
+Sigstore skill attestation and a genuinely tamper-evident out-of-sandbox supervisor audit trail
+(hash-chained events, Merkle root, P-256 signature and offline `nono audit verify`). `sandlock`
+runs on Linux 6.12+ only (Landlock ABI v6, `seccomp-bpf` and `seccomp-notify`; no native macOS
+support), with ~5 ms startup, supervisor credential injection, HTTP/HTTPS MITM ACLs, async
+approval callbacks and CoW workspace branching (`BranchFS` / seccomp COW). Both confine an
+unprivileged host process on a shared kernel rather than giving an agent an isolated virtual
+machine with `sudo`, local databases and whole-machine checkpoints and forks, and on macOS `nono`
+inherits Seatbelt compromises (no arbitrary remote-port filtering, localhost-vs-proxy exposure
+tradeoffs and `mDNSResponder` DNS edge cases). Updated the "Sandbox products already exist."
+answer to distinguish host-process tools from VM tools accurately and dropped the unbuilt "run
+macOS computers" claim from the current-state contrast.
