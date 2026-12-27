@@ -5459,3 +5459,173 @@ test "host narrowing timed out followed by restartGvproxy or applyPolicy does no
     try testing.expect(!try boundaryHostGetsSecret(run.r, "h2.example.com"));
     try run.stop();
 }
+
+test "a fork refuses an unsure disk or an unflushed checkpoint moment" {
+    // Case 1: `flushDisk()` fails after `moment(2)`, leaving `ckpt-2.idx` on disk with `disk_unsure == true`.
+    {
+        var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+        defer w.remove();
+        var run: Running = undefined;
+        try run.start(&w, 1);
+        defer run.end();
+
+        try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+
+        const FailDiskSync = struct {
+            var real: *const storage.io.StorageIo.VTable = undefined;
+            var disk_handle: storage.io.Handle = undefined;
+            var vtable: storage.io.StorageIo.VTable = undefined;
+
+            fn fullsync(ctx: *anyopaque, h: storage.io.Handle) storage.io.Error!void {
+                if (h.id == disk_handle.id) return error.Failed;
+                return real.fullsync(ctx, h);
+            }
+        };
+        const st = &run.r.store.?;
+        FailDiskSync.real = st.s.vtable;
+        FailDiskSync.disk_handle = st.disk;
+        FailDiskSync.vtable = st.s.vtable.*;
+        FailDiskSync.vtable.fullsync = FailDiskSync.fullsync;
+        st.s.vtable = &FailDiskSync.vtable;
+
+        try expectErr(.failed, try ask(run.r, .{ .checkpoint = .{ .id = 2 } }));
+        st.s.vtable = FailDiskSync.real;
+        try testing.expect(st.disk_unsure);
+
+        // Neither the failed checkpoint (2) nor an earlier checkpoint (1) may be forked while `disk_unsure` holds.
+        var dest2_buf: sys.PathBuf = undefined;
+        const dest2 = try sys.pathZ(&dest2_buf, "{s}/computers/c-00000000000f0e12", .{w.data()});
+        try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 2, .dest_dir = dest2, .fork_id = 12 } }));
+        try testing.expectError(error.NotFound, sys.stat(dest2));
+
+        var dest1_buf: sys.PathBuf = undefined;
+        const dest1 = try sys.pathZ(&dest1_buf, "{s}/computers/c-00000000000f0e11", .{w.data()});
+        try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest1, .fork_id = 11 } }));
+        try testing.expectError(error.NotFound, sys.stat(dest1));
+
+        try run.stop();
+    }
+
+    // Case 2: `moment(1)` created `ckpt-1.idx` and is still in `store.moments` (before `flushDisk()`).
+    {
+        var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+        defer w.remove();
+        var run: Running = undefined;
+        try run.start(&w, 1);
+        defer run.end();
+
+        run.r.hook.enter();
+        try run.r.store.?.moment(1);
+        run.r.hook.leave();
+        try testing.expect(!run.r.store.?.disk_unsure);
+        try testing.expectEqual(@as(usize, 1), run.r.store.?.moment_count);
+        try testing.expectEqual(@as(u64, 1), run.r.store.?.moments[0]);
+
+        var dest_buf: sys.PathBuf = undefined;
+        const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e13", .{w.data()});
+        try expectErr(.refused, try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest, .fork_id = 13 } }));
+        try testing.expectError(error.NotFound, sys.stat(dest));
+
+        // Once `flushDisk()` takes the moment, forking checkpoint 1 succeeds.
+        var taken_buf: [storage.delta.moments_max]u64 = undefined;
+        const taken = try run.r.hook.flushDisk(&taken_buf);
+        try testing.expectEqualSlices(u64, &.{1}, taken);
+        try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest, .fork_id = 13 } }));
+        try run.stop();
+    }
+}
+
+test "a fork of a running computer flushes both destination and source directories after renaming the disk" {
+    const Spy = struct {
+        var dest_path: []const u8 = "";
+        var src_path: []const u8 = "";
+        var dest_disk_path: [:0]const u8 = "";
+        var src_fork_path: [:0]const u8 = "";
+        var flushed_dest = false;
+        var flushed_src = false;
+        var dest_after_rename = false;
+        var src_after_rename = false;
+        var fail_on: enum { none, dest, src } = .none;
+
+        fn reset() void {
+            flushed_dest = false;
+            flushed_src = false;
+            dest_after_rename = false;
+            src_after_rename = false;
+            fail_on = .none;
+        }
+
+        fn flushDir(path: [:0]const u8) sys.WriteError!void {
+            const disk_there = if (sys.stat(dest_disk_path)) |_| true else |_| false;
+            const src_gone = if (sys.stat(src_fork_path)) |_| false else |_| true;
+            if (std.mem.eql(u8, path, dest_path)) {
+                flushed_dest = true;
+                dest_after_rename = disk_there and src_gone;
+                if (fail_on == .dest) return error.WriteFailed;
+            } else if (std.mem.eql(u8, path, src_path)) {
+                flushed_src = true;
+                src_after_rename = disk_there and src_gone;
+                if (fail_on == .src) return error.WriteFailed;
+            }
+            return sys.flushDir(path);
+        }
+    };
+
+    var w = try World.make(1, .{ .epoch = 1, .mode = .closed });
+    defer w.remove();
+    var run: Running = undefined;
+    try run.start(&w, 1);
+    defer run.end();
+    try expectOk(try ask(run.r, .{ .checkpoint = .{ .id = 1 } }));
+
+    // 1. Happy path: both `dest` and `src` directories are flushed after `rename(made, dest_disk)`.
+    var dest_buf: sys.PathBuf = undefined;
+    const dest = try sys.pathZ(&dest_buf, "{s}/computers/c-00000000000f0e20", .{w.data()});
+    var dest_disk_buf: sys.PathBuf = undefined;
+    const dest_disk = try sys.pathZ(&dest_disk_buf, "{s}/disk.raw", .{dest});
+    var src_fork_buf: sys.PathBuf = undefined;
+    var fb: [storage.io.name_max]u8 = undefined;
+    const src_fork = try sys.pathZ(&src_fork_buf, "{s}/{s}", .{ w.dir(), storage.chain.fork_raw(&fb, 20) });
+
+    Spy.reset();
+    Spy.dest_path = dest;
+    Spy.src_path = w.dir();
+    Spy.dest_disk_path = dest_disk;
+    Spy.src_fork_path = src_fork;
+    run.r.flush_dir = Spy.flushDir;
+
+    try expectOk(try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = dest, .fork_id = 20 } }));
+    try testing.expect(Spy.flushed_dest);
+    try testing.expect(Spy.flushed_src);
+    try testing.expect(Spy.dest_after_rename);
+    try testing.expect(Spy.src_after_rename);
+
+    // 2. If either post-rename directory flush fails, `dest/disk.raw`, `fork.token` and
+    // `journal.place` must remain intact so a disk never boots without its fork token.
+    try sys.writeFileAtomic(w.dir(), "journal.place", "nobody\n");
+    for ([_]@TypeOf(Spy.fail_on){ .dest, .src }, [_]u64{ 21, 22 }) |which, fid| {
+        var fdest_buf: sys.PathBuf = undefined;
+        const fdest = try sys.pathZ(&fdest_buf, "{s}/computers/c-00000000000f0e{d}", .{ w.data(), fid });
+        var fdisk_buf: sys.PathBuf = undefined;
+        const fdisk = try sys.pathZ(&fdisk_buf, "{s}/disk.raw", .{fdest});
+        var ftok_buf: sys.PathBuf = undefined;
+        const ftok = try sys.pathZ(&ftok_buf, "{s}/fork.token", .{fdest});
+        var fplace_buf: sys.PathBuf = undefined;
+        const fplace = try sys.pathZ(&fplace_buf, "{s}/journal.place", .{fdest});
+        var fsrc_buf: sys.PathBuf = undefined;
+        const fsrc = try sys.pathZ(&fsrc_buf, "{s}/{s}", .{ w.dir(), storage.chain.fork_raw(&fb, fid) });
+
+        Spy.reset();
+        Spy.dest_path = fdest;
+        Spy.src_path = w.dir();
+        Spy.dest_disk_path = fdisk;
+        Spy.src_fork_path = fsrc;
+        Spy.fail_on = which;
+
+        try expectErr(.failed, try ask(run.r, .{ .fork = .{ .target_id = 1, .dest_dir = fdest, .fork_id = fid } }));
+        _ = try sys.stat(fdisk);
+        _ = try sys.stat(ftok);
+        _ = try sys.stat(fplace);
+    }
+    try run.stop();
+}

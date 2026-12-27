@@ -224,6 +224,8 @@ pub const Runner = struct {
     faults_told: u32 = 0,
     /// A checkpoint or a fork, one at a time. Taken before the write hook's lock.
     disk_mutex: sys.Mutex = .{},
+    /// Flushes a directory after placing a fork's disk; replaced by tests to observe calls.
+    flush_dir: *const fn ([:0]const u8) sys.WriteError!void = sys.flushDir,
     phase: control.Phase = .waiting,
     stopping: std.atomic.Value(bool) = .init(false),
     stop_asked: std.atomic.Value(bool) = .init(false),
@@ -2058,15 +2060,23 @@ pub const Runner = struct {
         return .ok;
     }
 
+    /// Whether checkpoint `id` was taken and is durable in `st`, with the write hook held: no
+    /// flush of `disk.raw` failed (`disk_unsure`), `id` is not waiting on a `flushDisk`
+    /// (`moments`), and the chain holds its delta or its base once thinned.
+    fn checkpointTaken(st: *const storage.Store, id: u64) storage.chain.ChainError!bool {
+        if (st.disk_unsure or std.mem.indexOfScalar(u64, st.moments[0..st.moment_count], id) != null) return false;
+        const chain = try storage.chain.Chain.load(st.s);
+        return std.mem.indexOfScalar(u64, chain.deltaIds(), id) != null or
+            std.mem.indexOfScalar(u64, chain.baseIds(), id) != null;
+    }
+
     /// Whether checkpoint `id` was made and is on the disk: it is in the chain, and no flush that was
     /// to take it is still to come or failed. The disk's turn is held.
     fn holdsCheckpoint(r: *Runner, id: u64) bool {
         const store = if (r.store) |*s| s else return false;
         r.hook.enter();
         defer r.hook.leave();
-        if (store.disk_unsure or std.mem.indexOfScalar(u64, store.moments[0..store.moment_count], id) != null) return false;
-        const chain = storage.chain.Chain.load(store.s) catch return false;
-        return std.mem.indexOfScalar(u64, chain.deltaIds(), id) != null or std.mem.indexOfScalar(u64, chain.baseIds(), id) != null;
+        return checkpointTaken(store, id) catch return false;
     }
 
     fn fork(r: *Runner, target_id: u64, dest_dir: []const u8, fork_id: u64, asker: Fd) control.Reply {
@@ -2091,10 +2101,8 @@ pub const Runner = struct {
         var job = job: {
             r.hook.enter();
             defer r.hook.leave();
-            // Only a checkpoint taken: the chain holds its delta, or its base once thinned.
-            const chain = storage.chain.Chain.load(st.s) catch return error.Failed;
-            const known = std.mem.indexOfScalar(u64, chain.deltaIds(), target_id) != null or
-                std.mem.indexOfScalar(u64, chain.baseIds(), target_id) != null;
+            // Only a checkpoint taken and durable: neither unsure nor awaiting `flushDisk`.
+            const known = checkpointTaken(st, target_id) catch return error.Failed;
             if (!known) return error.Refused;
             doubted = storage.journal_place.doubted(st.s, target_id);
             break :job storage.fork.begin(st, .{ .checkpoint = target_id }, fork_id, &login_token_prefixes, &said) catch return error.Failed;
@@ -2133,7 +2141,8 @@ pub const Runner = struct {
         sys.mkdirPrivate(dest) catch |err| switch (err) {
             error.WriteFailed => made_dir = false,
         };
-        errdefer if (made_dir) sys.rmdir(dest) catch |err| switch (err) {
+        var moved = false;
+        errdefer if (!moved and made_dir) sys.rmdir(dest) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         const doubted = try r.makeFork(target_id, fork_id, asker);
@@ -2142,7 +2151,7 @@ pub const Runner = struct {
         const made = r.pathIn(&src_buf, storage.chain.fork_raw(&fb, fork_id)) catch return error.Failed;
         // Left for the next start's cleanup when it cannot go now: an unrecorded fork is
         // removed then.
-        errdefer sys.unlink(made) catch |err| switch (err) {
+        errdefer if (!moved) sys.unlink(made) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         var raw: [8]u8 = undefined;
@@ -2151,16 +2160,19 @@ pub const Runner = struct {
         lease.hex16(token[0..16], std.mem.readInt(u64, &raw, .little));
         token[16] = '\n';
         sys.writeFileAtomic(dest, "fork.token", &token) catch return error.Failed;
-        errdefer sys.unlink(dest_token) catch |err| switch (err) {
+        errdefer if (!moved) sys.unlink(dest_token) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         var pb: sys.PathBuf = undefined;
         const dest_place = sys.pathZ(&pb, "{s}/{s}", .{ dest_dir, storage.chain.journal_place }) catch return error.Refused;
         if (doubted) sys.writeFileAtomic(dest, storage.chain.journal_place, storage.journal_place.forked_unfollowed) catch return error.Failed;
-        errdefer if (doubted) sys.unlink(dest_place) catch |err| switch (err) {
+        errdefer if (!moved and doubted) sys.unlink(dest_place) catch |err| switch (err) {
             error.WriteFailed => {},
         };
         sys.rename(made, dest_disk) catch return error.Failed;
+        moved = true;
+        r.flush_dir(dest) catch return error.Failed;
+        r.flush_dir(r.dir()) catch return error.Failed;
     }
 };
 

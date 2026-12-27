@@ -177,6 +177,8 @@ pub const Config = struct {
     say: *const fn (line: []const u8) void = sayToLog,
     /// The bytes free on the volume of a folder, or null when the system does not say.
     free_bytes: *const fn (dir: [:0]const u8) ?u64 = freeBytes,
+    /// Flushes a directory; replaced by tests to observe calls or inject failures.
+    flush_dir: *const fn (path: [:0]const u8) sys.WriteError!void = sys.flushDir,
     /// Worker threads, from 1 to `workers_max`. Five: one is kept free of the jobs that take a
     /// computer's lock and of the checkpoints (`mayTake`), and four take those, so that three computers
     /// that start, fork, flush a slow disk or hang, for up to minutes, leave one to the stop or the
@@ -3242,9 +3244,15 @@ pub const HelperDriver = struct {
         return storage.chain.Chain.load(posix.storage()) catch null;
     }
 
+    /// Whether `chain` holds checkpoint `id`: as a delta, or as a base once its empty delta was thinned.
+    fn chainHolds(chain: *const storage.chain.Chain, id: u64) bool {
+        return std.mem.indexOfScalar(u64, chain.deltaIds(), id) != null or
+            std.mem.indexOfScalar(u64, chain.baseIds(), id) != null;
+    }
+
     /// Why a computer that holds `held` cannot go back to checkpoint `target`, or null when it can.
     fn cannotRestore(held: *const storage.chain.Chain, target: u64) ?core.effects.DriverFailure {
-        if (std.mem.indexOfScalar(u64, held.deltaIds(), target) == null) return .unknown_checkpoint;
+        if (!chainHolds(held, target)) return .unknown_checkpoint;
         // The disk the restore replaces is put away beside the others.
         if (held.base_count >= storage.chain.bases_max) return .checkpoints_full;
         return null;
@@ -3443,7 +3451,7 @@ pub const HelperDriver = struct {
             if (storage.restore.finished(s, save) catch return .unsure) return .ran;
         }
         const chain = storage.chain.Chain.load(s) catch |err| return .{ .refused = storageFailure(err) };
-        if (std.mem.indexOfScalar(u64, chain.deltaIds(), target) == null) return .{ .refused = .{ .failed = .unknown_checkpoint } };
+        if (!chainHolds(&chain, target)) return .{ .refused = .{ .failed = .unknown_checkpoint } };
         var store = storage.Store.initStopped(self.gpa, s, .{}, .{ .kept = chain.deltaIds() }) catch |err| return .{ .refused = storageFailure(err) };
         defer store.deinit();
         return switch (storage.restore.swap(&store, target, save) catch |err| return .{ .refused = storageFailure(err) }) {
@@ -3485,6 +3493,12 @@ pub const HelperDriver = struct {
                 .ok => {},
                 .failed, .gave_up => return made,
             }
+        } else {
+            const flushed = self.flushForkDirs(src, dst);
+            switch (flushed) {
+                .ok => {},
+                .failed, .gave_up => return flushed,
+            }
         }
         recipes.machine.copy(&sys.real, src, dst) catch return failed;
         self.provideSsh(dst, src, null) catch return failed;
@@ -3511,9 +3525,14 @@ pub const HelperDriver = struct {
         for (0..fork_tries) |_| {
             switch (try self.askWithin(client, source, .{ .fork = .{ .target_id = @backingInt(e.checkpoint), .dest_dir = dst, .fork_id = fork } }, null)) {
                 .ok => return .ok,
-                // The disk is put there last, by this fork's own request alone: one there by now is that
-                // of an ask from before the engine started again, which the helper was still at.
-                .err => |code| return if (exists(disk)) .ok else self.helperFailed(source, code),
+                .err => |code| return switch (code) {
+                    // The disk is put there last, by this fork's own request alone: a refusal with
+                    // one there by now is an ask from before the engine started again, which the
+                    // helper finished; flush both folders before adopting it. A failure (such as a
+                    // failed post-rename directory flush) is never turned into success.
+                    .refused => if (exists(disk)) self.flushForkDirs(src, dst) else self.helperFailed(source, code),
+                    .failed, .bad_command, .frame_too_long => self.helperFailed(source, code),
+                },
                 .status, .keyed => return failed,
                 .absent, .lost => {},
             }
@@ -3550,9 +3569,7 @@ pub const HelperDriver = struct {
         const s = posix.storage();
         _ = storage.restore.recover(s) catch |err| return storageFailure(err);
         const chain = storage.chain.Chain.load(s) catch |err| return storageFailure(err);
-        const known = std.mem.indexOfScalar(u64, chain.deltaIds(), checkpoint_id) != null or
-            std.mem.indexOfScalar(u64, chain.baseIds(), checkpoint_id) != null;
-        if (!known) return .{ .failed = .unknown_checkpoint };
+        if (!chainHolds(&chain, checkpoint_id)) return .{ .failed = .unknown_checkpoint };
         var name_buf: [storage.io.name_max]u8 = undefined;
         const made_name = storage.chain.fork_raw(&name_buf, fork);
         var from_buf: sys.PathBuf = undefined;
@@ -3579,8 +3596,14 @@ pub const HelperDriver = struct {
         const to = sys.pathZ(&to_buf, "{s}/{s}", .{ dst, storage.chain.disk_name }) catch return failed;
         sys.rename(from, to) catch return failed;
         moved = true;
-        sys.flushDir(dst) catch return failed;
-        sys.flushDir(src) catch return failed;
+        return self.flushForkDirs(src, dst);
+    }
+
+    /// Flushes both the fork's folder `dst` and its source's `src` so a placed or adopted fork disk
+    /// has durable directory entries on both sides.
+    fn flushForkDirs(self: *const HelperDriver, src: [:0]const u8, dst: [:0]const u8) Outcome {
+        self.config.flush_dir(dst) catch return failed;
+        self.config.flush_dir(src) catch return failed;
         return .ok;
     }
 

@@ -7555,3 +7555,192 @@ test "L1: preview key bytes are zeroized on closePort, overwrite, and releaseWat
     runsAgain(&b, 2);
     try testing.expect(std.mem.indexOf(u8, std.mem.asBytes(&b.driver.watched), key3) == null);
 }
+
+test "a restore accepts a base-only checkpoint whose delta was thinned" {
+    var b: Bench = undefined;
+    try b.make(.{});
+    defer b.deinit();
+    try b.setUp(1, "main", .limited);
+
+    // Take checkpoint 7, overwrite block 1 with a distinctive pattern, then take save 8 and restore 7
+    // so `base-000000000008.raw` holds the distinctive pattern while `disk.raw` holds checkpoint 7.
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .label = null, .trigger = .asked } }));
+
+    var dir_buf: sys.PathBuf = undefined;
+    const dir = try computerDir(&dir_buf, b.tmp.path(), 1);
+    const bs = storage.image.block_size;
+    var marked: [bs]u8 = @splat(0x5a);
+    {
+        var posix = try storage.io.PosixStorageIo.init(dir);
+        defer posix.deinit();
+        const s = posix.storage();
+        const chain = try storage.chain.Chain.load(s);
+        var store = try storage.Store.init(testing.allocator, s, .{}, .{ .kept = chain.deltaIds() });
+        defer store.deinit();
+        _ = try store.submit(1, .write, bs, bs);
+        try store.flushBatch();
+        try store.land(1, &marked);
+    }
+
+    try testing.expectEqual(ok, try b.run(.{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .label = null, .trigger = .before_restore } }));
+    try b.world.operation(50, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(8), .taken = true }, .helper_gen = 2 } });
+    const first_restore: EffectRow = .{ .id = @fromBackingInt(50), .op = @fromBackingInt(50), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(7), .save = @fromBackingInt(8), .helper_gen = 2 } } };
+    try testing.expectEqual(ok, try b.runRow(&first_restore));
+
+    // Remove checkpoint 8's zero-copy delta files so checkpoint 8 exists only in `chain.baseIds()`.
+    var pbuf: sys.PathBuf = undefined;
+    try sys.unlink(try sys.pathZ(&pbuf, "{s}/ckpt-000000000008.idx", .{dir}));
+    try sys.unlink(try sys.pathZ(&pbuf, "{s}/ckpt-000000000008.data", .{dir}));
+    {
+        var posix = try storage.io.PosixStorageIo.init(dir);
+        defer posix.deinit();
+        const chain = try storage.chain.Chain.load(posix.storage());
+        try testing.expect(std.mem.indexOfScalar(u64, chain.deltaIds(), 8) == null);
+        try testing.expect(std.mem.indexOfScalar(u64, chain.baseIds(), 8) != null);
+    }
+
+    // Restoring back to base-only checkpoint 8 (both the pre-restore save and the swap) must succeed
+    // and restore the distinctive block from `base-000000000008.raw`.
+    b.world.state.operations.len = 0;
+    try b.world.operation(60, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(9), .taken = false }, .helper_gen = 3 } });
+    const save_9: EffectRow = .{ .id = @fromBackingInt(60), .op = @fromBackingInt(60), .effect = .{ .create_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(9), .label = null, .trigger = .before_restore } } };
+    try testing.expectEqual(ok, try b.runRow(&save_9));
+    b.world.state.operations.len = 0;
+    try b.world.operation(61, .{ .restore = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .before = .stopped, .save = .{ .checkpoint = @fromBackingInt(9), .taken = true }, .helper_gen = 3 } });
+    const restore_base: EffectRow = .{ .id = @fromBackingInt(61), .op = @fromBackingInt(61), .effect = .{ .restore_checkpoint = .{ .computer = cid(1), .checkpoint = @fromBackingInt(8), .save = @fromBackingInt(9), .helper_gen = 3 } } };
+    try testing.expectEqual(ok, try b.runRow(&restore_base));
+
+    var disk_buf: sys.PathBuf = undefined;
+    const disk_fd = try sys.open(try sys.pathZ(&disk_buf, "{s}/disk.raw", .{dir}), .read);
+    defer sys.close(disk_fd);
+    var got: [bs]u8 = undefined;
+    try testing.expectEqual(bs, try sys.preadFull(disk_fd, &got, bs));
+    try testing.expectEqualSlices(u8, &marked, &got);
+    try testing.expect(exists(try sys.pathZ(&pbuf, "{s}/base-000000000009.raw", .{dir})));
+}
+
+test "a fork failed by the helper removes its disk and adopting an existing disk flushes both folders" {
+    const Spy = struct {
+        var dst_path: []const u8 = "";
+        var src_path: []const u8 = "";
+        var flushed_dst = false;
+        var flushed_src = false;
+        var fail_on: enum { none, dst, src } = .none;
+
+        fn reset(src: []const u8, dst: []const u8, fail_which: @TypeOf(fail_on)) void {
+            src_path = src;
+            dst_path = dst;
+            flushed_dst = false;
+            flushed_src = false;
+            fail_on = fail_which;
+        }
+
+        fn flushDir(path: [:0]const u8) sys.WriteError!void {
+            if (std.mem.eql(u8, path, dst_path)) {
+                flushed_dst = true;
+                if (fail_on == .dst) return error.WriteFailed;
+            } else if (std.mem.eql(u8, path, src_path)) {
+                flushed_src = true;
+                if (fail_on == .src) return error.WriteFailed;
+            }
+            return sys.flushDir(path);
+        }
+    };
+
+    // 1. Helper returns `.failed` with `dst/disk.raw` left in place (e.g. post-rename flushDir failed):
+    // `forkDisk` must propagate failure and `forkComputer` must remove the unmade fork folder.
+    {
+        var b: Bench = undefined;
+        try b.make(.{});
+        defer b.deinit();
+        var f: Fake = undefined;
+        try runFake(&b, &f, 1, "main");
+        defer f.stop();
+        f.keep(.fork);
+        f.fork_reply = .{ .err = .{ .code = .failed } };
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+
+        var dst_buf: sys.PathBuf = undefined;
+        const dst = try computerDir(&dst_buf, b.tmp.path(), 20);
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name });
+        const fd = try sys.open(disk, .create_exclusive);
+        sys.close(fd);
+        try writeTestFile(dst, "fork.token", "0011223344556677\n", 0o600);
+
+        f.letGo(.fork);
+        try testing.expectEqual(failed, try b.outcomeOf(&fork));
+        try testing.expect(!exists(dst));
+    }
+
+    // 2. Contrast with `.refused` while `dst/disk.raw` landed from an earlier ask: adopts the disk
+    // and flushes both `dst` and `src` (and fails + removes `dst` if either directory flush fails).
+    for ([_]@TypeOf(Spy.fail_on){ .none, .dst, .src }) |fail_which| {
+        var b: Bench = undefined;
+        try b.make(.{ .flush_dir = Spy.flushDir });
+        defer b.deinit();
+        var f: Fake = undefined;
+        try runFake(&b, &f, 1, "main");
+        defer f.stop();
+        var src_buf: sys.PathBuf = undefined;
+        const src = try computerDir(&src_buf, b.tmp.path(), 1);
+        var dst_buf: sys.PathBuf = undefined;
+        const dst = try computerDir(&dst_buf, b.tmp.path(), 20);
+        Spy.reset(src, dst, fail_which);
+
+        f.keep(.fork);
+        f.fork_reply = .{ .err = .{ .code = .refused } };
+        const fork = rowOf(try forkOf(&b, 1, 20));
+        b.driver.driver().issue(&fork, b.sink);
+        try f.waitSent(.fork, 1);
+
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name });
+        const fd = try sys.open(disk, .create_exclusive);
+        sys.close(fd);
+
+        f.letGo(.fork);
+        if (fail_which == .none) {
+            try testing.expectEqual(ok, try b.outcomeOf(&fork));
+            try testing.expect(Spy.flushed_dst);
+            try testing.expect(Spy.flushed_src);
+            try testing.expect(exists(disk));
+        } else {
+            try testing.expectEqual(failed, try b.outcomeOf(&fork));
+            try testing.expect(!exists(dst));
+        }
+    }
+
+    // 3. Restart-adopt: `dst/disk.raw` already exists before `fork_computer` runs (`forkLocked`
+    // skips `forkDisk`). Adopting it must flush both `dst` and `src` (and fail + remove `dst` if
+    // either flush fails).
+    for ([_]@TypeOf(Spy.fail_on){ .none, .dst, .src }) |fail_which| {
+        var b: Bench = undefined;
+        try b.make(.{ .flush_dir = Spy.flushDir });
+        defer b.deinit();
+        try b.setUp(1, "main", .limited);
+        var src_buf: sys.PathBuf = undefined;
+        const src = try computerDir(&src_buf, b.tmp.path(), 1);
+        var dst_buf: sys.PathBuf = undefined;
+        const dst = try computerDir(&dst_buf, b.tmp.path(), 20);
+        try sys.mkdirPrivate(dst);
+        var disk_buf: sys.PathBuf = undefined;
+        const disk = try sys.pathZ(&disk_buf, "{s}/{s}", .{ dst, storage.chain.disk_name });
+        const fd = try sys.open(disk, .create_exclusive);
+        sys.close(fd);
+        Spy.reset(src, dst, fail_which);
+
+        const got = try b.run(try forkOf(&b, 1, 20));
+        if (fail_which == .none) {
+            try testing.expectEqual(ok, got);
+            try testing.expect(Spy.flushed_dst);
+            try testing.expect(Spy.flushed_src);
+            try testing.expect(exists(disk));
+        } else {
+            try testing.expectEqual(failed, got);
+            try testing.expect(!exists(dst));
+        }
+    }
+}
