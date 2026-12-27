@@ -1,8 +1,8 @@
 // The plan as the repository holds it, in plan/: read with tools/plan/read and checked with tools/plan/check
 // at build time. Any error stops the build with the file, the field and the fix.
-import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkFiles, formatProblem } from '../../../tools/plan/check/index.js';
+import { existsIn } from '../../../tools/plan/cli/repo.js';
 import { loadDir, parsePlan } from '../../../tools/plan/read/index.js';
 import { hasRavineMap } from './map.ts';
 import type { BuildData, Entry, Guarantee, Notes, Principle, Verdict } from './plan.ts';
@@ -155,7 +155,7 @@ function planFilesIn(dir: string): Map<string, string> {
 }
 
 export function readCheckedPlan(repository: string): RawPlan {
-  return checkedPlan(planFilesIn(planDir(repository)), (path) => existsSync(join(repository, path)));
+  return checkedPlan(planFilesIn(planDir(repository)), existsIn(repository));
 }
 
 export function readBuildData(repository: string): BuildData {

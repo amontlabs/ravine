@@ -75,8 +75,8 @@ test('the routes: canonical host, frame headers, the Workshop and film pages, ke
     const { config } = await prepareVercel({ distDir: join(site, 'dist'), outputDir: join(site, '.vercel', 'output') });
     assert.deepEqual(config, { version: 3, routes: [
       { src: '^/(.*)$', has: [{ type: 'host', value: 'www.ravine.sh' }], status: 308, headers: { Location: 'https://ravine.sh/$1' } },
-      { src: '^/(?!films/).*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY' }, continue: true },
-      { src: '^/films/.*$', caseSensitive: true, headers: { 'Content-Security-Policy': "frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' }, continue: true },
+      { src: '^/(?!films/).*$', caseSensitive: true, headers: { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Content-Security-Policy': "base-uri 'self'; object-src 'none'; frame-ancestors 'none'", 'X-Frame-Options': 'DENY' }, continue: true },
+      { src: '^/films/.*$', caseSensitive: true, headers: { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Content-Security-Policy': "base-uri 'self'; object-src 'none'; frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' }, continue: true },
       { src: '^/workshop/?$', dest: '/workshop/index.html' },
       { src: '^/films/([a-z0-9][a-z0-9-]*)/?$', caseSensitive: true, dest: '/films/$1/index.html' },
       { handle: 'filesystem' },
@@ -112,8 +112,8 @@ test('the routes: canonical host, frame headers, the Workshop and film pages, ke
       }
       return headers;
     };
-    const strict = { 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY' };
-    const loose = { 'Content-Security-Policy': "frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' };
+    const strict = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Content-Security-Policy': "base-uri 'self'; object-src 'none'; frame-ancestors 'none'", 'X-Frame-Options': 'DENY' };
+    const loose = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Content-Security-Policy': "base-uri 'self'; object-src 'none'; frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' };
     for (const path of ['/', '/workshop', '/workshop/', '/films', '/FILMS/a/', '/Films/a/index.html', '/x/films/a/', '/assets/x.js', '/api/workshop/state', '/nope']) assert.deepEqual(headersOf(path), strict, path);
     for (const path of ['/films/a/', '/films/a', '/films/a/index.html', '/films/player/kit.js']) assert.deepEqual(headersOf(path), loose, path);
     // Every path gets one of the two: none is served without a frame rule.

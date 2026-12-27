@@ -202,8 +202,13 @@ export function readFilm(filmsDir, id) {
   return { id, title, line, explainer, voice: { ...data, voices }, clips: new Map([...clips].sort(([a], [b]) => (a < b ? -1 : 1))) };
 }
 
-// Safe inside <script>…</script>, as tools/build.py makes it.
-const scriptText = (text) => text.replace(/<\/script/gi, '<\\/script').replace(/<!--/g, '<\\!--');
+// Safe inside <script>…</script>, as tools/build.py makes it, plus U+2028/U+2029 escaping.
+const scriptText = (text) =>
+  text
+    .replace(/<\/script/gi, '<\\/script')
+    .replace(/<!--/g, '<\\!--')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
 const escapeHtml = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 /** Replaces `from` in `page` once, or stops: films/player/page.html no longer has the shape this step reads. */

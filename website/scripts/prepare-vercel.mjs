@@ -15,10 +15,23 @@ async function exists(path) {
   return stat(path).then(() => true, () => false);
 }
 
-// Response headers for every path: no page of the site may be framed, except a film's (/films/), which
-// may be framed by a page of its own origin.
-export const FRAME_HEADERS = { 'Content-Security-Policy': "frame-ancestors 'none'", 'X-Frame-Options': 'DENY' };
-export const FILM_FRAME_HEADERS = { 'Content-Security-Policy': "frame-ancestors 'self'", 'X-Frame-Options': 'SAMEORIGIN' };
+// Response headers for every path: prevent MIME sniffing, keep cross-origin referrers minimal,
+// block plugin/base-tag injection, and prevent framing except for film pages (/films/) on the
+// same origin.
+const BASE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+};
+export const FRAME_HEADERS = {
+  ...BASE_SECURITY_HEADERS,
+  'Content-Security-Policy': "base-uri 'self'; object-src 'none'; frame-ancestors 'none'",
+  'X-Frame-Options': 'DENY',
+};
+export const FILM_FRAME_HEADERS = {
+  ...BASE_SECURITY_HEADERS,
+  'Content-Security-Policy': "base-uri 'self'; object-src 'none'; frame-ancestors 'self'",
+  'X-Frame-Options': 'SAMEORIGIN',
+};
 
 // Files whose name changes when their content does (Vite's hashed assets), and the font files, which are
 // never edited in place: a new font gets a new name. A browser keeps them and does not ask again. The

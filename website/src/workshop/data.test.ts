@@ -1,6 +1,8 @@
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildDataFrom, PlanFileError, readBuildData, readNotes } from './data';
+import { buildDataFrom, PlanFileError, readBuildData, readCheckedPlan, readNotes } from './data';
 import { RAVINE_MAP_PARTS } from './map';
 import { buildPlan } from './plan';
 
@@ -50,5 +52,41 @@ describe('data.ts', () => {
       ['properties.json', '[]'],
     ]);
     expect(() => buildDataFrom(files)).toThrow(PlanFileError);
+  });
+
+  it('F-10: readCheckedPlan rejects directory paths and escaping symlinks in property `at` via existsIn()', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ravine-workshop-data-'));
+    const outside = mkdtempSync(join(tmpdir(), 'ravine-workshop-outside-'));
+    try {
+      const repo = join(dir, 'repo');
+      mkdirSync(repo, { recursive: true });
+      cpSync(SAMPLE, join(repo, 'plan'), { recursive: true });
+      mkdirSync(join(repo, 'adir'), { recursive: true });
+      const secret = join(outside, 'secret.txt');
+      writeFileSync(secret, 'outside\n');
+      symlinkSync(secret, join(repo, 'escape.txt'));
+
+      const propsPath = join(repo, 'plan', 'record', 'properties.json');
+      const props = JSON.parse(readFileSync(propsPath, 'utf8'));
+
+      // Directory path in `at` must fail.
+      props[0].at = ['adir'];
+      writeFileSync(propsPath, JSON.stringify(props, null, 2) + '\n');
+      expect(() => readCheckedPlan(repo)).toThrow(/is not a regular file of the repository/);
+
+      // Symlink pointing outside repository must fail.
+      props[0].at = ['escape.txt'];
+      writeFileSync(propsPath, JSON.stringify(props, null, 2) + '\n');
+      expect(() => readCheckedPlan(repo)).toThrow(/is not a regular file of the repository/);
+
+      // Regular file inside repository succeeds.
+      writeFileSync(join(repo, 'inside.txt'), 'ok\n');
+      props[0].at = ['inside.txt'];
+      writeFileSync(propsPath, JSON.stringify(props, null, 2) + '\n');
+      expect(readCheckedPlan(repo).properties.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
