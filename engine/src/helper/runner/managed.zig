@@ -276,6 +276,12 @@ pub const Runner = struct {
     /// timeout), which a detach must still take out.
     boundary_ids: [lease.secrets_max]u64 = @splat(0),
     boundary_count: usize = 0,
+    /// Secret ids whose removal is in force at the boundary after `TimedOut` while cut connections
+    /// are still leaving: cleared once a boundary apply succeeds with all cut connections gone.
+    /// Keeps retries of `detach_secret` / `wipe_secret` from returning `.ok` before drain completes.
+    detaching_ids: [lease.secrets_max]u64 = @splat(0),
+    detaching_count: usize = 0,
+    detaching_overflow: bool = false,
     /// The boundary may hold a widening the helper never applied: one put in force whose
     /// rollback failed before the policy applied was in force again. Until a boundary apply of
     /// the helper's own succeeds, secrets are applied under the policy applied, never the one
@@ -1181,9 +1187,11 @@ pub const Runner = struct {
         // In force at the boundary beyond the policy applied: a narrowing whose apply timed
         // out, never a widening the helper did not apply.
         const held = if (r.boundary_dirty) applied else r.net.in_force;
-        // A lease that cannot be read restarts gvproxy with that policy, never one wider.
+        // A lease that cannot be read restarts gvproxy with that policy, never one wider, and
+        // drops secrets (fail-closed: none can be verified as still attached).
         const now = lease.read(r.dir()) catch lease.Lease{ .computer = r.opts.computer, .policy = held };
         const target = lease.newer(lease.newer(&applied, &now.policy), &held).*;
+        r.reconcileSecrets(&now);
         var list: [lease.secrets_max]net_mod.Secret = undefined;
         r.applyBoundary(&target, r.secretList(&list, null, null)) catch return;
         if (r.helper.apply(&target)) r.before = null;
@@ -1698,6 +1706,16 @@ pub const Runner = struct {
         r.net.applyBoundary(policy, list) catch |err| {
             switch (err) {
                 error.TimedOut => {
+                    // Record any secret that was in the boundary before this timed-out apply and
+                    // was dropped by `list`, so a subsequent `detach_secret` / `wipe_secret` does
+                    // not answer `.ok` while cut connections for it are still leaving.
+                    for (r.boundary_ids[0..r.boundary_count]) |old_id| {
+                        if (old_id == 0) continue;
+                        const kept = for (list) |sec| {
+                            if (sec.id == old_id) break true;
+                        } else false;
+                        if (!kept) r.markDetaching(old_id);
+                    }
                     r.noteBoundary(list);
                     r.boundary_dirty = false;
                 },
@@ -1706,6 +1724,7 @@ pub const Runner = struct {
             return err;
         };
         r.noteBoundary(list);
+        r.clearDetaching();
         r.boundary_dirty = false;
     }
 
@@ -1720,6 +1739,67 @@ pub const Runner = struct {
         return std.mem.indexOfScalar(u64, r.boundary_ids[0..r.boundary_count], id) != null;
     }
 
+    fn markDetaching(r: *Runner, id: u64) void {
+        if (id == 0 or r.isDetaching(id)) return;
+        if (r.detaching_count < r.detaching_ids.len) {
+            r.detaching_ids[r.detaching_count] = id;
+            r.detaching_count += 1;
+        } else {
+            r.detaching_overflow = true;
+        }
+    }
+
+    fn isDetaching(r: *const Runner, id: u64) bool {
+        if (id == 0) return false;
+        if (r.detaching_overflow) return true;
+        return std.mem.indexOfScalar(u64, r.detaching_ids[0..r.detaching_count], id) != null;
+    }
+
+    fn clearDetaching(r: *Runner) void {
+        r.detaching_ids = @splat(0);
+        r.detaching_count = 0;
+        r.detaching_overflow = false;
+    }
+
+    /// The hosts of `a` that are also in `b`, in `a`'s order.
+    fn intersectHosts(a: *const lease.Hosts, b: *const lease.Hosts) lease.Hosts {
+        var out: lease.Hosts = .{};
+        var i: usize = 0;
+        while (i < a.len) : (i += 1) {
+            const h = a.get(i);
+            if (!b.contains(h)) continue;
+            @memcpy(out.names[out.len][0..h.len], h);
+            out.lens[out.len] = @intCast(h.len);
+            out.len += 1;
+        }
+        return out;
+    }
+
+    /// Drops and wipes every secret held by the helper that `l` no longer attaches.
+    fn reconcileSecrets(r: *Runner, l: *const lease.Lease) void {
+        var dropped = false;
+        var i: usize = 0;
+        while (i < r.attached.secret_count) {
+            const id = r.attached.secrets[i];
+            if (l.attaches(id)) {
+                i += 1;
+                continue;
+            }
+            r.attached.secret_count -= 1;
+            r.attached.secrets[i] = r.attached.secrets[r.attached.secret_count];
+            r.attached.secrets[r.attached.secret_count] = 0;
+            dropped = true;
+        }
+        if (r.vault.retain(&r.attached) > 0) dropped = true;
+        for (&r.secrets) |*s| {
+            if (s.id == 0 or l.attaches(s.id)) continue;
+            s.wipe();
+            s.* = .{};
+            dropped = true;
+        }
+        if (dropped) r.syncEnv();
+    }
+
     fn findSecret(r: *Runner, id: u64) ?*Secret {
         for (&r.secrets) |*s| {
             if (s.id == id) return s;
@@ -1727,9 +1807,15 @@ pub const Runner = struct {
         return null;
     }
 
-    /// A secret attached, or its value replaced: the boundary takes it first, and only then does
-    /// the helper overwrite the slot in place (wiping its old bytes) with a single `syncEnv`.
+    /// A secret attached, or its value/hosts replaced: the boundary takes it first, and only then
+    /// does the helper overwrite the slot in place (wiping its old bytes) with a single `syncEnv`.
+    /// When an in-place replacement hits `error.TimedOut`, the boundary has already installed `a`,
+    /// so the helper immediately updates `r.vault` to the new value (wiping the stale one) and
+    /// narrows `slot.hosts` to the intersection of old and new hosts — preventing a subsequent
+    /// `restartGvproxy`, `applyPolicy`, or `attachSecret` from rolling back to a stale value,
+    /// re-allowing a revoked host, or persisting an unacknowledged host widening.
     fn attachSecret(r: *Runner, a: *const control.AttachSecret) control.Reply {
+        if (a.value.len > daemon.secrets.value_max) return .{ .err = .{ .code = .bad_command } };
         const slot = r.findSecret(a.id) orelse r.findSecret(0) orelse return refused;
         const replacing = slot.id != 0;
         if (!replacing and r.attached.secret_count >= lease.secrets_max) return refused;
@@ -1754,7 +1840,23 @@ pub const Runner = struct {
         }
         var list: [lease.secrets_max]net_mod.Secret = undefined;
         const extra: net_mod.Secret = .{ .id = a.id, .name = s.name(), .placeholder = s.placeholder(), .value = a.value, .hosts = s.hostSlice() };
-        r.applySecrets(r.secretList(&list, a.id, extra)) catch |err| return r.boundaryFailed(err);
+        r.applySecrets(r.secretList(&list, a.id, extra)) catch |err| {
+            switch (err) {
+                error.TimedOut => if (replacing) {
+                    if (r.vault.put(&r.attached, a.id, a.value, daemon.secrets.digestOf(a.value))) {
+                        const kept_hosts = intersectHosts(&s.hosts, &slot.hosts);
+                        slot.wipe();
+                        slot.* = s;
+                        slot.hosts = kept_hosts;
+                        r.syncEnv();
+                    } else |put_err| switch (put_err) {
+                        error.NotAttached, error.DigestMismatch, error.Full, error.TooLong => _ = r.forget(a.id),
+                    }
+                },
+                error.OutOfMemory, error.Refused, error.Failed => {},
+            }
+            return r.boundaryFailed(err);
+        };
         if (!replacing) {
             r.attached.secrets[r.attached.secret_count] = a.id;
             r.attached.secret_count += 1;
@@ -1813,12 +1915,24 @@ pub const Runner = struct {
     }
 
     /// A secret detached or wiped: the boundary drops it first, cutting every connection that
-    /// held its value, and only then does the helper wipe it. Until the boundary has, the helper
-    /// keeps it, so a retry detaches it again rather than answer a detach never done.
+    /// held its value, and only then does the helper acknowledge it. On `TimedOut`, the boundary
+    /// already installed the configuration without `id`, so the helper forgets and wipes `id`
+    /// immediately (preventing a subsequent `restartGvproxy` or `applyPolicy` from resurrecting
+    /// it) while keeping `id` in `detaching_ids` so retries still wait for cut connections to
+    /// leave before returning `.ok`.
     fn detachSecret(r: *Runner, id: u64) control.Reply {
-        if (r.findSecret(id) == null and !r.boundaryHolds(id)) return .ok;
+        if (r.findSecret(id) == null and !r.boundaryHolds(id) and !r.isDetaching(id)) return .ok;
         var list: [lease.secrets_max]net_mod.Secret = undefined;
-        r.applySecrets(r.secretList(&list, id, null)) catch |err| return r.boundaryFailed(err);
+        r.applySecrets(r.secretList(&list, id, null)) catch |err| {
+            switch (err) {
+                error.TimedOut => {
+                    r.markDetaching(id);
+                    _ = r.forget(id);
+                },
+                error.OutOfMemory, error.Refused, error.Failed => {},
+            }
+            return r.boundaryFailed(err);
+        };
         _ = r.forget(id);
         return .ok;
     }
