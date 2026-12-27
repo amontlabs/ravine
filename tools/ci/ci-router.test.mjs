@@ -18,6 +18,8 @@ import {
   failClosedSelection,
   formatGithubOutput,
   matchesAppMacos,
+  matchesBloodLinux,
+  matchesBloodMacos,
   matchesEngineSims,
   matchesEngineTests,
   normalizeRepoPath,
@@ -337,15 +339,18 @@ test('run_fast is always true across all valid events and even empty diffs', () 
       run_engine_tests: false,
       run_engine_sims: false,
       run_app_macos: false,
+      run_blood_macos: false,
+      run_blood_linux: false,
     });
   }
 });
 
-test('non-engine docs/plan/website/films edits skip engine-tests, engine-sims, and app-macos', () => {
+test('non-engine docs/plan/website/films edits skip engine-tests, engine-sims, app-macos, blood-macos, and blood-linux', () => {
   const nonEngineFiles = [
     'plan/README.md',
     'plan/features/some-feature.json',
     'docs/getting-started.md',
+    'docs/src/pages/index.mdx',
     'guides/engineering.md',
     'website/src/pages/index.tsx',
     'website/package-lock.json',
@@ -367,6 +372,8 @@ test('non-engine docs/plan/website/films edits skip engine-tests, engine-sims, a
           run_engine_tests: false,
           run_engine_sims: false,
           run_app_macos: false,
+          run_blood_macos: false,
+          run_blood_linux: false,
         },
         `expected only fast for ${file} on ${event}`,
       );
@@ -391,6 +398,8 @@ test('vm/stage.sh, vm/kernel/, vm/libkrun/, and vm/gvproxy/ trigger app-macos on
           run_engine_tests: false,
           run_engine_sims: false,
           run_app_macos: true,
+          run_blood_macos: false,
+          run_blood_linux: false,
         },
         `${file} on ${event}`,
       );
@@ -402,6 +411,8 @@ test('vm/stage.sh, vm/kernel/, vm/libkrun/, and vm/gvproxy/ trigger app-macos on
         run_engine_tests: false,
         run_engine_sims: false,
         run_app_macos: false,
+        run_blood_macos: false,
+        run_blood_linux: false,
       },
       `${file} on push skips app-macos`,
     );
@@ -414,6 +425,8 @@ test('vm/stage.sh, vm/kernel/, vm/libkrun/, and vm/gvproxy/ trigger app-macos on
       run_engine_tests: true,
       run_engine_sims: false,
       run_app_macos: true,
+      run_blood_macos: false,
+      run_blood_linux: false,
     },
   );
 });
@@ -433,6 +446,8 @@ test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
         run_engine_tests: false,
         run_engine_sims: false,
         run_app_macos: true,
+        run_blood_macos: false,
+        run_blood_linux: false,
       },
       `${file} on pull_request`,
     );
@@ -443,6 +458,8 @@ test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
         run_engine_tests: false,
         run_engine_sims: false,
         run_app_macos: true,
+        run_blood_macos: false,
+        run_blood_linux: false,
       },
       `${file} on workflow_dispatch`,
     );
@@ -453,6 +470,8 @@ test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
         run_engine_tests: false,
         run_engine_sims: false,
         run_app_macos: true,
+        run_blood_macos: false,
+        run_blood_linux: false,
       },
       `${file} on schedule`,
     );
@@ -463,6 +482,8 @@ test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
         run_engine_tests: false,
         run_engine_sims: false,
         run_app_macos: false,
+        run_blood_macos: false,
+        run_blood_linux: false,
       },
       `${file} on push skips app-macos`,
     );
@@ -473,41 +494,163 @@ test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
         run_engine_tests: true,
         run_engine_sims: true,
         run_app_macos: true,
+        run_blood_macos: true,
+        run_blood_linux: true,
       },
       `${file} on push with forceAll`,
     );
   }
 });
 
-test('engine files outside simulator closure run engine-tests and skip engine-sims', () => {
-  const skipSimEngineFiles = [
-    { file: 'engine/test/auth_hostile.zig', appOnPr: false },
-    { file: 'engine/test/c_api_test.zig', appOnPr: false },
-    { file: 'engine/test/e2e_engine.zig', appOnPr: true },
-    { file: 'engine/test/support.zig', appOnPr: true },
-    { file: 'engine/check/source_check.zig', appOnPr: false },
-    { file: 'engine/src/command/parse.zig', appOnPr: true },
-    { file: 'engine/src/client/client.zig', appOnPr: true },
-    { file: 'engine/src/drivers/helper.zig', appOnPr: true },
-    { file: 'engine/src/recipes/toml.zig', appOnPr: true },
-    { file: 'engine/src/ssh/proxy.zig', appOnPr: true },
-    { file: 'engine/src/panels/eval.zig', appOnPr: true },
-    { file: 'engine/src/extensions/manifest.zig', appOnPr: true },
-    { file: 'engine/src/helper/boundary/relay.zig', appOnPr: true },
-    { file: 'engine/src/helper/adapters/block_hook.zig', appOnPr: true },
-    { file: 'engine/src/helper/decoders/json.zig', appOnPr: true },
-    { file: 'engine/src/helper/runner/managed.zig', appOnPr: true },
-    { file: 'engine/src/helper/runner.zig', appOnPr: true },
-    { file: 'engine/src/helper/signin/listener.zig', appOnPr: true },
-    { file: 'engine/src/main_engine.zig', appOnPr: true },
-    { file: 'engine/src/main_helper.zig', appOnPr: true },
-    { file: 'engine/include/ravine_client.h', appOnPr: true },
-    { file: 'engine/entitlements/ravine-helper.plist', appOnPr: true },
-    { file: 'extensions/anthropic/messages.rvn', appOnPr: true },
-    { file: 'vm/image/guest-setup.sh', appOnPr: true },
+test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swift app-macos or engine jobs', () => {
+  const bloodOnlyFiles = [
+    'ui-blood/PIN',
+    'ui-blood/package.blood',
+    'ui-blood/package.lock',
+    'ui-blood/src/app.blood',
+    'ui-blood/src/secret_tests.blood',
+    'ui-blood/mac/shim_tests.m',
+    'ui-blood/refusals/check.sh',
+    'ui-blood/Scripts/build-blood-app.sh',
   ];
 
-  for (const { file, appOnPr } of skipSimEngineFiles) {
+  for (const file of bloodOnlyFiles) {
+    assert.equal(matchesBloodMacos(file), true, file);
+    assert.equal(matchesBloodLinux(file), false, file);
+    for (const event of ['pull_request', 'workflow_dispatch', 'schedule']) {
+      assert.deepEqual(
+        classifyChangedFiles([file], event),
+        {
+          run_fast: true,
+          run_engine_tests: false,
+          run_engine_sims: false,
+          run_app_macos: false,
+          run_blood_macos: true,
+          run_blood_linux: false,
+        },
+        `${file} on ${event}`,
+      );
+    }
+    assert.deepEqual(
+      classifyChangedFiles([file], 'push'),
+      {
+        run_fast: true,
+        run_engine_tests: false,
+        run_engine_sims: false,
+        run_app_macos: false,
+        run_blood_macos: false,
+        run_blood_linux: false,
+      },
+      `${file} on push skips blood-macos`,
+    );
+    assert.deepEqual(
+      classifyChangedFiles([file], 'push', { forceAll: true }),
+      {
+        run_fast: true,
+        run_engine_tests: true,
+        run_engine_sims: true,
+        run_app_macos: true,
+        run_blood_macos: true,
+        run_blood_linux: true,
+      },
+      `${file} on push with forceAll`,
+    );
+  }
+
+  // ui-blood/linux/ triggers BOTH blood-macos (on PR/dispatch/schedule) AND blood-linux (on all events including push).
+  const bloodLinuxFiles = [
+    'ui-blood/linux/ravine_linux.h',
+    'ui-blood/linux/shell_shim_linux.c',
+    'ui-blood/linux/recipe_linux.c',
+    'ui-blood/linux/secret_linux.c',
+    'ui-blood/linux/text_pane_linux.c',
+    'ui-blood/linux/preview_linux.c',
+    'ui-blood/linux/materials.wgsl',
+    'ui-blood/linux/linux_shim_tests.c',
+  ];
+  for (const file of bloodLinuxFiles) {
+    assert.equal(matchesBloodMacos(file), true, `expected blood-macos match for ${file}`);
+    assert.equal(matchesBloodLinux(file), true, `expected blood-linux match for ${file}`);
+    for (const event of ['pull_request', 'workflow_dispatch', 'schedule']) {
+      assert.deepEqual(
+        classifyChangedFiles([file], event),
+        {
+          run_fast: true,
+          run_engine_tests: false,
+          run_engine_sims: false,
+          run_app_macos: false,
+          run_blood_macos: true,
+          run_blood_linux: true,
+        },
+        `${file} on ${event}`,
+      );
+    }
+    assert.deepEqual(
+      classifyChangedFiles([file], 'push'),
+      {
+        run_fast: true,
+        run_engine_tests: false,
+        run_engine_sims: false,
+        run_app_macos: false,
+        run_blood_macos: false,
+        run_blood_linux: true,
+      },
+      `${file} on push runs blood-linux`,
+    );
+  }
+
+  // Shared app/ bundle scripts, resources, and fonts trigger BOTH app-macos and blood-macos.
+  const sharedAppFiles = [
+    'app/Scripts/build-engine-lib.sh',
+    'app/Scripts/signing-common.sh',
+    'app/Resources/Info.plist',
+    'app/Sources/RavineAppUI/Resources/Fonts/IBMPlexSans-Regular.woff2',
+  ];
+  for (const file of sharedAppFiles) {
+    assert.deepEqual(
+      classifyChangedFiles([file], 'pull_request'),
+      {
+        run_fast: true,
+        run_engine_tests: false,
+        run_engine_sims: false,
+        run_app_macos: true,
+        run_blood_macos: true,
+        run_blood_linux: false,
+      },
+      `shared asset ${file} on pull_request`,
+    );
+  }
+});
+
+test('engine files outside simulator closure run engine-tests + blood-macos and skip engine-sims', () => {
+  const skipSimEngineFiles = [
+    { file: 'engine/test/auth_hostile.zig', appOnPr: false, bloodLinux: false },
+    { file: 'engine/test/c_api_test.zig', appOnPr: false, bloodLinux: false },
+    { file: 'engine/test/e2e_engine.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/test/support.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/check/source_check.zig', appOnPr: false, bloodLinux: false },
+    { file: 'engine/src/command/parse.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/client/client.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/drivers/helper.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/recipes/toml.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/ssh/proxy.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/panels/eval.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/extensions/manifest.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/boundary/relay.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/adapters/block_hook.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/decoders/json.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/runner/managed.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/runner.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/signin/listener.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/main_engine.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/main_helper.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/include/ravine_client.h', appOnPr: true, bloodLinux: true },
+    { file: 'engine/entitlements/ravine-helper.plist', appOnPr: true, bloodLinux: false },
+    { file: 'extensions/anthropic/messages.rvn', appOnPr: true, bloodLinux: false },
+    { file: 'vm/image/guest-setup.sh', appOnPr: true, bloodLinux: false },
+  ];
+
+  for (const { file, appOnPr, bloodLinux } of skipSimEngineFiles) {
     assert.deepEqual(
       classifyChangedFiles([file], 'pull_request'),
       {
@@ -515,6 +658,8 @@ test('engine files outside simulator closure run engine-tests and skip engine-si
         run_engine_tests: true,
         run_engine_sims: false,
         run_app_macos: appOnPr,
+        run_blood_macos: true,
+        run_blood_linux: bloodLinux,
       },
       `${file} on pull_request`,
     );
@@ -525,6 +670,8 @@ test('engine files outside simulator closure run engine-tests and skip engine-si
         run_engine_tests: true,
         run_engine_sims: false,
         run_app_macos: false,
+        run_blood_macos: false,
+        run_blood_linux: bloodLinux,
       },
       `${file} on push`,
     );
@@ -533,29 +680,29 @@ test('engine files outside simulator closure run engine-tests and skip engine-si
 
 test('every simulator closure path triggers both engine-tests and engine-sims', () => {
   const simClosureFiles = [
-    { file: 'engine/sim/sim.zig', appOnPr: false },
-    { file: 'engine/sim/loop_sim.zig', appOnPr: false },
-    { file: 'engine/sim/helper_sim.zig', appOnPr: false },
-    { file: 'engine/src/engine.zig', appOnPr: true },
-    { file: 'engine/src/core/state.zig', appOnPr: true },
-    { file: 'engine/src/protocol/api.zig', appOnPr: true },
-    { file: 'engine/src/io/sim_sys.zig', appOnPr: true },
-    { file: 'engine/src/recorder/recorder.zig', appOnPr: true },
-    { file: 'engine/src/receipts/export.zig', appOnPr: true },
-    { file: 'engine/src/receipts/matcher/match.zig', appOnPr: true },
-    { file: 'engine/src/loop/runtime.zig', appOnPr: true },
-    { file: 'engine/src/helper/daemon/lease.zig', appOnPr: true },
-    { file: 'engine/src/helper/storage/delta.zig', appOnPr: true },
-    { file: 'engine/build.zig', appOnPr: true },
-    { file: 'engine/build.zig.zon', appOnPr: true },
-    { file: 'tools/ci/check.sh', appOnPr: true },
-    { file: 'tools/ci/ci-router.mjs', appOnPr: true },
-    { file: 'tools/ci/lib/swift-tests.sh', appOnPr: true },
-    { file: '.github/workflows/ci.yml', appOnPr: true },
-    { file: '.nvmrc', appOnPr: true },
+    { file: 'engine/sim/sim.zig', appOnPr: false, bloodLinux: false },
+    { file: 'engine/sim/loop_sim.zig', appOnPr: false, bloodLinux: false },
+    { file: 'engine/sim/helper_sim.zig', appOnPr: false, bloodLinux: false },
+    { file: 'engine/src/engine.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/core/state.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/protocol/api.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/io/sim_sys.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/recorder/recorder.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/receipts/export.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/receipts/matcher/match.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/loop/runtime.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/daemon/lease.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/helper/storage/delta.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/build.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/build.zig.zon', appOnPr: true, bloodLinux: false },
+    { file: 'tools/ci/check.sh', appOnPr: true, bloodLinux: true },
+    { file: 'tools/ci/ci-router.mjs', appOnPr: true, bloodLinux: true },
+    { file: 'tools/ci/lib/swift-tests.sh', appOnPr: true, bloodLinux: true },
+    { file: '.github/workflows/ci.yml', appOnPr: true, bloodLinux: true },
+    { file: '.nvmrc', appOnPr: true, bloodLinux: true },
   ];
 
-  for (const { file, appOnPr } of simClosureFiles) {
+  for (const { file, appOnPr, bloodLinux } of simClosureFiles) {
     assert.deepEqual(
       classifyChangedFiles([file], 'pull_request'),
       {
@@ -563,6 +710,8 @@ test('every simulator closure path triggers both engine-tests and engine-sims', 
         run_engine_tests: true,
         run_engine_sims: true,
         run_app_macos: appOnPr,
+        run_blood_macos: true,
+        run_blood_linux: bloodLinux,
       },
       `${file} on pull_request`,
     );
@@ -573,6 +722,8 @@ test('every simulator closure path triggers both engine-tests and engine-sims', 
         run_engine_tests: true,
         run_engine_sims: true,
         run_app_macos: false,
+        run_blood_macos: false,
+        run_blood_linux: bloodLinux,
       },
       `${file} on push`,
     );
@@ -595,10 +746,16 @@ test('path normalization handles leading ./, leading /, Windows separators, and 
       run_engine_tests: true,
       run_engine_sims: true,
       run_app_macos: true,
+      run_blood_macos: true,
+      run_blood_linux: false,
     },
   );
   assert.equal(matchesAppMacos('engine/build.zig.zon'), true);
   assert.equal(matchesAppMacos('engine/build.zig/nested'), false);
+  assert.equal(matchesBloodMacos('ui-blood/src/main.blood'), true);
+  assert.equal(matchesBloodMacos('docs/src/pages/index.mdx'), false);
+  assert.equal(matchesBloodLinux('ui-blood/linux/materials.wgsl'), true);
+  assert.equal(matchesBloodLinux('ui-blood/src/main.blood'), false);
 });
 
 test('simulator closure matches real engine/build.zig for all 6 simulators and catches planted faults', () => {
@@ -733,7 +890,7 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
   withTempRepo(({ dir, commit }) => {
     const c1 = commit('chore: init', { 'README.md': '# hi\n' });
 
-    // Missing base on PR -> all 4 true
+    // Missing base on PR -> all 6 true
     const missingBasePr = decideCiJobs({ event: 'pull_request', base: '', head: c1, root: dir });
     assert.equal(missingBasePr.fallback, true);
     assert.equal(missingBasePr.reason, 'missing-or-zero-base');
@@ -743,17 +900,21 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
         run_engine_tests: missingBasePr.run_engine_tests,
         run_engine_sims: missingBasePr.run_engine_sims,
         run_app_macos: missingBasePr.run_app_macos,
+        run_blood_macos: missingBasePr.run_blood_macos,
+        run_blood_linux: missingBasePr.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: true },
+      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: true, run_blood_macos: true, run_blood_linux: true },
     );
 
-    // Zero base on PR -> all 4 true
+    // Zero base on PR -> all 6 true
     const zeroBasePr = decideCiJobs({ event: 'pull_request', base: ZERO_SHA, head: c1, root: dir });
     assert.equal(zeroBasePr.fallback, true);
     assert.equal(zeroBasePr.reason, 'missing-or-zero-base');
     assert.equal(zeroBasePr.run_app_macos, true);
+    assert.equal(zeroBasePr.run_blood_macos, true);
+    assert.equal(zeroBasePr.run_blood_linux, true);
 
-    // Zero base on push -> all push-applicable jobs true, app-macos still false
+    // Zero base on push -> all push-applicable jobs true, macOS jobs still false
     const zeroBasePush = decideCiJobs({ event: 'push', base: ZERO_SHA, head: c1, root: dir });
     assert.equal(zeroBasePush.fallback, true);
     assert.equal(zeroBasePush.reason, 'missing-or-zero-base');
@@ -763,11 +924,13 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
         run_engine_tests: zeroBasePush.run_engine_tests,
         run_engine_sims: zeroBasePush.run_engine_sims,
         run_app_macos: zeroBasePush.run_app_macos,
+        run_blood_macos: zeroBasePush.run_blood_macos,
+        run_blood_linux: zeroBasePush.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false },
+      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false, run_blood_macos: false, run_blood_linux: true },
     );
 
-    // Zero base on push WITH forceAll -> all 4 true
+    // Zero base on push WITH forceAll -> all 6 true
     const forcePush = decideCiJobs({
       event: 'push',
       base: ZERO_SHA,
@@ -778,6 +941,8 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
     assert.equal(forcePush.fallback, false);
     assert.equal(forcePush.reason, 'force-all');
     assert.equal(forcePush.run_app_macos, true);
+    assert.equal(forcePush.run_blood_macos, true);
+    assert.equal(forcePush.run_blood_linux, true);
 
     // Missing / zero head -> fail closed
     const zeroHead = decideCiJobs({ event: 'pull_request', base: c1, head: ZERO_SHA, root: dir });
@@ -785,6 +950,8 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
     assert.equal(zeroHead.reason, 'missing-or-zero-head');
     assert.equal(zeroHead.run_engine_sims, true);
     assert.equal(zeroHead.run_app_macos, true);
+    assert.equal(zeroHead.run_blood_macos, true);
+    assert.equal(zeroHead.run_blood_linux, true);
 
     // Unreachable SHA -> fail closed
     const badSha = 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef';
@@ -794,14 +961,18 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
     assert.equal(unreachable.run_engine_tests, true);
     assert.equal(unreachable.run_engine_sims, true);
     assert.equal(unreachable.run_app_macos, true);
+    assert.equal(unreachable.run_blood_macos, true);
+    assert.equal(unreachable.run_blood_linux, true);
 
     // Option-injection ref -> fail closed
     const flagRef = decideCiJobs({ event: 'pull_request', base: '--all', head: c1, root: dir });
     assert.equal(flagRef.fallback, true);
     assert.equal(flagRef.reason, 'invalid-git-ref');
     assert.equal(flagRef.run_app_macos, true);
+    assert.equal(flagRef.run_blood_macos, true);
+    assert.equal(flagRef.run_blood_linux, true);
 
-    // Unknown event -> fail closed with all 4 true
+    // Unknown event -> fail closed with all 6 true
     const unknownEvent = decideCiJobs({ event: 'release', base: c1, head: c1, root: dir });
     assert.equal(unknownEvent.fallback, true);
     assert.equal(unknownEvent.reason, 'unknown-event');
@@ -810,10 +981,14 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
       run_engine_tests: true,
       run_engine_sims: true,
       run_app_macos: true,
+      run_blood_macos: true,
+      run_blood_linux: true,
     });
     assert.equal(unknownEvent.run_app_macos, true);
+    assert.equal(unknownEvent.run_blood_macos, true);
+    assert.equal(unknownEvent.run_blood_linux, true);
 
-    // Schedule event -> always runs all 4 even with no base
+    // Schedule event -> always runs all 6 even with no base
     const sched = decideCiJobs({ event: 'schedule', base: '', head: c1, root: dir });
     assert.equal(sched.fallback, false);
     assert.equal(sched.reason, 'schedule');
@@ -823,8 +998,10 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
         run_engine_tests: sched.run_engine_tests,
         run_engine_sims: sched.run_engine_sims,
         run_app_macos: sched.run_app_macos,
+        run_blood_macos: sched.run_blood_macos,
+        run_blood_linux: sched.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: true },
+      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: true, run_blood_macos: true, run_blood_linux: true },
     );
 
     // Non-git directory -> fail closed
@@ -834,6 +1011,8 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
       assert.equal(res.fallback, true);
       assert.equal(res.reason, 'git-diff-failed');
       assert.equal(res.run_app_macos, true);
+      assert.equal(res.run_blood_macos, true);
+      assert.equal(res.run_blood_linux, true);
     } finally {
       rmSync(nonGit, { recursive: true, force: true });
     }
@@ -861,22 +1040,70 @@ test('decideCiJobs routes real git diffs accurately including renames, spaces, a
         run_engine_tests: planDec.run_engine_tests,
         run_engine_sims: planDec.run_engine_sims,
         run_app_macos: planDec.run_app_macos,
+        run_blood_macos: planDec.run_blood_macos,
+        run_blood_linux: planDec.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false },
+      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false, run_blood_macos: false, run_blood_linux: false },
+    );
+
+    const cBlood = commit('feat(ui-blood): update app screen', {
+      'ui-blood/src/app.blood': '// app\n',
+    });
+    const bloodDec = decideCiJobs({ event: 'pull_request', base: cPlan, head: cBlood, root: dir });
+    assert.deepEqual(
+      {
+        run_fast: bloodDec.run_fast,
+        run_engine_tests: bloodDec.run_engine_tests,
+        run_engine_sims: bloodDec.run_engine_sims,
+        run_app_macos: bloodDec.run_app_macos,
+        run_blood_macos: bloodDec.run_blood_macos,
+        run_blood_linux: bloodDec.run_blood_linux,
+      },
+      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false, run_blood_macos: true, run_blood_linux: false },
+    );
+
+    const cBloodLinux = commit('feat(ui-blood): update linux shim', {
+      'ui-blood/linux/shell_shim_linux.c': '/* linux shim */\n',
+    });
+    const bloodLinuxPr = decideCiJobs({ event: 'pull_request', base: cBlood, head: cBloodLinux, root: dir });
+    assert.deepEqual(
+      {
+        run_fast: bloodLinuxPr.run_fast,
+        run_engine_tests: bloodLinuxPr.run_engine_tests,
+        run_engine_sims: bloodLinuxPr.run_engine_sims,
+        run_app_macos: bloodLinuxPr.run_app_macos,
+        run_blood_macos: bloodLinuxPr.run_blood_macos,
+        run_blood_linux: bloodLinuxPr.run_blood_linux,
+      },
+      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false, run_blood_macos: true, run_blood_linux: true },
+    );
+    const bloodLinuxPush = decideCiJobs({ event: 'push', base: cBlood, head: cBloodLinux, root: dir });
+    assert.deepEqual(
+      {
+        run_fast: bloodLinuxPush.run_fast,
+        run_engine_tests: bloodLinuxPush.run_engine_tests,
+        run_engine_sims: bloodLinuxPush.run_engine_sims,
+        run_app_macos: bloodLinuxPush.run_app_macos,
+        run_blood_macos: bloodLinuxPush.run_blood_macos,
+        run_blood_linux: bloodLinuxPush.run_blood_linux,
+      },
+      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false, run_blood_macos: false, run_blood_linux: true },
     );
 
     const cTest = commit('test(engine): add auth test', {
       'engine/test/auth_hostile.zig': '// test\n',
     });
-    const testDec = decideCiJobs({ event: 'pull_request', base: cPlan, head: cTest, root: dir });
+    const testDec = decideCiJobs({ event: 'pull_request', base: cBloodLinux, head: cTest, root: dir });
     assert.deepEqual(
       {
         run_fast: testDec.run_fast,
         run_engine_tests: testDec.run_engine_tests,
         run_engine_sims: testDec.run_engine_sims,
         run_app_macos: testDec.run_app_macos,
+        run_blood_macos: testDec.run_blood_macos,
+        run_blood_linux: testDec.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: true, run_engine_sims: false, run_app_macos: false },
+      { run_fast: true, run_engine_tests: true, run_engine_sims: false, run_app_macos: false, run_blood_macos: true, run_blood_linux: false },
     );
 
     // Planted rename-blindness check: moving a file OUT of `engine/src/core/` into
@@ -895,13 +1122,17 @@ test('decideCiJobs routes real git diffs accurately including renames, spaces, a
         run_engine_tests: renameDec.run_engine_tests,
         run_engine_sims: renameDec.run_engine_sims,
         run_app_macos: renameDec.run_app_macos,
+        run_blood_macos: renameDec.run_blood_macos,
+        run_blood_linux: renameDec.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false },
+      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false, run_blood_macos: false, run_blood_linux: false },
     );
 
-    // Same rename on pull_request also runs app-macos.
+    // Same rename on pull_request also runs app-macos and blood-macos.
     const renamePr = decideCiJobs({ event: 'pull_request', base: cTest, head: cRename, root: dir });
     assert.equal(renamePr.run_app_macos, true);
+    assert.equal(renamePr.run_blood_macos, true);
+    assert.equal(renamePr.run_blood_linux, false);
 
     // Empty commit: valid diff with 0 changed files runs only fast.
     const cEmpty = commit('chore: empty commit');
@@ -914,8 +1145,10 @@ test('decideCiJobs routes real git diffs accurately including renames, spaces, a
         run_engine_tests: emptyDec.run_engine_tests,
         run_engine_sims: emptyDec.run_engine_sims,
         run_app_macos: emptyDec.run_app_macos,
+        run_blood_macos: emptyDec.run_blood_macos,
+        run_blood_linux: emptyDec.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false },
+      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false, run_blood_macos: false, run_blood_linux: false },
     );
   });
 });
@@ -927,8 +1160,10 @@ test('CLI writes GITHUB_OUTPUT cleanly, supports --force-all and --json, and rej
       run_engine_tests: false,
       run_engine_sims: false,
       run_app_macos: true,
+      run_blood_macos: false,
+      run_blood_linux: false,
     }),
-    'run_fast=true\nrun_engine_tests=false\nrun_engine_sims=false\nrun_app_macos=true\n',
+    'run_fast=true\nrun_engine_tests=false\nrun_engine_sims=false\nrun_app_macos=true\nrun_blood_macos=false\nrun_blood_linux=false\n',
   );
   assert.equal(parseCliArgs(['--event', 'push', '--base', '', '--head', 'abc']).base, '');
 
@@ -957,7 +1192,7 @@ test('CLI writes GITHUB_OUTPUT cleanly, supports --force-all and --json, and rej
     assert.equal(res.status, 0, res.stderr);
     assert.equal(
       readFileSync(outPath, 'utf8'),
-      'run_fast=true\nrun_engine_tests=false\nrun_engine_sims=false\nrun_app_macos=true\n',
+      'run_fast=true\nrun_engine_tests=false\nrun_engine_sims=false\nrun_app_macos=true\nrun_blood_macos=false\nrun_blood_linux=false\n',
     );
 
     const forceRes = spawnSync(
@@ -983,6 +1218,8 @@ test('CLI writes GITHUB_OUTPUT cleanly, supports --force-all and --json, and rej
     assert.equal(parsed.run_engine_tests, true);
     assert.equal(parsed.run_engine_sims, true);
     assert.equal(parsed.run_app_macos, true);
+    assert.equal(parsed.run_blood_macos, true);
+    assert.equal(parsed.run_blood_linux, true);
     assert.equal(parsed.reason, 'force-all');
 
     const badFlag = spawnSync(process.execPath, [ROUTER_CLI, '--bogus'], { encoding: 'utf8' });

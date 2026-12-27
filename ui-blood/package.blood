@@ -1,0 +1,49 @@
+/// `ravine`: Ravine's interface in Blood. The `ui` packages come from Ravine's fork of Blood, at the
+/// commit `PIN` names. `bump.sh` writes `toolchain` and every `url` and `rev`: do not edit them by hand.
+Package {
+    name: "ravine"
+    entry: "ravine.main"
+    toolchain: "0.0.22"
+    // The files a person picks in the Mac's own panel.
+    caps: [.Fs]
+    // `live_tests.blood` runs the engine `app/.zig-out` holds, on a folder of its own.
+    test_caps: [.Fs, .Env, .Process, .Clock]
+    // What `blood check` and `RavineBlood.app` leave out: `refusals/check.sh`, `Scripts/e2e-live.sh`, and `Scripts/visual-regression.sh` load them separately.
+    unloaded: ["refusals/*.blood", "e2e/*.blood"]
+    // `mac/` and the engine's client library, which `README.md` says how to stage in `lib/`.
+    ffi: Ffi {
+        symbols: ["ravine_presenter_*", "ravine_mac_*"]
+        macos: Link {
+            c_sources: ["mac/shell_shim.m", "mac/secret_field.m", "mac/text_pane.m", "mac/preview_window.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
+            lib_dirs: ["lib"]
+            libs: ["ravine_client"]
+            frameworks: ["AppKit", "CoreServices", "CoreText", "Network", "QuartzCore", "WebKit"]
+        }
+    }
+    deps: [
+        Dep {
+            name: "ui"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c", path: "pkg/ui" }
+            allow_ffi: true
+            allow_callbacks: ["blood_ui_live_relayout_cb"]
+        }
+        Dep {
+            name: "ui.app"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c", path: "pkg/ui/app" }
+            allow_ffi: true
+        }
+        Dep {
+            name: "ui.desktop"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c", path: "pkg/ui/desktop" }
+            allow_ffi: true
+        }
+    ]
+    test_deps: [
+        Dep {
+            name: "verify"
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "fbf521720ed43b3830b683e0aff82c8f44ee7b4c", path: "pkg/verify" }
+        }
+    ]
+}

@@ -1,0 +1,272 @@
+/// Experiment 8c: Microbenchmarks (`blood bench src/ui_bench.blood --samples 20`) covering warm
+/// Workspace & Overview frames, `Words.of` record batch formatting, `contains_ci` search scanning,
+/// and `ravine.state.reduce` transition bursts.
+namespace ravine.bench
+
+priv const T0: i64 = 1_700_000_000_000_000_000
+priv const MINUTE: i64 = 60_000_000_000
+priv const H1: str = "000000000000000000000000000000c1"
+priv const H2: str = "000000000000000000000000000000c2"
+
+priv enum BenchMsg {
+    Chrome(ravine.chrome.Event)
+    Overview(ravine.overview.Event)
+    Workspace(ravine.workspace.Event)
+}
+
+priv struct BenchFrameApp {
+    size: ui.Size = ui.Size { w: 1280.0, h: 720.0 }
+    look: ravine.parts.Look
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    engines: Vec<ravine.presenter.Engine>
+    lanes: Vec<ravine.parts.Lane>
+    counts: Vec<ravine.presenter.StratumCounts>
+    history: Vec<ravine.overview.Entry>
+    overview: ravine.overview.Screen
+    workspace: ravine.workspace.Screen
+    chamber: ravine.workspace.Chamber
+    bench: ravine.workspace.Bench
+    columns: Vec<ravine.presenter.GrainColumn>
+    window: ravine.workspace.Window
+    diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    totals: Vec<ravine.workspace.HostTotal>
+    exchanges: Vec<ravine.workspace.Exchange>
+    panels: Vec<ravine.workspace.Panel>
+}
+
+priv fn sample_lines(n: u64) -> Vec<ravine.presenter.RecordLine> {
+    let out: Vec<ravine.presenter.RecordLine> = Vec.with_capacity(n)
+    for i in 0..n {
+        let seq = n - i
+        let mod = i % 5
+        let (shown, query, raw): (ravine.presenter.Shown, ravine.presenter.RecordKind, str) = match mod {
+            0 => (.Fact, .ModelCall, "{\"model\":\"claude-sonnet\",\"status\":\"200\",\"ms\":142,\"request\":\"r1\",\"conversation\":\"c1\"}")
+            1 => (.Fact, .ToolCall, "{\"tool\":\"bash\",\"command\":\"cargo test --release\",\"request\":\"r1\",\"conversation\":\"c1\"}")
+            2 => (.Fact, .FileChange, "{\"op\":\"write\",\"path\":\"src/workspace.blood\"}")
+            3 => (.Fact, .HostReached, "{\"host\":\"api.anthropic.com\",\"bytes_out\":2048,\"bytes_in\":8192}")
+            _ => (.Report, .Report, "{\"text\":\"414 tests passed with zero lint findings\"}")
+        }
+        out.push(ravine.presenter.RecordLine {
+            seq
+            row: .Some(ravine.presenter.RecordRow { seq, time_ns: T0 + (seq.to_i64()) * 1_000_000_000, shown, query })
+            raw
+        })
+    }
+    out
+}
+
+priv fn make_frame_app(in_workspace: bool) -> BenchFrameApp {
+    let comp = ravine.presenter.FleetComputer { id: 7, name: "api-refactor", state: .Running, network_mode: .Limited }
+    let comp2 = ravine.presenter.FleetComputer { id: 8, name: "api-refactor-try", state: .Paused, network_mode: .Limited }
+    let host = ravine.presenter.FleetHost {
+        index: 0, is_followed: true, phase: .Live, reason: .None, code: 0
+        history: .Some(H1.clone()), computers: [comp, comp2]
+    }
+    let fleet = ravine.presenter.Fleet { hosts: [host] }
+    let proj = ravine.presenter.Projection {
+        history: H1.clone(), seq: 40
+        computers: [
+            ravine.presenter.ComputerRow {
+                id: 7, name: "api-refactor", state: .Running, network_mode: .Limited
+                last_checkpoint: .Some(2), hosts: ["api.anthropic.com"], read_hosts: []
+            }
+            ravine.presenter.ComputerRow {
+                id: 8, name: "api-refactor-try", state: .Paused, network_mode: .Limited
+                parent_computer: .Some(7), parent_checkpoint: .Some(1), hosts: [], read_hosts: []
+            }
+        ]
+        secrets: [], attachments: [], links: [], ports: [], operations: [], ask_lines: []
+    }
+    let actions = ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+    let engine = ravine.presenter.Engine {
+        host: 0, projection: proj, actions
+        history: ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
+    }
+    let s = ravine.state.State.new()
+    let _ = ravine.state.reduce(mut s, .Fleet(ravine.state.seen(fleet)))
+    let _ = ravine.state.reduce(mut s, .Resized(ui.WindowInfo { w: 1280.0, h: 720.0, scale: 2.0, focused: true }))
+    if in_workspace { let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 })) }
+    let rows_vec = sample_lines(64)
+    let totals = ravine.workspace.host_totals(rows_vec)
+    let rows = ravine.presenter.RecordRows {
+        rows: rows_vec, has_more: false, is_read: true, code: 0, held: 64
+        may_lack_lines: false, total_lines: 64, total_reports: 12, disk: ravine.presenter.DiskReading {}
+    }
+    let window = ravine.workspace.Window.of(0, 64, rows, 0)
+    let exchanges = ravine.workspace.exchanges(window.answer.rows, window.words)
+    let stretch = ravine.workspace.Stretch {
+        computer: 7, name: "api-refactor", from_ns: T0, to_ns: T0 + 30 * MINUTE
+        checkpoints: [
+            ravine.presenter.CheckpointRow { id: 1, created_at_ns: T0 + 10 * MINUTE, trigger: .Asked }
+            ravine.presenter.CheckpointRow { id: 2, created_at_ns: T0 + 20 * MINUTE, trigger: .Asked, parent: .Some(1) }
+        ]
+    }
+    let lane_counts = ravine.presenter.StratumCounts { of_kind: [12, 13, 13, 13, 0, 12, 0, 0], total: 63 }
+    let lanes: Vec<ravine.parts.Lane> = [
+        ravine.parts.Lane {
+            name: "api-refactor", from: 0.1, to: 1.0, lifecycle: .Running
+            crest: ravine.parts.ridge_crest([1, 3, 5, 4, 2, 6, 4, 3, 2, 5])
+        }
+        ravine.parts.Lane {
+            name: "api-refactor-try", from: 0.4, to: 0.9, lifecycle: .Paused
+            crest: ravine.parts.ridge_crest([0, 2, 3, 1, 2, 1])
+            fork: .Some(ravine.parts.Fork { parent: 0, at: 0.4 })
+        }
+    ]
+    BenchFrameApp {
+        look: ravine.parts.Look.of(.Dark), s, fleet, engines: [engine]
+        lanes, counts: [lane_counts, lane_counts], history: []
+        overview: ravine.overview.Screen {}, workspace: ravine.workspace.Screen.new()
+        chamber: ravine.workspace.Chamber { counts: lane_counts }
+        bench: ravine.workspace.Bench.of([stretch], .None)
+        columns: Vec.filled(64u64, ravine.presenter.GrainColumn {})
+        window, diff: ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false }
+        totals, exchanges, panels: []
+    }
+}
+
+priv fn draw_bench_app(app: BenchFrameApp, mut v: ui.View<BenchMsg>) {
+    let chrome = ravine.chrome.ChromeData {
+        fleet: app.fleet, engines: app.engines, ssh_command: "ssh api-refactor", ssh_enabled: true, toasts: []
+    }
+    let frame = ravine.chrome.frame(app.s, chrome, app.size)
+    let is_overview = app.s.place == .Overview
+    ravine.chrome.draw_window(
+        mut v, app.s, chrome, frame, app.look, { move e => .Chrome(e) },
+        { mut v =>
+            if !is_overview {
+                let wdata = ravine.workspace.WorkspaceData {
+                    frame: frame.stage, width: app.size.w
+                    host: app.fleet.hosts[0], computer: app.fleet.hosts[0].computers[0], row: app.engines[0].projection.computers[0]
+                    actions: app.engines[0].actions, meta: ravine.presenter.FeedMeta { lines: 64 }, chamber: app.chamber
+                    bench: app.bench, columns: app.columns, window: app.window, inspected: .None
+                    diff: app.diff, diff_gaps: [], since: .None, hosts: app.totals, exchanges: app.exchanges
+                    panels: app.panels, ssh: "ssh api-refactor", screen: app.workspace
+                }
+                ravine.workspace.draw_spine(mut v, app.s, wdata, app.look) { move e => .Workspace(e) }
+            }
+        },
+        { mut v =>
+            if is_overview {
+                let odata = ravine.overview.OverviewData {
+                    frame: frame.stage, fleet: app.fleet, hosts: app.engines, lanes: app.lanes, counts: app.counts
+                    from_ns: T0, to_ns: T0 + 30 * MINUTE, history: app.history, screen: app.overview, preview_chamber: .None
+                }
+                ravine.overview.draw_overview(mut v, app.s, odata, app.look) { move e => .Overview(e) }
+            } else {
+                let wdata = ravine.workspace.WorkspaceData {
+                    frame: frame.stage, width: app.size.w
+                    host: app.fleet.hosts[0], computer: app.fleet.hosts[0].computers[0], row: app.engines[0].projection.computers[0]
+                    actions: app.engines[0].actions, meta: ravine.presenter.FeedMeta { lines: 64 }, chamber: app.chamber
+                    bench: app.bench, columns: app.columns, window: app.window, inspected: .None
+                    diff: app.diff, diff_gaps: [], since: .None, hosts: app.totals, exchanges: app.exchanges
+                    panels: app.panels, ssh: "ssh api-refactor", screen: app.workspace
+                }
+                ravine.workspace.draw_workspace(mut v, app.s, wdata, app.look) { move e => .Workspace(e) }
+            }
+        },
+        { mut v => v.spacer("dock", .Fill, .Fill) },
+        { mut _v => {} },
+    )
+}
+
+pub fn bench_warm_workspace_frame(mut b: std.perf.Bencher) -> u64 {
+    let app = make_frame_app(true)
+    let w = ui.Scene.open<BenchMsg>(2048, app.size.w, app.size.h)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    for _ in 0..4u64 {
+        w.invalidate()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_bench_app)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        w.invalidate()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_bench_app)
+        acc = acc.wrapping_add(shell.quads)
+    }
+    acc
+}
+
+pub fn bench_warm_overview_frame(mut b: std.perf.Bencher) -> u64 {
+    let app = make_frame_app(false)
+    let w = ui.Scene.open<BenchMsg>(2048, app.size.w, app.size.h)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    for _ in 0..4u64 {
+        w.invalidate()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_bench_app)
+    }
+    let acc: u64 = 0
+    while b.step() {
+        w.invalidate()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_bench_app)
+        acc = acc.wrapping_add(shell.quads)
+    }
+    acc
+}
+
+pub fn bench_words_of_batch(mut b: std.perf.Bencher) -> u64 {
+    let lines = sample_lines(64)
+    let acc: u64 = 0
+    while b.step() {
+        for line in lines {
+            let w = ravine.workspace.Words.of(line, 0)
+            acc = acc.wrapping_add(w.summary.len())
+        }
+    }
+    acc
+}
+
+pub fn bench_contains_ci_scan(mut b: std.perf.Bencher) -> u64 {
+    let haystack: Vec<str> = [
+        "registry.npmjs.org"
+        "api.anthropic.com"
+        "github.com/amontlabs/blood"
+        "src/workspace.blood"
+        "src/record_model.blood"
+        "414 tests passed with zero lint findings"
+        "Restore api-refactor to checkpoint #12"
+        "Crosses fork from parent-vm"
+    ]
+    let queries: [str; 4] = ["ANTHROPIC", "  Workspace.Blood  ", "not-found-needle", "AMONTLABS"]
+    let acc: u64 = 0
+    while b.step() {
+        for _ in 0..16u64 {
+            for h in haystack {
+                for q in queries {
+                    if ravine.workspace.contains_ci(h, q) { acc = acc.wrapping_add(1) }
+                }
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_state_reduce_burst(mut b: std.perf.Bencher) -> u64 {
+    let fleet1: Vec<ravine.state.HostSeen> = [ravine.state.HostSeen {
+        host: 0, history: .Some(H1.clone()), is_local: true, is_live: true
+        computers: [ravine.state.ComputerSeen { host: 0, id: 7, name: "api-refactor", state: .Running }]
+    }]
+    let fleet2: Vec<ravine.state.HostSeen> = [ravine.state.HostSeen {
+        host: 0, history: .Some(H2.clone()), is_local: true, is_live: true
+        computers: [ravine.state.ComputerSeen { host: 0, id: 7, name: "api-refactor", state: .Running }]
+    }]
+    let acc: u64 = 0
+    while b.step() {
+        let s = ravine.state.State.new()
+        let _ = ravine.state.reduce(mut s, .Fleet(fleet1.clone()))
+        let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+        let _ = ravine.state.reduce(mut s, .Lens(.Diff))
+        let _ = ravine.state.reduce(mut s, .ToggleBoundary)
+        let _ = ravine.state.reduce(mut s, .ToggleInspector)
+        let _ = ravine.state.reduce(mut s, .Span(.Receipt { from: 1, to: 2 }))
+        let _ = ravine.state.reduce(mut s, .Scrolled { dy: 120.0, count: 200, height: 500.0 })
+        let _ = ravine.state.reduce(mut s, .Toggle(.JumpTo))
+        let _ = ravine.state.reduce(mut s, .Escape)
+        let _ = ravine.state.reduce(mut s, .Fleet(fleet2.clone()))
+        acc = acc.wrapping_add(s.active.to_u64() + s.histories.len())
+    }
+    acc
+}

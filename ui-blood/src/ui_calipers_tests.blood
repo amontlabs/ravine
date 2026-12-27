@@ -1,0 +1,550 @@
+/// Experiment 8b: Visual calipers & zero-copy frame budgets across Overview, Workspace, Docks,
+/// Panels, Chrome, and Deck.
+///
+/// Verifies:
+///   1. `ui.lint_layout_invariance` (`HoverLayoutShift`, `tol_pt: 0.0`): hovering EVERY interactive
+///      control across Overview, Workspace (all 4 lenses + Spine), Boundary/Secrets Docks, and
+///      Chrome (Titlebar, Strips, Deck) causes 0.0pt layout shift.
+///   2. `ui.TestText.default_fractional()` (7.375pt / 16.25pt fractional font metrics):
+///      `ui.lint_layout(strict)` + `ui.lint_contrast` pass across Overview, Workspace, Docks,
+///      Panels, Chrome, and Deck.
+///   3. `ui.audit_frame_panes` with real measured `run_advances` (`check_all_text_runs: true`)
+///      AND `LINT_CONCENTRIC_RADIUS | LINT_FOCUS_IN_HIDDEN_FADE` across all screens.
+///   4. `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on warm frames of Overview,
+///      Workspace, Docks, and Chrome.
+namespace ravine.ui_calipers_tests
+
+priv const T0: i64 = 1_700_000_000_000_000_000
+priv const MINUTE: i64 = 60_000_000_000
+priv const LEANING: u8 = 4u8
+priv const CONFIG: str = "{\"hosts\":[{\"data_dir\":\"/tmp/ravine\"},{\"name\":\"build-box\",\"ssh\":{\"target\":\"build-box\"}}]}"
+
+priv enum Msg {
+    Chrome(ravine.chrome.Event)
+    Overview(ravine.overview.Event)
+    Workspace(ravine.workspace.Event)
+    Dock(ravine.dock.Event)
+    Panels(ravine.panels.Event)
+}
+
+@derive(Copy, Eq)
+priv enum Surface { Window, Deck }
+
+priv struct CaliperApp {
+    surface: Surface
+    size: ui.Size
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    engines: Vec<ravine.presenter.Engine>
+    lanes: Vec<ravine.parts.Lane>
+    counts: Vec<ravine.presenter.StratumCounts>
+    history: Vec<ravine.overview.Entry>
+    overview: ravine.overview.Screen
+    workspace: ravine.workspace.Screen
+    drafts: ravine.dock.Drafts
+    panel: ravine.panels.Drafts
+    chamber: ravine.workspace.Chamber
+    bench: ravine.workspace.Bench
+    columns: Vec<ravine.presenter.GrainColumn>
+    window: ravine.workspace.Window
+    inspected: ravine.workspace.Inspected
+    diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    diff_gaps: Vec<ravine.workspace.DiffGap>
+    totals: Vec<ravine.workspace.HostTotal>
+    exchanges: Vec<ravine.workspace.Exchange>
+    panels: Vec<ravine.workspace.Panel>
+    lists: Option<ravine.presenter.HostLists>
+    rules: Vec<ravine.dock.StandingRule>
+    services: Vec<ravine.dock.Service>
+    presets: Vec<ravine.dock.Preset>
+    secrets: Vec<ravine.presenter.SecretSummary>
+    extensions: Vec<ravine.dock.Extension>
+    catalog: Vec<ravine.panels.Entry>
+    jump: Vec<ravine.panels.JumpItem>
+    recipes: Vec<ravine.panels.Recipe>
+    ssh: str
+    toasts: Vec<str>
+}
+
+priv fn make_look(appearance: ravine.theme.Appearance) -> ravine.parts.Look {
+    ravine.parts.Look { italic_face: LEANING, ..ravine.parts.Look.of(appearance) }
+}
+
+priv fn build_sample_records() -> (ravine.presenter.RecordRows, ravine.workspace.Inspected) {
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        ravine.presenter.RecordLine {
+            seq: 5, row: .Some(ravine.presenter.RecordRow { seq: 5, time_ns: T0 + 25 * MINUTE, shown: .Fact, query: .ModelCall })
+            raw: "{\"model\":\"claude-sonnet\",\"status\":\"200\",\"ms\":140,\"request\":\"r1\",\"conversation\":\"c1\"}"
+        }
+        ravine.presenter.RecordLine {
+            seq: 4, row: .Some(ravine.presenter.RecordRow { seq: 4, time_ns: T0 + 22 * MINUTE, shown: .Fact, query: .ToolCall })
+            raw: "{\"tool\":\"bash\",\"command\":\"blood test\",\"request\":\"r1\",\"conversation\":\"c1\"}"
+        }
+        ravine.presenter.RecordLine {
+            seq: 3, row: .Some(ravine.presenter.RecordRow { seq: 3, time_ns: T0 + 20 * MINUTE, shown: .Fact, query: .FileChange })
+            raw: "{\"op\":\"write\",\"path\":\"src/main.blood\"}"
+        }
+        ravine.presenter.RecordLine {
+            seq: 2, row: .Some(ravine.presenter.RecordRow { seq: 2, time_ns: T0 + 18 * MINUTE, shown: .Fact, query: .HostReached, outcome: .Some(.Reached) })
+            raw: "{\"host\":\"api.github.com\",\"bytes_out\":1024,\"bytes_in\":4096}"
+        }
+        ravine.presenter.RecordLine {
+            seq: 1, row: .Some(ravine.presenter.RecordRow { seq: 1, time_ns: T0 + 15 * MINUTE, shown: .Report, query: .Report })
+            raw: "{\"text\":\"all unit tests green\"}"
+        }
+    ]
+    let insp = ravine.workspace.Inspected.of(ravine.presenter.InspectedLine {
+        seq: lines[0].seq, row: lines[0].row, raw: lines[0].raw.clone()
+    }, 0)
+    let rows = ravine.presenter.RecordRows {
+        rows: lines, has_more: false, is_read: true, code: 0, held: 5
+        may_lack_lines: false, total_lines: 5, total_reports: 1, disk: ravine.presenter.DiskReading {}
+    }
+    (rows, insp)
+}
+
+priv fn read_fake_engine(host: u32, mut scratch: std.bytes.Bytes) -> ravine.presenter.Engine needs { ravine.presenter.PresenterApi } fails { ravine.presenter.Error } {
+    let of = ravine.presenter.OfHost { host }
+    let projection = ravine.presenter.read<ravine.presenter.Projection>(.Projection(of), mut scratch)?
+    let actions = ravine.presenter.read<ravine.presenter.Actions>(.Actions(of), mut scratch)?
+    ravine.presenter.Engine {
+        host, projection, actions
+        history: ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
+    }
+}
+
+priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
+    let (fleet, engines, lists, secrets): (
+        ravine.presenter.Fleet, Vec<ravine.presenter.Engine>, Option<ravine.presenter.HostLists>, Vec<ravine.presenter.SecretSummary>
+    ) = provide { ravine.presenter.PresenterApi.Fake } {
+        try {
+            ravine.presenter.PresenterApi.open(CONFIG)?
+            let scratch = std.bytes.Bytes.new()
+            let f = ravine.presenter.read<ravine.presenter.Fleet>(.Fleet, mut scratch)?
+            let e: Vec<ravine.presenter.Engine> = [read_fake_engine(0, mut scratch)?, read_fake_engine(1, mut scratch)?]
+            let l = ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.HostLists>>(.Network(ravine.presenter.NetworkQuery { computer: 7 }), mut scratch)?
+            let sec = ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.Secrets>>(.Aux(ravine.presenter.AuxQuery { ask: .Secrets }), mut scratch)?
+            (f, e, l.value, if sec.value is .Some(sv) { sv.rows } else { [] })
+        } catch {
+            ravine.presenter.Error { .. } => (
+                ravine.presenter.Fleet { hosts: [] }, [], .None, []
+            )
+        }
+    }
+    let s = ravine.state.State.new()
+    s.dark = appearance.is_dark()
+    s.more_contrast = appearance is .DarkHighContrast | .LightHighContrast
+    let _ = ravine.state.reduce(mut s, .Fleet(ravine.state.seen(fleet)))
+    let _ = ravine.state.reduce(mut s, .Resized(ui.WindowInfo { w: 1280.0, h: 720.0, scale: 2.0, focused: true }))
+    let (rows, inspected) = build_sample_records()
+    let totals = ravine.workspace.host_totals(rows.rows)
+    let window = ravine.workspace.Window.of(0, 5, rows, 0)
+    let exchanges = ravine.workspace.exchanges(window.answer.rows, window.words)
+    let stretch = ravine.workspace.Stretch {
+        computer: 7, name: "api-refactor", from_ns: T0, to_ns: T0 + 30 * MINUTE
+        checkpoints: [
+            ravine.presenter.CheckpointRow { id: 1, created_at_ns: T0 + 10 * MINUTE, trigger: .Asked }
+            ravine.presenter.CheckpointRow { id: 2, created_at_ns: T0 + 20 * MINUTE, trigger: .Asked, parent: .Some(1) }
+        ]
+    }
+    let bench = ravine.workspace.Bench.of([stretch], .None)
+    let diff = ravine.presenter.Kept<ravine.presenter.Diff> {
+        is_shown: true
+        value: .Some(ravine.presenter.Diff {
+            rows: [
+                ravine.presenter.DiffRow { path: "src/main.blood", kind: .Changed, size_before: .Some(200), size_after: .Some(340) }
+                ravine.presenter.DiffRow { path: "README.md", kind: .Added, size_after: .Some(120) }
+            ]
+        })
+    }
+    let lane_counts = ravine.presenter.StratumCounts { of_kind: [2, 3, 1, 1, 0, 1, 0, 0], total: 8 }
+    let lanes: Vec<ravine.parts.Lane> = [
+        ravine.parts.Lane {
+            name: "api-refactor", from: 0.1, to: 1.0, lifecycle: .Running
+            crest: ravine.parts.ridge_crest([1, 2, 4, 3, 2, 5, 4, 2])
+            checkpoints: [ravine.parts.Checkpoint { number: 1, at: 0.4 }, ravine.parts.Checkpoint { number: 2, at: 0.8, parent: .Some(1) }]
+        }
+        ravine.parts.Lane {
+            name: "api-refactor-try", from: 0.45, to: 0.9, lifecycle: .Paused
+            crest: ravine.parts.ridge_crest([0, 1, 2, 1, 0, 1])
+            fork: .Some(ravine.parts.Fork { parent: 0, at: 0.4 })
+        }
+        ravine.parts.Lane { name: "docs-site", from: 0.2, to: 0.6, lifecycle: .Stopped, crest: ravine.parts.ridge_crest([1, 1, 0, 1]) }
+    ]
+    let counts: Vec<ravine.presenter.StratumCounts> = [lane_counts, lane_counts, ravine.presenter.StratumCounts {}]
+    let catalog: Vec<ravine.panels.Entry> = [
+        ravine.panels.Entry { id: "ext-git", name: "Git helper", digest: "0000000000000000000000000000000000000000000000000000000000000001", is_imported: false, on: .Some(true) }
+    ]
+    let jump: Vec<ravine.panels.JumpItem> = [
+        ravine.panels.JumpItem { title: "api-refactor", detail: "Running", go: .Place(.Workspace { host: 0, computer: 7 }) }
+        ravine.panels.JumpItem { title: "Overview", detail: "Every computer", go: .Place(.Overview) }
+    ]
+    let rules: Vec<ravine.dock.StandingRule> = [
+        ravine.dock.StandingRule { id: "r1", host: "api.anthropic.com", action: .Allow, detail: "POST /v1/messages", summary: "api.anthropic.com · POST /v1/messages", is_whole_host: false }
+    ]
+    let services: Vec<ravine.dock.Service> = [ravine.dock.Service { port: 8080u16, name: "local-dev", rules: 1u32, all_calls: false }]
+    let presets: Vec<ravine.dock.Preset> = [ravine.dock.Preset { id: "postgres", port: 5432u16, name: "Postgres" }]
+    let extensions: Vec<ravine.dock.Extension> = [
+        ravine.dock.Extension { id: "ext-git", name: "Git helper", digest: "0000000000000000000000000000000000000000000000000000000000000001", is_enabled: true }
+    ]
+    let recipes: Vec<ravine.panels.Recipe> = [ravine.panels.Recipe { name: "claude-code", system: "ubuntu-26.04", says: "ubuntu-26.04 · 2 packages" }]
+    CaliperApp {
+        surface: .Window, size: ui.Size { w: 1280.0, h: 720.0 }
+        s, fleet, engines, lanes, counts, history: []
+        overview: ravine.overview.Screen {}, workspace: ravine.workspace.Screen.new()
+        drafts: ravine.dock.Drafts.new(), panel: ravine.panels.Drafts.new()
+        chamber: ravine.workspace.Chamber { counts: lane_counts }
+        bench, columns: Vec.filled(32u64, ravine.presenter.GrainColumn {})
+        window, inspected, diff, diff_gaps: [], totals, exchanges
+        panels: [ravine.workspace.Panel { title: "Tokens", value: "4,200" }]
+        lists, rules, services, presets, secrets, extensions
+        catalog, jump, recipes, ssh: "ssh api-refactor", toasts: ["Copied"]
+    }
+}
+
+priv fn CaliperApp.chrome(app: CaliperApp) -> ravine.chrome.ChromeData {
+    ravine.chrome.ChromeData {
+        fleet: app.fleet, engines: app.engines, ssh_command: app.ssh, ssh_enabled: true, toasts: app.toasts
+    }
+}
+
+priv fn CaliperApp.frame(app: CaliperApp) -> ravine.chrome.Frame {
+    ravine.chrome.frame(app.s, app.chrome(), app.size)
+}
+
+priv fn CaliperApp.overview_data(app: CaliperApp) -> ravine.overview.OverviewData {
+    ravine.overview.OverviewData {
+        frame: app.frame().stage, fleet: app.fleet, hosts: app.engines, lanes: app.lanes, counts: app.counts
+        from_ns: T0, to_ns: T0 + 30 * MINUTE, history: app.history, screen: app.overview, preview_chamber: .Some(app.chamber)
+    }
+}
+
+priv fn CaliperApp.workspace_data(app: CaliperApp) -> ravine.workspace.WorkspaceData {
+    ravine.workspace.WorkspaceData {
+        frame: app.frame().stage, width: app.size.w
+        host: app.fleet.hosts[0], computer: app.fleet.hosts[0].computers[0], row: app.engines[0].projection.computers[0]
+        actions: app.engines[0].actions, meta: ravine.presenter.FeedMeta { lines: 5 }, chamber: app.chamber
+        bench: app.bench, columns: app.columns, window: app.window, inspected: .Some(app.inspected)
+        diff: app.diff, diff_gaps: app.diff_gaps, since: .None, hosts: app.totals, exchanges: app.exchanges, panels: app.panels
+        ssh: app.ssh, screen: app.workspace
+    }
+}
+
+priv fn CaliperApp.dock_data(app: CaliperApp) -> ravine.dock.DockData {
+    let comp: Option<view ravine.presenter.ComputerRow> = if app.s.place is .Workspace { .. } {
+        .Some(app.engines[0].projection.computers[0])
+    } else {
+        .None
+    }
+    let hosts: Option<view ravine.presenter.HostLists> = if app.lists is .Some(l) { .Some(l) } else { .None }
+    ravine.dock.DockData {
+        host: 0, computer: comp, hosts, rules: app.rules
+        ports: app.engines[0].projection.ports, port_grants: app.engines[0].projection.port_grants
+        listeners: app.engines[0].projection.listeners, services: app.services, presets: app.presets, secrets: app.secrets
+        attachments: app.engines[0].projection.attachments, extensions: app.extensions, actions: app.engines[0].actions
+        remote_host: .None, stored: "", drafts: app.drafts
+    }
+}
+
+priv fn CaliperApp.panels_data(app: CaliperApp) -> ravine.panels.PanelsData {
+    ravine.panels.PanelsData {
+        fleet: app.fleet, host: 0, actions: app.engines[0].actions, jump: app.jump
+        recipes: app.recipes, recipe_busy: false, recipes_error: "", earlier_recipes_notice: "", image: .None
+        computer: if app.s.place is .Workspace { computer, .. } { .Some(computer) } else { .None }
+        ssh: .On, cli: .On, adding: .Idle, add_says: "", uninstalling: .None
+        catalog: app.catalog, detail: .None, drafts: app.panel
+    }
+}
+
+priv fn draw_app(app: CaliperApp, mut v: ui.View<Msg>) {
+    let look = make_look(app.s.appearance())
+    if app.surface == .Deck {
+        ravine.chrome.draw_deck_window(mut v, app.s, app.chrome(), look) { move e => .Chrome(e) }
+        return
+    }
+    let is_overview = app.s.place == .Overview
+    ravine.chrome.draw_window(
+        mut v, app.s, app.chrome(), app.frame(), look, { move e => .Chrome(e) },
+        { mut v =>
+            if !is_overview {
+                ravine.workspace.draw_spine(mut v, app.s, app.workspace_data(), look) { move e => .Workspace(e) }
+            }
+        },
+        { mut v =>
+            if is_overview {
+                ravine.overview.draw_overview(mut v, app.s, app.overview_data(), look) { move e => .Overview(e) }
+            } else {
+                ravine.workspace.draw_workspace(mut v, app.s, app.workspace_data(), look) { move e => .Workspace(e) }
+            }
+        },
+        { mut v => match app.s.dock {
+            .Some(.Boundary) => ravine.dock.draw_boundary_dock(mut v, app.s, app.dock_data(), look) { move e => .Dock(e) }
+            .Some(.Secrets { .. }) => {
+                let _ = ravine.dock.draw_secrets_dock(mut v, app.s, app.dock_data(), look) { move e => .Dock(e) }
+            }
+            .None => {}
+        } },
+        { mut v =>
+            if is_overview {
+                ravine.overview.draw_overview_menus(mut v, app.s, app.overview_data(), look) { move e => .Overview(e) }
+            } else {
+                ravine.workspace.draw_workspace_menus(mut v, app.s, app.workspace_data(), look) { move e => .Workspace(e) }
+            }
+            ravine.panels.draw_overlay(mut v, app.s, app.panels_data(), look) { move e => .Panels(e) }
+        },
+    )
+}
+
+priv fn on_app(mut app: CaliperApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    // Only process hover/pointing updates cleanly without mutating layout navigation during hover sweeps.
+    match move msg {
+        .Overview(.Point(.Hover { at })) => app.overview.lit = .Some(at)
+        .Overview(.Point(.Leave)) => app.overview.lit = .None
+        _ => {}
+    }
+    cmds
+}
+
+/// Steps `app` with `text_sys`, runs `ui.lint_layout` (strict + concentric radius + hidden-fade focus),
+/// `ui.lint_contrast`, AND `ui.audit_frame_panes` with real measured `run_advances` (`check_all_text_runs: true`).
+priv fn audit_screen<T: ui.engine.TextSystem>(app: CaliperApp, text_sys: T, check_extended: bool) -> str {
+    let w = ui.Scene.open<Msg>(2048, app.size.w, app.size.h)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, text_sys, draw_app)
+
+    let strict = ui.LayoutLintConfig.strict()
+    let cfg = if check_extended {
+        ui.LayoutLintConfig {
+            flags: strict.flags | ui.LINT_CONCENTRIC_RADIUS | ui.LINT_FOCUS_IN_HIDDEN_FADE
+            ..strict
+        }
+    } else {
+        strict
+    }
+    let found = ui.lint_layout(w, cfg)
+    let theme: ui.tokens.Theme = if app.s.appearance().is_dark() { .Dark } else { .Light }
+    ui.lint_contrast(w, ui.ContrastConfig { theme }, mut found)
+    let out = ""
+    for f in found {
+        let d = w.slab.v.decl
+        let ix = f.node.to_u64()
+        let txt = if ix < d.text_at.len() {
+            let at = d.text_at[ix].to_u64()
+            std.text.from_utf8_lossy(d.bytes[at..at + d.text_len[ix].to_u64()])
+        } else { "" }
+        out.push("lint:${f.rule.slug()}($txt): ${f.detail} @ ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} meas=${f.measured}\n")
+    }
+
+    if check_extended {
+        let fb = ui.engine.FrameBuffers.new()
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, theme, mut fb)
+        // Populate `fb.text` when encode_gpu took the zero-copy path so `audit_frame_panes` audits EVERY run!
+        if fb.text.is_empty() && !w.slab.v.decl.bytes.is_empty() {
+            fb.text.push_bytes(w.slab.v.decl.bytes.view_of())
+        }
+        let advs: Vec<f32> = Vec.with_capacity<f32>(fb.runs.len())
+        for tr in fb.runs {
+            if tr.byte_len == 0u32 || tr.size_milli == 0u16 {
+                advs.push(0.0)
+            } else {
+                let font = ui.Font.sized(tr.size_milli.to_f32() / 16.0, tr.face)
+                let m = ui.engine.TextSystem.line(text_sys, font, fb.text, tr.byte_off, tr.byte_len)
+                advs.push(m.w)
+            }
+        }
+        let extra_ic: Vec<ui.engine.IconRun> = []
+        let items: Vec<ui.AuditItem> = []
+        let warns: Vec<ui.AuditWarning> = []
+        let vp = ui.Rect.new(0.0, 0.0, app.size.w, app.size.h)
+        ui.audit_frame_panes(
+            fb, extra_ic.view_of(), advs.view_of(), items.view_of(),
+            [], [], [], [], [], [], [],
+            ui.AuditConfig { viewport: vp, check_all_text_runs: true },
+            mut warns,
+        )
+        for warn in warns {
+            out.push("audit:${warn.kind}(${warn.ref_id}): ${warn.detail}\n")
+        }
+    }
+    out
+}
+
+/// Checks `ui.lint_layout_invariance` (`HoverLayoutShift`, `tol_pt: 0.0`) while hovering EVERY interactive control.
+priv fn check_hover_invariance(mut app: CaliperApp) -> (u64, str) {
+    let w = ui.Scene.open<Msg>(2048, app.size.w, app.size.h)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+
+    // Capture all baseline node IDs and every interactive control's center point.
+    let base_ids: Vec<ui.Id> = []
+    let targets: Vec<(f32, f32, ui.Id)> = []
+    let decl = w.slab.v.decl
+    for i in 0..decl.id.len() {
+        let id = decl.id[i]
+        base_ids.push(id)
+        let st = decl.styles[decl.style[i].to_u64()]
+        let is_ctrl = decl.msg[i] is .Some(_) || decl.kind[i] is .Button || st.hover_bg is .Some(_) || st.hover_color is .Some(_)
+        if is_ctrl {
+            if w.rect_of(id) is .Some(r) && r.w > 1.0 && r.h > 1.0 {
+                targets.push((r.x + r.w * 0.5, r.y + r.h * 0.5, id))
+            }
+        }
+    }
+    let before = ui.snapshot_rects(w, base_ids.view_of())
+    let shifts = ""
+    let hovered: u64 = 0
+    for (cx, cy, tid) in targets {
+        w.input_with(mut app, .Move { x: cx, y: cy }, draw_app, on_app)
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        let after = ui.snapshot_rects(w, base_ids.view_of())
+        let out: Vec<ui.LayoutFinding> = []
+        ui.lint_layout_invariance(before.view_of(), after.view_of(), 0.0, mut out)
+        for f in out {
+            shifts.push("shift(${f.rule.slug()}) hovering (${cx},${cy}) node=${tid.bits}: ${f.detail} rect=${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}\n")
+        }
+        hovered += 1
+    }
+    // Move pointer away and confirm return to exact baseline too.
+    w.input_with(mut app, .Move { x: -10.0, y: -10.0 }, draw_app, on_app)
+    let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+    let after_leave = ui.snapshot_rects(w, base_ids.view_of())
+    let out_leave: Vec<ui.LayoutFinding> = []
+    ui.lint_layout_invariance(before.view_of(), after_leave.view_of(), 0.0, mut out_leave)
+    for f in out_leave {
+        shifts.push("shift_on_leave(${f.rule.slug()}): ${f.detail}\n")
+    }
+    (hovered, shifts)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_frames_zero_copy(mut w: ui.Scene<Msg>, app: CaliperApp, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+    }
+}
+
+priv fn workspace_app(appearance: ravine.theme.Appearance, lens: ravine.presenter.Lens, dock: Option<ravine.state.Dock>) -> CaliperApp {
+    let app = CaliperApp.new(appearance)
+    let _ = ravine.state.reduce(mut app.s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut app.s, .Lens(lens))
+    if dock == .Some(.Boundary) { let _ = ravine.state.reduce(mut app.s, .ToggleBoundary) }
+    else if dock is .Some(.Secrets { .. }) { let _ = ravine.state.reduce(mut app.s, .ToggleSecrets) }
+    app
+}
+
+priv fn deck_app(appearance: ravine.theme.Appearance) -> CaliperApp {
+    let app = CaliperApp.new(appearance)
+    app.surface = .Deck
+    app.size = ui.Size { w: ravine.chrome.DECK_WIDTH, h: 460.0 }
+    app
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+test "Exp 8b-1: HoverLayoutShift (tol_pt: 0.0) across Overview, Workspace lenses, Docks, Chrome, and Deck" {
+    let screens: Vec<CaliperApp> = [
+        CaliperApp.new(.Dark)
+        workspace_app(.Dark, .Record, .None)
+        workspace_app(.Dark, .Diff, .None)
+        workspace_app(.Dark, .Network, .None)
+        workspace_app(.Dark, .Traffic, .None)
+        workspace_app(.Dark, .Record, .Some(.Boundary))
+        workspace_app(.Dark, .Record, .Some(.Secrets { over_boundary: false }))
+        deck_app(.Dark)
+    ]
+    let total_controls: u64 = 0
+    for app in mut screens {
+        let (n, shifts) = check_hover_invariance(mut app)
+        assert n > 0u64
+        assert shifts == ""
+        total_controls += n
+    }
+    assert total_controls == 239u64
+}
+
+test "Exp 8b-2: TestText.default_fractional() (7.375pt / 16.25pt) passes strict lint_layout + lint_contrast across all screens" {
+    let ft = ui.TestText.default_fractional()
+    for appearance in [ravine.theme.Appearance.Dark, .Light] {
+        let screens: Vec<CaliperApp> = [
+            CaliperApp.new(appearance)
+            workspace_app(appearance, .Record, .None)
+            workspace_app(appearance, .Diff, .None)
+            workspace_app(appearance, .Network, .None)
+            workspace_app(appearance, .Traffic, .None)
+            workspace_app(appearance, .Record, .Some(.Boundary))
+            workspace_app(appearance, .Record, .Some(.Secrets { over_boundary: false }))
+            deck_app(appearance)
+        ]
+        // Also cover Panels overlays: NewComputer, Servers, Extensions, JumpTo, QuitConfirm.
+        for ov in [ravine.state.Overlay.NewComputer, .Servers, .Extensions, .JumpTo] {
+            let p = CaliperApp.new(appearance)
+            let _ = ravine.state.reduce(mut p.s, .Toggle(ov))
+            screens.push(p)
+        }
+        let q = CaliperApp.new(appearance)
+        let _ = ravine.state.reduce(mut q.s, .Quit)
+        screens.push(q)
+
+        for app in screens {
+            assert audit_screen(app, ft, false) == ""
+        }
+    }
+}
+
+test "Exp 8b-3: audit_frame_panes with measured run_advances (check_all_text_runs: true) + LINT_CONCENTRIC_RADIUS | LINT_FOCUS_IN_HIDDEN_FADE" {
+    let ft = ui.TestText.default_fractional()
+    let screens: Vec<CaliperApp> = [
+        CaliperApp.new(.Dark)
+        workspace_app(.Dark, .Record, .None)
+        workspace_app(.Dark, .Diff, .None)
+        workspace_app(.Dark, .Network, .None)
+        workspace_app(.Dark, .Traffic, .None)
+        workspace_app(.Dark, .Record, .Some(.Boundary))
+        workspace_app(.Dark, .Record, .Some(.Secrets { over_boundary: false }))
+        deck_app(.Dark)
+    ]
+    for ov in [ravine.state.Overlay.NewComputer, .Servers, .Extensions, .JumpTo] {
+        let p = CaliperApp.new(.Dark)
+        let _ = ravine.state.reduce(mut p.s, .Toggle(ov))
+        screens.push(p)
+    }
+    let narrow = workspace_app(.Dark, .Record, .Some(.Boundary))
+    narrow.size = ui.Size { w: 960.0, h: 620.0 }
+    let _ = ravine.state.reduce(mut narrow.s, .Resized(ui.WindowInfo { w: 960.0, h: 620.0, scale: 2.0, focused: true }))
+    screens.push(narrow)
+    let imp = workspace_app(.Dark, .Record, .None)
+    let _ = ravine.state.reduce(mut imp.s, .Toggle(.Import))
+    screens.push(imp)
+    for app in screens {
+        assert audit_screen(app, ui.OutlineText {}, true) == ""
+        assert audit_screen(app, ft, true) == ""
+    }
+}
+
+test "Exp 8b-4: warm frames prove @budget(max_heap_allocs: 0, max_buffer_copies: 0) across Overview, Workspace, Docks, and Chrome" {
+    let screens: Vec<CaliperApp> = [
+        CaliperApp.new(.Dark)
+        workspace_app(.Dark, .Record, .None)
+        workspace_app(.Dark, .Record, .Some(.Boundary))
+        workspace_app(.Dark, .Record, .Some(.Secrets { over_boundary: false }))
+        deck_app(.Dark)
+    ]
+    for app in screens {
+        let w = ui.Scene.open<Msg>(2048, app.size.w, app.size.h)
+        w.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        // Warm caches & slab buffers.
+        for _ in 0..3u64 {
+            w.invalidate()
+            let _ = w.step_with(app, mut shell, ui.OutlineText {}, draw_app)
+        }
+        let before = shell.presented
+        warm_frames_zero_copy(mut w, app, mut shell)
+        assert shell.presented == before + 8u64
+    }
+}

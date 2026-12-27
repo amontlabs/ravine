@@ -1,0 +1,1000 @@
+/// The presenter and the Mac in memory, for tests: a small fleet answered in the presenter's own words, and a
+/// Mac that keeps what it was asked to draw. Neither calls C.
+namespace ravine.presenter
+
+/// The version every answer starts with, as the presenter writes it.
+priv const FORM: u16 = 10
+
+/// `answer`, one JSON object, under its version.
+priv fn versioned(answer: str) -> str { "{\"v\":$FORM,${answer[1..]}" }
+/// The fake's computer whose record is damaged, and the line it is damaged at.
+priv const DAMAGED: u64 = 8
+priv const BAD_SEQ: u64 = 5
+priv const SERVER_HISTORY: str = "000000000000000000000000000000b1"
+priv const NOT_SHOWN: str = r#"{"v":10,"is_shown":false}"#
+/// The key the fake's preview proxy asks for.
+pub const FAKE_PREVIEW_KEY: str = "5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a5f1d0c9a"
+priv const FAKE_KEY: str = FAKE_PREVIEW_KEY
+
+priv const HOST_MAC: str = r#"{"index":0,"is_followed":true,"phase":"live","reason":"none","code":0,"engine_version":10,
+"recorder_state":"running","recorder_lag":0,"history":"MAC_HISTORY","secrets":2,"computers":[
+{"id":7,"name":"api-refactor","state":"running","network_mode":"limited","waiting_links":1,"waiting_asks":1,
+"ask_revision":4,"refused":1,"has_gap":true,"record_code":0},
+{"id":8,"name":"api-refactor-try","state":"paused","network_mode":"limited","waiting_links":0,"waiting_asks":0,
+"ask_revision":0,"refused":1,"has_gap":true,"record_code":0,
+"check":{"is_unchecked":false,"bad_seq":5,"checked_lines":8},"damaged_above":7}],
+"held_asks":[{"computer":7,"fingerprint":"9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f","line":6,
+"host":"registry.npmjs.org","port":443,"method":"GET","path":"/left-pad","body_sha256":null,"rule_version":2,
+"status":"held","answer":null,"copies":1,"revision":4,"rule":"","tool":"","service":0}]}"#
+priv const HOST_MAC_REBUILT: str = r#"{"index":0,"is_followed":true,"phase":"live","reason":"history_changed","code":0,
+"engine_version":10,"recorder_state":"running","recorder_lag":0,"history":"MAC_HISTORY","secrets":0,"computers":[
+{"id":7,"name":"fresh-start","state":"stopped","network_mode":"open","waiting_links":0,"waiting_asks":0,
+"ask_revision":0}],"held_asks":[]}"#
+priv const HOST_SERVER: str = r#"{"index":1,"name":"build-box","is_followed":true,"phase":"live","reason":"none",
+"code":0,"engine_version":10,"recorder_state":"running","recorder_lag":0,
+"history":"000000000000000000000000000000b1","secrets":0,
+"computers":[{"id":3,"name":"docs-site","state":"stopped","network_mode":"open","waiting_links":0,"waiting_asks":0,
+"ask_revision":0}],"held_asks":[]}"#
+
+priv const PROJECTION_MAC: str = r#"{"v":10,"history":"MAC_HISTORY","seq":41,"computers":[
+{"id":7,"name":"api-refactor","state":"running","network_mode":"limited","last_checkpoint":3,"parent_computer":null,
+"parent_checkpoint":null,"op":null,"hosts":["api.github.com"],"read_hosts":[],"helper_gen":1,"policy_epoch":2,
+"acked_epoch":2,"ask_unlisted":true,"ask_revision":4,"services":[],"pause_cause":null},
+{"id":8,"name":"api-refactor-try","state":"paused","network_mode":"limited","last_checkpoint":4,"parent_computer":7,
+"parent_checkpoint":2,"op":null,"hosts":["api.github.com"],"read_hosts":[],"helper_gen":1,"policy_epoch":1,
+"acked_epoch":1,"ask_unlisted":false,"ask_revision":0,"services":[],"pause_cause":null}],
+"secrets":[{"id":1,"name":"GITHUB_TOKEN","hosts":["api.github.com"]},
+{"id":2,"name":"NPM_TOKEN","hosts":["registry.npmjs.org"]}],
+"attachments":[{"secret":1,"computer":7,"env_var":"GITHUB_TOKEN"}],
+"links":[{"id":5,"computer":7,"url":"https://github.com/login/device","callback_port":null,
+"requested_awake_ns":900000000}],
+"ports":[{"id":2,"computer":7,"guest_port":3000,"host_port":3000,"kind":"forward","state":"open","expires_awake_ns":0,
+"granted_by":"you"}],
+"operations":[],"rules":[],
+"ask_lines":[{"computer":7,"fingerprint":"9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1f","line":6,
+"host":"registry.npmjs.org","port":443,"method":"GET","path":"/left-pad","body_sha256":null,"rule_version":2,
+"status":"held","answer":null,"copies":1,"revision":4,"rule":"","tool":"","service":0}],
+"extensions":[],"listeners":[],"port_grants":[]}"#
+/// The state of an engine with one stopped computer and nothing else.
+priv const PROJECTION_BARE: str = r#"{"v":10,"history":"THE_HISTORY","seq":3,"computers":[
+{"id":THE_ID,"name":"THE_NAME","state":"stopped","network_mode":"open","last_checkpoint":null,"parent_computer":null,
+"parent_checkpoint":null,"op":null,"hosts":[],"read_hosts":[],"helper_gen":0,"policy_epoch":0,"acked_epoch":0,
+"ask_unlisted":false,"ask_revision":0,"services":[],"pause_cause":null}],
+"secrets":[],"attachments":[],"links":[],"ports":[],"operations":[],"rules":[],"ask_lines":[],"extensions":[],
+"listeners":[],"port_grants":[]}"#
+
+priv const ACTIONS_MAC: str = r#"{"v":10,"under_way":[
+{"id":1,"key":{"what":"network_mode","computer":7,"id":0,"name":""},
+"call":{"kind":"network","data":{"kind":"set_mode","data":{"computer":7,"mode":"open"}}},"phase":"sending"}],
+"ended":[{"id":2,"key":{"what":"computer","computer":8,"id":0,"name":""},
+"call":{"kind":"computers","data":{"kind":"pause","data":{"computer":8}}},"phase":"accepted","op":null,
+"accepted":{"kind":"unchanged"},"end":"done","code":0,"is_past":false}],
+"sequences":[],"imports":[],"failed":[],"jobs":THE_JOBS}"#
+priv const ACTIONS_NONE: str =
+    r#"{"v":10,"under_way":[],"ended":[],"sequences":[],"imports":[],"failed":[],"jobs":THE_JOBS}"#
+
+priv const HISTORY_MAC: str = r#"[
+{"seq":40,"history":"MAC_HISTORY","time_ns":9000000000,"computer":8,"category":"fork",
+"title":"Forked from api-refactor at checkpoint 2","revert":null},
+{"seq":31,"history":"MAC_HISTORY","time_ns":7000000000,"computer":7,"category":"checkpoint","title":"Checkpoint 3",
+"revert":{"kind":"checkpoints","data":{"kind":"restore","data":{"computer":7,"checkpoint":3}}}},
+{"seq":22,"history":"MAC_HISTORY","time_ns":5000000000,"computer":7,"category":"boundary",
+"title":"Allowed api.github.com",
+"revert":{"kind":"network","data":{"kind":"revoke_host","data":{"computer":7,"host":"api.github.com"}}}},
+{"seq":12,"history":"MAC_HISTORY","time_ns":3000000000,"computer":7,"category":"checkpoint","title":"Checkpoint 2",
+"revert":{"kind":"checkpoints","data":{"kind":"restore","data":{"computer":7,"checkpoint":2}}}},
+{"seq":4,"history":"MAC_HISTORY","computer":7,"category":"lifecycle","title":"Started","revert":null}]"#
+
+priv const CHECKPOINTS_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":1,"created_at_ns":1000000000,"trigger":"asked","label":"start","parent":null},
+{"id":2,"created_at_ns":3000000000,"trigger":"asked","label":"before auth","parent":1},
+{"id":3,"created_at_ns":7000000000,"trigger":"scheduled","label":null,"parent":2}]}}"#
+priv const CHECKPOINTS_8: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":4,"created_at_ns":9000000000,"trigger":"asked","label":"other way","parent":2}]}}"#
+priv const CHECKPOINTS_3: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":10,"created_at_ns":2000000000,"trigger":"asked","label":"docs","parent":null},
+{"id":11,"created_at_ns":6000000000,"trigger":"asked","label":"release","parent":10}]}}"#
+priv const HOSTS_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"allowed":["api.github.com"],"read":[],
+"seen":["api.github.com","registry.npmjs.org"],"denied":["registry.npmjs.org"],"services":[],"seen_left_out":0,
+"denied_left_out":0}}"#
+priv const SECRETS: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,"rows":[
+{"id":1,"name":"GITHUB_TOKEN","allowed_hosts":["api.github.com"],"attached_computers":[7],"value_missing":false},
+{"id":2,"name":"NPM_TOKEN","allowed_hosts":["registry.npmjs.org"],"attached_computers":[],"value_missing":false}]}}"#
+priv const DIFF_7: str = r#"{"v":10,"is_shown":true,"code":0,"value":{"v":10,
+"gaps":[{"kind":"gap","text":"The disk was not read here"}],"omitted_gaps":0,"rows":[
+{"path":"src/api/routes.zig","kind":"changed","size_before":2100,"size_after":1788},
+{"path":"src/api/auth.zig","kind":"added","size_before":null,"size_after":1820}]}}"#
+
+/// The history of the fake's Mac, which is another each time its engine is rebuilt.
+priv fn mac_history(rebuilds: u64) -> str { "000000000000000000000000000000a${1 + rebuilds % 9}" }
+
+/// `answer` is what it gives once it ends, as JSON, or empty.
+priv struct FakeJob { id: u64, what: JobWhat, answer: str = "", state: JobState = .Ended, host: u32 = 0 }
+
+/// What the fake's Mac answers to a `Do.Local`: SSH knows its computers, and its command and its servers are none.
+priv fn fake_local(op: str) -> str {
+    match op {
+        "ssh_include_state" => "{\"v\":10,\"state\":\"first\",\"is_symlink\":false,\"ravine_conf_path\":\"/fake/data/ssh/ravine.conf\"}"
+        "cli_link_state" => "{\"v\":10,\"status\":\"absent\"}"
+        "hosts_read" => "{\"v\":10,\"whole\":true,\"hosts\":[],\"error\":null}"
+        "recipes_list" => "{\"v\":10,\"recipes\":[{\"name\":\"web\",\"system\":\"ubuntu-26.04\",\"packages\":[{\"name\":\"git\",\"version\":\"2.49.0\"}],\"allowed_hosts\":[\"api.github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]}],\"earlier_ravine\":[],\"error\":null}"
+        _ => ""
+    }
+}
+
+priv struct FakePresenter {
+    priv is_open: bool = false
+    priv versions: Versions = Versions {}
+    priv shown: str = ""
+    priv acts: Vec<str> = []
+    priv reads: Vec<str> = []
+    /// Lines that came after the eight a record starts with, and whether those of its agent are one call.
+    priv arrived: u64 = 0
+    priv is_call: bool = false
+    /// How many times the engine of the Mac was rebuilt.
+    priv rebuilds: u64 = 0
+    /// When set, `ExportReceipt` with `dest_path` returns this raw JSON result instead of valid `written`.
+    priv export_file_override: Option<str> = .None
+    /// When set, `recipes_list` local job returns this raw JSON result instead of the default fixture.
+    priv recipes_override: Option<str> = .None
+    /// Preview test controls: custom ports JSON on host 0, whether those ports persist across rebuild,
+    /// auto-opening a preview proxy port on `Do.Preview`, stopped sequence code, raw `PreviewKey` result override,
+    /// and holding `PreviewKey` jobs in `UnderWay` until released.
+    priv preview_ports: Option<str> = .None
+    priv keep_ports_on_rebuild: bool = false
+    priv auto_open_preview: bool = false
+    priv preview_seq_error: Option<i32> = .None
+    priv preview_sequences: Vec<SequenceRow> = []
+    priv preview_key_override: Option<str> = .None
+    priv hold_preview_key: bool = false
+    /// When true, adds an in-flight `.Computer` action on host 0 computer 7 (for `TOPIC_ACTIONS` tests).
+    priv computer_busy: bool = false
+    /// Keeps new `Local` jobs in `UnderWay` until `release_local_jobs()` is called.
+    priv hold_local_jobs: bool = false
+    /// The jobs asked for and not read yet.
+    priv jobs: Vec<FakeJob> = []
+    priv last_id: u64 = 0
+}
+
+/// Says that the topics of `bits` moved on.
+priv fn FakePresenter.moved(mut s: FakePresenter, bits: u64) {
+    s.versions.total += 1
+    s.versions.dirty_mask |= bits
+    s.versions.fleet += bits & TOPIC_FLEET
+    s.versions.projection += (bits & TOPIC_PROJECTION) >> 1
+    s.versions.actions += (bits & TOPIC_ACTIONS) >> 2
+    s.versions.record += (bits & TOPIC_RECORD) >> 3
+    s.versions.history += (bits & TOPIC_HISTORY) >> 4
+    s.versions.aux += (bits & TOPIC_AUX) >> 5
+    s.versions.jobs += (bits & TOPIC_JOBS) >> 6
+}
+
+/// Reads `text` as the presenter does, which refuses what holds a field it does not know.
+priv fn taken<T: std.Json>(text: str) -> T fails { Error } {
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail Error { code: INVALID_ARGUMENT } }
+}
+
+priv fn opened(state: Shared<Mutex<FakePresenter>>) fails { Error } {
+    if !(state.with_mutex { s => s.is_open }) { fail Error { code: INVALID_HANDLE } }
+}
+
+/// Fails unless the fake has `computer` on `host`: 7 and 8 on the Mac until it is rebuilt, 7 alone
+/// after, and 3 on the server.
+priv fn known(host: u32, computer: u64, rebuilds: u64) fails { Error } {
+    let has = match host {
+        0 => computer == 7 || (computer == DAMAGED && rebuilds == 0)
+        1 => computer == 3
+        _ => false
+    }
+    if !has { fail Error { code: if host > 1 { INVALID_ARGUMENT } else { UNKNOWN_COMPUTER } } }
+}
+
+/// A line of the fake's record. `more` is what it stores beside its text, as members of JSON.
+priv struct FakeLine { seq: u64, sub: u64 = 0, kind: LineKind, text: str, more: str = "" }
+
+/// What a record of the fake holds: `lines` more than the eight it starts with, and whether the model's line and
+/// the tool's say which call they are of.
+@derive(Copy)
+priv struct Held { lines: u64 = 0, is_call: bool = false }
+
+/// A stored line, as much of one as the fake writes.
+@derive(std.Json)
+priv struct StoredLine {
+    v: u16 = 1, seq: u64
+    @std.Json(rename: "is")
+    shown: Shown
+    kind: RecordKind, text: str
+}
+
+/// The record of every fake computer, newest first: the lines that came since, over one line of each kind.
+priv fn fake_lines(held: Held) -> Vec<FakeLine> {
+    let arrived = held.lines
+    let call = "\"conversation\":\"c1\",\"request\":1"
+    let lines: Vec<FakeLine> = [
+        FakeLine { seq: 8 + arrived - i, kind: .Tool, text: "bash: step ${arrived - i}" } for i in 0..arrived
+    ]
+    lines.push(FakeLine { seq: 8, kind: .Model, text: "I'll run the tests again.", more: if held.is_call { "$call,\"model\":\"claude-opus-5-6\"" } else { "" } })
+    lines.push(FakeLine { seq: 7, kind: .Report, text: "All 42 tests pass." })
+    lines.push(FakeLine { seq: 6, kind: .Denied, text: "GET registry.npmjs.org/left-pad" })
+    lines.push(FakeLine { seq: 5, kind: .Gap, text: "12 lines were not recorded" })
+    lines.push(FakeLine { seq: 4, sub: 1, kind: .Unreadable, text: "{\"v\":1,\"seq\":" })
+    lines.push(FakeLine { seq: 4, kind: .Host, text: "GET api.github.com/repos" })
+    lines.push(FakeLine { seq: 3, kind: .File, text: "src/api/routes.zig" })
+    lines.push(FakeLine { seq: 2, kind: .Tool, text: "bash: zig build test", more: if held.is_call { "$call,\"tool\":\"bash\"" } else { "" } })
+    lines
+}
+
+priv fn record_line(line: FakeLine, computer: Option<u64>) -> RecordLine {
+    let (shown, query): (Shown, RecordKind) = match line.kind {
+        .Model => (.Fact, .ModelCall)
+        .Tool => (.Fact, .ToolCall)
+        .File => (.Fact, .FileChange)
+        .Host | .Denied => (.Fact, .HostReached)
+        .Report => (.Report, .Report)
+        .Gap | .Unreadable => (.Gap, .Gap)
+    }
+    if line.kind == .Unreadable {
+        return RecordLine {
+            computer, seq: line.seq, sub: line.sub, unreadable: .Some("the line is not one JSON object")
+            text: .Some(line.text.clone()), spoken: .Some(line.text.clone()), raw: line.text.clone()
+        }
+    }
+    let row = RecordRow {
+        seq: line.seq, time_ns: line.seq.to_i64() * 1_000_000_000, shown, query
+        outcome: if line.kind == .Denied { .Some(.Refused) } else { .None }
+    }
+    let raw = std.json.encode(StoredLine { seq: line.seq, shown, kind: query, text: line.text.clone() })
+    if !line.more.is_empty() { raw = "${raw[0..raw.len() - 1]},${line.more}}" }
+    RecordLine { computer, seq: line.seq, sub: line.sub, row: .Some(row), raw }
+}
+
+/// Whether a window that lists what `filter` says lists `line`.
+priv fn lists(filter: Filter, line: RecordLine) -> bool {
+    if line.row is .Some(row) {
+        let bit: u64 = match row.query {
+            .ModelCall => 1, .ToolCall => 2, .FileChange => 4, .HostReached => 8
+            .Control => 16, .Gap => 32, .Report => 64
+        }
+        if filter.kinds is .Some(kinds) && kinds & bit == 0 { return false }
+        let is_report = row.query == .Report
+        if (filter.shown == .Fact && is_report) || (filter.shown == .Report && !is_report) { return false }
+        if filter.since_ns is .Some(since) && row.time_ns < since { return false }
+        if filter.until_ns is .Some(until) && row.time_ns >= until { return false }
+    } else if filter.kinds is .Some(_) || filter.shown != .All {
+        return false
+    }
+    filter.search.is_empty() || line.raw.contains(filter.search)
+}
+
+/// The last line each checkpoint of the fake holds: 0 for one it does not have.
+priv fn cut_at(checkpoint: u64) -> u64 {
+    match checkpoint { 1 => 2, 2 => 4, 3 => 7, _ => 0 }
+}
+
+priv fn fake_computer_name(host: u32, computer: u64) -> str {
+    if host == 1 && computer == 3 { "docs-site" } else if computer == DAMAGED { "api-refactor-try" } else { "api-refactor" }
+}
+
+priv fn fake_rows(q: RowsQuery, held: Held) -> str fails { Error } {
+    if q.filter.search.len() > 256 { fail Error { code: INVALID_ARGUMENT } }
+    if q.to == 0 && q.from != 0 { fail Error { code: UNKNOWN_RECEIPT } }
+    let all = fake_lines(held)
+    if q.to != 0 {
+        let from = if q.from == 0 { q.to - 1 } else { q.from }
+        if cut_at(q.to) == 0 || (from > 0 && cut_at(from) == 0) {
+            return versioned(std.json.encode(RecordRows {
+                rows: [], has_more: false, is_read: true, code: 0, held: all.len(), may_lack_lines: false
+                total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+                receipt_status: .Some(.Unknown), segments: []
+            }))
+        }
+        if from >= q.to {
+            return versioned(std.json.encode(RecordRows {
+                rows: [], has_more: false, is_read: true, code: 0, held: all.len(), may_lack_lines: false
+                total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+                receipt_status: .Some(.NotOnTheWay), segments: []
+            }))
+        }
+        let (below, above) = (cut_at(from), cut_at(q.to))
+        let listed: Vec<RecordLine> = [record_line(line, .Some(q.computer)) for line in all if line.seq > below && line.seq <= above]
+        listed.retain { line => lists(q.filter, line) }
+        let first = std.num.min(q.first.to_u64(), listed.len())
+        let end = std.num.min(first + q.count.to_u64(), listed.len())
+        let seg = ReceiptSegment {
+            computer: q.computer, name: fake_computer_name(q.host, q.computer), after: below, through: above, is_cut: false
+            forked_at: if q.computer == DAMAGED { .Some(2) } else { .None }
+        }
+        return versioned(std.json.encode(RecordRows {
+            has_more: listed.len() > end, rows: listed.slice(first, end), is_read: true, code: 0, held: all.len()
+            may_lack_lines: false, total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+            receipt_status: .Some(.Cut), segments: [seg]
+        }))
+    }
+    let listed: Vec<RecordLine> = [record_line(line, .None) for line in all]
+    listed.retain { line => lists(q.filter, line) }
+    let first = std.num.min(q.first.to_u64(), listed.len())
+    let end = std.num.min(first + q.count.to_u64(), listed.len())
+    versioned(std.json.encode(RecordRows {
+        has_more: listed.len() > end, rows: listed.slice(first, end), is_read: true, code: 0, held: all.len()
+        may_lack_lines: false, total_lines: all.len(), total_reports: 1, disk: DiskReading { reached_start: true }
+    }))
+}
+
+priv fn fake_since(of: OfComputerHost, held: Held, rebuilds: u64) -> str fails { Error } {
+    if of.computer == 0 { fail Error { code: UNKNOWN_COMPUTER } }
+    known(of.host, of.computer, rebuilds)?
+    let file_changes: Vec<RecordLine> = []
+    let file_gaps: Vec<RecordLine> = []
+    let file_gap_count: u64 = 0
+    // `SinceCheckpoint` returns oldest-first lines; `file_gaps` covers the whole lifetime while
+    // `file_gap_count` counts only gaps strictly after checkpoint #3 (`cut_at(3)`).
+    let cp_cut = cut_at(3)
+    let all = fake_lines(held)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let item = all[i]
+        if item.kind == .File {
+            let line = record_line(item, .None)
+            line.raw = "{\"v\":1,\"seq\":${item.seq},\"is\":\"fact\",\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"${item.text}\"}"
+            file_changes.push(move line)
+        } else if item.kind == .Gap {
+            let line = record_line(item, .None)
+            line.raw = "{\"v\":1,\"seq\":${item.seq},\"is\":\"gap\",\"kind\":\"gap\",\"missing\":12,\"source\":{\"outside\":\"disk_tap\"}}"
+            file_gaps.push(move line)
+            if item.seq > cp_cut { file_gap_count += 1 }
+        }
+    }
+    versioned(std.json.encode(SinceCheckpoint {
+        checkpoint: .Some(3), file_changes, file_gaps, file_gap_count, unreadable_count: 0, is_cut: false, other_counts: [8]
+    }))
+}
+
+priv fn fake_grain_gaps(of: OfComputerHost, rebuilds: u64) -> str fails { Error } {
+    known(of.host, of.computer, rebuilds)?
+    versioned(std.json.encode(GrainGaps { gap_times: [5_000_000_000] }))
+}
+
+priv fn fake_line(q: LineQuery, held: Held) -> str fails { Error } {
+    for line in fake_lines(held) {
+        if line.seq == q.seq && line.sub == q.sub {
+            let found = record_line(line, .None)
+            return versioned(std.json.encode(InspectedLine {
+                seq: found.seq, sub: found.sub, row: found.row, unreadable: found.unreadable.clone()
+                text: found.text.clone(), spoken: found.spoken.clone(), raw: found.raw.clone()
+            }))
+        }
+    }
+    fail Error { code: UNKNOWN_RECEIPT }
+}
+
+priv fn fake_history(q: HistoryQuery, rebuilds: u64) -> str fails { std.json.Bad } {
+    let of_mac = q.host == 0 && rebuilds == 0
+    let text = if of_mac { std.text.replace(HISTORY_MAC, "MAC_HISTORY", mac_history(0)) } else { "[]" }
+    let listed = std.json.decode<Vec<HistoryRow>>(text)?
+    listed.retain { row =>
+        (q.computers.is_empty() || q.computers.contains(row.computer ?? 0))
+            && (q.categories.is_empty() || q.categories.contains(row.category))
+            && (q.search.is_empty() || row.title.contains(q.search))
+    }
+    let first = std.num.min(q.first.to_u64(), listed.len())
+    let end = std.num.min(first + q.count.to_u64(), listed.len())
+    let has_more = listed.len() > end
+    versioned(std.json.encode(HistoryRows { has_more, rows: listed.slice(first, end), is_partial: false }))
+}
+
+priv fn fake_kept(host: u32, ask: Ask, rebuilds: u64, poll_fleet: bool) -> str {
+    if host == 1 {
+        return match ask {
+            .Checkpoints(of) if poll_fleet && of.computer == 3 => CHECKPOINTS_3
+            _ => NOT_SHOWN
+        }
+    }
+    if host != 0 || rebuilds > 0 { return NOT_SHOWN }
+    match ask {
+        .Checkpoints(of) => match of.computer {
+            7 => CHECKPOINTS_7
+            DAMAGED => CHECKPOINTS_8
+            _ => NOT_SHOWN
+        }
+        .Hosts(of) => if of.computer == 7 { HOSTS_7 } else { NOT_SHOWN }
+        .Diff(of) => if of.computer == 7 && cut_at(of.to) > 0 { DIFF_7 } else { NOT_SHOWN }
+        .Secrets => SECRETS
+        .SshInfo(_) | .RecordHead(_) | .Receipts(_) | .Receipt(_) => NOT_SHOWN
+        .Extensions | .Extension(_) | .Panels | .Panel(_) => NOT_SHOWN
+    }
+}
+
+priv fn fake_jobs(jobs: Vec<FakeJob>) -> str {
+    std.json.encode([JobRow { id: job.id, host: .Some(job.host), what: job.what, state: job.state, code: 0 } for job in jobs])
+}
+
+/// Replaces the `"ports":[...]` array in a projection JSON with `ports_json`.
+priv fn with_ports(projection: str, ports_json: str) -> str {
+    let mac_default = "\"ports\":[{\"id\":2,\"computer\":7,\"guest_port\":3000,\"host_port\":3000,\"kind\":\"forward\",\"state\":\"open\",\"expires_awake_ns\":0,\n\"granted_by\":\"you\"}]"
+    if projection.contains(mac_default) {
+        return std.text.replace(projection, mac_default, "\"ports\":$ports_json")
+    }
+    std.text.replace(projection, "\"ports\":[]", "\"ports\":$ports_json")
+}
+
+/// What the fake answers to `q`, a job's result apart.
+priv fn fake_answer(
+    q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool,
+    preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>, computer_busy: bool,
+) -> str fails { Error } {
+    let history = mac_history(rebuilds)
+    match q {
+        .Fleet => {
+            let mac = std.text.replace(if rebuilds == 0 { HOST_MAC } else { HOST_MAC_REBUILT }, "MAC_HISTORY", history)
+            "{\"v\":10,\"hosts\":[$mac,$HOST_SERVER]}"
+        }
+        .Projection(of) => match of.host {
+            0 => {
+                let base = if rebuilds == 0 { std.text.replace(PROJECTION_MAC, "MAC_HISTORY", history) } else {
+                    bare_projection(history, 7, "fresh-start")
+                }
+                if preview_ports is .Some(ports_json) && (rebuilds == 0 || keep_ports_on_rebuild) {
+                    with_ports(base, ports_json)
+                } else { base }
+            }
+            1 => bare_projection(SERVER_HISTORY, 3, "docs-site")
+            _ => fail Error { code: INVALID_ARGUMENT }
+        }
+        .Actions(of) => {
+            if of.host > 1 { fail Error { code: INVALID_ARGUMENT } }
+            let of_mac = of.host == 0
+            let text = if of_mac && rebuilds == 0 { ACTIONS_MAC } else { ACTIONS_NONE }
+            if of_mac && computer_busy {
+                let busy = "{\"id\":99,\"key\":{\"what\":\"computer\",\"computer\":7,\"id\":0,\"name\":\"\"},\"call\":{\"kind\":\"computers\",\"data\":{\"kind\":\"pause\",\"data\":{\"computer\":7}}},\"phase\":\"sending\"}"
+                text = if text.contains("\"under_way\":[]") {
+                    std.text.replace(text, "\"under_way\":[]", "\"under_way\":[$busy]")
+                } else {
+                    std.text.replace(text, "\"under_way\":[", "\"under_way\":[$busy,")
+                }
+            }
+            if of_mac && !sequences.is_empty() {
+                text = std.text.replace(text, "\"sequences\":[]", "\"sequences\":${std.json.encode(sequences)}")
+            }
+            std.text.replace(text, "THE_JOBS", if of_mac { fake_jobs(jobs) } else { "[]" })
+        }
+        .RecordRows(rows) => {
+            known(rows.host, rows.computer, rebuilds)?
+            fake_rows(rows, held)?
+        }
+        .RecordInspector(line) => {
+            known(line.host, line.computer, rebuilds)?
+            fake_line(line, held)?
+        }
+        .SinceCheckpoint(of) => fake_since(of, held, rebuilds)?
+        .GrainGaps(of) => fake_grain_gaps(of, rebuilds)?
+        .HistoryRows(rows) => {
+            if rows.host > 1 { fail Error { code: INVALID_ARGUMENT } }
+            fake_history(rows, rebuilds) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
+        }
+        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds, poll_fleet)
+        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds, poll_fleet)
+        .Traffic(_) => NOT_SHOWN
+        .Aux(of) => fake_kept(of.host, of.ask, rebuilds, poll_fleet)
+        .JobResult(_) => fail Error { code: INVALID_ARGUMENT }
+    }
+}
+
+priv fn bare_projection(history: str, id: u64, name: str) -> str {
+    let named = std.text.replace(std.text.replace(PROJECTION_BARE, "THE_HISTORY", history), "THE_NAME", name)
+    std.text.replace(named, "THE_ID", "$id")
+}
+
+/// What the aperture calls a line of `kind`, before its name.
+priv fn title(kind: u64) -> str {
+    match kind { 0 => "Model", 1 => "Tool", _ => "File" }
+}
+
+/// Steers `PresenterApi.Fake`, and tells what it was asked.
+pub service PresenterApi.FakeControl {
+    /// `lines` more lines come at the top of every record.
+    fn arrive(lines: u64)
+    /// The model's line and the tool's of every record are those of one call to `claude-opus-5-6`.
+    fn call()
+    /// The engine of the Mac is rebuilt: it has another history, in which computer 7 is another one and
+    /// nothing else of the one before is left.
+    fn rebuild()
+    /// The last view shown.
+    fn shown() -> str
+    /// Every action sent, in order, with ` +secret` after one that came with a secret.
+    fn acts() -> Vec<str>
+    /// Every query passed to `read_into`, in order, and clearing that list.
+    fn reads() -> Vec<str>
+    fn clear_reads()
+    /// Overrides the JSON result returned for a file `ExportReceipt` job.
+    fn set_export_file_result(raw: Option<str>)
+    /// Overrides the JSON result returned for a `recipes_list` local job.
+    fn set_recipes_result(raw: Option<str>)
+    /// When enabled, `Do.Preview` automatically opens a preview proxy port (id=9, host_port=49152) on host 0.
+    fn set_preview_auto(on: bool)
+    /// Overrides the `ports` array returned for host 0, optionally keeping it after `rebuild*`.
+    fn set_preview_ports(ports_json: Option<str>, keep_on_rebuild: bool)
+    /// Overrides the full `JobResult` JSON returned for `PreviewKey` jobs.
+    fn set_preview_key_override(raw: Option<str>)
+    /// Causes subsequent `Do.Preview` sequences on host 0 to stop with `code`.
+    fn set_preview_seq_error(code: Option<i32>)
+    /// Keeps new `PreviewKey` jobs in `UnderWay` until `release_preview_key()` is called.
+    fn hold_preview_key(hold: bool)
+    /// Marks all held `PreviewKey` jobs as `Ended` and raises `TOPIC_JOBS`.
+    fn release_preview_key()
+    /// Toggles an in-flight `.Computer` action on host 0 computer 7 and raises only `TOPIC_ACTIONS`.
+    fn set_computer_busy(busy: bool)
+    /// Keeps new `Local` jobs in `UnderWay` until `release_local_jobs()` is called.
+    fn hold_local_jobs(hold: bool)
+    /// Marks all held `Local` jobs as `Ended` and raises `TOPIC_JOBS`.
+    fn release_local_jobs()
+    /// Rebuilds host 0's engine (advancing history) while keeping presenter-wide jobs intact.
+    fn rebuild_keeping_jobs()
+    /// Whether job `id` is still stored unread in the fake presenter.
+    fn has_job(id: u64) -> bool
+}
+
+/// A presenter in memory, the same at each `provide`, which answers once opened and refuses what the
+/// engine's presenter refuses: a view, an action or a query with a field it does not know, a secret
+/// beside an action that adds none, and an action that changes a state asked in another history.
+///
+/// Host 0 is the Mac: running computer 7, with a request and a sign-in that wait and a change of its
+/// network mode under way, and its paused fork 8, whose record is damaged from line 5. Host 1 is a
+/// server with stopped computer 3. Every record holds the same eight lines, one of each kind.
+pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
+    let state: Shared<Mutex<FakePresenter>> = Shared.new_mutex(FakePresenter {})
+
+    fn arrive(lines: u64) {
+        state.with_mutex { s =>
+            s.arrived += lines
+            s.moved(TOPIC_RECORD)
+        }
+    }
+    fn call() {
+        state.with_mutex { s =>
+            s.is_call = true
+            s.moved(TOPIC_RECORD)
+        }
+    }
+    fn rebuild() {
+        state.with_mutex { s =>
+            s.rebuilds += 1
+            s.arrived = 0
+            s.jobs = []
+            s.moved(TOPIC_ALL)
+        }
+    }
+    fn shown() -> str { state.with_mutex { s => s.shown.clone() } }
+    fn acts() -> Vec<str> { state.with_mutex { s => s.acts.clone() } }
+    fn reads() -> Vec<str> { state.with_mutex { s => s.reads.clone() } }
+    fn clear_reads() { state.with_mutex { s => s.reads.clear() } }
+    fn set_export_file_result(raw: Option<str>) { state.with_mutex { s => s.export_file_override = raw.clone() } }
+    fn set_recipes_result(raw: Option<str>) { state.with_mutex { s => s.recipes_override = raw.clone() } }
+    fn set_preview_auto(on: bool) { state.with_mutex { s => s.auto_open_preview = on } }
+    fn set_preview_ports(ports_json: Option<str>, keep_on_rebuild: bool) {
+        state.with_mutex { s =>
+            s.preview_ports = ports_json.clone()
+            s.keep_ports_on_rebuild = keep_on_rebuild
+            s.moved(TOPIC_PROJECTION)
+        }
+    }
+    fn set_preview_key_override(raw: Option<str>) { state.with_mutex { s => s.preview_key_override = raw.clone() } }
+    fn set_preview_seq_error(code: Option<i32>) {
+        state.with_mutex { s =>
+            s.preview_seq_error = code
+            if code is .None { s.preview_sequences.clear() }
+        }
+    }
+    fn hold_preview_key(hold: bool) { state.with_mutex { s => s.hold_preview_key = hold } }
+    fn release_preview_key() {
+        state.with_mutex { s =>
+            for job in mut s.jobs {
+                if job.what == .PreviewKey && job.state != .Ended { job.state = .Ended }
+            }
+            s.moved(TOPIC_JOBS)
+        }
+    }
+    fn set_computer_busy(busy: bool) {
+        state.with_mutex { s =>
+            s.computer_busy = busy
+            s.moved(TOPIC_ACTIONS)
+        }
+    }
+    fn hold_local_jobs(hold: bool) { state.with_mutex { s => s.hold_local_jobs = hold } }
+    fn release_local_jobs() {
+        state.with_mutex { s =>
+            for job in mut s.jobs {
+                if job.what == .Local && job.state != .Ended { job.state = .Ended }
+            }
+            s.moved(TOPIC_JOBS)
+        }
+    }
+    fn rebuild_keeping_jobs() {
+        state.with_mutex { s =>
+            s.rebuilds += 1
+            s.arrived = 0
+            s.moved(TOPIC_ALL)
+        }
+    }
+    fn has_job(id: u64) -> bool { state.with_mutex { s => s.jobs.any { job => job.id == id } } }
+
+    fn open(config: str) fails { Error } {
+        if (state.with_mutex { s => s.is_open }) { fail Error { code: ALREADY_INITIALIZED } }
+        let _ = taken<Config>(config)?
+        state.with_mutex { s =>
+            s.is_open = true
+            s.moved(TOPIC_ALL)
+        }
+    }
+    fn wake_fd() -> i32 { -1 }
+    fn poll_versions() -> Versions fails { Error } {
+        opened(state)?
+        state.with_mutex { s =>
+            let out = s.versions.clone()
+            s.versions.dirty_mask = 0
+            out
+        }
+    }
+    fn show(view: str) fails { Error } {
+        opened(state)?
+        let _ = taken<View>(view)?
+        state.with_mutex { s =>
+            s.shown = view.clone()
+            s.moved(TOPIC_RECORD)
+        }
+    }
+    fn act(action: str, mut secret: [u8]) -> u64 fails { Error } {
+        let has_secret = secret.len() > 0
+        std.mem.volatile_zero(mut secret)
+        opened(state)?
+        let asked = taken<Action>(action)?
+        let adds_secret = asked.do is .Call(.Secrets(.Add(_)))
+        let of_no_host = asked.do is .Local(_) | .FollowHost(_)
+        if (has_secret && !adds_secret) || (asked.host > 1 && !of_no_host) { fail Error { code: INVALID_ARGUMENT } }
+        let history = if asked.host == 0 { mac_history(state.with_mutex { s => s.rebuilds }) } else { SERVER_HISTORY }
+        if asked.do.changes_state() && asked.history is .Some(seen) && seen != history {
+            fail Error { code: HISTORY_CHANGED }
+        }
+        let job: Option<JobWhat> = match asked.do {
+            .PreviewKey(_) => .Some(.PreviewKey)
+            .ExportReceipt(_) => .Some(.ExportReceipt)
+            .ImportExtension(_) => .Some(.ImportExtension)
+            .StopEngine(_) => .Some(.StopEngine)
+            .Local(_) => .Some(.Local)
+            _ => .None
+        }
+        let answer = match asked.do {
+            .Local(local) => if local.op == "recipes_list" {
+                let over = state.with_mutex { s => s.recipes_override.clone() }
+                over ?? fake_local(local.op)
+            } else { fake_local(local.op) }
+            .ExportReceipt(export) => if export.dest_path is .Some(path) {
+                // An engine writes on the disk of its own machine, where a server's is not the person's.
+                if asked.host != 0 { fail Error { code: NOT_ALLOWED } }
+                let over = state.with_mutex { s => s.export_file_override.clone() }
+                over ?? "{\"v\":10,\"kind\":\"written\",\"data\":${std.json.encode(path)}}"
+            } else { std.json.encode("# Receipt\n") }
+            _ => ""
+        }
+        let sent = if has_secret { "$action +secret" } else { action.clone() }
+        state.with_mutex { s =>
+            s.last_id += 1
+            s.acts.push(move sent)
+            if asked.do is .Preview(of) && asked.host == 0 {
+                if s.preview_seq_error is .Some(code) {
+                    s.preview_sequences.push(SequenceRow { id: s.last_id, steps: 1, at: 0, action: 0, state: .Stopped, code })
+                    s.moved(TOPIC_ACTIONS)
+                } else if s.auto_open_preview && s.preview_ports is .None {
+                    s.preview_ports = .Some("[{\"id\":2,\"computer\":${of.computer},\"guest_port\":${of.guest_port},\"host_port\":3000,\"kind\":\"forward\",\"state\":\"open\",\"expires_awake_ns\":0,\"granted_by\":\"you\"},{\"id\":9,\"computer\":${of.computer},\"guest_port\":0,\"host_port\":49152,\"kind\":\"preview\",\"state\":\"open\",\"expires_awake_ns\":0,\"granted_by\":\"you\"}]")
+                    s.moved(TOPIC_PROJECTION | TOPIC_ACTIONS)
+                } else {
+                    s.moved(TOPIC_ACTIONS)
+                }
+            } else if job is .Some(what) {
+                let held_job = (what == .PreviewKey && s.hold_preview_key) || (what == .Local && s.hold_local_jobs)
+                let job_state: JobState = if held_job { .UnderWay } else { .Ended }
+                s.jobs.push(FakeJob { id: s.last_id, what, answer: answer.clone(), state: job_state, host: asked.host })
+                s.moved(TOPIC_JOBS)
+            } else {
+                s.moved(TOPIC_ACTIONS)
+            }
+            s.last_id
+        }
+    }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { Error } {
+        out.clear()
+        opened(state)?
+        let q = taken<Query>(query)?
+        state.with_mutex { s => s.reads.push(query.clone()) }
+        if q is .JobResult(of) {
+            // An ended job is read once: it is forgotten with the answer that holds it.
+            let found: Option<(JobWhat, str, JobState, u32, Option<str>)> = state.with_mutex { s =>
+                let at = s.jobs.find_index { job => job.id == of.id }
+                let job: Option<(JobWhat, str, JobState, u32, Option<str>)> = if at is .Some(i) {
+                    .Some((s.jobs[i].what, s.jobs[i].answer.clone(), s.jobs[i].state, s.jobs[i].host, s.preview_key_override.clone()))
+                } else { .None }
+                if job is .Some((_, _, .Ended, _, _)) {
+                    s.jobs.retain { j => j.id != of.id }
+                    s.moved(TOPIC_JOBS)
+                }
+                job
+            }
+            let .Some((what, answer, job_state, host, key_override)) = found else { fail Error { code: INVALID_ARGUMENT } }
+            if what == .PreviewKey && job_state == .Ended && key_override is .Some(raw) {
+                out.push_str(raw)
+                return
+            }
+            // The job's own fields come after the version, as the presenter writes them.
+            let row = versioned(std.json.encode(JobRow { id: of.id, host: .Some(host), what, state: job_state, code: 0 }))
+            let key = ",\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"$FAKE_KEY\"}"
+            let result = if job_state != .Ended { "" } else if what == .PreviewKey { key } else if answer.is_empty() { "" } else { ",\"result\":$answer" }
+            out.push_str("${row[0..row.len() - 1]}$result}")
+            return
+        }
+        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy) = state.with_mutex { s =>
+            (
+                Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds,
+                [FakeJob { id: job.id, what: job.what, state: job.state, host: job.host } for job in s.jobs],
+                s.shown.contains("\"poll_fleet\":true"),
+                s.preview_ports.clone(), s.keep_ports_on_rebuild,
+                [seq for seq in s.preview_sequences], s.computer_busy,
+            )
+        }
+        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy)?)
+    }
+    fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
+        opened(state)?
+        known(request.host, request.computer, state.with_mutex { s => s.rebuilds })?
+        for i in 0..columns.len() {
+            columns[i] = GrainColumn { flags: if i % 16 == 9 { 8 } else { 0 } }
+            columns[i].counts[i % 5] = i % 7
+        }
+    }
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ApertureParticle],
+    ) -> (StratumCounts, u64) fails { Error } {
+        opened(state)?
+        known(host, computer, state.with_mutex { s => s.rebuilds })?
+        let names: [str; 3] = ["I'll run the tests again.", "bash: zig build test", "src/api/routes.zig"]
+        let shown = std.num.min(particles.len(), 3)
+        for i in 0..shown {
+            let words = "${title(i)} · ${names[i]}"
+            particles[i] = ApertureParticle { seq: i + 1, computer, u: i.to_f64() * 0.4 - 0.4, v: 0.2 }
+            particles[i].kind = i.to_u32()
+            particles[i].summary_len = words.len().to_u32()
+            for at in 0..words.len() { particles[i].summary[at] = words.byte(at) }
+        }
+        (StratumCounts { of_kind: [1; 8], total: 8, overflow: 5, next_change_ns: std.i64.MAX, has_gap: true }, shown)
+    }
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ReceiptSlot],
+    ) -> (StratumCounts, u64) fails { Error } {
+        opened(state)?
+        known(host, computer, state.with_mutex { s => s.rebuilds })?
+        if to_checkpoint <= from_checkpoint || cut_at(to_checkpoint) == 0 { fail Error { code: UNKNOWN_RECEIPT } }
+        let placed = std.num.min(slots.len(), 2)
+        for i in 0..placed { slots[i] = ReceiptSlot { u: i.to_f32() * 0.5, v: -0.25, kind: i.to_u32() + 1 } }
+        (StratumCounts { of_kind: [0, 1, 1, 0, 0, 0, 0, 0], total: 2, is_idle: true }, placed)
+    }
+    fn feed_meta(host: u32, computer: u64) -> FeedMeta fails { Error } {
+        opened(state)?
+        let (arrived, rebuilds) = state.with_mutex { s => (s.arrived, s.rebuilds) }
+        known(host, computer, rebuilds)?
+        let lines = 8 + arrived
+        let bad = computer == DAMAGED
+        FeedMeta {
+            log_version: lines, grain_version: lines, last_seq: lines, first_ns: 2_000_000_000
+            bad_seq: if bad { BAD_SEQ } else { 0 }, lines: lines.to_u32(), reports: 1, denials: 1, is_bad: bad
+        }
+    }
+    fn close(mode: QuitMode, timeout_ms: u32) fails { Error } {
+        opened(state)?
+        state.with_mutex { s => s.is_open = false }
+    }
+}
+
+/// Metadata recorded for one `MacShellApi.Fake.preview_open` call (never holds raw key bytes).
+pub struct PreviewOpened {
+    pub id: u64, pub computer: u64, pub proxy_port: u16, pub url: str, pub store: str
+    pub ports: Vec<u32>, pub key_len: u64, pub key_matched: bool, pub key_wiped: bool
+}
+
+/// One VoiceOver announcement recorded by `MacShellApi.Fake`.
+@derive(Eq, Show)
+pub struct Announced { pub text: str, pub polite: bool }
+
+priv struct FakeMac {
+    priv calls: Vec<str> = []
+    /// What the Mac has to tell, oldest first.
+    priv events: Vec<MacEvent> = []
+    /// What the secret field holds.
+    priv typed: Vec<u8> = []
+    priv clipboard: str = ""
+    priv announcements: Vec<Announced> = []
+    /// How many quits the Mac waits on.
+    priv quits: u32 = 0
+    priv quit_policy: ravine.state.QuitPolicy = .Ask
+    priv data: str = "/fake/data"
+    priv font_count: u32 = 6
+    priv recipe_error: str = ""
+    priv preview_open_ok: bool = true
+    priv expected_preview_key: str = ""
+    priv preview_opens: Vec<PreviewOpened> = []
+}
+
+/// One second after the last line of the fake's records.
+priv const FAKE_NOW: i64 = 10_000_000_000
+
+priv fn note(state: Shared<Mutex<FakeMac>>, call: str) {
+    state.with_mutex { s => s.calls.push(call.clone()) }
+}
+
+/// Steers `MacShellApi.Fake`, and tells what it was asked.
+pub service MacShellApi.FakeControl {
+    /// The Mac has `event` to tell. It waits for an answer to a `Quit`.
+    fn tell(event: MacEvent)
+    /// The person types `text` in the secret field.
+    fn type_secret(text: str)
+    /// The engine's data directory is `path`: "/fake/data" until told.
+    fn set_data(path: str)
+    /// The app was built without fonts of its own.
+    fn leave_fonts_out()
+    /// Sets how many font files `register_fonts` reports.
+    fn set_font_count(n: u32)
+    /// Sets the error text returned by `recipe_error`.
+    fn set_recipe_error(text: str)
+    /// Sets whether `preview_open` returns true or false.
+    fn set_preview_open_ok(ok: bool)
+    /// Sets the exact key string `preview_open` checks received key bytes against before wiping.
+    fn expect_preview_key(expected: str)
+    /// Every `preview_open` call recorded, in order (without storing secret bytes).
+    fn preview_opens() -> Vec<PreviewOpened>
+    fn clear_preview_opens()
+    /// Every call that drew or changed something, in order: its name, then what it was given.
+    fn calls() -> Vec<str>
+    fn clipboard() -> str
+    /// Every VoiceOver announcement recorded, in order.
+    fn announcements() -> Vec<Announced>
+    fn clear_announcements()
+}
+
+/// A Mac in memory: it keeps what it was asked to draw, a clipboard, and a secret field to type in.
+pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
+    let state: Shared<Mutex<FakeMac>> = Shared.new_mutex(FakeMac {})
+
+    fn tell(event: MacEvent) {
+        state.with_mutex { s =>
+            if event is .Quit { .. } { s.quits += 1 }
+            s.events.push(event)
+        }
+    }
+    fn set_data(path: str) { state.with_mutex { s => s.data = path.clone() } }
+    fn leave_fonts_out() { state.with_mutex { s => s.font_count = 0 } }
+    fn set_font_count(n: u32) { state.with_mutex { s => s.font_count = n } }
+    fn set_recipe_error(text: str) { state.with_mutex { s => s.recipe_error = text.clone() } }
+    fn set_preview_open_ok(ok: bool) { state.with_mutex { s => s.preview_open_ok = ok } }
+    fn expect_preview_key(expected: str) { state.with_mutex { s => s.expected_preview_key = expected.clone() } }
+    fn preview_opens() -> Vec<PreviewOpened> {
+        state.with_mutex { s =>
+            [
+                PreviewOpened {
+                    id: p.id, computer: p.computer, proxy_port: p.proxy_port, url: p.url.clone(), store: p.store.clone()
+                    ports: p.ports.clone(), key_len: p.key_len, key_matched: p.key_matched, key_wiped: p.key_wiped
+                }
+                for p in s.preview_opens
+            ]
+        }
+    }
+    fn clear_preview_opens() { state.with_mutex { s => s.preview_opens.clear() } }
+    fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
+    fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
+    fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
+    fn announcements() -> Vec<Announced> {
+        state.with_mutex { s => [Announced { text: a.text.clone(), polite: a.polite } for a in s.announcements] }
+    }
+    fn clear_announcements() { state.with_mutex { s => s.announcements.clear() } }
+
+    fn register_fonts(dir: str) -> u32 {
+        note(state, "register_fonts $dir")
+        state.with_mutex { s => s.font_count }
+    }
+    fn register_materials(host: u64) -> bool {
+        note(state, "register_materials")
+        true
+    }
+    fn configure_main_window(host: u64) -> bool {
+        note(state, "configure_main_window")
+        true
+    }
+    fn open_events() -> i32 {
+        note(state, "open_events")
+        3
+    }
+    fn set_menus(menus: Menus) {
+        let listed: Vec<str> = ["${computer.id}:${computer.name}" for computer in menus.computers]
+        note(state, "set_menus ${std.text.join(listed, ",")}")
+    }
+    fn set_appearance(look: Look) { note(state, "set_appearance $look") }
+    fn set_status_item(waiting: u32, connected: bool) { note(state, "set_status_item $waiting $connected") }
+    fn configure_deck(host: u64) -> bool {
+        note(state, "configure_deck")
+        true
+    }
+    fn poll_event() -> Option<MacEvent> {
+        state.with_mutex { s =>
+            if s.events.is_empty() { return .None }
+            let event = s.events[0]
+            s.events.drop_front(1)
+            .Some(event)
+        }
+    }
+    fn answer_quit(quit: bool) -> u32 {
+        note(state, "answer_quit $quit")
+        state.with_mutex { s => std.mem.take(mut s.quits) }
+    }
+    fn secret_show(host: u64, frame: ui.Rect, dark: bool) {
+        note(state, "secret_show ${frame.x} ${frame.y} ${frame.w} ${frame.h}")
+    }
+    fn secret_focus(host: u64) { note(state, "secret_focus") }
+    fn secret_resign(host: u64) { note(state, "secret_resign") }
+    fn secret_hide(host: u64) { note(state, "secret_hide") }
+    fn secret_take(host: u64, mut out: [u8]) -> u64 {
+        std.mem.volatile_zero(mut out)
+        state.with_mutex { s =>
+            let typed = std.mem.take(mut s.typed)
+            let len = if typed.len() > out.len() { 0 } else { typed.len() }
+            for i in 0..len { out[i] = typed[i] }
+            typed.truncate_zeroize(0)
+            len
+        }
+    }
+    fn text_pane_show(host: u64, frame: ui.Rect, text: str, wrap: TextPaneWrap, dark: bool) {
+        note(state, "text_pane_show ${if wrap == .Mono { "mono" } else { "wrap" }} $text")
+    }
+    fn text_pane_hide(host: u64) { note(state, "text_pane_hide") }
+    fn preview_open(preview: Preview, mut key: [u8]) -> bool {
+        note(state, "preview_open ${preview.id} ${preview.url} key=${key.len()}")
+        let (ok, expected) = state.with_mutex { s => (s.preview_open_ok, s.expected_preview_key.clone()) }
+        let matched = key.len() == expected.len() && for i in 0..key.len() {
+            if key[i] != expected.byte(i) { break false }
+        } else { true }
+        let key_len = key.len()
+        std.mem.volatile_zero(mut key)
+        let wiped = for i in 0..key.len() { if key[i] != 0u8 { break false } } else { true }
+        state.with_mutex { s =>
+            s.preview_opens.push(PreviewOpened {
+                id: preview.id, computer: preview.computer, proxy_port: preview.proxy_port
+                url: preview.url.clone(), store: preview.store.clone(), ports: preview.ports.clone()
+                key_len, key_matched: matched, key_wiped: wiped
+            })
+        }
+        ok
+    }
+    fn preview_allow(preview: u64, ports: [u32]) { note(state, "preview_allow $preview") }
+    fn preview_close(preview: u64) { note(state, "preview_close $preview") }
+    fn preview_close_all() { note(state, "preview_close_all") }
+    fn preview_sweep(stores: [str]) { note(state, "preview_sweep ${std.text.join(std.slice.to_vec(stores), ",")}") }
+    fn preview_store(history: str, computer: u64) -> str { "$history/$computer" }
+    fn copy_to_clipboard(host: u64, text: str) { state.with_mutex { s => s.clipboard = text.clone() } }
+    fn a11y_announce(host: u64, text: str, polite: bool) {
+        if !text.is_empty() { state.with_mutex { s => s.announcements.push(Announced { text: text.clone(), polite }) } }
+    }
+    fn clock() -> Clock { Clock { now_ns: FAKE_NOW, utc_offset_s: 3600 } }
+    /// A French keyboard: the four keys type no digit.
+    fn lens_keys() -> [u32; 4] { ['&', 0xE9, '"', '\''] }
+    fn folder(which: Folder) -> str {
+        match which { .Data => state.with_mutex { s => s.data.clone() }, .Resources => "/fake/Resources", .Programs => "/fake/MacOS" }
+    }
+    fn quit_policy() -> ravine.state.QuitPolicy { state.with_mutex { s => s.quit_policy } }
+    fn keep_quit_policy(policy: ravine.state.QuitPolicy) { state.with_mutex { s => s.quit_policy = policy } }
+    fn start_engine(data: str) -> bool {
+        note(state, "start_engine $data")
+        true
+    }
+    fn run_recipe(ravine_path: str, data_dir: str, recipe: str, server: str, name: str, mode: str) -> bool {
+        if ravine_path.is_empty() || data_dir.is_empty() || recipe.is_empty() || name.is_empty() || mode.is_empty() { return false }
+        note(state, "run_recipe $ravine_path $data_dir $recipe $server $name $mode")
+        true
+    }
+    fn recipe_error() -> str { state.with_mutex { s => s.recipe_error.clone() } }
+}

@@ -94,8 +94,12 @@ export const SCOPES = Object.freeze({
     ],
     toolchain: () => ['platform'],
   },
+  'blood-linux-shim-tests': {
+    paths: ['ui-blood/linux', 'engine/include/ravine_client.h', ...CI_INPUTS],
+    toolchain: () => ['platform', 'os', 'cc', 'zig'],
+  },
   'ci-checks-tests': {
-    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', '.github/workflows/ci.yml'],
+    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', 'ui-blood/PIN', '.github/workflows/ci.yml'],
     excludePaths: [APP_SWIFT_TESTS_LIB],
     toolchain: nodeToolchainFn,
   },
@@ -2087,7 +2091,7 @@ export function computeScopeKey({ root, scope, env = process.env, toolchain: ove
     }
   } else if (staticSpec.linksMode) {
     const { trackedAll, untrackedAll } = ensureSplitGitFiles(absRoot, env, session);
-    const trackedMdFiles = trackedAll.filter((p) => p.endsWith('.md'));
+    const trackedMdFiles = trackedAll.filter((p) => p.endsWith('.md') || p.endsWith('.mdx'));
     hashedCount += hashRelFiles(trackedMdFiles, { ...hashCtx, tag: 'tracked-md', emitMissing: true });
 
     for (const cfg of LYCHEE_CONFIG_FILES) {

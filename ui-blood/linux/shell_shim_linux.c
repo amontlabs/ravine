@@ -1,0 +1,2407 @@
+/*
+ * shell_shim_linux.c: Linux desktop host shim core (ui-blood/linux/).
+ *
+ * Implements:
+ *   - Bounded 256-entry event ring buffer with appearance coalescing, must-arrive eviction,
+ *     and wake descriptor (eventfd on Linux, pipe fallback on POSIX)
+ *   - Async-signal-safe SIGUSR1 handler + main-thread 0600 O_NOFOLLOW fstat-verified
+ *     1-second rate-limited JSONL state dump (strictly no secrets or user text)
+ *   - org.freedesktop.portal.Settings (color-scheme, contrast, reduced-motion) and
+ *     org.kde.StatusNotifierItem tray bridge via runtime dlopen("libsystemd.so.0") with
+ *     clean headless fallback
+ *   - Detached ravine-engine launcher (setsid, lock check, private 0600 log, env whitelist,
+ *     and ravine_launcher_resolve wire JSON / direct libravine_client hooks when linked)
+ *   - Font directory registration (dlopen libfontconfig.so.1 on Linux), custom WGSL materials
+ *     registration hook, XDG folders/prefs persistence, wall clock, and keyboard layout probe
+ */
+#if defined(__linux__)
+#  ifndef _GNU_SOURCE
+#    define _GNU_SOURCE
+#  endif
+#elif defined(__APPLE__)
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE
+#  endif
+#else
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
+
+#include "ravine_linux_internal.h"
+
+#ifdef RAVINE_LINUX_WITH_CLIENT
+#  include "../../engine/include/ravine_client.h"
+#endif
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#  include <dlfcn.h>
+#  include <sys/eventfd.h>
+#endif
+#if defined(__APPLE__)
+#  include <mach-o/dyld.h>
+#endif
+
+extern char **environ;
+
+/* --------------------------------------------------------------------------
+ * Shared low-level POSIX utilities
+ * -------------------------------------------------------------------------- */
+
+void rv_linux_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0) return;
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
+}
+
+int rv_linux_pipe_cloexec(int fds[2]) {
+    fds[0] = -1;
+    fds[1] = -1;
+#if defined(__linux__)
+    if (pipe2(fds, O_CLOEXEC) != 0) {
+        fds[0] = -1;
+        fds[1] = -1;
+        return -1;
+    }
+    return 0;
+#else
+    if (pipe(fds) != 0) {
+        fds[0] = -1;
+        fds[1] = -1;
+        return -1;
+    }
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+        int saved = errno;
+        close(fds[0]);
+        close(fds[1]);
+        fds[0] = -1;
+        fds[1] = -1;
+        errno = saved;
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+void rv_linux_sleep_ms(uint32_t ms) {
+    struct timespec req;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)((ms % 1000u) * 1000000u);
+    struct timespec rem;
+    while (nanosleep(&req, &rem) < 0 && errno == EINTR) {
+        req = rem;
+    }
+}
+
+uint64_t rv_linux_mono_ns(void) {
+    struct timespec ts;
+#if defined(__APPLE__) && defined(CLOCK_MONOTONIC_RAW)
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+#endif
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    }
+    return 0;
+}
+
+uint64_t rv_linux_awake_ms(void) {
+    struct timespec ts;
+#if defined(__APPLE__) && defined(CLOCK_UPTIME_RAW)
+    if (clock_gettime(CLOCK_UPTIME_RAW, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    }
+#endif
+    /* On Linux, CLOCK_MONOTONIC excludes system suspend time (CLOCK_BOOTTIME includes it). */
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    }
+    return 0;
+}
+
+/* Writes `len` bytes to `fd` without delivering SIGPIPE even when SIGPIPE is SIG_DFL.
+ * When `timeout_ms > 0`, waits up to `timeout_ms` ms total for POLLOUT on EAGAIN/EWOULDBLOCK;
+ * when `timeout_ms == 0`, returns immediately on EAGAIN. Returns true iff all `len` bytes were written. */
+bool rv_linux_write_nosigpipe_timed(int fd, const uint8_t *buf, size_t len, int timeout_ms) {
+    if (fd < 0 || (!buf && len > 0)) return false;
+    if (len == 0) return true;
+
+    uint64_t deadline = (timeout_ms > 0) ? (rv_linux_awake_ms() + (uint64_t)timeout_ms) : 0;
+
+#if defined(F_SETNOSIGPIPE)
+    (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+    size_t left = len;
+    const uint8_t *p = buf;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n > 0) {
+            p += (size_t)n;
+            left -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && timeout_ms > 0) {
+            uint64_t now = rv_linux_awake_ms();
+            if (now >= deadline) break;
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int rem = (int)(deadline - now);
+            int pr = poll(&pfd, 1, rem > 0 ? rem : 1);
+            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) break;
+        } else {
+            break;
+        }
+    }
+    return left == 0;
+#else
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        return false;
+    }
+
+    sigset_t pipe_set, old_set, pending_before;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    sigemptyset(&pending_before);
+    bool masked = (pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set) == 0);
+    bool was_pending = false;
+    if (masked && sigpending(&pending_before) == 0) {
+        was_pending = sigismember(&pending_before, SIGPIPE) == 1;
+    }
+
+    bool got_epipe = false;
+    size_t left = len;
+    const uint8_t *p = buf;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n > 0) {
+            p += (size_t)n;
+            left -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && timeout_ms > 0) {
+            uint64_t now = rv_linux_awake_ms();
+            if (now >= deadline) break;
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int rem = (int)(deadline - now);
+            int pr = poll(&pfd, 1, rem > 0 ? rem : 1);
+            if (pr <= 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) break;
+        } else {
+            if (n < 0 && errno == EPIPE) got_epipe = true;
+            break;
+        }
+    }
+
+    if (masked) {
+        if (got_epipe && !was_pending) {
+            struct timespec zero = { 0, 0 };
+            (void)sigtimedwait(&pipe_set, NULL, &zero);
+        }
+        (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
+    }
+    return left == 0;
+#endif
+}
+
+bool rv_linux_write_nosigpipe(int fd, const uint8_t *buf, size_t len) {
+    return rv_linux_write_nosigpipe_timed(fd, buf, len, 0);
+}
+
+static size_t json_utf8_len(const uint8_t *p, size_t left) {
+    if (left == 0) return 0;
+    uint8_t lead = p[0];
+    if (lead < 0x80u) return 1u;
+    size_t want = (lead >= 0xC2u && lead <= 0xDFu) ? 2u
+                : (lead >= 0xE0u && lead <= 0xEFu) ? 3u
+                : (lead >= 0xF0u && lead <= 0xF4u) ? 4u : 0u;
+    if (want == 0 || want > left) return 0;
+    for (size_t i = 1; i < want; i++) {
+        if ((p[i] & 0xC0u) != 0x80u) return 0;
+    }
+    if ((lead == 0xE0u && p[1] < 0xA0u) ||
+        (lead == 0xEDu && p[1] > 0x9Fu) ||
+        (lead == 0xF0u && p[1] < 0x90u) ||
+        (lead == 0xF4u && p[1] > 0x8Fu)) {
+        return 0;
+    }
+    return want;
+}
+
+bool rv_linux_json_append_raw(char *buf, size_t cap, size_t *pos, const char *raw) {
+    if (!buf || !pos || !raw) return false;
+    size_t n = strlen(raw);
+    if (n >= cap || *pos > cap - 1u - n) return false;
+    memcpy(buf + *pos, raw, n);
+    *pos += n;
+    buf[*pos] = '\0';
+    return true;
+}
+
+bool rv_linux_json_append_str(char *buf, size_t cap, size_t *pos, const char *s, size_t len) {
+    if (!rv_linux_json_append_raw(buf, cap, pos, "\"")) return false;
+    static const char hex[] = "0123456789abcdef";
+    static const char repl[3] = { (char)0xEF, (char)0xBF, (char)0xBD };
+    const uint8_t *bytes = (const uint8_t *)s;
+    for (size_t i = 0; i < len;) {
+        uint8_t c = bytes[i];
+        char esc[7];
+        const char *piece = NULL;
+        size_t plen = 0;
+        size_t advance = 1u;
+        if (c == '"') {
+            piece = "\\\"";
+            plen = 2;
+        } else if (c == '\\') {
+            piece = "\\\\";
+            plen = 2;
+        } else if (c == '\b') {
+            piece = "\\b";
+            plen = 2;
+        } else if (c == '\f') {
+            piece = "\\f";
+            plen = 2;
+        } else if (c == '\n') {
+            piece = "\\n";
+            plen = 2;
+        } else if (c == '\r') {
+            piece = "\\r";
+            plen = 2;
+        } else if (c == '\t') {
+            piece = "\\t";
+            plen = 2;
+        } else if (c < 0x20u) {
+            esc[0] = '\\';
+            esc[1] = 'u';
+            esc[2] = '0';
+            esc[3] = '0';
+            esc[4] = hex[(c >> 4) & 0x0Fu];
+            esc[5] = hex[c & 0x0Fu];
+            esc[6] = '\0';
+            piece = esc;
+            plen = 6;
+        } else if (c < 0x80u) {
+            esc[0] = (char)c;
+            piece = esc;
+            plen = 1;
+        } else {
+            size_t ulen = json_utf8_len(bytes + i, len - i);
+            if (ulen > 0) {
+                piece = (const char *)(bytes + i);
+                plen = ulen;
+                advance = ulen;
+            } else {
+                piece = repl;
+                plen = 3;
+            }
+        }
+        if (plen >= cap || *pos > cap - 1u - plen) return false;
+        memcpy(buf + *pos, piece, plen);
+        *pos += plen;
+        buf[*pos] = '\0';
+        i += advance;
+    }
+    return rv_linux_json_append_raw(buf, cap, pos, "\"");
+}
+
+/* --------------------------------------------------------------------------
+ * Event ring buffer and wake pipe / eventfd
+ * -------------------------------------------------------------------------- */
+
+enum {
+    EVENT_CAP = 256
+};
+
+typedef struct {
+    uint32_t kind;
+    uint64_t arg;
+} LinuxEvent;
+
+static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static LinuxEvent      g_events[EVENT_CAP];
+static uint32_t        g_first = 0;
+static uint32_t        g_count = 0;
+static int             g_wake = -1;
+static int             g_waited_on = -1;
+static bool            g_wake_is_eventfd = false;
+static bool            g_installed = false;
+static uint32_t        g_pending_quits = 0;
+
+/* Async-signal-safe mirror of the wake descriptor for SIGUSR1. */
+static _Atomic int  g_async_wake_fd = -1;
+static _Atomic bool g_async_wake_is_efd = false;
+
+void rv_linux_lock(void) {
+    (void)pthread_mutex_lock(&g_lock);
+}
+
+void rv_linux_unlock(void) {
+    (void)pthread_mutex_unlock(&g_lock);
+}
+
+uint32_t rv_linux_event_count_locked(void) {
+    return g_count;
+}
+
+static void wake_write_fd(int fd, bool is_efd) {
+    if (fd < 0) return;
+    if (is_efd) {
+        uint64_t one = 1;
+        while (write(fd, &one, sizeof one) < 0 && errno == EINTR) {}
+    } else {
+        uint8_t byte = 1;
+        rv_linux_write_nosigpipe(fd, &byte, 1);
+    }
+}
+
+static void wake_locked(void) {
+    wake_write_fd(g_wake, g_wake_is_eventfd);
+}
+
+void rv_linux_wake_signal_async_safe(void) {
+    int fd = atomic_load_explicit(&g_async_wake_fd, memory_order_acquire);
+    if (fd < 0) return;
+    if (atomic_load_explicit(&g_async_wake_is_efd, memory_order_acquire)) {
+        uint64_t one = 1;
+        ssize_t n = write(fd, &one, sizeof one);
+        (void)n;
+    } else {
+        uint8_t b = 1;
+        ssize_t n = write(fd, &b, 1);
+        (void)n;
+    }
+}
+
+static bool must_arrive(uint32_t kind) {
+    return kind == RAVINE_LINUX_QUIT ||
+           kind == RAVINE_LINUX_PREVIEW_CLOSED ||
+           kind == RAVINE_LINUX_RECIPE_DONE;
+}
+
+static void evict_locked(void) {
+    uint32_t gone = 0;
+    while (gone < g_count && must_arrive(g_events[(g_first + gone) % EVENT_CAP].kind)) {
+        gone++;
+    }
+    if (gone == g_count) return;
+    for (uint32_t i = gone; i + 1 < g_count; i++) {
+        g_events[(g_first + i) % EVENT_CAP] = g_events[(g_first + i + 1) % EVENT_CAP];
+    }
+    g_count--;
+}
+
+bool rv_linux_push_locked(uint32_t kind, uint64_t arg) {
+    if (g_count == EVENT_CAP && must_arrive(kind)) {
+        evict_locked();
+    }
+    uint32_t last = (g_first + g_count + EVENT_CAP - 1u) % EVENT_CAP;
+    if (g_count > 0 && kind == RAVINE_LINUX_APPEARANCE && g_events[last].kind == kind) {
+        g_events[last].arg = arg;
+        return true;
+    }
+    if (g_count < EVENT_CAP) {
+        uint32_t at = (g_first + g_count++) % EVENT_CAP;
+        g_events[at].kind = kind;
+        g_events[at].arg = arg;
+        if (kind == RAVINE_LINUX_QUIT) g_pending_quits++;
+        if (g_count == 1) wake_locked();
+        return true;
+    }
+    return false;
+}
+
+bool ravine_linux_push_event(uint32_t kind, uint64_t arg) {
+    rv_linux_lock();
+    bool queued = rv_linux_push_locked(kind, arg);
+    rv_linux_unlock();
+    return queued;
+}
+
+uint32_t ravine_linux_poll_event(uint64_t *arg) {
+    (void)ravine_linux_service_sigusr1();
+    rv_linux_preview_poll_exits();
+
+    rv_linux_lock();
+    if (g_waited_on >= 0) {
+        if (g_wake_is_eventfd) {
+            uint64_t drain_val = 0;
+            while (read(g_waited_on, &drain_val, sizeof drain_val) > 0) {}
+        } else {
+            char drain_buf[16];
+            while (read(g_waited_on, drain_buf, sizeof drain_buf) > 0) {}
+        }
+    }
+    uint32_t kind = g_count > 0 ? g_events[g_first].kind : RAVINE_LINUX_NONE;
+    if (arg) *arg = g_count > 0 ? g_events[g_first].arg : 0u;
+    if (g_count > 0) {
+        g_first = (g_first + 1u) % EVENT_CAP;
+        g_count--;
+    }
+    rv_linux_unlock();
+
+    /* Re-check after draining g_waited_on so a SIGUSR1 arriving mid-poll never loses its wakeup. */
+    (void)ravine_linux_service_sigusr1();
+    return kind;
+}
+
+/* --------------------------------------------------------------------------
+ * Window tracking, menus, appearance, quit policy, portal & tray bridge
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    uint64_t host;
+    bool     visible;
+    float    x, y, w, h;
+} WindowPlace;
+
+static WindowPlace g_main_win = { 0 };
+static WindowPlace g_deck_win = { 0 };
+
+enum { MAX_MENU_COMPUTERS = 256 };
+static RavineLinuxMenuItem g_menu_computers[MAX_MENU_COMPUTERS];
+static size_t              g_menu_computer_count = 0;
+static uint32_t            g_menu_state = 0;
+
+static uint32_t g_look = RAVINE_LINUX_LOOK_SYSTEM;
+static bool     g_portal_connected = false;
+static bool     g_portal_dark = false;
+static bool     g_portal_more_contrast = false;
+static bool     g_portal_less_motion = false;
+static uint32_t g_quit_choice = 0;
+static bool     g_prefs_loaded = false;
+
+static RavineLinuxTrayState g_tray = {
+    .registered = false,
+    .connected = false,
+    .waiting_count = 0,
+    .status = "Passive",
+    .tooltip = "Ravine"
+};
+
+static const char *const LOOK_NAMES[3] = { "system", "dark", "light" };
+static const char *const QUIT_NAMES[3] = { "ask", "keep_running", "stop_computers" };
+
+static uint64_t current_appearance_bits(void) {
+    bool dark = (g_look == RAVINE_LINUX_LOOK_DARK) ? true
+              : (g_look == RAVINE_LINUX_LOOK_LIGHT) ? false
+              : g_portal_dark;
+    return (dark ? (uint64_t)RAVINE_LINUX_DARK : 0u)
+         | (g_portal_more_contrast ? (uint64_t)RAVINE_LINUX_MORE_CONTRAST : 0u)
+         | (g_portal_less_motion ? (uint64_t)RAVINE_LINUX_LESS_MOTION : 0u)
+         | ((uint64_t)(g_look & 3u) << 8);
+}
+
+static void push_appearance(void) {
+    (void)ravine_linux_push_event(RAVINE_LINUX_APPEARANCE, current_appearance_bits());
+}
+
+/* Persistent XDG preferences ($XDG_CONFIG_HOME/ravine/prefs.conf or ~/.config/ravine/prefs.conf). */
+static bool prefs_path(char *out, size_t cap) {
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0] != '\0') {
+        int n = snprintf(out, cap, "%s/ravine/prefs.conf", xdg);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *home = getenv("HOME");
+    if (!home || home[0] == '\0') return false;
+    int n = snprintf(out, cap, "%s/.config/ravine/prefs.conf", home);
+    return n > 0 && (size_t)n < cap;
+}
+
+static void mkdir_parent_private(const char *path) {
+    char tmp[PATH_MAX];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof tmp) return;
+    memcpy(tmp, path, len + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0700);
+            *p = '/';
+        }
+    }
+}
+
+static void load_prefs_once(void) {
+    if (g_prefs_loaded) return;
+    g_prefs_loaded = true;
+    char path[PATH_MAX];
+    if (!prefs_path(path, sizeof path)) return;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        return;
+    }
+    char buf[512];
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        if (strncmp(line, "appearance=", 11) == 0) {
+            const char *v = line + 11;
+            for (uint32_t i = 0; i < 3; i++) {
+                if (strcmp(v, LOOK_NAMES[i]) == 0) g_look = i;
+            }
+        } else if (strncmp(line, "quit_behavior=", 14) == 0) {
+            const char *v = line + 14;
+            for (uint32_t i = 0; i < 3; i++) {
+                if (strcmp(v, QUIT_NAMES[i]) == 0) g_quit_choice = i;
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+}
+
+static void save_prefs(void) {
+    char path[PATH_MAX];
+    if (!prefs_path(path, sizeof path)) return;
+    mkdir_parent_private(path);
+
+    char tmp[PATH_MAX];
+    int tn = snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof tmp) return;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+
+    char body[256];
+    int bn = snprintf(body, sizeof body, "appearance=%s\nquit_behavior=%s\n",
+                      LOOK_NAMES[g_look < 3 ? g_look : 0],
+                      QUIT_NAMES[g_quit_choice < 3 ? g_quit_choice : 0]);
+    bool ok = false;
+    if (bn > 0 && (size_t)bn < sizeof body) {
+        ssize_t wr = write(fd, body, (size_t)bn);
+        ok = (wr == bn);
+    }
+    close(fd);
+    if (ok) {
+        if (rename(tmp, path) != 0) (void)unlink(tmp);
+    } else {
+        (void)unlink(tmp);
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Runtime D-Bus bridge (org.freedesktop.portal.Settings & StatusNotifierItem)
+ *
+ * Uses dlopen("libsystemd.so.0") on Linux so there is zero hard link dependency
+ * on libsystemd or libdbus-1; headless / musl environments fall back cleanly.
+ * -------------------------------------------------------------------------- */
+
+#if defined(__linux__)
+typedef struct sd_bus sd_bus;
+typedef struct sd_bus_message sd_bus_message;
+typedef struct {
+    const char *name;
+    const char *message;
+    int         _need_free;
+} RvSdBusError;
+
+typedef int (*FnSdBusOpenUser)(sd_bus **ret);
+typedef sd_bus *(*FnSdBusUnref)(sd_bus *bus);
+typedef int (*FnSdBusCallMethod)(
+    sd_bus *bus, const char *dest, const char *path, const char *iface, const char *member,
+    RvSdBusError *ret_error, sd_bus_message **reply, const char *types, ...);
+typedef int (*FnSdBusMsgEnter)(sd_bus_message *m, char type, const char *contents);
+typedef int (*FnSdBusMsgExit)(sd_bus_message *m);
+typedef int (*FnSdBusMsgReadBasic)(sd_bus_message *m, char type, void *p);
+typedef sd_bus_message *(*FnSdBusMsgUnref)(sd_bus_message *m);
+typedef void (*FnSdBusErrorFree)(RvSdBusError *e);
+
+typedef struct {
+    bool                 probed;
+    void                *lib;
+    FnSdBusOpenUser      open_user;
+    FnSdBusUnref         unref;
+    FnSdBusCallMethod    call_method;
+    FnSdBusMsgEnter      enter_container;
+    FnSdBusMsgExit       exit_container;
+    FnSdBusMsgReadBasic  read_basic;
+    FnSdBusMsgUnref      msg_unref;
+    FnSdBusErrorFree     error_free;
+} SdBusApi;
+
+static SdBusApi g_sdbus = { 0 };
+
+static bool load_sdbus_sym(void *lib, const char *name, void *dst_fn_ptr) {
+    void *sym = dlsym(lib, name);
+    if (!sym) return false;
+    memcpy(dst_fn_ptr, &sym, sizeof sym);
+    return true;
+}
+
+static bool ensure_sdbus(void) {
+    if (g_sdbus.probed) return g_sdbus.lib != NULL;
+    g_sdbus.probed = true;
+    const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (!addr || addr[0] == '\0') return false;
+    void *lib = dlopen("libsystemd.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return false;
+    bool ok = load_sdbus_sym(lib, "sd_bus_open_user", &g_sdbus.open_user)
+           && load_sdbus_sym(lib, "sd_bus_unref", &g_sdbus.unref)
+           && load_sdbus_sym(lib, "sd_bus_call_method", &g_sdbus.call_method)
+           && load_sdbus_sym(lib, "sd_bus_message_enter_container", &g_sdbus.enter_container)
+           && load_sdbus_sym(lib, "sd_bus_message_exit_container", &g_sdbus.exit_container)
+           && load_sdbus_sym(lib, "sd_bus_message_read_basic", &g_sdbus.read_basic)
+           && load_sdbus_sym(lib, "sd_bus_message_unref", &g_sdbus.msg_unref)
+           && load_sdbus_sym(lib, "sd_bus_error_free", &g_sdbus.error_free);
+    if (!ok) {
+        dlclose(lib);
+        return false;
+    }
+    g_sdbus.lib = lib;
+    return true;
+}
+
+static bool portal_read_u32(sd_bus *bus, const char *ns, const char *key, uint32_t *out_val) {
+    RvSdBusError err = { 0 };
+    sd_bus_message *reply = NULL;
+    int r = g_sdbus.call_method(
+        bus,
+        "org.freedesktop.portal.Desktop",
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.Settings",
+        "ReadOne",
+        &err, &reply, "ss", ns, key);
+    if (r < 0 || !reply) {
+        g_sdbus.error_free(&err);
+        if (reply) g_sdbus.msg_unref(reply);
+        return false;
+    }
+    bool ok = false;
+    if (g_sdbus.enter_container(reply, 'v', "u") > 0) {
+        uint32_t v = 0;
+        if (g_sdbus.read_basic(reply, 'u', &v) >= 0) {
+            *out_val = v;
+            ok = true;
+        }
+        (void)g_sdbus.exit_container(reply);
+    }
+    g_sdbus.msg_unref(reply);
+    g_sdbus.error_free(&err);
+    return ok;
+}
+#endif
+
+bool ravine_linux_portal_refresh(RavineLinuxPortalState *out) {
+    load_prefs_once();
+#if defined(__linux__)
+    if (ensure_sdbus()) {
+        sd_bus *bus = NULL;
+        if (g_sdbus.open_user(&bus) >= 0 && bus) {
+            uint32_t val = 0;
+            bool any = false;
+            if (portal_read_u32(bus, "org.freedesktop.appearance", "color-scheme", &val)) {
+                g_portal_dark = (val == 1u);
+                any = true;
+            }
+            if (portal_read_u32(bus, "org.freedesktop.appearance", "contrast", &val)) {
+                g_portal_more_contrast = (val == 1u);
+                any = true;
+            }
+            if (portal_read_u32(bus, "org.freedesktop.appearance", "reduced-motion", &val)) {
+                g_portal_less_motion = (val == 1u);
+                any = true;
+            }
+            g_portal_connected = any;
+            g_sdbus.unref(bus);
+        }
+    }
+#endif
+    if (out) {
+        out->portal_connected = g_portal_connected;
+        out->dark = (current_appearance_bits() & RAVINE_LINUX_DARK) != 0;
+        out->more_contrast = g_portal_more_contrast;
+        out->less_motion = g_portal_less_motion;
+        out->look = g_look;
+    }
+    return g_portal_connected;
+}
+
+void ravine_linux_portal_apply(bool dark, bool more_contrast, bool less_motion) {
+    g_portal_dark = dark;
+    g_portal_more_contrast = more_contrast;
+    g_portal_less_motion = less_motion;
+    push_appearance();
+}
+
+void ravine_linux_set_appearance(uint32_t look) {
+    if (look > RAVINE_LINUX_LOOK_LIGHT) return;
+    load_prefs_once();
+    g_look = look;
+    save_prefs();
+    push_appearance();
+}
+
+void ravine_linux_set_status_item(uint32_t waiting_count, bool connected) {
+    g_tray.waiting_count = waiting_count;
+    g_tray.connected = connected;
+    if (!connected) {
+        snprintf(g_tray.status, sizeof g_tray.status, "Passive");
+    } else if (waiting_count > 0) {
+        snprintf(g_tray.status, sizeof g_tray.status, "NeedsAttention");
+    } else {
+        snprintf(g_tray.status, sizeof g_tray.status, "Active");
+    }
+    if (waiting_count > 0) {
+        snprintf(g_tray.tooltip, sizeof g_tray.tooltip, "Ravine, %u waiting", waiting_count);
+    } else {
+        snprintf(g_tray.tooltip, sizeof g_tray.tooltip, "Ravine");
+    }
+    /* Keep g_tray.registered accurately false until a persistent sd_bus connection
+     * exports the org.kde.StatusNotifierItem object vtable on the session bus. */
+}
+
+void ravine_linux_tray_state(RavineLinuxTrayState *out) {
+    if (!out) return;
+    *out = g_tray;
+}
+
+void ravine_linux_tray_activate(void) {
+    (void)ravine_linux_push_event(RAVINE_LINUX_STATUS_ITEM, 0u);
+}
+
+/* --------------------------------------------------------------------------
+ * SIGUSR1 diagnostic state dump (0600, O_NOFOLLOW, fstat, 1s rate limit)
+ * -------------------------------------------------------------------------- */
+
+static const uint64_t SIGNAL_DUMP_INTERVAL_NS = 1000000000ULL;
+static _Atomic int    g_sigusr1_pending = 0;
+static bool           g_sigusr1_installed = false;
+static uint64_t       g_last_signal_dump_ns = 0;
+
+static void sigusr1_handler(int sig) {
+    (void)sig;
+    atomic_store_explicit(&g_sigusr1_pending, 1, memory_order_release);
+    rv_linux_wake_signal_async_safe();
+}
+
+static void install_sigusr1_once(void) {
+    if (g_sigusr1_installed) return;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = sigusr1_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGUSR1, &sa, NULL) == 0) {
+        g_sigusr1_installed = true;
+    }
+}
+
+static bool str_ieq_trimmed(const char *s, size_t len, const char *lit) {
+    size_t llen = strlen(lit);
+    if (len != llen) return false;
+    for (size_t i = 0; i < len; i++) {
+        if (tolower((unsigned char)s[i]) != tolower((unsigned char)lit[i])) return false;
+    }
+    return true;
+}
+
+static void trim_ws(const char *raw, const char **out_start, size_t *out_len) {
+    if (!raw) {
+        *out_start = "";
+        *out_len = 0;
+        return;
+    }
+    const char *s = raw;
+    while (*s && isspace((unsigned char)*s)) s++;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) len--;
+    *out_start = s;
+    *out_len = len;
+}
+
+/* Exact match to app/Scripts/launch-traced.sh and ui-blood/mac/shell_shim.m trace_enabled(). */
+static bool trace_enabled(const char *raw) {
+    const char *mode = NULL;
+    size_t len = 0;
+    trim_ws(raw, &mode, &len);
+    if (len == 0) return false;
+
+    static const char *const OFF[] = { "0", "off", "false", "no", "disabled" };
+    for (size_t i = 0; i < sizeof OFF / sizeof *OFF; i++) {
+        if (str_ieq_trimmed(mode, len, OFF[i])) return false;
+    }
+    static const char *const ON[] = { "1", "on", "true", "yes", "debug", "full", "all" };
+    for (size_t i = 0; i < sizeof ON / sizeof *ON; i++) {
+        if (str_ieq_trimmed(mode, len, ON[i])) return true;
+    }
+
+    static const char *const KNOWN[] = {
+        "input", "hittest", "focus", "panel", "store", "invariants", "all"
+    };
+    bool any = false;
+    size_t at = 0;
+    while (at < len) {
+        size_t start = at;
+        while (at < len && mode[at] != ',') at++;
+        size_t tstart = start;
+        size_t tend = at;
+        if (at < len && mode[at] == ',') at++;
+        while (tstart < tend && isspace((unsigned char)mode[tstart])) tstart++;
+        while (tend > tstart && isspace((unsigned char)mode[tend - 1])) tend--;
+        if (tend == tstart) continue;
+        bool known = false;
+        for (size_t i = 0; i < sizeof KNOWN / sizeof *KNOWN; i++) {
+            if (str_ieq_trimmed(mode + tstart, tend - tstart, KNOWN[i])) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) return false;
+        any = true;
+    }
+    return any;
+}
+
+/* Locale-independent 1-decimal formatter; sanitizes NaN/Inf to 0.0 so JSON is always valid. */
+static bool append_fixed1(char *buf, size_t cap, size_t *pos, float v) {
+    if (!isfinite(v)) {
+        return rv_linux_json_append_raw(buf, cap, pos, "0.0");
+    }
+    double dv = (double)v;
+    if (dv > 1e9) dv = 1e9;
+    if (dv < -1e9) dv = -1e9;
+    double scaled = dv * 10.0;
+    long long tenths = (long long)(scaled >= 0.0 ? scaled + 0.5 : scaled - 0.5);
+    char tmp[48];
+    if (tenths < 0) {
+        unsigned long long mag = (unsigned long long)(-(tenths + 1)) + 1ULL;
+        snprintf(tmp, sizeof tmp, "-%llu.%llu", mag / 10ULL, mag % 10ULL);
+    } else {
+        unsigned long long mag = (unsigned long long)tenths;
+        snprintf(tmp, sizeof tmp, "%llu.%llu", mag / 10ULL, mag % 10ULL);
+    }
+    return rv_linux_json_append_raw(buf, cap, pos, tmp);
+}
+
+static bool append_window_json(char *buf, size_t cap, size_t *pos, const WindowPlace *w) {
+    if (!w || w->host == 0) {
+        return rv_linux_json_append_raw(buf, cap, pos, "null");
+    }
+    return rv_linux_json_append_raw(buf, cap, pos, "{\"frame\":[")
+        && append_fixed1(buf, cap, pos, w->x)
+        && rv_linux_json_append_raw(buf, cap, pos, ",")
+        && append_fixed1(buf, cap, pos, w->y)
+        && rv_linux_json_append_raw(buf, cap, pos, ",")
+        && append_fixed1(buf, cap, pos, w->w)
+        && rv_linux_json_append_raw(buf, cap, pos, ",")
+        && append_fixed1(buf, cap, pos, w->h)
+        && rv_linux_json_append_raw(buf, cap, pos, "],\"visible\":")
+        && rv_linux_json_append_raw(buf, cap, pos, w->visible ? "true}" : "false}");
+}
+
+bool ravine_linux_service_sigusr1(void) {
+    if (atomic_exchange_explicit(&g_sigusr1_pending, 0, memory_order_acq_rel) == 0) {
+        return false;
+    }
+    if (!trace_enabled(getenv("RAVINE_TRACE"))) {
+        return false;
+    }
+    uint64_t now = rv_linux_mono_ns();
+    if (g_last_signal_dump_ns != 0 && now - g_last_signal_dump_ns < SIGNAL_DUMP_INTERVAL_NS) {
+        return false;
+    }
+    g_last_signal_dump_ns = now;
+
+    const char *raw_file = getenv("RAVINE_TRACE_FILE");
+    const char *trimmed = NULL;
+    size_t trimmed_len = 0;
+    trim_ws(raw_file, &trimmed, &trimmed_len);
+
+    int fd = -1;
+    int saved_flags = -1;
+    if (trimmed_len > 0) {
+        if (trimmed_len >= PATH_MAX) return false;
+        char path[PATH_MAX];
+        memcpy(path, trimmed, trimmed_len);
+        path[trimmed_len] = '\0';
+        fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+        if (fd < 0) return false;
+        struct stat st;
+        if (fstat(fd, &st) != 0 ||
+            !S_ISREG(st.st_mode) ||
+            st.st_uid != geteuid() ||
+            (st.st_mode & 0077) != 0 ||
+            st.st_nlink != 1) {
+            close(fd);
+            return false;
+        }
+    } else {
+        fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
+        if (fd < 0) return false;
+        saved_flags = fcntl(fd, F_GETFL);
+    }
+
+    rv_linux_lock();
+    uint32_t queued = g_count;
+    rv_linux_unlock();
+
+    uint64_t looks = current_appearance_bits();
+    size_t previews = rv_linux_preview_active_count();
+
+    char line[768];
+    size_t pos = 0;
+    line[0] = '\0';
+    bool ok = rv_linux_json_append_raw(line, sizeof line, &pos, "{\"dark\":")
+           && rv_linux_json_append_raw(line, sizeof line, &pos, (looks & RAVINE_LINUX_DARK) ? "true" : "false")
+           && rv_linux_json_append_raw(line, sizeof line, &pos, ",\"deck\":")
+           && append_window_json(line, sizeof line, &pos, &g_deck_win)
+           && rv_linux_json_append_raw(line, sizeof line, &pos, ",\"event\":\"ravine_linux.sigusr1\",\"events\":");
+    if (ok) {
+        char mid[96];
+        snprintf(mid, sizeof mid, "%u,\"less_motion\":%s,\"look\":\"%s\",\"main\":",
+                 queued,
+                 (looks & RAVINE_LINUX_LESS_MOTION) ? "true" : "false",
+                 LOOK_NAMES[g_look < 3 ? g_look : 0]);
+        ok = rv_linux_json_append_raw(line, sizeof line, &pos, mid)
+          && append_window_json(line, sizeof line, &pos, &g_main_win);
+    }
+    if (ok) {
+        char tail[128];
+        snprintf(tail, sizeof tail, ",\"more_contrast\":%s,\"pid\":%ld,\"previews\":%zu}\n",
+                 (looks & RAVINE_LINUX_MORE_CONTRAST) ? "true" : "false",
+                 (long)getpid(), previews);
+        ok = rv_linux_json_append_raw(line, sizeof line, &pos, tail);
+    }
+
+    if (ok && pos > 0) {
+        if (saved_flags >= 0) {
+            (void)fcntl(fd, F_SETFL, saved_flags | O_NONBLOCK);
+        }
+        (void)rv_linux_write_nosigpipe(fd, (const uint8_t *)line, pos);
+        if (saved_flags >= 0) {
+            (void)fcntl(fd, F_SETFL, saved_flags);
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+/* --------------------------------------------------------------------------
+ * Menus, open_events, main window, deck, quit answering
+ * -------------------------------------------------------------------------- */
+
+static uint32_t install_menus_internal(int32_t wake_fd, bool is_eventfd) {
+    int next = -1;
+    if (wake_fd >= 0) {
+        next = fcntl(wake_fd, F_DUPFD_CLOEXEC, 0);
+        if (next < 0) return 0;
+        int flags = fcntl(next, F_GETFL);
+        if (flags < 0 || fcntl(next, F_SETFL, flags | O_NONBLOCK) < 0) {
+            close(next);
+            return 0;
+        }
+#if defined(F_SETNOSIGPIPE)
+        (void)fcntl(next, F_SETNOSIGPIPE, 1);
+#endif
+    }
+
+    rv_linux_lock();
+    int old = g_wake;
+    g_wake = next;
+    g_wake_is_eventfd = (next >= 0) && is_eventfd;
+    atomic_store_explicit(&g_async_wake_is_efd, g_wake_is_eventfd, memory_order_release);
+    atomic_store_explicit(&g_async_wake_fd, g_wake, memory_order_release);
+    if (g_count > 0) wake_locked();
+    rv_linux_unlock();
+
+    if (old >= 0) close(old);
+
+    if (g_installed) return 1;
+    g_installed = true;
+
+    install_sigusr1_once();
+    load_prefs_once();
+    (void)ravine_linux_portal_refresh(NULL);
+    push_appearance();
+    return 1;
+}
+
+uint32_t ravine_linux_install_menus(int32_t wake_fd) {
+    return install_menus_internal(wake_fd, false);
+}
+
+int32_t ravine_linux_open_events(void) {
+    if (g_waited_on >= 0) return g_waited_on;
+#if defined(__linux__)
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return -1;
+    if (install_menus_internal(efd, true) == 0) {
+        close(efd);
+        return -1;
+    }
+    g_waited_on = efd;
+    return efd;
+#else
+    int ends[2] = { -1, -1 };
+    if (rv_linux_pipe_cloexec(ends) != 0) return -1;
+    int flags = fcntl(ends[0], F_GETFL);
+    bool made = (flags >= 0 && fcntl(ends[0], F_SETFL, flags | O_NONBLOCK) == 0 &&
+                 install_menus_internal(ends[1], false) != 0);
+    close(ends[1]);
+    if (made) {
+        g_waited_on = ends[0];
+        return ends[0];
+    }
+    close(ends[0]);
+    return -1;
+#endif
+}
+
+static size_t trim_utf8_prefix(const uint8_t *s, size_t max_len) {
+    if (max_len == 0) return 0;
+    size_t i = max_len - 1u;
+    while (i > 0 && (s[i] & 0xC0u) == 0x80u && max_len - i < 4u) {
+        i--;
+    }
+    uint8_t lead = s[i];
+    size_t want = (lead & 0x80u) == 0u ? 1u
+                : (lead & 0xE0u) == 0xC0u ? 2u
+                : (lead & 0xF0u) == 0xE0u ? 3u
+                : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
+    return (want == 0 || max_len - i < want) ? i : max_len;
+}
+
+void ravine_linux_set_menus(
+    const uint64_t *ids, size_t count, const uint8_t *names, size_t names_len, uint32_t state) {
+    g_menu_state = state;
+    g_menu_computer_count = 0;
+    if (!ids || !names || names_len == 0 || count == 0) return;
+
+    size_t pos = 0;
+    size_t idx = 0;
+    while (idx < count && idx < MAX_MENU_COMPUTERS && pos <= names_len) {
+        size_t start = pos;
+        while (pos < names_len && names[pos] != '\n') pos++;
+        size_t nlen = pos - start;
+        if (nlen >= sizeof g_menu_computers[idx].name) {
+            nlen = trim_utf8_prefix(names + start, sizeof g_menu_computers[idx].name - 1u);
+        }
+        g_menu_computers[idx].id = ids[idx];
+        if (nlen > 0) memcpy(g_menu_computers[idx].name, names + start, nlen);
+        g_menu_computers[idx].name[nlen] = '\0';
+        idx++;
+        if (pos >= names_len) break;
+        pos++; /* skip '\n' */
+    }
+    g_menu_computer_count = idx;
+}
+
+size_t ravine_linux_get_menus(RavineLinuxMenuItem *out_items, size_t cap, uint32_t *out_state) {
+    if (out_state) *out_state = g_menu_state;
+    if (out_items && cap > 0) {
+        size_t copy = g_menu_computer_count < cap ? g_menu_computer_count : cap;
+        if (copy > 0) memcpy(out_items, g_menu_computers, copy * sizeof(RavineLinuxMenuItem));
+    }
+    return g_menu_computer_count;
+}
+
+uint32_t ravine_linux_configure_main_window(uint64_t host) {
+    if (host == 0) return 0;
+    g_main_win.host = host;
+    return 1;
+}
+
+uint32_t ravine_linux_configure_deck(uint64_t host) {
+    if (host == 0) return 0;
+    g_deck_win.host = host;
+    return 1;
+}
+
+void ravine_linux_set_window_geometry(
+    uint64_t host, bool visible, float x, float y, float w, float h) {
+    if (host == 0) return;
+    if (g_main_win.host == host) {
+        g_main_win.visible = visible;
+        g_main_win.x = x;
+        g_main_win.y = y;
+        g_main_win.w = w;
+        g_main_win.h = h;
+    }
+    if (g_deck_win.host == host) {
+        g_deck_win.visible = visible;
+        g_deck_win.x = x;
+        g_deck_win.y = y;
+        g_deck_win.w = w;
+        g_deck_win.h = h;
+    }
+}
+
+void ravine_linux_note_window_closed(uint64_t host) {
+    if (host == 0) return;
+    if (g_main_win.host == host) memset(&g_main_win, 0, sizeof g_main_win);
+    if (g_deck_win.host == host) memset(&g_deck_win, 0, sizeof g_deck_win);
+    ravine_linux_secret_on_window_close(host);
+    rv_linux_text_pane_on_window_close(host);
+}
+
+uint32_t ravine_linux_answer_quit(bool quit) {
+    (void)quit;
+    rv_linux_lock();
+    uint32_t answered = g_pending_quits;
+    g_pending_quits = 0;
+    rv_linux_unlock();
+    return answered;
+}
+
+/* --------------------------------------------------------------------------
+ * Fonts and custom WGSL materials
+ * -------------------------------------------------------------------------- */
+
+static bool has_font_ext(const char *name) {
+    const char *dot = strrchr(name, '.');
+    if (!dot || dot[1] == '\0') return false;
+    const char *ext = dot + 1;
+    size_t len = strlen(ext);
+    return str_ieq_trimmed(ext, len, "ttf") ||
+           str_ieq_trimmed(ext, len, "otf") ||
+           str_ieq_trimmed(ext, len, "woff2");
+}
+
+#if defined(__linux__)
+typedef int (*FnFcConfigAppFontAddFile)(void *config, const unsigned char *file);
+static FnFcConfigAppFontAddFile g_fc_add_font = NULL;
+static bool                     g_fc_probed = false;
+
+static void ensure_fontconfig(void) {
+    if (g_fc_probed) return;
+    g_fc_probed = true;
+    void *lib = dlopen("libfontconfig.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return;
+    void *sym = dlsym(lib, "FcConfigAppFontAddFile");
+    if (sym) memcpy(&g_fc_add_font, &sym, sizeof sym);
+}
+#endif
+
+uint32_t ravine_linux_register_fonts(const uint8_t *dir, size_t dir_len) {
+    if (!dir || dir_len == 0 || dir_len >= PATH_MAX || memchr(dir, '\0', dir_len) != NULL) {
+        return 0;
+    }
+    char folder[PATH_MAX];
+    memcpy(folder, dir, dir_len);
+    folder[dir_len] = '\0';
+
+    DIR *d = opendir(folder);
+    if (!d) return 0;
+
+#if defined(__linux__)
+    ensure_fontconfig();
+#endif
+
+    uint32_t count = 0;
+    struct dirent *ent = NULL;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (!has_font_ext(ent->d_name)) continue;
+        char full[PATH_MAX];
+        int n = snprintf(full, sizeof full, "%s/%s", folder, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof full) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+#if defined(__linux__)
+        if (g_fc_add_font && g_fc_add_font(NULL, (const unsigned char *)full) != 0) {
+            count++;
+        }
+#else
+        count++;
+#endif
+    }
+    closedir(d);
+    return count;
+}
+
+/* Exact embedded copy of ui-blood/linux/materials.wgsl (verified byte-for-byte in linux_shim_tests.c). */
+static const char RV_MATERIALS_WGSL[] =
+    "// Ravine custom material fragment shaders for Linux wgpu Vulkan (ui-blood/linux/materials.wgsl).\n"
+    "//\n"
+    "// Pixel-exact WGSL port of ui-blood/mac/shell_shim.m's Metal material shaders:\n"
+    "//   - slot 1: rv_raised  (raised plate with 1pt ring in second_ink and top highlight of strength border.x)\n"
+    "//   - slot 2: rv_recess  (recessed plate with 1pt ring in second_ink and inner shadow of strength border.x)\n"
+    "//   - slot 3: rv_ridge   (timeline ridge column with 8 contours over 0.09 fill, sRGB surface blend or linear)\n"
+    "//\n"
+    "// Struct layouts, packed f16x4 storage encoding (vec2<u32> via unpack2x16float), QuadVOut interface,\n"
+    "// and @group(0) bindings match blood-fork/pkg/ui/linux/shaders.wgsl.inc byte for byte:\n"
+    "//   @group(0) @binding(0) u:     FrameUniforms (uniform)\n"
+    "//   @group(0) @binding(1) quads: array<QuadInst> (storage, read)\n"
+    "//   @group(0) @binding(3) clips: array<ClipRect> (storage, read)\n"
+    "//\n"
+    "// Standard premultiplied source-over blend state (One, OneMinusSrcAlpha) matches wgpu_linux.c make_pso().\n"
+    "\n"
+    "struct QuadInst {\n"
+    "    rect: vec4<f32>,\n"
+    "    clip: vec4<f32>,\n"
+    "    kind: u32,\n"
+    "    flags: u32,\n"
+    "    radii: vec2<u32>,\n"
+    "    border: vec2<u32>,\n"
+    "    fill: vec2<u32>,\n"
+    "    second_ink: vec2<u32>,\n"
+    "    shadow: vec2<u32>,\n"
+    "}\n"
+    "\n"
+    "struct FrameUniforms {\n"
+    "    viewport_pt: vec2<f32>,\n"
+    "    scale: f32,\n"
+    "    frame_ix: u32,\n"
+    "}\n"
+    "\n"
+    "struct ClipRect {\n"
+    "    rect: vec4<f32>,\n"
+    "    radii: vec4<f32>,\n"
+    "}\n"
+    "\n"
+    "@group(0) @binding(0) var<uniform> u: FrameUniforms;\n"
+    "@group(0) @binding(1) var<storage, read> quads: array<QuadInst>;\n"
+    "@group(0) @binding(3) var<storage, read> clips: array<ClipRect>;\n"
+    "\n"
+    "struct QuadVOut {\n"
+    "    @builtin(position) pos: vec4<f32>,\n"
+    "    @location(0) pt: vec2<f32>,\n"
+    "    @location(1) @interpolate(flat) iid: u32,\n"
+    "}\n"
+    "\n"
+    "fn f16x4(v: vec2<u32>) -> vec4<f32> {\n"
+    "    return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));\n"
+    "}\n"
+    "\n"
+    "fn to_ndc(pt: vec2<f32>) -> vec4<f32> {\n"
+    "    let vp = max(u.viewport_pt, vec2<f32>(1.0));\n"
+    "    return vec4<f32>((pt.x / vp.x) * 2.0 - 1.0, 1.0 - (pt.y / vp.y) * 2.0, 0.0, 1.0);\n"
+    "}\n"
+    "\n"
+    "@vertex\n"
+    "fn quad_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> QuadVOut {\n"
+    "    let q = quads[iid];\n"
+    "    let sh = f16x4(q.shadow);\n"
+    "    // Only a plain rect casts a shadow: material quads pad by 1.5pt for AA and ridge bottom edge.\n"
+    "    let pad = select(1.5, sh.x * 2.4 + abs(sh.y) + 2.0, q.kind == 0u && sh.x > 0.01 && sh.w > 0.001);\n"
+    "    let lo = q.rect.xy - vec2<f32>(pad);\n"
+    "    let hi = q.rect.xy + q.rect.zw + vec2<f32>(pad);\n"
+    "    var corners = array<vec2<f32>, 6>(\n"
+    "        vec2<f32>(lo.x, lo.y), vec2<f32>(hi.x, lo.y), vec2<f32>(lo.x, hi.y),\n"
+    "        vec2<f32>(hi.x, lo.y), vec2<f32>(hi.x, hi.y), vec2<f32>(lo.x, hi.y),\n"
+    "    );\n"
+    "    var out: QuadVOut;\n"
+    "    out.pt = corners[vid];\n"
+    "    out.pos = to_ndc(out.pt);\n"
+    "    out.iid = iid;\n"
+    "    return out;\n"
+    "}\n"
+    "\n"
+    "// Logical point coordinates derived directly from rasterized fragment position so adjacent\n"
+    "// quads sharing an edge compute identical bit-for-bit coordinates (matching Metal frag_pt).\n"
+    "fn rv_frag_pt(pos: vec4<f32>) -> vec2<f32> {\n"
+    "    let s = max(u.scale, 1e-4);\n"
+    "    let vp = max(u.viewport_pt, vec2<f32>(1.0));\n"
+    "    let px = max(round(vp * s), vec2<f32>(1.0));\n"
+    "    return select((pos.xy * vp) / px, pos.xy / s, px == vp * s);\n"
+    "}\n"
+    "\n"
+    "fn rv_cover(d: f32, aa: f32) -> f32 {\n"
+    "    return clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);\n"
+    "}\n"
+    "\n"
+    "// Half-open [x0, x1) x [y0, y1) scissor clip matching Metal clip_reject (no double-blend on shared edges).\n"
+    "fn rv_clip_reject(c: vec4<f32>, pt: vec2<f32>) -> bool {\n"
+    "    if (all(c == vec4<f32>(0.0))) { return false; }\n"
+    "    return !(c.z > 0.0) || !(c.w > 0.0) ||\n"
+    "           pt.x < c.x || pt.x >= c.x + c.z ||\n"
+    "           pt.y < c.y || pt.y >= c.y + c.w;\n"
+    "}\n"
+    "\n"
+    "// Exact 4-corner CSG rounded clip coverage in [0, 1] with half-open sharp-rect fast path.\n"
+    "fn rv_clip_coverage(cr: ClipRect, pt: vec2<f32>, aa: f32) -> f32 {\n"
+    "    let c = cr.rect;\n"
+    "    if (all(c == vec4<f32>(0.0))) { return 1.0; }\n"
+    "    let x0 = c.x;\n"
+    "    let y0 = c.y;\n"
+    "    let x1 = c.x + c.z;\n"
+    "    let y1 = c.y + c.w;\n"
+    "    if (!(c.z > 0.0 && c.w > 0.0 && c.z < 1e9 && c.w < 1e9) ||\n"
+    "        !(pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1)) {\n"
+    "        return 0.0;\n"
+    "    }\n"
+    "    let tl = select(0.0, cr.radii.x, cr.radii.x > 0.01 && cr.radii.x < 1e9);\n"
+    "    let tr = select(0.0, cr.radii.y, cr.radii.y > 0.01 && cr.radii.y < 1e9);\n"
+    "    let br = select(0.0, cr.radii.z, cr.radii.z > 0.01 && cr.radii.z < 1e9);\n"
+    "    let bl = select(0.0, cr.radii.w, cr.radii.w > 0.01 && cr.radii.w < 1e9);\n"
+    "    let max_r = max(max(tl, tr), max(br, bl));\n"
+    "    if (max_r <= 0.01) {\n"
+    "        return select(0.0, 1.0, pt.x < x1 && pt.y < y1);\n"
+    "    }\n"
+    "    let qbox = vec2<f32>(max(x0 - pt.x, pt.x - x1), max(y0 - pt.y, pt.y - y1));\n"
+    "    var d = length(max(qbox, vec2<f32>(0.0))) + min(max(qbox.x, qbox.y), 0.0);\n"
+    "    if (tl > 0.0 && pt.x < x0 + tl && pt.y < y0 + tl) { d = max(d, length(pt - vec2<f32>(x0 + tl, y0 + tl)) - tl); }\n"
+    "    if (tr > 0.0 && pt.x > x1 - tr && pt.y < y0 + tr) { d = max(d, length(pt - vec2<f32>(x1 - tr, y0 + tr)) - tr); }\n"
+    "    if (br > 0.0 && pt.x > x1 - br && pt.y > y1 - br) { d = max(d, length(pt - vec2<f32>(x1 - br, y1 - br)) - br); }\n"
+    "    if (bl > 0.0 && pt.x < x0 + bl && pt.y > y1 - bl) { d = max(d, length(pt - vec2<f32>(x0 + bl, y1 - bl)) - bl); }\n"
+    "    return clamp(0.5 - d / (2.0 * aa), 0.0, 1.0);\n"
+    "}\n"
+    "\n"
+    "fn rv_clip_of(q: QuadInst, pt: vec2<f32>, aa: f32) -> f32 {\n"
+    "    if ((q.flags & 32u) == 0u) {\n"
+    "        return select(1.0, 0.0, rv_clip_reject(q.clip, pt));\n"
+    "    }\n"
+    "    let slot = q.flags >> 16u;\n"
+    "    if (slot < 16384u && slot < arrayLength(&clips)) {\n"
+    "        return rv_clip_coverage(clips[slot], pt, aa);\n"
+    "    }\n"
+    "    return 0.0;\n"
+    "}\n"
+    "\n"
+    "// Abramowitz & Stegun 7.1.26 polynomial erf (max error < 1.5e-7) matching shaders.wgsl.inc.\n"
+    "fn rv_poly_erf(x: f32) -> f32 {\n"
+    "    let s = sign(x);\n"
+    "    let a = abs(x);\n"
+    "    let t = 1.0 / (1.0 + 0.3275911 * a);\n"
+    "    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);\n"
+    "    return s * y;\n"
+    "}\n"
+    "\n"
+    "// Analytical Gaussian-convolved rounded box shadow matching shaders.wgsl.inc and shaders.metal.inc.\n"
+    "fn rv_shadow_rounded_box(p: vec2<f32>, half_size: vec2<f32>, r: f32, sigma: f32, sharp: bool) -> f32 {\n"
+    "    let s = max(sigma * 0.5, 0.5);\n"
+    "    let inv_s = 1.0 / (1.41421356 * s);\n"
+    "    let qa = abs(p);\n"
+    "    if (sharp) {\n"
+    "        let gx = 0.5 * (rv_poly_erf((half_size.x - qa.x) * inv_s) + rv_poly_erf((half_size.x + qa.x) * inv_s));\n"
+    "        let gy = 0.5 * (rv_poly_erf((half_size.y - qa.y) * inv_s) + rv_poly_erf((half_size.y + qa.y) * inv_s));\n"
+    "        return clamp(gx * gy, 0.0, 1.0);\n"
+    "    }\n"
+    "    let rad = clamp(r, 0.0, min(half_size.x, half_size.y));\n"
+    "    let q = qa - (half_size - vec2<f32>(rad));\n"
+    "    let qp = max(q, vec2<f32>(0.0));\n"
+    "    let d = length(qp) + min(max(q.x, q.y), 0.0) - rad;\n"
+    "    let base = 0.5 * (1.0 - rv_poly_erf(d * inv_s));\n"
+    "    let delta = 3.0 * s * s / (2.0 * max(rad, 1e-3));\n"
+    "    let arc = 0.6666667 * base + 0.3333333 * (0.5 * (1.0 - rv_poly_erf((d + delta) * inv_s)));\n"
+    "    var corner_w = 0.0;\n"
+    "    if (q.x > 0.0 && q.y > 0.0) {\n"
+    "        corner_w = 1.0;\n"
+    "    } else if (q.y > 0.0) {\n"
+    "        corner_w = clamp(0.5 + q.x * (0.5 / s), 0.0, 1.0);\n"
+    "    } else if (q.x > 0.0) {\n"
+    "        corner_w = clamp(0.5 + q.y * (0.5 / s), 0.0, 1.0);\n"
+    "    }\n"
+    "    return clamp(mix(base, arc, corner_w), 0.0, 1.0);\n"
+    "}\n"
+    "\n"
+    "// Rounded rectangle SDF matching shaders.wgsl.inc and shaders.metal.inc.\n"
+    "fn rv_sdf_rrect(p: vec2<f32>, half_size: vec2<f32>, r: f32, squircle: bool) -> f32 {\n"
+    "    let min_half = min(half_size.x, half_size.y);\n"
+    "    let rad = min(r, min_half);\n"
+    "    let q = abs(p) - (half_size - vec2<f32>(rad));\n"
+    "    let qp = max(q, vec2<f32>(0.0));\n"
+    "    var outer: f32;\n"
+    "    if (squircle && rad > 1.5 && rad < min_half * 0.95 && qp.x > 0.0 && qp.y > 0.0) {\n"
+    "        let ratio = rad / max(min_half, 1e-4);\n"
+    "        let exp_p = mix(2.7, 2.0, smoothstep(0.55, 0.95, ratio));\n"
+    "        let n = qp / rad;\n"
+    "        outer = pow(pow(n.x, exp_p) + pow(n.y, exp_p), 1.0 / exp_p) * rad;\n"
+    "    } else {\n"
+    "        outer = length(qp);\n"
+    "    }\n"
+    "    return outer + min(max(q.x, q.y), 0.0) - rad;\n"
+    "}\n"
+    "\n"
+    "struct RvSlab {\n"
+    "    p: vec2<f32>,\n"
+    "    h: vec2<f32>,\n"
+    "    r: f32,\n"
+    "    aa: f32,\n"
+    "    d: f32,\n"
+    "    cov: f32,\n"
+    "    clip: f32,\n"
+    "}\n"
+    "\n"
+    "fn rv_slab_of(pos: vec4<f32>, q: QuadInst) -> RvSlab {\n"
+    "    let pt = rv_frag_pt(pos);\n"
+    "    let end = q.rect.xy + q.rect.zw;\n"
+    "    var s: RvSlab;\n"
+    "    s.aa = 0.5 / max(u.scale, 1.0);\n"
+    "    s.clip = rv_clip_of(q, pt, s.aa);\n"
+    "    s.h = q.rect.zw * 0.5;\n"
+    "    s.p = pt - (q.rect.xy + s.h);\n"
+    "    s.r = max(f16x4(q.radii).x, 0.0);\n"
+    "    s.d = rv_sdf_rrect(s.p, s.h, s.r, false);\n"
+    "    let in_box = all(pt >= q.rect.xy) && all(pt < end);\n"
+    "    s.cov = select(select(0.0, 1.0, in_box), rv_cover(s.d, s.aa), s.r > 0.01);\n"
+    "    return s;\n"
+    "}\n"
+    "\n"
+    "fn rv_ringed(s: RvSlab, c: vec4<f32>, ink: vec4<f32>) -> vec4<f32> {\n"
+    "    let k = ink * clamp(s.cov - rv_cover(s.d + 1.0, s.aa), 0.0, 1.0);\n"
+    "    return (k + c * max(s.cov - k.a, 0.0)) * s.clip;\n"
+    "}\n"
+    "\n"
+    "// Slot 1: Raised plate with 1pt hairline ring (second_ink) and curved top lip highlight (border.x).\n"
+    "@fragment\n"
+    "fn rv_raised(in: QuadVOut) -> @location(0) vec4<f32> {\n"
+    "    let q = quads[in.iid];\n"
+    "    let s = rv_slab_of(in.pos, q);\n"
+    "    if (s.cov * s.clip <= 0.0005) { discard; }\n"
+    "    let edge = f16x4(q.border).x;\n"
+    "    let lip = rv_cover(-rv_sdf_rrect(s.p - vec2<f32>(0.0, 1.0), s.h, s.r, false), s.aa) * edge;\n"
+    "    let c = f16x4(q.fill);\n"
+    "    let lit = vec4<f32>(c.rgb * (1.0 - lip) + vec3<f32>(lip * c.a), c.a);\n"
+    "    return rv_ringed(s, lit, f16x4(q.second_ink));\n"
+    "}\n"
+    "\n"
+    "// Slot 2: Recessed plate with 1pt hairline ring (second_ink) and top inner shadow (border.x).\n"
+    "@fragment\n"
+    "fn rv_recess(in: QuadVOut) -> @location(0) vec4<f32> {\n"
+    "    let q = quads[in.iid];\n"
+    "    let s = rv_slab_of(in.pos, q);\n"
+    "    if (s.cov * s.clip <= 0.0005) { discard; }\n"
+    "    let edge = f16x4(q.border).x;\n"
+    "    let dim = (1.0 - rv_shadow_rounded_box(s.p - vec2<f32>(0.0, 1.0), s.h, s.r, 1.0, s.r <= 0.01)) * edge;\n"
+    "    let c = f16x4(q.fill);\n"
+    "    return rv_ringed(s, vec4<f32>(c.rgb * (1.0 - dim), c.a), f16x4(q.second_ink));\n"
+    "}\n"
+    "\n"
+    "fn rv_lin_to_srgb(c: vec3<f32>) -> vec3<f32> {\n"
+    "    let cc = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));\n"
+    "    let hi = 1.055 * pow(max(cc, vec3<f32>(0.0031308)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);\n"
+    "    let lo = cc * 12.92;\n"
+    "    return select(hi, lo, cc <= vec3<f32>(0.0031308));\n"
+    "}\n"
+    "\n"
+    "fn rv_srgb_to_lin(c: vec3<f32>) -> vec3<f32> {\n"
+    "    let cc = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));\n"
+    "    let hi = pow(max(cc + vec3<f32>(0.055), vec3<f32>(0.09545)) / 1.055, vec3<f32>(2.4));\n"
+    "    let lo = cc / 12.92;\n"
+    "    return select(hi, lo, cc <= vec3<f32>(0.04045));\n"
+    "}\n"
+    "\n"
+    "// Slot 3: Timeline ridge column, crest interpolating radii.x -> border.x points above the bottom,\n"
+    "// rendered as 8 contours over a 0.09 fill. Blends in sRGB over second_ink when opaque, else linear.\n"
+    "@fragment\n"
+    "fn rv_ridge(in: QuadVOut) -> @location(0) vec4<f32> {\n"
+    "    let q = quads[in.iid];\n"
+    "    let pt = rv_frag_pt(in.pos);\n"
+    "    let w = q.rect.z;\n"
+    "    let y = q.rect.y + q.rect.w - pt.y;\n"
+    "    if (w <= 0.0 || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0 || y > q.rect.w) {\n"
+    "        discard;\n"
+    "    }\n"
+    "    let aa = 0.5 / max(u.scale, 1.0);\n"
+    "    let clip = rv_clip_of(q, pt, aa);\n"
+    "    let h0 = f16x4(q.radii).x;\n"
+    "    let h1 = f16x4(q.border).x;\n"
+    "    let h = mix(h0, h1, (pt.x - q.rect.x) / w);\n"
+    "    let m = (h1 - h0) / w;\n"
+    "    if (clip <= 0.0005 || h < 0.05) { discard; }\n"
+    "    var a = 0.09 * rv_cover(y - h, aa) * step(0.0, y);\n"
+    "    for (var k: i32 = 1; k <= 8; k = k + 1) {\n"
+    "        let f = f32(k) / 8.0;\n"
+    "        let away = abs(y - h * f) / sqrt(1.0 + m * m * f * f);\n"
+    "        let weight = select(0.32 + 0.056 * f32(8 - k), 0.96, k == 8);\n"
+    "        let c = rv_cover(away - 0.46, aa) * weight;\n"
+    "        a = c + a * (1.0 - c);\n"
+    "    }\n"
+    "    let ink = f16x4(q.fill);\n"
+    "    let under = f16x4(q.second_ink);\n"
+    "    if (under.a <= 0.0005) {\n"
+    "        return ink * (a * clip);\n"
+    "    }\n"
+    "    let fade = clamp(ink.a, 0.0, 1.0);\n"
+    "    if (a <= 0.0005 || fade <= 0.0005) { discard; }\n"
+    "    let fg = rv_lin_to_srgb(ink.rgb / max(ink.a, 0.0005));\n"
+    "    let bg = rv_lin_to_srgb(under.rgb / under.a);\n"
+    "    return vec4<f32>(rv_srgb_to_lin(mix(bg, fg, a)) * (fade * clip), fade * clip);\n"
+    "}\n";
+
+static RavineLinuxMaterialRegisterFn g_mat_register_fn = NULL;
+static void                         *g_mat_register_ctx = NULL;
+
+void ravine_linux_set_material_register_hook(RavineLinuxMaterialRegisterFn fn, void *ctx) {
+    g_mat_register_fn = fn;
+    g_mat_register_ctx = ctx;
+}
+
+const char *ravine_linux_materials_wgsl(size_t *out_len) {
+    if (out_len) *out_len = sizeof(RV_MATERIALS_WGSL) - 1u;
+    return RV_MATERIALS_WGSL;
+}
+
+uint32_t ravine_linux_register_materials(uint64_t host) {
+    if (host == 0 || !g_mat_register_fn) return 0;
+    static const char *const NAMES[3] = { "rv_raised", "rv_recess", "rv_ridge" };
+    size_t src_len = sizeof(RV_MATERIALS_WGSL) - 1u;
+    for (uint32_t i = 0; i < 3; i++) {
+        if (!g_mat_register_fn(host, i + 1u, RV_MATERIALS_WGSL, (uint64_t)src_len,
+                               NAMES[i], (uint64_t)strlen(NAMES[i]), g_mat_register_ctx)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* --------------------------------------------------------------------------
+ * Clock, keyboard layout, XDG folders, quit policy
+ * -------------------------------------------------------------------------- */
+
+int64_t ravine_linux_clock(int64_t *utc_offset_s) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        if (utc_offset_s) *utc_offset_s = 0;
+        return 0;
+    }
+    if (utc_offset_s) {
+        struct tm local_tm, utc_tm;
+        if (localtime_r(&ts.tv_sec, &local_tm) != NULL &&
+            gmtime_r(&ts.tv_sec, &utc_tm) != NULL) {
+            int day_diff = local_tm.tm_yday - utc_tm.tm_yday;
+            if (local_tm.tm_year != utc_tm.tm_year) {
+                day_diff = (local_tm.tm_year > utc_tm.tm_year) ? 1 : -1;
+            }
+            *utc_offset_s = (int64_t)day_diff * 86400LL
+                          + (int64_t)(local_tm.tm_hour - utc_tm.tm_hour) * 3600LL
+                          + (int64_t)(local_tm.tm_min - utc_tm.tm_min) * 60LL
+                          + (int64_t)(local_tm.tm_sec - utc_tm.tm_sec);
+        } else {
+            *utc_offset_s = 0;
+        }
+    }
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static RavineLinuxKeyCharFn g_key_char_fn = NULL;
+static void                *g_key_char_ctx = NULL;
+
+void ravine_linux_set_key_char_hook(RavineLinuxKeyCharFn fn, void *ctx) {
+    g_key_char_fn = fn;
+    g_key_char_ctx = ctx;
+}
+
+#if defined(__linux__)
+typedef struct xkb_context xkb_context;
+typedef struct xkb_keymap xkb_keymap;
+typedef struct xkb_state xkb_state;
+typedef uint32_t (*FnXkbStateKeyGetUtf32)(xkb_state *state, uint32_t key);
+typedef xkb_context *(*FnXkbContextNew)(int flags);
+typedef void (*FnXkbContextUnref)(xkb_context *ctx);
+typedef xkb_keymap *(*FnXkbKeymapNewFromNames)(xkb_context *ctx, const void *names, int flags);
+typedef void (*FnXkbKeymapUnref)(xkb_keymap *keymap);
+typedef xkb_state *(*FnXkbStateNew)(xkb_keymap *keymap);
+
+static xkb_state            *g_xkb_state = NULL;
+static FnXkbStateKeyGetUtf32 g_xkb_key_utf32 = NULL;
+static bool                  g_xkb_probed = false;
+
+static void ensure_xkb_state(void) {
+    if (g_xkb_probed) return;
+    g_xkb_probed = true;
+    void *lib = dlopen("libxkbcommon.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib) return;
+    FnXkbContextNew ctx_new = NULL;
+    FnXkbContextUnref ctx_unref = NULL;
+    FnXkbKeymapNewFromNames km_new = NULL;
+    FnXkbKeymapUnref km_unref = NULL;
+    FnXkbStateNew st_new = NULL;
+    FnXkbStateKeyGetUtf32 utf32 = NULL;
+    if (!load_sdbus_sym(lib, "xkb_context_new", &ctx_new) ||
+        !load_sdbus_sym(lib, "xkb_context_unref", &ctx_unref) ||
+        !load_sdbus_sym(lib, "xkb_keymap_new_from_names", &km_new) ||
+        !load_sdbus_sym(lib, "xkb_keymap_unref", &km_unref) ||
+        !load_sdbus_sym(lib, "xkb_state_new", &st_new) ||
+        !load_sdbus_sym(lib, "xkb_state_key_get_utf32", &utf32)) {
+        dlclose(lib);
+        return;
+    }
+    xkb_context *ctx = ctx_new(0);
+    if (!ctx) {
+        dlclose(lib);
+        return;
+    }
+    xkb_keymap *km = km_new(ctx, NULL, 0);
+    if (km) {
+        g_xkb_state = st_new(km);
+        km_unref(km);
+    }
+    ctx_unref(ctx);
+    if (g_xkb_state) {
+        g_xkb_key_utf32 = utf32;
+    } else {
+        dlclose(lib);
+    }
+}
+#endif
+
+uint32_t ravine_linux_key_char(uint32_t code) {
+    if (g_key_char_fn) {
+        return g_key_char_fn(code, g_key_char_ctx);
+    }
+    /* Map Ravine lens codes (macOS 18..21 or Linux evdev 2..5) to XKB keycodes 10..13 (evdev + 8). */
+    uint32_t xkb_code = 0;
+    uint32_t fallback = 0;
+    switch (code) {
+        case 18: case 2: xkb_code = 10u; fallback = (uint32_t)'1'; break;
+        case 19: case 3: xkb_code = 11u; fallback = (uint32_t)'2'; break;
+        case 20: case 4: xkb_code = 12u; fallback = (uint32_t)'3'; break;
+        case 21: case 5: xkb_code = 13u; fallback = (uint32_t)'4'; break;
+        default:         return 0u;
+    }
+#if defined(__linux__)
+    ensure_xkb_state();
+    if (g_xkb_state && g_xkb_key_utf32) {
+        uint32_t ch = g_xkb_key_utf32(g_xkb_state, xkb_code);
+        if (ch != 0u) return ch;
+    }
+#else
+    (void)xkb_code;
+#endif
+    return fallback;
+}
+
+size_t rv_linux_resolve_data_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    const char *env = getenv("RAVINE_DATA");
+    int n = 0;
+    if (env && env[0] != '\0') {
+        n = snprintf(out, cap, "%s", env);
+    } else {
+        const char *xdg = getenv("XDG_DATA_HOME");
+        if (xdg && xdg[0] != '\0') {
+            n = snprintf(out, cap, "%s/ravine", xdg);
+        } else {
+            const char *home = getenv("HOME");
+            if (!home || home[0] == '\0') return 0;
+            n = snprintf(out, cap, "%s/.local/share/ravine", home);
+        }
+    }
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+size_t rv_linux_resolve_programs_dir(char *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    char exe[PATH_MAX];
+    exe[0] = '\0';
+#if defined(__linux__)
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (len <= 0) return 0;
+    exe[len] = '\0';
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0) return 0;
+    char resolved[PATH_MAX];
+    if (realpath(exe, resolved) != NULL) {
+        snprintf(exe, sizeof exe, "%s", resolved);
+    }
+#else
+    return 0;
+#endif
+    char *slash = strrchr(exe, '/');
+    if (!slash) return 0;
+    if (slash == exe) {
+        slash[1] = '\0';
+    } else {
+        *slash = '\0';
+    }
+    size_t dlen = strlen(exe);
+    if (dlen == 0 || dlen >= cap) return 0;
+    memcpy(out, exe, dlen + 1);
+    return dlen;
+}
+
+uint64_t ravine_linux_folder(uint32_t which, uint8_t *out, size_t cap) {
+    char path[PATH_MAX];
+    size_t len = 0;
+    if (which == RAVINE_LINUX_FOLDER_DATA) {
+        len = rv_linux_resolve_data_dir(path, sizeof path);
+    } else if (which == RAVINE_LINUX_FOLDER_PROGRAMS) {
+        len = rv_linux_resolve_programs_dir(path, sizeof path);
+    } else if (which == RAVINE_LINUX_FOLDER_RESOURCES) {
+        const char *env = getenv("RAVINE_RESOURCES");
+        if (env && env[0] != '\0') {
+            int n = snprintf(path, sizeof path, "%s", env);
+            len = (n > 0 && (size_t)n < sizeof path) ? (size_t)n : 0;
+        } else {
+            char prog[PATH_MAX];
+            if (rv_linux_resolve_programs_dir(prog, sizeof prog) > 0) {
+                int n = snprintf(path, sizeof path, "%s/resources", prog);
+                len = (n > 0 && (size_t)n < sizeof path) ? (size_t)n : 0;
+            }
+        }
+    } else {
+        return 0;
+    }
+    if (!out || len == 0 || len > cap) return 0;
+    memcpy(out, path, len);
+    return (uint64_t)len;
+}
+
+uint32_t ravine_linux_quit_choice(void) {
+    load_prefs_once();
+    return g_quit_choice;
+}
+
+void ravine_linux_keep_quit_choice(uint32_t choice) {
+    if (choice > 2u) return;
+    load_prefs_once();
+    g_quit_choice = choice;
+    save_prefs();
+}
+
+/* --------------------------------------------------------------------------
+ * Detached ravine-engine launcher (setsid + ravine_launcher_resolve protocol)
+ * -------------------------------------------------------------------------- */
+
+static bool env_is_yes(const char *raw) {
+    const char *s = NULL;
+    size_t len = 0;
+    trim_ws(raw, &s, &len);
+    return str_ieq_trimmed(s, len, "1") ||
+           str_ieq_trimmed(s, len, "true") ||
+           str_ieq_trimmed(s, len, "yes") ||
+           str_ieq_trimmed(s, len, "on");
+}
+
+static size_t resolve_engine_log_path(char *out, size_t cap) {
+    const char *xdg = getenv("XDG_STATE_HOME");
+    int n = 0;
+    if (xdg && xdg[0] != '\0') {
+        n = snprintf(out, cap, "%s/ravine/engine.log", xdg);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home || home[0] == '\0') return 0;
+        n = snprintf(out, cap, "%s/.local/state/ravine/engine.log", home);
+    }
+    return (n > 0 && (size_t)n < cap) ? (size_t)n : 0;
+}
+
+/* Environment keys passed to ravine_launcher_resolve (includes discovery overrides). */
+static const char *const LAUNCHER_ENV_KEYS[] = {
+    "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+    "RAVINE_ENGINE_BIN", "RAVINE_NO_AUTOSTART_ENGINE",
+    "RAVINE_LIBKRUN", "RAVINE_GVPROXY", "RAVINE_KERNEL", "RAVINE_BASE_DISK",
+    "RAVINE_HELPER_BIN", "RAVINE_BASE_IMAGE_URL", "RAVINE_BASE_IMAGE_MIRROR_URL",
+    "RAVINE_BASE_IMAGE_SHA256", "RAVINE_BASE_IMAGE_SIZE"
+};
+
+#ifndef RAVINE_LINUX_WITH_CLIENT
+/* Exact curated environment inherited by the spawned engine (engine/src/appcore/launch.zig `inherited`). */
+static const char *const SPAWN_INHERITED_KEYS[] = {
+    "HOME", "PATH", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TZ",
+    "XDG_CONFIG_HOME", "RAVINE_LIBKRUN", "RAVINE_GVPROXY", "RAVINE_KERNEL",
+    "RAVINE_BASE_DISK", "RAVINE_HELPER_BIN", "RAVINE_ENGINE_LAUNCHD",
+    "RAVINE_BASE_IMAGE_URL", "RAVINE_BASE_IMAGE_MIRROR_URL",
+    "RAVINE_BASE_IMAGE_SHA256", "RAVINE_BASE_IMAGE_SIZE"
+};
+#endif
+
+size_t ravine_linux_launcher_resolve_request(
+    const char *data_dir, const char *executable_dir, const char *log_path,
+    bool keychain_in_memory, char *out, size_t cap) {
+    if (!data_dir || !out || cap == 0) return 0;
+    size_t pos = 0;
+    out[0] = '\0';
+    bool ok = rv_linux_json_append_raw(out, cap, &pos, "{\"data_dir\":")
+           && rv_linux_json_append_str(out, cap, &pos, data_dir, strlen(data_dir))
+           && rv_linux_json_append_raw(out, cap, &pos, ",\"executable_dir\":");
+    if (ok) {
+        ok = (executable_dir && executable_dir[0] != '\0')
+           ? rv_linux_json_append_str(out, cap, &pos, executable_dir, strlen(executable_dir))
+           : rv_linux_json_append_raw(out, cap, &pos, "null");
+    }
+    ok = ok && rv_linux_json_append_raw(out, cap, &pos, ",\"environment\":{");
+    bool first = true;
+    for (size_t i = 0; ok && i < sizeof LAUNCHER_ENV_KEYS / sizeof *LAUNCHER_ENV_KEYS; i++) {
+        const char *k = LAUNCHER_ENV_KEYS[i];
+        const char *v = getenv(k);
+        if (!v || v[0] == '\0') continue;
+        if (!first) ok = rv_linux_json_append_raw(out, cap, &pos, ",");
+        first = false;
+        ok = ok && rv_linux_json_append_str(out, cap, &pos, k, strlen(k))
+                && rv_linux_json_append_raw(out, cap, &pos, ":")
+                && rv_linux_json_append_str(out, cap, &pos, v, strlen(v));
+    }
+    ok = ok && rv_linux_json_append_raw(out, cap, &pos, "},\"keychain_in_memory\":")
+            && rv_linux_json_append_raw(out, cap, &pos, keychain_in_memory ? "true" : "false")
+            && rv_linux_json_append_raw(out, cap, &pos, ",\"log_path\":");
+    if (ok) {
+        ok = (log_path && log_path[0] != '\0')
+           ? rv_linux_json_append_str(out, cap, &pos, log_path, strlen(log_path))
+           : rv_linux_json_append_raw(out, cap, &pos, "null");
+    }
+    ok = ok && rv_linux_json_append_raw(out, cap, &pos, "}");
+    return ok ? pos : 0;
+}
+
+static void *engine_reaper(void *arg) {
+    pid_t pid = (pid_t)(intptr_t)arg;
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    return NULL;
+}
+
+static void spawn_reaper_thread(pid_t pid) {
+    pthread_t thr;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_create(&thr, &attr, engine_reaper, (void *)(intptr_t)pid);
+        pthread_attr_destroy(&attr);
+    }
+}
+
+#ifdef RAVINE_LINUX_WITH_CLIENT
+static void json_skip_ws(const char *s, size_t len, size_t *pos) {
+    while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t' || s[*pos] == '\r' || s[*pos] == '\n')) {
+        (*pos)++;
+    }
+}
+
+static bool json_skip_string(const char *s, size_t len, size_t *pos) {
+    if (*pos >= len || s[*pos] != '"') return false;
+    (*pos)++;
+    while (*pos < len) {
+        char c = s[(*pos)++];
+        if (c == '\\') {
+            if (*pos >= len) return false;
+            (*pos)++;
+        } else if (c == '"') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool json_skip_value(const char *s, size_t len, size_t *pos) {
+    json_skip_ws(s, len, pos);
+    if (*pos >= len) return false;
+    char c = s[*pos];
+    if (c == '"') return json_skip_string(s, len, pos);
+    if (c == '{' || c == '[') {
+        int depth = 0;
+        while (*pos < len) {
+            char ch = s[*pos];
+            if (ch == '"') {
+                if (!json_skip_string(s, len, pos)) return false;
+                continue;
+            }
+            if (ch == '{' || ch == '[') depth++;
+            else if (ch == '}' || ch == ']') {
+                depth--;
+                (*pos)++;
+                if (depth == 0) return true;
+                continue;
+            }
+            (*pos)++;
+        }
+        return false;
+    }
+    size_t start = *pos;
+    while (*pos < len && s[*pos] != ',' && s[*pos] != '}' && s[*pos] != ']' &&
+           s[*pos] != ' ' && s[*pos] != '\t' && s[*pos] != '\r' && s[*pos] != '\n') {
+        (*pos)++;
+    }
+    return *pos > start;
+}
+
+/* Extracts a top-level member value slice from a JSON object respecting quotes and nesting. */
+static bool json_extract_member(
+    const char *json, size_t len, const char *key, const char **out_val, size_t *out_len) {
+    size_t pos = 0;
+    size_t klen = strlen(key);
+    json_skip_ws(json, len, &pos);
+    if (pos >= len || json[pos] != '{') return false;
+    pos++;
+    for (;;) {
+        json_skip_ws(json, len, &pos);
+        if (pos >= len || json[pos] == '}') return false;
+        size_t kstart = pos;
+        if (!json_skip_string(json, len, &pos)) return false;
+        size_t kend = pos;
+        bool match = (kend >= kstart + 2u && (kend - kstart - 2u) == klen &&
+                      memcmp(json + kstart + 1u, key, klen) == 0);
+        json_skip_ws(json, len, &pos);
+        if (pos >= len || json[pos] != ':') return false;
+        pos++;
+        json_skip_ws(json, len, &pos);
+        size_t vstart = pos;
+        if (!json_skip_value(json, len, &pos)) return false;
+        if (match) {
+            *out_val = json + vstart;
+            *out_len = pos - vstart;
+            return true;
+        }
+        json_skip_ws(json, len, &pos);
+        if (pos < len && json[pos] == ',') {
+            pos++;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+static bool json_unescape_string(const char *raw, size_t len, char *out, size_t cap, size_t *out_len) {
+    if (!raw || len < 2u || raw[0] != '"' || raw[len - 1u] != '"' || !out || cap == 0) return false;
+    size_t pos = 0;
+    for (size_t i = 1; i + 1 < len; i++) {
+        char c = raw[i];
+        if (c == '\\') {
+            if (i + 2 >= len) return false;
+            char e = raw[++i];
+            if (e == '"' || e == '\\' || e == '/') c = e;
+            else if (e == 'b') c = '\b';
+            else if (e == 'f') c = '\f';
+            else if (e == 'n') c = '\n';
+            else if (e == 'r') c = '\r';
+            else if (e == 't') c = '\t';
+            else return false;
+        }
+        if (pos + 1u >= cap) return false;
+        out[pos++] = c;
+    }
+    out[pos] = '\0';
+    if (out_len) *out_len = pos;
+    return true;
+}
+#else
+static bool engine_lock_is_free(const char *data_dir) {
+    char trimmed[PATH_MAX];
+    size_t len = strlen(data_dir);
+    while (len > 0 && data_dir[len - 1] == '/') len--;
+    if (len == 0 || len >= sizeof trimmed) return false;
+    memcpy(trimmed, data_dir, len);
+    trimmed[len] = '\0';
+
+    int fd = open(trimmed, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT;
+    bool free_now = (flock(fd, LOCK_EX | LOCK_NB) == 0);
+    close(fd);
+    return free_now;
+}
+
+/* Normalizes an absolute POSIX path lexically (collapsing //, ., ..) and resolves the deepest
+ * existing prefix via realpath() so symlink and .. tricks cannot escape containment checks. */
+static bool resolve_canonical_path(const char *input, char out[PATH_MAX]) {
+    if (!input || input[0] != '/') return false;
+    char norm[PATH_MAX];
+    size_t nlen = 0;
+    const char *p = input;
+    norm[nlen++] = '/';
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *seg = p;
+        while (*p && *p != '/') p++;
+        size_t slen = (size_t)(p - seg);
+        if (slen == 1 && seg[0] == '.') continue;
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (nlen > 1) {
+                nlen--;
+                while (nlen > 1 && norm[nlen - 1] != '/') nlen--;
+                if (nlen > 1) nlen--;
+            }
+            continue;
+        }
+        if (nlen > 1) {
+            if (nlen + 1 >= sizeof norm) return false;
+            norm[nlen++] = '/';
+        }
+        if (nlen + slen >= sizeof norm) return false;
+        memcpy(norm + nlen, seg, slen);
+        nlen += slen;
+    }
+    if (nlen > 1 && norm[nlen - 1] == '/') nlen--;
+    norm[nlen] = '\0';
+
+    char probe[PATH_MAX];
+    memcpy(probe, norm, nlen + 1);
+    size_t cut = nlen;
+    for (;;) {
+        char real[PATH_MAX];
+        if (realpath(probe, real) != NULL) {
+            if (cut == nlen) {
+                int w = snprintf(out, PATH_MAX, "%s", real);
+                return w > 0 && (size_t)w < PATH_MAX;
+            }
+            const char *tail = norm + cut;
+            if (strcmp(real, "/") == 0) {
+                int w = snprintf(out, PATH_MAX, "%s", tail);
+                return w > 0 && (size_t)w < PATH_MAX;
+            }
+            int w = snprintf(out, PATH_MAX, "%s%s", real, tail);
+            return w > 0 && (size_t)w < PATH_MAX;
+        }
+        if (cut <= 1) break;
+        while (cut > 1 && probe[cut - 1] != '/') cut--;
+        if (cut > 1) cut--;
+        probe[cut] = '\0';
+        if (cut == 0) {
+            probe[0] = '/';
+            probe[1] = '\0';
+            cut = 1;
+        }
+    }
+    memcpy(out, norm, nlen + 1);
+    return true;
+}
+
+static bool path_is_within_dir(const char *path, const char *dir) {
+    char cpath[PATH_MAX], cdir[PATH_MAX];
+    if (!resolve_canonical_path(path, cpath) || !resolve_canonical_path(dir, cdir)) {
+        return true; /* fail closed: do not open log if canonicalization fails */
+    }
+    size_t plen = strlen(cpath);
+    size_t dlen = strlen(cdir);
+    if (dlen == 1 && cdir[0] == '/') return true;
+    return plen >= dlen && memcmp(cpath, cdir, dlen) == 0 &&
+           (plen == dlen || cpath[dlen] == '/');
+}
+
+static bool valid_opt_path(const char *p) {
+    return p && p[0] != '\0' && strncmp(p, "--", 2) != 0;
+}
+
+static int open_private_log(const char *log_path) {
+    if (!log_path || log_path[0] != '/') return -1;
+    mkdir_parent_private(log_path);
+    int fd = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+#endif
+
+uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
+    if (!data_dir || data_dir_len == 0 || data_dir_len >= PATH_MAX ||
+        memchr(data_dir, '\0', data_dir_len) != NULL) {
+        return 0;
+    }
+    if (env_is_yes(getenv("RAVINE_NO_AUTOSTART_ENGINE"))) return 0;
+
+    char data[PATH_MAX];
+    memcpy(data, data_dir, data_dir_len);
+    data[data_dir_len] = '\0';
+    if (strncmp(data, "--", 2) == 0) return 0;
+
+    char prog_dir[PATH_MAX];
+    prog_dir[0] = '\0';
+    (void)rv_linux_resolve_programs_dir(prog_dir, sizeof prog_dir);
+    char log_path[PATH_MAX];
+    log_path[0] = '\0';
+    (void)resolve_engine_log_path(log_path, sizeof log_path);
+
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    bool is_free = false;
+    RavineStatus lock_st = ravine_launcher_lock_free(
+        (RavineStr){ .ptr = data, .len = data_dir_len }, &is_free);
+    ravine_buf_free(&lock_st.message);
+    if (lock_st.code != RAVINE_OK || !is_free) return 0;
+
+    char req[8192];
+    size_t req_len = ravine_linux_launcher_resolve_request(
+        data, prog_dir[0] ? prog_dir : NULL, log_path[0] ? log_path : NULL, false, req, sizeof req);
+    if (req_len == 0) return 0;
+
+    RavineBuf plan_buf = { 0 };
+    RavineStatus res_st = ravine_launcher_resolve((RavineStr){ .ptr = req, .len = req_len }, &plan_buf);
+    ravine_buf_free(&res_st.message);
+    if (res_st.code != RAVINE_OK || !plan_buf.ptr || plan_buf.len == 0) {
+        ravine_buf_free(&plan_buf);
+        return 0;
+    }
+
+    const char *plan_obj = NULL;
+    size_t plan_len = 0;
+    if (!json_extract_member((const char *)plan_buf.ptr, plan_buf.len, "plan", &plan_obj, &plan_len) ||
+        plan_len < 2u || plan_obj[0] != '{') {
+        ravine_buf_free(&plan_buf);
+        return 0;
+    }
+
+    /* Extract plan.log_path (null/omitted -> pass empty RavineStr, matching shell_shim.m:925-933). */
+    char resolved_log[PATH_MAX];
+    size_t resolved_log_len = 0;
+    const char *lp_val = NULL;
+    size_t lp_len = 0;
+    if (json_extract_member(plan_obj, plan_len, "log_path", &lp_val, &lp_len) &&
+        lp_len >= 2u && lp_val[0] == '"') {
+        (void)json_unescape_string(lp_val, lp_len, resolved_log, sizeof resolved_log, &resolved_log_len);
+    }
+
+    char env_json[4096];
+    size_t epos = 0;
+    env_json[0] = '\0';
+    bool eok = rv_linux_json_append_raw(env_json, sizeof env_json, &epos, "{");
+    bool efirst = true;
+    for (size_t i = 0; eok && i < sizeof LAUNCHER_ENV_KEYS / sizeof *LAUNCHER_ENV_KEYS; i++) {
+        const char *k = LAUNCHER_ENV_KEYS[i];
+        const char *v = getenv(k);
+        if (!v || v[0] == '\0') continue;
+        if (!efirst) eok = rv_linux_json_append_raw(env_json, sizeof env_json, &epos, ",");
+        efirst = false;
+        eok = eok && rv_linux_json_append_str(env_json, sizeof env_json, &epos, k, strlen(k))
+                  && rv_linux_json_append_raw(env_json, sizeof env_json, &epos, ":")
+                  && rv_linux_json_append_str(env_json, sizeof env_json, &epos, v, strlen(v));
+    }
+    eok = eok && rv_linux_json_append_raw(env_json, sizeof env_json, &epos, "}");
+
+    int32_t pid = 0;
+    RavineStatus sp_st = { .code = RAVINE_INVALID_ARGUMENT, .message = { NULL, 0 } };
+    if (eok) {
+        sp_st = ravine_launcher_spawn(
+            (RavineStr){ .ptr = plan_obj, .len = plan_len },
+            resolved_log_len > 0
+                ? (RavineStr){ .ptr = resolved_log, .len = resolved_log_len }
+                : (RavineStr){ NULL, 0 },
+            (RavineStr){ .ptr = env_json, .len = epos },
+            &pid);
+    }
+    ravine_buf_free(&plan_buf);
+    ravine_buf_free(&sp_st.message);
+    if (sp_st.code != RAVINE_OK || pid <= 0) return 0;
+    spawn_reaper_thread((pid_t)pid);
+    return 1;
+#else
+    if (!engine_lock_is_free(data)) return 0;
+
+    char exe[PATH_MAX];
+    exe[0] = '\0';
+    const char *env_bin = getenv("RAVINE_ENGINE_BIN");
+    if (valid_opt_path(env_bin) && access(env_bin, X_OK) == 0) {
+        snprintf(exe, sizeof exe, "%s", env_bin);
+    } else if (prog_dir[0] != '\0') {
+        char cand[PATH_MAX];
+        int n = snprintf(cand, sizeof cand, "%s/ravine-engine", prog_dir);
+        if (n > 0 && (size_t)n < sizeof cand && access(cand, X_OK) == 0) {
+            snprintf(exe, sizeof exe, "%s", cand);
+        }
+    }
+    if (exe[0] == '\0') return 0;
+
+    /* Resolve optional helper + runtime paths matching engine/src/appcore/launch.zig. */
+    char engine_dir[PATH_MAX];
+    snprintf(engine_dir, sizeof engine_dir, "%s", exe);
+    char *eslash = strrchr(engine_dir, '/');
+    if (eslash) {
+        if (eslash == engine_dir) eslash[1] = '\0';
+        else *eslash = '\0';
+    } else {
+        snprintf(engine_dir, sizeof engine_dir, ".");
+    }
+
+    char helper_buf[PATH_MAX] = { 0 }, kernel_buf[PATH_MAX] = { 0 };
+    char libkrun_buf[PATH_MAX] = { 0 }, gvproxy_buf[PATH_MAX] = { 0 }, disk_buf[PATH_MAX] = { 0 };
+
+    const char *e_helper = getenv("RAVINE_HELPER_BIN");
+    if (valid_opt_path(e_helper) && access(e_helper, X_OK) == 0) {
+        snprintf(helper_buf, sizeof helper_buf, "%s", e_helper);
+    } else {
+        char c[PATH_MAX];
+        if (snprintf(c, sizeof c, "%s/ravine-helper", engine_dir) < (int)sizeof c && access(c, X_OK) == 0) {
+            snprintf(helper_buf, sizeof helper_buf, "%s", c);
+        }
+    }
+
+    const char *e_kernel = getenv("RAVINE_KERNEL");
+    if (valid_opt_path(e_kernel) && access(e_kernel, F_OK) == 0) {
+        snprintf(kernel_buf, sizeof kernel_buf, "%s", e_kernel);
+    } else {
+        char c[PATH_MAX];
+        if (snprintf(c, sizeof c, "%s/base/Image", data) < (int)sizeof c && access(c, F_OK) == 0) {
+            snprintf(kernel_buf, sizeof kernel_buf, "%s", c);
+        }
+    }
+
+    const char *e_libkrun = getenv("RAVINE_LIBKRUN");
+    if (valid_opt_path(e_libkrun) && access(e_libkrun, F_OK) == 0) {
+        snprintf(libkrun_buf, sizeof libkrun_buf, "%s", e_libkrun);
+    } else {
+        char c[PATH_MAX];
+        if (snprintf(c, sizeof c, "%s/base/libkrun.so", data) < (int)sizeof c && access(c, F_OK) == 0) {
+            snprintf(libkrun_buf, sizeof libkrun_buf, "%s", c);
+        }
+    }
+
+    const char *e_gvproxy = getenv("RAVINE_GVPROXY");
+    if (valid_opt_path(e_gvproxy) && access(e_gvproxy, X_OK) == 0) {
+        snprintf(gvproxy_buf, sizeof gvproxy_buf, "%s", e_gvproxy);
+    } else {
+        char c[PATH_MAX];
+        if (snprintf(c, sizeof c, "%s/gvproxy", engine_dir) < (int)sizeof c && access(c, X_OK) == 0) {
+            snprintf(gvproxy_buf, sizeof gvproxy_buf, "%s", c);
+        } else if (snprintf(c, sizeof c, "%s/base/gvproxy", data) < (int)sizeof c && access(c, X_OK) == 0) {
+            snprintf(gvproxy_buf, sizeof gvproxy_buf, "%s", c);
+        }
+    }
+
+    const char *e_disk = getenv("RAVINE_BASE_DISK");
+    char made_disk[PATH_MAX];
+    snprintf(made_disk, sizeof made_disk, "%s/base/disk.raw", data);
+    if (valid_opt_path(e_disk) && access(e_disk, F_OK) == 0) {
+        snprintf(disk_buf, sizeof disk_buf, "%s", e_disk);
+    } else if (access(made_disk, F_OK) == 0) {
+        snprintf(disk_buf, sizeof disk_buf, "%s", made_disk);
+    } else if (kernel_buf[0] && libkrun_buf[0] && gvproxy_buf[0]) {
+        const char *to_make = valid_opt_path(e_disk) ? e_disk : made_disk;
+        snprintf(disk_buf, sizeof disk_buf, "%s", to_make);
+    }
+
+    char *argv[20];
+    size_t argc = 0;
+    argv[argc++] = exe;
+    argv[argc++] = (char *)"--data";
+    argv[argc++] = data;
+    argv[argc++] = (char *)"--managed-by-app";
+    if (helper_buf[0] && disk_buf[0]) {
+        argv[argc++] = (char *)"--driver";
+        argv[argc++] = (char *)"helper";
+        argv[argc++] = (char *)"--helper";
+        argv[argc++] = helper_buf;
+        argv[argc++] = (char *)"--base-disk";
+        argv[argc++] = disk_buf;
+        if (kernel_buf[0]) { argv[argc++] = (char *)"--kernel"; argv[argc++] = kernel_buf; }
+        if (libkrun_buf[0]) { argv[argc++] = (char *)"--libkrun"; argv[argc++] = libkrun_buf; }
+        if (gvproxy_buf[0]) { argv[argc++] = (char *)"--gvproxy"; argv[argc++] = gvproxy_buf; }
+    }
+    argv[argc] = NULL;
+
+    /* Curated envp restricted strictly to SPAWN_INHERITED_KEYS (never full environ). */
+    enum { MAX_SPAWN_ENV = sizeof(SPAWN_INHERITED_KEYS) / sizeof(*SPAWN_INHERITED_KEYS) };
+    char *envp[MAX_SPAWN_ENV + 1];
+    size_t envc = 0;
+    for (size_t i = 0; i < MAX_SPAWN_ENV; i++) {
+        const char *k = SPAWN_INHERITED_KEYS[i];
+        const char *v = getenv(k);
+        if (!v || v[0] == '\0') continue;
+        size_t need = strlen(k) + 1u + strlen(v) + 1u;
+        char *pair = malloc(need);
+        if (!pair) continue;
+        snprintf(pair, need, "%s=%s", k, v);
+        envp[envc++] = pair;
+    }
+    envp[envc] = NULL;
+
+    int exec_pipe[2] = { -1, -1 };
+    if (rv_linux_pipe_cloexec(exec_pipe) != 0) {
+        for (size_t i = 0; i < envc; i++) free(envp[i]);
+        return 0;
+    }
+
+    int log_fd = (log_path[0] != '\0' && !path_is_within_dir(log_path, data))
+               ? open_private_log(log_path)
+               : -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(exec_pipe[0]);
+        close(exec_pipe[1]);
+        if (log_fd >= 0) close(log_fd);
+        for (size_t i = 0; i < envc; i++) free(envp[i]);
+        return 0;
+    }
+    if (pid == 0) {
+        /* Detached session so the engine continues running after the UI process exits. */
+        (void)setsid();
+        close(exec_pipe[0]);
+        int null_fd = open("/dev/null", O_RDWR);
+        if (null_fd >= 0) {
+            (void)dup2(null_fd, STDIN_FILENO);
+            (void)dup2(null_fd, STDOUT_FILENO);
+            if (log_fd >= 0) {
+                (void)dup2(log_fd, STDERR_FILENO);
+            } else {
+                (void)dup2(null_fd, STDERR_FILENO);
+            }
+            (void)fcntl(STDIN_FILENO, F_SETFD, 0);
+            (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
+            (void)fcntl(STDERR_FILENO, F_SETFD, 0);
+            if (null_fd > STDERR_FILENO) close(null_fd);
+        }
+        if (log_fd > STDERR_FILENO) close(log_fd);
+        sigset_t empty_mask;
+        sigemptyset(&empty_mask);
+        (void)sigprocmask(SIG_SETMASK, &empty_mask, NULL);
+        signal(SIGUSR1, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        execve(exe, argv, envp);
+        int err = errno;
+        ssize_t wr = write(exec_pipe[1], &err, sizeof err);
+        (void)wr;
+        close(exec_pipe[1]);
+        _exit(127);
+    }
+
+    close(exec_pipe[1]);
+    if (log_fd >= 0) close(log_fd);
+    for (size_t i = 0; i < envc; i++) free(envp[i]);
+
+    int child_err = 0;
+    ssize_t rn = read(exec_pipe[0], &child_err, sizeof child_err);
+    close(exec_pipe[0]);
+    if (rn > 0) {
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
+    spawn_reaper_thread(pid);
+    return 1;
+#endif
+}
+
+/* --------------------------------------------------------------------------
+ * Platform-neutral ravine_host_* forwarders
+ * -------------------------------------------------------------------------- */
+
+uint32_t ravine_host_poll_event(uint64_t *arg) { return ravine_linux_poll_event(arg); }
+int32_t  ravine_host_open_events(void) { return ravine_linux_open_events(); }
+uint32_t ravine_host_register_fonts(const uint8_t *dir, size_t dir_len) { return ravine_linux_register_fonts(dir, dir_len); }
+uint32_t ravine_host_register_materials(uint64_t host) { return ravine_linux_register_materials(host); }
+uint32_t ravine_host_configure_main_window(uint64_t host) { return ravine_linux_configure_main_window(host); }
+uint32_t ravine_host_install_menus(int32_t wake_fd) { return ravine_linux_install_menus(wake_fd); }
+void     ravine_host_set_menus(const uint64_t *ids, size_t count, const uint8_t *names, size_t names_len, uint32_t state) {
+    ravine_linux_set_menus(ids, count, names, names_len, state);
+}
+void     ravine_host_set_appearance(uint32_t look) { ravine_linux_set_appearance(look); }
+uint32_t ravine_host_answer_quit(bool quit) { return ravine_linux_answer_quit(quit); }
+void     ravine_host_set_status_item(uint32_t waiting_count, bool connected) { ravine_linux_set_status_item(waiting_count, connected); }
+uint32_t ravine_host_configure_deck(uint64_t host) { return ravine_linux_configure_deck(host); }
+int64_t  ravine_host_clock(int64_t *utc_offset_s) { return ravine_linux_clock(utc_offset_s); }
+uint32_t ravine_host_key_char(uint32_t code) { return ravine_linux_key_char(code); }
+uint64_t ravine_host_folder(uint32_t which, uint8_t *out, size_t cap) { return ravine_linux_folder(which, out, cap); }
+uint32_t ravine_host_quit_choice(void) { return ravine_linux_quit_choice(); }
+void     ravine_host_keep_quit_choice(uint32_t choice) { ravine_linux_keep_quit_choice(choice); }
+uint32_t ravine_host_start_engine(const uint8_t *data_dir, size_t data_dir_len) { return ravine_linux_start_engine(data_dir, data_dir_len); }

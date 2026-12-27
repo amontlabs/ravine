@@ -1,0 +1,1580 @@
+/// Wave-B Formal Verification Suites 1 & 3 (test-only, zero bytes added to shipping app):
+///
+/// Suite 1 (`open_preview` Pipeline):
+///   - Exhaustive BFS model check (`verify.Spec.try_explore`) + Tarjan SCC temporal liveness
+///     (`verify.Spec.try_liveness`) + `@derive(verify.Statechart)` Mermaid diagram + exact SUT
+///     refinement (`verify.Spec.try_refine_out`) directly against real `ravine.app.App`,
+///     `jobs.blood` (`follow_up`, `follow_previews`, `finish_jobs`, `open_preview`, `hold_previews`),
+///     `ravine.secret.SecretBytes`, and `ravine.presenter.read_preview_key`.
+///   - Explores 100% of reachable states over:
+///       phase ∈ {Idle, Asked, KeyInFlight, Open}
+///     × host_history_gen ∈ {0, 1, 2}
+///     × proxy_port_id ∈ {0 (none), 1 (port 9), 2 (port 10)}
+///     × key_result ∈ {Valid, Empty, Refused, Forgotten}
+///     × open_result ∈ {Ok, Fail}
+///   - Proves Safety 1 (No Stale Open), Safety 2 (No Key Leak / No Unconsumed Secret),
+///     Safety 3 (No Orphan Pending Job), and Liveness (Tarjan SCC return to clean Idle).
+///
+/// Suite 3 (`App.due_ns()` Timer Coalescing & Liveness):
+///   - Exhaustive BFS model check + Tarjan SCC liveness + exact SUT refinement against real
+///     `ravine.app.App.due_ns()` and `take(mut app, .Due)`.
+///   - Proves Zero Busy-Spin (`TOAST_FLOOR_NS = 50ms`, `AGING_FLOOR_NS = 2s`), Idle Silence
+///     (`std.u64.MAX` with zero wakeups), Hover Responsiveness (exact sub-second deadline),
+///     and Liveness (toasts expire, hovers settle, quiet app converges to `std.u64.MAX`).
+namespace ravine.app
+
+// ===========================================================================
+// Suite 1: Exhaustive Model Check & Real-SUT Refinement of `open_preview`
+// ===========================================================================
+
+priv const P_HIST: [str; 3] = [
+    "000000000000000000000000000000d0"
+    "000000000000000000000000000000d1"
+    "000000000000000000000000000000d2"
+]
+priv const P_KEY_HEX: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const P_COMP: u64 = 7
+priv const P_GUEST_PORT: u16 = 3000u16
+
+priv fn proxy_real_id(p: u8) -> u64 {
+    if p == 1u8 { 9u64 } else if p == 2u8 { 10u64 } else { 0u64 }
+}
+
+priv fn proxy_real_host_port(p: u8) -> u16 {
+    if p == 1u8 { 49152u16 } else if p == 2u8 { 49153u16 } else { 0u16 }
+}
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv enum PreviewPhase {
+    @verify.Statechart(initial: true, label: "Idle")
+    Idle
+    @verify.Statechart(label: "Asked")
+    Asked
+    @verify.Statechart(label: "Key In Flight")
+    KeyInFlight
+    @verify.Statechart(label: "Open")
+    Open
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum KeyOutcome { Valid, Unkeyed, Empty, Refused, Forgotten }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum OpenOutcome { Ok, Fail }
+
+@derive(Copy, Eq, Hash, Show, verify.Statechart)
+priv struct PreviewState {
+    @verify.Statechart(phase: true)
+    phase: PreviewPhase
+    /// Current host 0 history generation (0..=2).
+    host_hist: u8
+    /// Active open preview proxy on host 0 (0 = none, 1 = id 9, 2 = id 10).
+    proxy_id: u8
+    /// History generation pinned by the active PreviewAsk / PreviewKey / OpenPreview (0 when Idle).
+    req_hist: u8
+    /// Proxy port id pinned by the active PreviewKey / OpenPreview (0 when Idle or Asked).
+    req_proxy: u8
+    /// When KeyInFlight: whether the presenter's PreviewKey job has transitioned from UnderWay to Ended.
+    job_ended: bool
+    /// When KeyInFlight && job_ended: the outcome produced by the PreviewKey job (.Valid otherwise).
+    key_res: KeyOutcome
+    /// Whether MacShellApi.preview_open accepts (.Ok) or refuses (.Fail) the window open.
+    open_res: OpenOutcome
+    /// Ghost flags tripped only by planted fault mutants.
+    stale_open: bool
+    key_leaked: bool
+    orphan_job: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PreviewAct {
+    AskPreview
+    SetProxy(u8)
+    SeqStopError
+    JobFinishes(KeyOutcome)
+    WakeJobs
+    RebuildKeepJobs
+    RebuildDropJobs
+    UserClosePreview
+    ToggleOpenResult
+}
+
+@derive(Copy, Eq)
+priv enum PreviewFault { None, AllowStaleOpen, LeakKeyOnRebuild, OrphanPendingAsk, StuckKeyInFlight }
+
+@derive(Copy)
+priv struct PreviewSpec { fault: PreviewFault }
+
+@derive(Copy, Eq)
+priv enum PreviewPred { IsIdle, IsNotIdle, IsKeyInFlight, IsSettled }
+
+@derive(Copy, Eq)
+priv enum PreviewLaw { JobFinishesValid, WakeJobs, SeqStop, UserClose }
+
+impl verify.Named<PreviewAct> for PreviewSpec {
+    fn action_name(_m: Self, a: PreviewAct) -> str {
+        match a {
+            .AskPreview => "ask_preview"
+            .SetProxy(0u8) => "proxy_none"
+            .SetProxy(1u8) => "proxy_9"
+            .SetProxy(2u8) => "proxy_10"
+            .SetProxy(_) => "proxy_other"
+            .SeqStopError => "seq_stop_error"
+            .JobFinishes(.Valid) => "job_valid"
+            .JobFinishes(.Unkeyed) => "job_unkeyed"
+            .JobFinishes(.Empty) => "job_empty"
+            .JobFinishes(.Refused) => "job_refused"
+            .JobFinishes(.Forgotten) => "job_forgotten"
+            .WakeJobs => "wake_jobs"
+            .RebuildKeepJobs => "rebuild_keep_jobs"
+            .RebuildDropJobs => "rebuild_drop_jobs"
+            .UserClosePreview => "user_close"
+            .ToggleOpenResult => "toggle_open_res"
+        }
+    }
+}
+
+priv fn idle_state(host_hist: u8, proxy_id: u8, open_res: OpenOutcome, s: PreviewState) -> PreviewState {
+    PreviewState {
+        phase: .Idle, host_hist, proxy_id, req_hist: 0u8, req_proxy: 0u8
+        job_ended: false, key_res: .Valid, open_res
+        stale_open: s.stale_open, key_leaked: s.key_leaked, orphan_job: s.orphan_job
+    }
+}
+
+impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
+    fn init(_m: Self, mut out: Vec<PreviewState>) {
+        out.push(PreviewState {
+            phase: .Idle, host_hist: 0u8, proxy_id: 0u8, req_hist: 0u8, req_proxy: 0u8
+            job_ended: false, key_res: .Valid, open_res: .Ok
+            stale_open: false, key_leaked: false, orphan_job: false
+        })
+    }
+
+    fn actions(_m: Self, s: PreviewState, mut out: Vec<PreviewAct>) {
+        if s.phase == .Idle { out.push(.AskPreview) }
+        for p in [0u8, 1u8, 2u8] {
+            if p != s.proxy_id { out.push(.SetProxy(p)) }
+        }
+        if s.phase == .Asked { out.push(.SeqStopError) }
+        if s.phase == .KeyInFlight && !s.job_ended {
+            out.push(.JobFinishes(.Valid))
+            out.push(.JobFinishes(.Unkeyed))
+            out.push(.JobFinishes(.Empty))
+            out.push(.JobFinishes(.Refused))
+            out.push(.JobFinishes(.Forgotten))
+        }
+        if s.phase == .KeyInFlight && s.job_ended { out.push(.WakeJobs) }
+        if s.host_hist < 2u8 {
+            out.push(.RebuildKeepJobs)
+            out.push(.RebuildDropJobs)
+        }
+        if s.phase == .Open { out.push(.UserClosePreview) }
+        out.push(.ToggleOpenResult)
+    }
+
+    fn step(m: Self, s: PreviewState, a: PreviewAct) -> Option<PreviewState> {
+        match a {
+            .AskPreview => {
+                if s.phase != .Idle { return .None }
+                if s.proxy_id != 0u8 {
+                    // Proxy & forward already open: follow_previews dispatches PreviewKey immediately.
+                    .Some(PreviewState {
+                        phase: .KeyInFlight, req_hist: s.host_hist, req_proxy: s.proxy_id
+                        job_ended: false, key_res: .Valid, ..s
+                    })
+                } else {
+                    .Some(PreviewState {
+                        phase: .Asked, req_hist: s.host_hist, req_proxy: 0u8
+                        job_ended: false, key_res: .Valid, ..s
+                    })
+                }
+            }
+            .SetProxy(p) => {
+                if p == s.proxy_id { return .None }
+                match s.phase {
+                    .Idle => .Some(PreviewState { proxy_id: p, ..s })
+                    .Asked => {
+                        if p != 0u8 && s.req_hist == s.host_hist {
+                            .Some(PreviewState {
+                                phase: .KeyInFlight, proxy_id: p, req_proxy: p
+                                job_ended: false, key_res: .Valid, ..s
+                            })
+                        } else {
+                            .Some(PreviewState { proxy_id: p, ..s })
+                        }
+                    }
+                    .KeyInFlight => {
+                        if s.req_hist != s.host_hist && s.job_ended {
+                            // Ended stale PreviewKey is immediately drained & wiped by follow_previews.
+                            .Some(idle_state(s.host_hist, p, s.open_res, s))
+                        } else {
+                            .Some(PreviewState { proxy_id: p, ..s })
+                        }
+                    }
+                    .Open => {
+                        // Proxy gone or swapped -> hold_previews closes open preview immediately.
+                        if p != s.req_proxy {
+                            .Some(idle_state(s.host_hist, p, s.open_res, s))
+                        } else {
+                            .Some(PreviewState { proxy_id: p, ..s })
+                        }
+                    }
+                }
+            }
+            .SeqStopError => {
+                if s.phase != .Asked { return .None }
+                let orphan = m.fault == .OrphanPendingAsk
+                let next = idle_state(s.host_hist, s.proxy_id, s.open_res, s)
+                .Some(PreviewState { orphan_job: next.orphan_job || orphan, ..next })
+            }
+            .JobFinishes(k) => {
+                if s.phase != .KeyInFlight || s.job_ended { return .None }
+                .Some(PreviewState { job_ended: true, key_res: k, ..s })
+            }
+            .WakeJobs => {
+                if s.phase != .KeyInFlight || !s.job_ended { return .None }
+                if m.fault == .StuckKeyInFlight {
+                    // Planted liveness mutant: forgets to consume/exit KeyInFlight when WakeJobs runs.
+                    return .Some(s)
+                }
+                let current = s.req_hist == s.host_hist
+                let proxy_ok = s.proxy_id != 0u8 && s.proxy_id == s.req_proxy
+                let key_opens = s.key_res is .Valid | .Unkeyed
+                if m.fault == .AllowStaleOpen && (!current || !proxy_ok) && key_opens {
+                    return .Some(PreviewState { stale_open: true, ..idle_state(s.host_hist, s.proxy_id, s.open_res, s) })
+                }
+                if current && proxy_ok && key_opens && s.open_res == .Ok {
+                    .Some(PreviewState {
+                        phase: .Open, job_ended: false, key_res: .Valid, ..s
+                    })
+                } else {
+                    .Some(idle_state(s.host_hist, s.proxy_id, s.open_res, s))
+                }
+            }
+            .RebuildKeepJobs => {
+                if s.host_hist >= 2u8 { return .None }
+                let nh = s.host_hist + 1u8
+                match s.phase {
+                    .Idle => .Some(PreviewState { host_hist: nh, ..s })
+                    .Asked => {
+                        let orphan = m.fault == .OrphanPendingAsk
+                        let next = idle_state(nh, s.proxy_id, s.open_res, s)
+                        .Some(PreviewState { orphan_job: next.orphan_job || orphan, ..next })
+                    }
+                    .KeyInFlight => {
+                        if s.job_ended {
+                            // Ended stale PreviewKey is immediately drained & wiped by follow_previews.
+                            .Some(idle_state(nh, s.proxy_id, s.open_res, s))
+                        } else if m.fault == .LeakKeyOnRebuild {
+                            // Planted mutant: drops Waited while UnderWay -> unconsumed secret leak!
+                            let next = idle_state(nh, s.proxy_id, s.open_res, s)
+                            .Some(PreviewState { key_leaked: true, ..next })
+                        } else {
+                            // Still UnderWay in presenter: stays tracked until job ends so key is drained & wiped!
+                            .Some(PreviewState { host_hist: nh, ..s })
+                        }
+                    }
+                    .Open => {
+                        // History rotated: hold_previews closes open preview immediately.
+                        .Some(idle_state(nh, s.proxy_id, s.open_res, s))
+                    }
+                }
+            }
+            .RebuildDropJobs => {
+                if s.host_hist >= 2u8 { return .None }
+                let nh = s.host_hist + 1u8
+                // Presenter cleared its job table on rebuild -> follow_previews drops stale ask/key/open immediately.
+                let orphan = m.fault == .OrphanPendingAsk && s.phase == .Asked
+                let next = idle_state(nh, s.proxy_id, s.open_res, s)
+                .Some(PreviewState { orphan_job: next.orphan_job || orphan, ..next })
+            }
+            .UserClosePreview => {
+                if s.phase != .Open { return .None }
+                .Some(idle_state(s.host_hist, s.proxy_id, s.open_res, s))
+            }
+            .ToggleOpenResult => {
+                let next_res: OpenOutcome = if s.open_res == .Ok { .Fail } else { .Ok }
+                .Some(PreviewState { open_res: next_res, ..s })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: PreviewState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_open {
+            broken.push(verify.FailureId.invariant("preview", .Custom("no_stale_open")))
+        }
+        if s.key_leaked {
+            broken.push(verify.FailureId.invariant("preview", .Custom("no_key_leak")))
+        }
+        if s.orphan_job {
+            broken.push(verify.FailureId.invariant("preview", .Custom("no_orphan_job")))
+        }
+        if s.phase == .Open && (s.req_hist != s.host_hist || s.req_proxy != s.proxy_id || s.proxy_id == 0u8) {
+            broken.push(verify.FailureId.invariant("preview", .Custom("open_matches_current")))
+        }
+    }
+}
+
+impl verify.Temporal<PreviewState, PreviewAct, PreviewPred, PreviewLaw> for PreviewSpec {
+    fn holds(_m: Self, p: PreviewPred, s: PreviewState) -> bool {
+        match p {
+            .IsIdle => s.phase == .Idle
+            .IsNotIdle => s.phase != .Idle
+            .IsKeyInFlight => s.phase == .KeyInFlight
+            .IsSettled => s.phase is .Idle | .Open
+        }
+    }
+
+    fn law(_m: Self, a: PreviewAct) -> Option<PreviewLaw> {
+        match a {
+            .JobFinishes(.Valid) => .Some(.JobFinishesValid)
+            .WakeJobs => .Some(.WakeJobs)
+            .SeqStopError => .Some(.SeqStop)
+            .UserClosePreview => .Some(.UserClose)
+            _ => .None
+        }
+    }
+
+    fn law_bit(_m: Self, law: PreviewLaw) -> u8 {
+        match law {
+            .JobFinishesValid => 0u8
+            .WakeJobs => 1u8
+            .SeqStop => 2u8
+            .UserClose => 3u8
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<PreviewPred>>, mut fair: Vec<verify.Fairness<PreviewLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: .IsKeyInFlight, response: .IsSettled })
+        props.push(verify.Property.LeadsTo { trigger: .IsNotIdle, response: .IsIdle })
+        fair.push(verify.Fairness.Weak { law: .JobFinishesValid })
+        fair.push(verify.Fairness.Weak { law: .WakeJobs })
+        fair.push(verify.Fairness.Weak { law: .SeqStop })
+        fair.push(verify.Fairness.Weak { law: .UserClose })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-code SUT driving `ravine.app.App` + `jobs.blood` + `ravine.secret`
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct MockJob {
+    id: u64
+    ended: bool
+    key_res: KeyOutcome
+}
+
+@derive(Eq)
+priv struct OpenRecord {
+    id: u64
+    computer: u64
+    store: str
+    proxy_port: u16
+    key_len: u64
+    key_matched: bool
+    key_wiped: bool
+}
+
+/// Pure, snapshot-able in-memory Presenter + MacShell backing state for exact `Spec.try_refine_out`.
+@derive(Eq)
+priv struct PreviewHarness {
+    host_hist: u8 = 0u8
+    proxy_id: u8 = 0u8
+    open_res: OpenOutcome = .Ok
+    next_id: u64 = 1u64
+    seq_stopped: Option<u64> = .None
+    job: Option<MockJob> = .None
+    /// Step-local observations cleared before every `apply`.
+    opens: Vec<OpenRecord> = []
+    closes: Vec<u64> = []
+    reads_of_key: u64 = 0u64
+}
+
+priv fn build_fleet_json(hist_gen: u8) -> str {
+    let h = P_HIST[hist_gen.to_u64()]
+    "{\"v\":10,\"hosts\":[{\"index\":0,\"is_followed\":true,\"phase\":\"live\",\"reason\":\"none\",\"code\":0,\"history\":\"$h\",\"computers\":[{\"id\":7,\"name\":\"atlas\",\"state\":\"running\",\"network_mode\":\"limited\",\"waiting_links\":0,\"waiting_asks\":0,\"ask_revision\":1}],\"held_asks\":[]}]}"
+}
+
+priv fn build_projection_json(hist_gen: u8, proxy_id: u8) -> str {
+    let h = P_HIST[hist_gen.to_u64()]
+    let ports: str = if proxy_id == 0u8 {
+        "[]"
+    } else {
+        let pid = proxy_real_id(proxy_id)
+        let pport = proxy_real_host_port(proxy_id)
+        "[{\"id\":2,\"computer\":7,\"guest_port\":3000,\"host_port\":3000,\"kind\":\"forward\",\"state\":\"open\",\"expires_awake_ns\":0,\"granted_by\":\"you\"},{\"id\":$pid,\"computer\":7,\"guest_port\":0,\"host_port\":$pport,\"kind\":\"preview\",\"state\":\"open\",\"expires_awake_ns\":0,\"granted_by\":\"you\"}]"
+    }
+    "{\"v\":10,\"history\":\"$h\",\"seq\":1,\"computers\":[{\"id\":7,\"name\":\"atlas\",\"state\":\"running\",\"network_mode\":\"limited\",\"ask_revision\":1,\"hosts\":[],\"read_hosts\":[],\"rules\":[],\"services\":[],\"extensions\":[]}],\"secrets\":[],\"attachments\":[],\"links\":[],\"ports\":$ports,\"port_grants\":[],\"listeners\":[],\"operations\":[],\"ask_lines\":[]}"
+}
+
+priv fn build_actions_json(seq_stopped: Option<u64>, job: Option<MockJob>) -> str {
+    let seqs = match seq_stopped {
+        .Some(sid) => "[{\"id\":$sid,\"steps\":1,\"at\":0,\"action\":0,\"state\":\"stopped\",\"code\":12}]"
+        .None => "[]"
+    }
+    let jobs = match job {
+        .Some(j) => {
+            let st = if j.ended { "ended" } else { "under_way" }
+            "[{\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"$st\",\"code\":0}]"
+        }
+        .None => "[]"
+    }
+    "{\"v\":10,\"under_way\":[],\"ended\":[],\"sequences\":$seqs,\"imports\":[],\"failed\":[],\"jobs\":$jobs}"
+}
+
+priv fn build_job_result_json(j: MockJob) -> str {
+    if !j.ended {
+        return "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"under_way\",\"code\":0}"
+    }
+    match j.key_res {
+        .Valid => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"$P_KEY_HEX\"}}"
+        .Unkeyed => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"none\"}}"
+        .Empty => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"\"}}"
+        .Refused => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":12}"
+        .Forgotten => "{\"v\":10,\"id\":${j.id},\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"forgotten\"}}"
+    }
+}
+
+priv service PreviewMockCtl {
+    fn snapshot() -> PreviewHarness
+    fn set_proxy(p: u8) -> bool
+    fn set_seq_stopped(sid: Option<u64>)
+    fn finish_job(k: KeyOutcome) -> bool
+    fn has_ended_job() -> bool
+    fn rebuild(drop_jobs: bool) -> bool
+    fn toggle_open_res()
+}
+
+priv layer PreviewMock(move init_h: PreviewHarness): ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, PreviewMockCtl {
+    let cell: Shared<Mutex<PreviewHarness>> = Shared.new_mutex(move init_h)
+
+    fn snapshot() -> PreviewHarness { cell.with_mutex { h => clone_harness(h) } }
+    fn set_proxy(p: u8) -> bool {
+        cell.with_mutex { h =>
+            if p == h.proxy_id { return false }
+            h.proxy_id = p
+            true
+        }
+    }
+    fn set_seq_stopped(sid: Option<u64>) { cell.with_mutex { h => h.seq_stopped = sid } }
+    fn finish_job(k: KeyOutcome) -> bool {
+        cell.with_mutex { h =>
+            match h.job {
+                .Some(j) if !j.ended => {
+                    h.job = .Some(MockJob { ended: true, key_res: k, ..j })
+                    true
+                }
+                _ => false
+            }
+        }
+    }
+    fn has_ended_job() -> bool { cell.with_mutex { h => h.job is .Some(j) && j.ended } }
+    fn rebuild(drop_jobs: bool) -> bool {
+        cell.with_mutex { h =>
+            if h.host_hist >= 2u8 { return false }
+            h.host_hist += 1u8
+            h.seq_stopped = .None
+            if drop_jobs { h.job = .None }
+            true
+        }
+    }
+    fn toggle_open_res() {
+        cell.with_mutex { h => h.open_res = if h.open_res == .Ok { .Fail } else { .Ok } }
+    }
+
+    fn open(_config: str) fails { ravine.presenter.Error } {}
+    fn wake_fd() -> i32 { -1 }
+    fn poll_versions() -> ravine.presenter.Versions fails { ravine.presenter.Error } { ravine.presenter.Versions {} }
+    fn show(_view: str) fails { ravine.presenter.Error } {}
+    fn act(action: str, mut secret: [u8]) -> u64 fails { ravine.presenter.Error } {
+        std.mem.volatile_zero(mut secret)
+        let parsed = try { std.json.decode<ravine.presenter.Action>(action)? } catch {
+            std.json.Bad { .. } => fail ravine.presenter.Error { code: ravine.presenter.INVALID_ARGUMENT }
+        }
+        cell.with_mutex { h =>
+            let cur_hist = P_HIST[h.host_hist.to_u64()]
+            if parsed.do.changes_state() && parsed.history != .Some(cur_hist.clone()) {
+                fail ravine.presenter.Error { code: ravine.presenter.HISTORY_CHANGED }
+            }
+            let id = h.next_id
+            h.next_id += 1
+            if parsed.do is .PreviewKey(_) {
+                h.job = .Some(MockJob { id, ended: false, key_res: .Valid })
+            }
+            id
+        }
+    }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { ravine.presenter.Error } {
+        out.clear()
+        let q = try { std.json.decode<ravine.presenter.Query>(query)? } catch {
+            std.json.Bad { .. } => fail ravine.presenter.Error { code: ravine.presenter.INVALID_ARGUMENT }
+        }
+        match q {
+            .Fleet => {
+                let gen = cell.with_mutex { h => h.host_hist }
+                out.push_str(build_fleet_json(gen))
+            }
+            .Projection(_) => {
+                let (gen, pid) = cell.with_mutex { h => (h.host_hist, h.proxy_id) }
+                out.push_str(build_projection_json(gen, pid))
+            }
+            .Actions(_) => {
+                let (seq_s, j) = cell.with_mutex { h => (h.seq_stopped, h.job) }
+                out.push_str(build_actions_json(seq_s, j))
+            }
+            .HistoryRows(_) => out.push_str("{\"v\":10,\"rows\":[],\"has_more\":false,\"is_partial\":false}")
+            .JobResult(jq) => {
+                let got_job: Option<MockJob> = cell.with_mutex { h =>
+                    h.reads_of_key += 1
+                    match h.job {
+                        .Some(j) if j.id == jq.id => {
+                            if j.ended { h.job = .None }
+                            .Some(j)
+                        }
+                        _ => .None
+                    }
+                }
+                let .Some(j) = got_job else { fail ravine.presenter.Error { code: ravine.presenter.INVALID_ARGUMENT } }
+                out.push_str(build_job_result_json(j))
+            }
+            _ => out.push_str("{\"v\":10,\"is_shown\":false,\"code\":0}")
+        }
+    }
+    fn grain_project(_req: ravine.presenter.GrainRequest, mut _cols: [ravine.presenter.GrainColumn]) fails { ravine.presenter.Error } {}
+    fn stratum_counts(_host: u32, _comp: u64, _now_ns: i64, mut _p: [ravine.presenter.ApertureParticle]) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        (ravine.presenter.StratumCounts { next_change_ns: std.i64.MAX }, 0)
+    }
+    fn receipt_aperture(_host: u32, _comp: u64, _from: u64, _to: u64, mut _s: [ravine.presenter.ReceiptSlot]) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        (ravine.presenter.StratumCounts { next_change_ns: std.i64.MAX }, 0)
+    }
+    fn feed_meta(_host: u32, _comp: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } { ravine.presenter.FeedMeta {} }
+    fn close(_mode: ravine.presenter.QuitMode, _timeout_ms: u32) fails { ravine.presenter.Error } {}
+
+    fn register_fonts(_dir: str) -> u32 { 0 }
+    fn register_materials(_host: u64) -> bool { false }
+    fn configure_main_window(_host: u64) -> bool { true }
+    fn open_events() -> i32 { -1 }
+    fn set_menus(_menus: ravine.presenter.Menus) {}
+    fn set_appearance(_look: ravine.presenter.Look) {}
+    fn set_status_item(_waiting: u32, _connected: bool) {}
+    fn configure_deck(_host: u64) -> bool { true }
+    fn poll_event() -> Option<ravine.presenter.MacEvent> { .None }
+    fn answer_quit(_quit: bool) -> u32 { 0 }
+    fn secret_show(_host: u64, _frame: ui.Rect, _dark: bool) {}
+    fn secret_focus(_host: u64) {}
+    fn secret_resign(_host: u64) {}
+    fn secret_hide(_host: u64) {}
+    fn secret_take(_host: u64, mut out: [u8]) -> u64 { std.mem.volatile_zero(mut out); 0 }
+    fn text_pane_show(_host: u64, _frame: ui.Rect, _text: str, _wrap: ravine.presenter.TextPaneWrap, _dark: bool) {}
+    fn text_pane_hide(_host: u64) {}
+    fn preview_open(preview: ravine.presenter.Preview, mut key: [u8]) -> bool {
+        let matched = key.len() == P_KEY_HEX.len()
+        if matched {
+            for i in 0..key.len() { if key[i] != P_KEY_HEX.byte(i) { matched = false; break } }
+        }
+        let klen = key.len()
+        std.mem.volatile_zero(mut key)
+        let wiped = true
+        for b in key { if b != 0u8 { wiped = false; break } }
+        cell.with_mutex { h =>
+            h.opens.push(OpenRecord {
+                id: preview.id, computer: preview.computer, store: preview.store.clone()
+                proxy_port: preview.proxy_port, key_len: klen, key_matched: matched, key_wiped: wiped
+            })
+            h.open_res == .Ok
+        }
+    }
+    fn preview_allow(_preview: u64, _ports: [u32]) {}
+    fn preview_close(preview: u64) { cell.with_mutex { h => h.closes.push(preview) } }
+    fn preview_close_all() {}
+    fn preview_sweep(_stores: [str]) {}
+    fn preview_store(history: str, computer: u64) -> str { "$history/$computer" }
+    fn copy_to_clipboard(_host: u64, _text: str) {}
+    fn a11y_announce(_host: u64, _text: str, _polite: bool) {}
+    fn clock() -> ravine.presenter.Clock { ravine.presenter.Clock { now_ns: 1_700_000_000_000_000_000, utc_offset_s: 0 } }
+    fn lens_keys() -> [u32; 4] { [49, 50, 51, 52] }
+    fn folder(_which: ravine.presenter.Folder) -> str { "/tmp/rv" }
+    fn quit_policy() -> ravine.state.QuitPolicy { .Ask }
+    fn keep_quit_policy(_policy: ravine.state.QuitPolicy) {}
+    fn start_engine(_data: str) -> bool { false }
+    fn run_recipe(_p: str, _d: str, _r: str, _s: str, _n: str, _m: str) -> bool { false }
+    fn recipe_error() -> str { "" }
+}
+
+priv fn hist_gen_of(h: str) -> u8 {
+    for i in 0..3u64 { if h == P_HIST[i] { return i.to_u8() } }
+    0u8
+}
+
+priv fn proxy_gen_of(id: u64) -> u8 {
+    if id == 9u64 { 1u8 } else if id == 10u64 { 2u8 } else { 0u8 }
+}
+
+priv fn clone_harness(h: PreviewHarness) -> PreviewHarness {
+    PreviewHarness {
+        host_hist: h.host_hist, proxy_id: h.proxy_id, open_res: h.open_res
+        next_id: h.next_id, seq_stopped: h.seq_stopped, job: h.job
+        opens: [OpenRecord { id: o.id, computer: o.computer, store: o.store.clone(), proxy_port: o.proxy_port, key_len: o.key_len, key_matched: o.key_matched, key_wiped: o.key_wiped } for o in h.opens]
+        closes: h.closes.clone(), reads_of_key: h.reads_of_key
+    }
+}
+
+priv struct PreviewSut {
+    app: App
+    harness: PreviewHarness
+    last_opens: Vec<OpenRecord>
+    last_closes: Vec<u64>
+    last_has_job: bool
+    last_scratch_empty: bool
+    last_scratch_has_key: bool
+    /// Optional fault injection simulating pre-fix `jobs.blood:705` (drops stale `UnderWay` `Waited` on rebuild).
+    inject_pre_fix_drop: bool = false
+}
+
+@derive(Eq)
+priv struct PreviewAskSnap { host: u32, history: str, computer: u64, guest_port: u16, sequence: u64, proxy: u64 }
+
+@derive(Eq)
+priv struct OpenPreviewSnap { id: u64, host: u32, history: str, computer: u64, ports: Vec<u32> }
+
+@derive(Eq)
+priv struct WaitedKeySnap { id: u64, of: PreviewAskSnap }
+
+@derive(Eq)
+priv struct PreviewSutSnap {
+    harness: PreviewHarness
+    asked: Vec<PreviewAskSnap>
+    waited: Vec<WaitedKeySnap>
+    open: Vec<OpenPreviewSnap>
+}
+
+priv fn init_preview_app(h: PreviewHarness) -> App {
+    let app = App.new()
+    app.has_swept = true
+    provide { PreviewMock(clone_harness(h)), ui.desktop.Host.Memory, std.sys.MemFs } {
+        refresh(mut app, ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS)
+    }
+    app
+}
+
+priv fn PreviewSut.fresh() -> PreviewSut {
+    let harness = PreviewHarness {}
+    let app = init_preview_app(harness)
+    PreviewSut { app, harness, last_opens: [], last_closes: [], last_has_job: false, last_scratch_empty: true, last_scratch_has_key: false }
+}
+
+priv fn PreviewSut.fresh_pre_fix_mutant() -> PreviewSut {
+    PreviewSut { inject_pre_fix_drop: true, ..PreviewSut.fresh() }
+}
+
+impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
+    fn reset(mut sut: Self) {
+        sut.harness = PreviewHarness {}
+        sut.app = init_preview_app(sut.harness)
+        sut.last_opens = []
+        sut.last_closes = []
+        sut.last_has_job = false
+        sut.last_scratch_empty = true
+        sut.last_scratch_has_key = false
+    }
+
+    fn apply(mut sut: Self, a: PreviewAct) fails { verify.Refused } {
+        sut.harness.opens.clear()
+        sut.harness.closes.clear()
+        let next_h = provide { PreviewMock(clone_harness(sut.harness)), ui.desktop.Host.Memory, std.sys.MemFs } {
+            match a {
+                .AskPreview => {
+                    if !sut.app.links.asked_previews.is_empty() || !sut.app.links.waited.is_empty() || !sut.app.links.open_previews.is_empty() {
+                        fail verify.Refused {}
+                    }
+                    let pin = ravine.state.Pin.of(sut.app.s, 0)
+                    let .Some(act) = pin.action(sut.app.s, 0, .Preview(ravine.presenter.PreviewPort { computer: P_COMP, guest_port: P_GUEST_PORT })) else {
+                        fail verify.Refused {}
+                    }
+                    tell(mut sut.app, .Act(act))
+                    refresh(mut sut.app, ravine.presenter.TOPIC_ACTIONS)
+                }
+                .SetProxy(p) => {
+                    if !PreviewMockCtl.set_proxy(p) { fail verify.Refused {} }
+                    refresh(mut sut.app, ravine.presenter.TOPIC_PROJECTION)
+                }
+                .SeqStopError => {
+                    if sut.app.links.asked_previews.is_empty() { fail verify.Refused {} }
+                    let seq_id = sut.app.links.asked_previews[0].sequence
+                    PreviewMockCtl.set_seq_stopped(.Some(seq_id))
+                    refresh(mut sut.app, ravine.presenter.TOPIC_ACTIONS)
+                    PreviewMockCtl.set_seq_stopped(.None)
+                }
+                .JobFinishes(k) => {
+                    if !PreviewMockCtl.finish_job(k) { fail verify.Refused {} }
+                }
+                .WakeJobs => {
+                    if !PreviewMockCtl.has_ended_job() { fail verify.Refused {} }
+                    refresh(mut sut.app, ravine.presenter.TOPIC_JOBS)
+                }
+                .RebuildKeepJobs => {
+                    if !PreviewMockCtl.rebuild(false) { fail verify.Refused {} }
+                    refresh(mut sut.app, ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_JOBS)
+                    if sut.inject_pre_fix_drop {
+                        // Simulates pre-fix `jobs.blood:705` dropping stale `UnderWay` `Waited` on rebuild!
+                        let cur_waited = std.mem.take(mut sut.app.links.waited)
+                        let kept: Vec<Waited> = []
+                        for w in move cur_waited {
+                            let drop_it = w.what is .PreviewKey { of } && !is_preview_current(sut.app, of)
+                            if !drop_it { kept.push(move w) }
+                        }
+                        sut.app.links.waited = move kept
+                    }
+                }
+                .RebuildDropJobs => {
+                    if !PreviewMockCtl.rebuild(true) { fail verify.Refused {} }
+                    refresh(mut sut.app, ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_JOBS)
+                }
+                .UserClosePreview => {
+                    if sut.app.links.open_previews.is_empty() { fail verify.Refused {} }
+                    let open_id = sut.app.links.open_previews[0].id
+                    tell_mac(mut sut.app, .PreviewClosed(open_id))
+                }
+                .ToggleOpenResult => PreviewMockCtl.toggle_open_res()
+            }
+            PreviewMockCtl.snapshot()
+        }
+        sut.last_opens = [OpenRecord { id: o.id, computer: o.computer, store: o.store.clone(), proxy_port: o.proxy_port, key_len: o.key_len, key_matched: o.key_matched, key_wiped: o.key_wiped } for o in next_h.opens]
+        sut.last_closes = next_h.closes.clone()
+        sut.last_has_job = next_h.job is .Some(_)
+        sut.last_scratch_empty = sut.app.scratch.is_empty()
+        sut.last_scratch_has_key = std.text.from_utf8_lossy(sut.app.scratch.view_of()).contains(P_KEY_HEX)
+        let canon_next_id = if sut.app.links.asked_previews.is_empty() && sut.app.links.waited.is_empty() && next_h.job is .None { 1u64 } else { next_h.next_id }
+        sut.harness = PreviewHarness { next_id: canon_next_id, opens: [], closes: [], ..next_h }
+    }
+
+    fn observe(sut: Self) -> PreviewState {
+        let (host_hist, proxy_id, open_res, job) = (sut.harness.host_hist, sut.harness.proxy_id, sut.harness.open_res, sut.harness.job)
+        if !sut.app.links.open_previews.is_empty() {
+            let op = sut.app.links.open_previews[0]
+            return PreviewState {
+                phase: .Open, host_hist, proxy_id
+                req_hist: hist_gen_of(op.history), req_proxy: proxy_gen_of(op.id)
+                job_ended: false, key_res: .Valid, open_res
+                stale_open: false, key_leaked: false, orphan_job: false
+            }
+        }
+        if !sut.app.links.waited.is_empty() {
+            let (rh, rp): (u8, u8) = match sut.app.links.waited[0].what {
+                .PreviewKey { of } => (hist_gen_of(of.history), proxy_gen_of(of.proxy))
+                _ => (0u8, 0u8)
+            }
+            let (j_ended, j_res): (bool, KeyOutcome) = match job {
+                .Some(j) if j.ended => (true, j.key_res)
+                _ => (false, .Valid)
+            }
+            return PreviewState {
+                phase: .KeyInFlight, host_hist, proxy_id
+                req_hist: rh, req_proxy: rp, job_ended: j_ended, key_res: j_res, open_res
+                stale_open: false, key_leaked: false, orphan_job: false
+            }
+        }
+        if !sut.app.links.asked_previews.is_empty() {
+            let ask = sut.app.links.asked_previews[0]
+            return PreviewState {
+                phase: .Asked, host_hist, proxy_id
+                req_hist: hist_gen_of(ask.history), req_proxy: 0u8
+                job_ended: false, key_res: .Valid, open_res
+                stale_open: false, key_leaked: false, orphan_job: false
+            }
+        }
+        PreviewState {
+            phase: .Idle, host_hist, proxy_id, req_hist: 0u8, req_proxy: 0u8
+            job_ended: false, key_res: .Valid, open_res
+            stale_open: false, key_leaked: false, orphan_job: false
+        }
+    }
+}
+
+impl verify.Snapshot<PreviewSutSnap> for PreviewSut {
+    fn save(sut: Self) -> PreviewSutSnap {
+        let harness = PreviewHarness { opens: [], closes: [], reads_of_key: 0u64, ..clone_harness(sut.harness) }
+        let asked: Vec<PreviewAskSnap> = [
+            PreviewAskSnap { host: a.host, history: a.history.clone(), computer: a.computer, guest_port: a.guest_port, sequence: a.sequence, proxy: a.proxy }
+            for a in sut.app.links.asked_previews
+        ]
+        let waited: Vec<WaitedKeySnap> = []
+        for w in sut.app.links.waited {
+            if w.what is .PreviewKey { of } {
+                waited.push(WaitedKeySnap {
+                    id: w.id
+                    of: PreviewAskSnap { host: of.host, history: of.history.clone(), computer: of.computer, guest_port: of.guest_port, sequence: of.sequence, proxy: of.proxy }
+                })
+            }
+        }
+        let open: Vec<OpenPreviewSnap> = [
+            OpenPreviewSnap { id: o.id, host: o.host, history: o.history.clone(), computer: o.computer, ports: o.ports.clone() }
+            for o in sut.app.links.open_previews
+        ]
+        PreviewSutSnap { harness, asked, waited, open }
+    }
+
+    fn restore(mut sut: Self, move snap: PreviewSutSnap) {
+        sut.harness = move snap.harness
+        sut.app = init_preview_app(sut.harness)
+        sut.app.links.asked_previews = [
+            PreviewAsk { host: a.host, history: a.history.clone(), computer: a.computer, guest_port: a.guest_port, sequence: a.sequence, proxy: a.proxy }
+            for a in snap.asked
+        ]
+        sut.app.links.waited = [
+            Waited {
+                id: w.id
+                what: .PreviewKey { of: PreviewAsk { host: w.of.host, history: w.of.history.clone(), computer: w.of.computer, guest_port: w.of.guest_port, sequence: w.of.sequence, proxy: w.of.proxy } }
+            }
+            for w in snap.waited
+        ]
+        sut.app.links.open_previews = [
+            OpenPreview { id: o.id, host: o.host, history: o.history.clone(), computer: o.computer, ports: o.ports.clone() }
+            for o in snap.open
+        ]
+        sut.last_opens = []
+        sut.last_closes = []
+        sut.last_has_job = false
+        sut.last_scratch_empty = true
+        sut.last_scratch_has_key = false
+    }
+}
+
+/// Exact postcondition checked on EVERY transition of the real `App` / `jobs.blood` SUT!
+priv fn preview_step_sound(pre: PreviewState, a: PreviewAct, code: PreviewSut) -> bool {
+    let post = code.observe()
+    // Safety 1 (No Stale Open): `preview_open` is NEVER called with stale history, replaced proxy, or invalid key.
+    for rec in code.last_opens {
+        if pre.phase != .KeyInFlight || !pre.job_ended || !(pre.key_res is .Valid | .Unkeyed) { return false }
+        if pre.req_hist != pre.host_hist || pre.req_proxy != pre.proxy_id || pre.proxy_id == 0u8 { return false }
+        if rec.id != proxy_real_id(pre.proxy_id) || rec.proxy_port != proxy_real_host_port(pre.proxy_id) { return false }
+        if rec.store != "${P_HIST[pre.host_hist.to_u64()]}/$P_COMP" { return false }
+        // Safety 2a: every key handed to preview_open matched exact expected bytes (64-byte hex or 0-byte unkeyed) AND was volatile-zeroed!
+        if pre.key_res == .Valid {
+            if rec.key_len != 64u64 || !rec.key_matched || !rec.key_wiped { return false }
+        } else if rec.key_len != 0u64 || !rec.key_wiped {
+            return false
+        }
+    }
+    // Check preview_open called iff happy valid/unkeyed current wake:
+    let expect_open_call = a == .WakeJobs && pre.phase == .KeyInFlight && pre.job_ended
+        && pre.req_hist == pre.host_hist && pre.proxy_id != 0u8 && pre.req_proxy == pre.proxy_id
+        && (pre.key_res is .Valid | .Unkeyed)
+    if (code.last_opens.len() == 1u64) != expect_open_call { return false }
+
+    // Safety 2b (No Key Leak / No Unconsumed Secret):
+    // Whenever not in KeyInFlight, presenter MUST hold ZERO unconsumed PreviewKey jobs, AND scratch NEVER holds key bytes!
+    if post.phase != .KeyInFlight && code.last_has_job { return false }
+    if code.last_scratch_has_key { return false }
+    if a == .WakeJobs && !code.last_scratch_empty { return false }
+
+    // Safety 3 (No Orphan Pending Job): exact 1-to-1 structural integrity of asked_previews, waited, open_previews.
+    match post.phase {
+        .Idle => {
+            if !code.app.links.asked_previews.is_empty() || !code.app.links.waited.is_empty() || !code.app.links.open_previews.is_empty() {
+                return false
+            }
+        }
+        .Asked => {
+            if code.app.links.asked_previews.len() != 1u64 || !code.app.links.waited.is_empty() || !code.app.links.open_previews.is_empty() {
+                return false
+            }
+        }
+        .KeyInFlight => {
+            if !code.app.links.asked_previews.is_empty() || code.app.links.waited.len() != 1u64 || !code.app.links.open_previews.is_empty() {
+                return false
+            }
+        }
+        .Open => {
+            if !code.app.links.asked_previews.is_empty() || !code.app.links.waited.is_empty() || code.app.links.open_previews.len() != 1u64 {
+                return false
+            }
+            let op = code.app.links.open_previews[0]
+            if op.id != proxy_real_id(post.proxy_id) || op.history != P_HIST[post.host_hist.to_u64()] { return false }
+        }
+    }
+    // Close callback emitted whenever Open preview is closed by rebuild or proxy swap/removal:
+    if pre.phase == .Open && post.phase == .Idle && a != .UserClosePreview {
+        if code.last_closes.len() != 1u64 || code.last_closes[0] != proxy_real_id(pre.req_proxy) { return false }
+    }
+    true
+}
+
+// ===========================================================================
+// Suite 3: Exhaustive Model Check & Liveness of `App.due_ns()` Timer Coalescing
+// ===========================================================================
+
+priv const DUE_BASE_CLOCK: i64 = 1_700_000_000_000_000_000
+priv const DUE_BASE_HOST: u64 = 10_000_000_000u64
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DuePlace { Overview, Workspace }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DueSlot { None, Past, Near, Far }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum HoverDue { Idle, Opening, Open, Closing }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct DueState {
+    place: DuePlace
+    active_comp: bool
+    has_lanes: bool
+    aging: DueSlot
+    toast: DueSlot
+    hover: HoverDue
+    /// True when `lanes.to_ns` is >= 1 minute behind `clock.now_ns` (axis aging overdue).
+    axis_overdue: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum DueAct {
+    SwitchPlace
+    ToggleActiveComp
+    ToggleHasLanes
+    SetAging(DueSlot)
+    SetToast(DueSlot)
+    HoverEnter
+    HoverLeave
+    HoverClose
+    AdvanceSmall
+    AdvanceBigAndDue
+}
+
+@derive(Copy, Eq)
+priv enum DuePred { HasToast, ToastCleared, HoverTransient, HoverSettled, QuietIdle, IsSilent }
+
+@derive(Copy, Eq)
+priv enum DueLaw { BigTick }
+
+@derive(Copy, Eq)
+priv enum DueFault { None, OldOneMsSpin }
+
+@derive(Copy)
+priv struct DueSpec { fault: DueFault }
+
+impl verify.Named<DueAct> for DueSpec {
+    fn action_name(_m: Self, a: DueAct) -> str {
+        match a {
+            .SwitchPlace => "switch_place"
+            .ToggleActiveComp => "toggle_active_comp"
+            .ToggleHasLanes => "toggle_has_lanes"
+            .SetAging(.None) => "aging_none"
+            .SetAging(.Past) => "aging_past"
+            .SetAging(.Near) => "aging_near"
+            .SetAging(.Far) => "aging_far"
+            .SetToast(.None) => "toast_none"
+            .SetToast(.Past) => "toast_past"
+            .SetToast(.Near) => "toast_near"
+            .SetToast(.Far) => "toast_far"
+            .HoverEnter => "hover_enter"
+            .HoverLeave => "hover_leave"
+            .HoverClose => "hover_close"
+            .AdvanceSmall => "advance_25ms"
+            .AdvanceBigAndDue => "advance_big_and_due"
+        }
+    }
+}
+
+priv fn due_hover_active(s: DueState) -> bool {
+    s.place == .Overview && (s.hover is .Opening | .Closing)
+}
+
+priv fn due_axis_active(s: DueState) -> bool {
+    s.place == .Overview && s.has_lanes && s.active_comp
+}
+
+priv fn due_is_silent(s: DueState) -> bool {
+    s.toast == .None && s.aging == .None && !due_axis_active(s) && !due_hover_active(s)
+}
+
+priv fn model_due_delta_ns(s: DueState, fault: DueFault) -> Option<u64> {
+    if fault == .OldOneMsSpin {
+        // Planted regression mutant: old 1ms spin floor + unconditional MINUTE axis wakeup.
+        return .Some(1_000_000u64)
+    }
+    let best: u64 = std.u64.MAX
+    match s.toast {
+        .None => {}
+        .Past => best = std.num.min(best, TOAST_FLOOR_NS.to_u64())
+        .Near => best = std.num.min(best, TOAST_FLOOR_NS.to_u64())
+        .Far => best = std.num.min(best, 6_000_000_000u64)
+    }
+    match s.aging {
+        .None => {}
+        .Past => best = std.num.min(best, AGING_FLOOR_NS.to_u64())
+        .Near => best = std.num.min(best, AGING_FLOOR_NS.to_u64())
+        .Far => best = std.num.min(best, 5_000_000_000u64)
+    }
+    if due_axis_active(s) {
+        let axis_d: u64 = if s.axis_overdue { AGING_FLOOR_NS.to_u64() } else { MINUTE.to_u64() }
+        best = std.num.min(best, axis_d)
+    }
+    if due_hover_active(s) {
+        let h_d: u64 = match s.hover {
+            .Opening => ravine.geometry.APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY * 1_000_000u64
+            .Closing => ravine.geometry.APERTURE_WINDOWS_MS_HOVER_CLOSE_GRACE * 1_000_000u64
+            _ => std.u64.MAX
+        }
+        best = std.num.min(best, h_d)
+    }
+    if best == std.u64.MAX { .None } else { .Some(best) }
+}
+
+impl verify.Model<DueState, DueAct> for DueSpec {
+    fn init(_m: Self, mut out: Vec<DueState>) {
+        out.push(DueState {
+            place: .Overview, active_comp: false, has_lanes: true
+            aging: .None, toast: .None, hover: .Idle, axis_overdue: false
+        })
+    }
+
+    fn actions(_m: Self, s: DueState, mut out: Vec<DueAct>) {
+        out.push(.SwitchPlace)
+        out.push(.ToggleActiveComp)
+        out.push(.ToggleHasLanes)
+        for sl in [DueSlot.None, .Past, .Near, .Far] {
+            if sl != s.aging { out.push(.SetAging(sl)) }
+            if sl != s.toast { out.push(.SetToast(sl)) }
+        }
+        if s.place == .Overview && s.hover is .Idle | .Closing { out.push(.HoverEnter) }
+        if s.place == .Overview && s.hover is .Opening | .Open { out.push(.HoverLeave) }
+        if s.hover != .Idle { out.push(.HoverClose) }
+        out.push(.AdvanceSmall)
+        out.push(.AdvanceBigAndDue)
+    }
+
+    fn step(_m: Self, s: DueState, a: DueAct) -> Option<DueState> {
+        match a {
+            .SwitchPlace => {
+                let np: DuePlace = if s.place == .Overview { .Workspace } else { .Overview }
+                let nh: HoverDue = if np == .Workspace { .Idle } else { s.hover }
+                .Some(DueState { place: np, hover: nh, ..s })
+            }
+            .ToggleActiveComp => .Some(DueState { active_comp: !s.active_comp, ..s })
+            .ToggleHasLanes => .Some(DueState { has_lanes: !s.has_lanes, ..s })
+            .SetAging(sl) => if sl == s.aging { .None } else { .Some(DueState { aging: sl, ..s }) }
+            .SetToast(sl) => if sl == s.toast { .None } else { .Some(DueState { toast: sl, ..s }) }
+            .HoverEnter => {
+                if s.place != .Overview || !(s.hover is .Idle | .Closing) { return .None }
+                let nh: HoverDue = if s.hover == .Closing { .Open } else { .Opening }
+                .Some(DueState { hover: nh, ..s })
+            }
+            .HoverLeave => {
+                if s.place != .Overview || !(s.hover is .Opening | .Open) { return .None }
+                let nh: HoverDue = if s.hover == .Opening { .Idle } else { .Closing }
+                .Some(DueState { hover: nh, ..s })
+            }
+            .HoverClose => {
+                if s.hover == .Idle { return .None }
+                .Some(DueState { hover: .Idle, ..s })
+            }
+            .AdvanceSmall => {
+                // 25ms clock advance without firing Due: Near toast (20ms) becomes Past; axis can become overdue.
+                let nt: DueSlot = match s.toast { .Near => .Past, x => x }
+                .Some(DueState { toast: nt, axis_overdue: !s.axis_overdue, ..s })
+            }
+            .AdvanceBigAndDue => {
+                // Advance 10s and execute Msg.Due: every pending toast clears, every Opening/Closing hover settles,
+                // aging refreshes to None (no further aging), axis refreshes to Fresh.
+                let nh: HoverDue = match s.hover {
+                    .Opening => .Open
+                    .Closing => .Idle
+                    x => x
+                }
+                .Some(DueState {
+                    toast: .None, aging: .None, hover: nh, axis_overdue: false, ..s
+                })
+            }
+        }
+    }
+
+    fn check(m: Self, s: DueState, mut broken: Vec<verify.FailureId>) {
+        let due = model_due_delta_ns(s, m.fault)
+        // 1. Idle silence invariant:
+        if due_is_silent(s) && !(due is .None) {
+            broken.push(verify.FailureId.invariant("due_ns", .Custom("idle_silence")))
+        }
+        // 2. Zero busy-spin invariant (when no hover preview is active):
+        if !due_hover_active(s) {
+            if due is .Some(d) {
+                if s.toast != .None {
+                    if d < TOAST_FLOOR_NS.to_u64() {
+                        broken.push(verify.FailureId.invariant("due_ns", .Custom("toast_busy_spin")))
+                    }
+                } else {
+                    if d < AGING_FLOOR_NS.to_u64() {
+                        broken.push(verify.FailureId.invariant("due_ns", .Custom("aging_busy_spin")))
+                    }
+                }
+            }
+        }
+        // 3. Hover responsiveness invariant:
+        if due_hover_active(s) {
+            let want_h = match s.hover {
+                .Opening => ravine.geometry.APERTURE_WINDOWS_MS_HOVER_OPEN_DELAY * 1_000_000u64
+                .Closing => ravine.geometry.APERTURE_WINDOWS_MS_HOVER_CLOSE_GRACE * 1_000_000u64
+                _ => std.u64.MAX
+            }
+            match due {
+                .None => broken.push(verify.FailureId.invariant("due_ns", .Custom("hover_dropped")))
+                .Some(d) => {
+                    if d > want_h {
+                        broken.push(verify.FailureId.invariant("due_ns", .Custom("hover_delayed")))
+                    }
+                    if s.toast == .None && d != want_h {
+                        broken.push(verify.FailureId.invariant("due_ns", .Custom("hover_not_exact")))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl verify.Temporal<DueState, DueAct, DuePred, DueLaw> for DueSpec {
+    fn holds(_m: Self, p: DuePred, s: DueState) -> bool {
+        match p {
+            .HasToast => s.toast != .None
+            .ToastCleared => s.toast == .None
+            .HoverTransient => s.hover is .Opening | .Closing
+            .HoverSettled => s.hover is .Idle | .Open
+            .QuietIdle => !due_axis_active(s)
+            .IsSilent => due_is_silent(s)
+        }
+    }
+
+    fn law(_m: Self, a: DueAct) -> Option<DueLaw> {
+        if a == .AdvanceBigAndDue { .Some(.BigTick) } else { .None }
+    }
+
+    fn law_bit(_m: Self, _law: DueLaw) -> u8 { 0u8 }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<DuePred>>, mut fair: Vec<verify.Fairness<DueLaw>>) {
+        props.push(verify.Property.LeadsTo { trigger: .HasToast, response: .ToastCleared })
+        props.push(verify.Property.LeadsTo { trigger: .HoverTransient, response: .HoverSettled })
+        fair.push(verify.Fairness.Weak { law: .BigTick })
+    }
+}
+
+priv fn due_slot_ns(now: i64, slot: DueSlot, is_toast: bool) -> i64 {
+    match slot {
+        .None => std.i64.MAX
+        .Past => now - if is_toast { 10_000_000 } else { 500_000_000 }
+        .Near => now + if is_toast { 20_000_000 } else { 500_000_000 }
+        .Far => now + if is_toast { 6_000_000_000 } else { 5_000_000_000 }
+    }
+}
+
+priv fn due_slot_of(now: i64, ts: i64, is_toast: bool) -> DueSlot {
+    if ts == std.i64.MAX { return .None }
+    let d = ts.saturating_sub(now)
+    if d <= 0 { return .Past }
+    let floor = if is_toast { TOAST_FLOOR_NS } else { AGING_FLOOR_NS }
+    if d < floor { .Near } else { .Far }
+}
+
+priv struct DueSut {
+    app: App
+    last_due: u64
+    last_host_ns: u64
+    last_preview_due: Option<u64>
+    /// True iff real `take(mut sut.app, .Due)` satisfied all post-refresh postconditions BEFORE clock re-anchoring.
+    last_due_refresh_ok: bool
+}
+
+@derive(Copy, Eq)
+priv struct DueSutSnap {
+    state: DueState
+    clock_ns: i64
+    host_ns: u64
+}
+
+priv fn configure_due_app(mut app: App, st: DueState, clock_ns: i64, host_ns: u64) {
+    app.clock = ravine.presenter.Clock { now_ns: clock_ns, utc_offset_s: 0 }
+    app.host_ns = host_ns
+    app.s.place = if st.place == .Overview { .Overview } else { .Workspace { host: 0, computer: P_COMP } }
+    let comp_state: ravine.presenter.ComputerState = if st.active_comp { .Running } else { .Stopped }
+    app.fleet = ravine.presenter.Fleet {
+        hosts: [ravine.presenter.FleetHost {
+            index: 0, is_followed: true, phase: .Live, reason: .None, code: 0
+            history: .Some(P_HIST[0].clone())
+            computers: [ravine.presenter.FleetComputer { id: P_COMP, name: "atlas", state: comp_state, network_mode: .Limited }]
+        }]
+    }
+    app.lanes.lanes = if st.has_lanes { [ravine.parts.Lane { name: "atlas", from: 0.0, to: 1.0, lifecycle: if st.active_comp { .Running } else { .Stopped } }] } else { [] }
+    app.lanes.to_ns = if st.axis_overdue { clock_ns - 90_000_000_000 } else { clock_ns }
+    app.lanes.next_change_ns = due_slot_ns(clock_ns, st.aging, false)
+    app.shown.next_change_ns = due_slot_ns(clock_ns, st.aging, false)
+    app.toasts_until_ns = due_slot_ns(clock_ns, st.toast, true)
+    app.toasts = if st.toast != .None { ["notice"] } else { [] }
+    app.overview.preview = match st.hover {
+        .Idle => .Idle
+        .Opening => .Opening { host: 0, computer: P_COMP, y: 120.0, since_ns: host_ns }
+        .Open => .Open { host: 0, computer: P_COMP, y: 120.0, pinned: false }
+        .Closing => .Closing { host: 0, computer: P_COMP, y: 120.0, since_ns: host_ns }
+    }
+}
+
+priv fn DueSut.fresh() -> DueSut {
+    let app = App.new()
+    let init_s = DueState { place: .Overview, active_comp: false, has_lanes: true, aging: .None, toast: .None, hover: .Idle, axis_overdue: false }
+    configure_due_app(mut app, init_s, DUE_BASE_CLOCK, DUE_BASE_HOST)
+    let last_due = app.due_ns()
+    let last_host_ns = app.host_ns
+    let last_preview_due = app.overview.preview_due_ns()
+    DueSut { app, last_due, last_host_ns, last_preview_due, last_due_refresh_ok: true }
+}
+
+impl verify.Sut<DueState, DueAct> for DueSut {
+    fn reset(mut sut: Self) {
+        let init_s = DueState { place: .Overview, active_comp: false, has_lanes: true, aging: .None, toast: .None, hover: .Idle, axis_overdue: false }
+        sut.app = App.new()
+        configure_due_app(mut sut.app, init_s, DUE_BASE_CLOCK, DUE_BASE_HOST)
+        sut.last_due = sut.app.due_ns()
+        sut.last_host_ns = sut.app.host_ns
+        sut.last_preview_due = sut.app.overview.preview_due_ns()
+        sut.last_due_refresh_ok = true
+    }
+
+    fn apply(mut sut: Self, a: DueAct) fails { verify.Refused } {
+        sut.last_due_refresh_ok = true
+        let cur = sut.observe()
+        match a {
+            .SwitchPlace => {
+                let np: DuePlace = if cur.place == .Overview { .Workspace } else { .Overview }
+                let nh: HoverDue = if np == .Workspace { .Idle } else { cur.hover }
+                configure_due_app(mut sut.app, DueState { place: np, hover: nh, ..cur }, sut.app.clock.now_ns, sut.app.host_ns)
+            }
+            .ToggleActiveComp => configure_due_app(mut sut.app, DueState { active_comp: !cur.active_comp, ..cur }, sut.app.clock.now_ns, sut.app.host_ns)
+            .ToggleHasLanes => configure_due_app(mut sut.app, DueState { has_lanes: !cur.has_lanes, ..cur }, sut.app.clock.now_ns, sut.app.host_ns)
+            .SetAging(sl) => {
+                if sl == cur.aging { fail verify.Refused {} }
+                configure_due_app(mut sut.app, DueState { aging: sl, ..cur }, sut.app.clock.now_ns, sut.app.host_ns)
+            }
+            .SetToast(sl) => {
+                if sl == cur.toast { fail verify.Refused {} }
+                configure_due_app(mut sut.app, DueState { toast: sl, ..cur }, sut.app.clock.now_ns, sut.app.host_ns)
+            }
+            .HoverEnter => {
+                if cur.place != .Overview || !(cur.hover is .Idle | .Closing) { fail verify.Refused {} }
+                let _ = sut.app.overview.apply(sut.app.s, sut.app.fleet, sut.app.engines, .ApertureEnter { host: 0, computer: P_COMP, y: 120.0, at_ns: sut.app.host_ns })
+            }
+            .HoverLeave => {
+                if cur.place != .Overview || !(cur.hover is .Opening | .Open) { fail verify.Refused {} }
+                let _ = sut.app.overview.apply(sut.app.s, sut.app.fleet, sut.app.engines, .ApertureLeave { at_ns: sut.app.host_ns })
+            }
+            .HoverClose => {
+                if cur.hover == .Idle { fail verify.Refused {} }
+                let _ = sut.app.overview.apply(sut.app.s, sut.app.fleet, sut.app.engines, .ApertureClose)
+            }
+            .AdvanceSmall => {
+                let nt: DueSlot = match cur.toast { .Near => .Past, x => x }
+                configure_due_app(mut sut.app, DueState { toast: nt, axis_overdue: !cur.axis_overdue, ..cur }, DUE_BASE_CLOCK, DUE_BASE_HOST)
+            }
+            .AdvanceBigAndDue => {
+                let advanced_clock = DUE_BASE_CLOCK + 10_000_000_000
+                sut.app.clock.now_ns = advanced_clock
+                sut.app.host_ns = DUE_BASE_HOST + 10_000_000_000u64
+                let had_lanes = !sut.app.lanes.lanes.is_empty()
+                provide { PreviewMock(PreviewHarness {}), ui.desktop.Host.Memory, std.sys.MemFs } {
+                    take(mut sut.app, .Due)
+                }
+                // Verify real post-`take(.Due)` refresh postconditions BEFORE re-anchoring clock / fields!
+                let refresh_ok = true
+                if cur.toast != .None && (sut.app.toasts_until_ns != std.i64.MAX || !sut.app.toasts.is_empty()) {
+                    refresh_ok = false
+                }
+                if cur.place == .Overview && cur.aging != .None && sut.app.lanes.next_change_ns != std.i64.MAX {
+                    refresh_ok = false
+                }
+                if cur.place == .Overview && cur.has_lanes && cur.active_comp && cur.axis_overdue && sut.app.lanes.to_ns != advanced_clock {
+                    refresh_ok = false
+                }
+                if cur.place == .Workspace && cur.aging != .None && sut.app.shown.next_change_ns != std.i64.MAX {
+                    refresh_ok = false
+                }
+                sut.last_due_refresh_ok = refresh_ok
+                // Re-anchor clock to DUE_BASE after verifying real take(.Due) refreshed all due timers.
+                sut.app.clock.now_ns = DUE_BASE_CLOCK
+                sut.app.host_ns = DUE_BASE_HOST
+                if !had_lanes { sut.app.lanes.lanes.clear() }
+                sut.app.lanes.next_change_ns = std.i64.MAX
+                sut.app.shown.next_change_ns = std.i64.MAX
+                sut.app.lanes.to_ns = DUE_BASE_CLOCK
+            }
+        }
+        sut.last_due = sut.app.due_ns()
+        sut.last_host_ns = sut.app.host_ns
+        sut.last_preview_due = sut.app.overview.preview_due_ns()
+    }
+
+    fn observe(sut: Self) -> DueState {
+        let place: DuePlace = if sut.app.s.place == .Overview { .Overview } else { .Workspace }
+        let aging_ts = if place == .Overview { sut.app.lanes.next_change_ns } else { sut.app.shown.next_change_ns }
+        let hover: HoverDue = match sut.app.overview.preview {
+            .Idle => .Idle
+            .Opening { .. } => .Opening
+            .Open { .. } => .Open
+            .Closing { .. } => .Closing
+        }
+        DueState {
+            place
+            active_comp: has_active_computer(sut.app.fleet)
+            has_lanes: !sut.app.lanes.lanes.is_empty()
+            aging: due_slot_of(sut.app.clock.now_ns, aging_ts, false)
+            toast: due_slot_of(sut.app.clock.now_ns, sut.app.toasts_until_ns, true)
+            hover
+            axis_overdue: sut.app.clock.now_ns.saturating_sub(sut.app.lanes.to_ns) >= MINUTE
+        }
+    }
+}
+
+impl verify.Snapshot<DueSutSnap> for DueSut {
+    fn save(sut: Self) -> DueSutSnap {
+        DueSutSnap { state: sut.observe(), clock_ns: sut.app.clock.now_ns, host_ns: sut.app.host_ns }
+    }
+
+    fn restore(mut sut: Self, move snap: DueSutSnap) {
+        configure_due_app(mut sut.app, snap.state, snap.clock_ns, snap.host_ns)
+        sut.last_due = sut.app.due_ns()
+        sut.last_host_ns = sut.app.host_ns
+        sut.last_preview_due = sut.app.overview.preview_due_ns()
+        sut.last_due_refresh_ok = true
+    }
+}
+
+priv fn due_output_sound(post: DueState, code: DueSut) -> bool {
+    if !code.last_due_refresh_ok { return false }
+    let due = code.last_due
+    let host = code.last_host_ns
+    // 1. Idle silence invariant:
+    if due_is_silent(post) {
+        if due != std.u64.MAX { return false }
+        return true
+    }
+    // 2. Hover responsiveness invariant:
+    if due_hover_active(post) {
+        let .Some(p_due) = code.last_preview_due else { return false }
+        if due > p_due { return false }
+        // Hover delay (150ms/220ms) is strictly smaller than aging (2s) & far toast (6s).
+        if post.toast == .None && due != p_due { return false }
+        return true
+    }
+    // 3. Zero busy-spin invariant (no hover active):
+    if post.toast != .None {
+        if due < host.saturating_add(TOAST_FLOOR_NS.to_u64()) { return false }
+    } else {
+        if due < host.saturating_add(AGING_FLOOR_NS.to_u64()) { return false }
+    }
+    // 4. Exact numerical agreement with model delta:
+    match model_due_delta_ns(post, .None) {
+        .None => due == std.u64.MAX
+        .Some(d) => due == host.saturating_add(d)
+    }
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+test "Wave-B Suite 1A: exhaustive model check + Tarjan SCC liveness + Statechart + real App/jobs.blood SUT refinement for open_preview" {
+    let model = PreviewSpec { fault: .None }
+    let sp = verify.spec<PreviewSpec, PreviewState, PreviewAct>(model)
+    let found = sp.try_explore(.{ name: "open_preview_pipeline", deadlock: true })
+    found.verdict.assert_proved()
+    let (states, edges, depth) = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => (states, edges, depth)
+        _ => (0u64, 0u64, 0u32)
+    }
+    assert states >= 300u64 && edges >= 1500u64
+
+    // Tarjan SCC Liveness: KeyInFlight ~> Settled AND NotIdle ~> Idle under weak fairness!
+    let live = sp.try_liveness(found.space, .{ name: "open_preview_liveness" })
+    live.assert_proved()
+    let (live_sccs, live_fair) = match live {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { sccs, fair, .. } } => (sccs, fair)
+        _ => (0u64, 0u64)
+    }
+    assert live_sccs >= 1u64 && live_fair == 0u64
+
+    // Exact SUT refinement against REAL ravine.app.App + jobs.blood + SecretBytes + read_preview_key!
+    let sut = PreviewSut.fresh()
+    let refined = sp.try_refine_out(
+        found.space,
+        mut sut,
+        .{ name: "open_preview_real_sut" },
+        |st: PreviewState| -> PreviewState { st },
+        |pre: PreviewState, a: PreviewAct, code: PreviewSut| -> bool {
+            preview_step_sound(pre, a, code)
+        },
+    )
+    refined.assert_proved()
+    let (r_states, r_edges, r_depth) = match refined {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states: rs, edges: re, depth: rd, .. } } => (rs, re, rd)
+        _ => (0u64, 0u64, 0u32)
+    }
+
+    // @derive(verify.Statechart) Mermaid diagram projection check.
+    let chart: str = verify.Spec.render_statechart(model, "open_preview_pipeline", found)
+    assert chart.contains("stateDiagram-v2\n")
+    assert chart.contains("%% verdict: PROVED open_preview_pipeline")
+    assert chart.contains("[*] --> Idle\n")
+    assert chart.contains("Idle --> Asked :")
+    assert chart.contains("Asked --> KeyInFlight :")
+    assert chart.contains("KeyInFlight --> Open :")
+    assert chart.contains("KeyInFlight --> Idle :")
+    assert chart.contains("Open --> Idle :")
+    assert states >= 396u64 && edges >= 2208u64 && depth == 8u32
+    assert live_sccs >= 225u64 && live_fair == 0u64
+    assert r_states == states && r_edges == edges && r_depth == 7u32
+}
+
+test "Wave-B Suite 1B: fail-first mutation gates catch stale open, rebuild key leak, orphan pending ask, stuck liveness, and pre-fix SUT drop mutant" {
+    let m_stale = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .AllowStaleOpen })
+        .try_explore(.{ name: "preview_stale_mutant", deadlock: true }).verdict
+    let m_leak = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .LeakKeyOnRebuild })
+        .try_explore(.{ name: "preview_leak_mutant", deadlock: true }).verdict
+    let m_orphan = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .OrphanPendingAsk })
+        .try_explore(.{ name: "preview_orphan_mutant", deadlock: true }).verdict
+    let stuck_sp = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .StuckKeyInFlight })
+    let stuck_space = stuck_sp.explore(.{ name: "preview_stuck_mutant", deadlock: true })
+    let m_live = stuck_sp.try_liveness(stuck_space, .{ name: "preview_stuck_live" })
+
+    // Real-SUT negative refinement mutant: reproduces the pre-fix `jobs.blood:705` drop-on-`!current` bug
+    // and proves `try_refine_out` catches it on `rebuild_keep_jobs`!
+    let clean_sp = verify.spec<PreviewSpec, PreviewState, PreviewAct>(PreviewSpec { fault: .None })
+    let clean_space = clean_sp.explore(.{ name: "preview_clean_for_sut_mutant", deadlock: true })
+    let bad_sut = PreviewSut.fresh_pre_fix_mutant()
+    let m_sut_pre_fix = clean_sp.try_refine_out(
+        clean_space,
+        mut bad_sut,
+        .{ name: "preview_sut_pre_fix_mutant" },
+        |st: PreviewState| -> PreviewState { st },
+        |pre: PreviewState, a: PreviewAct, code: PreviewSut| -> bool {
+            preview_step_sound(pre, a, code)
+        },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("allow_stale_open", m_stale, op: .Some("preview"), kind: .Some(.Custom("no_stale_open")))
+        verify.breaks("leak_key_on_rebuild", m_leak, op: .Some("preview"), kind: .Some(.Custom("no_key_leak")))
+        verify.breaks("orphan_pending_ask", m_orphan, op: .Some("preview"), kind: .Some(.Custom("no_orphan_job")))
+        verify.breaks("stuck_key_in_flight", m_live, op: .Some("~>"), kind: .Some(.Liveness))
+        verify.breaks("sut_pre_fix_rebuild_drop", m_sut_pre_fix, op: .Some("rebuild_keep_jobs"), kind: .Some(.ConformDrift))
+    ])
+}
+
+test "Wave-B Suite 3A: exhaustive model check + Tarjan SCC liveness + real App.due_ns() SUT refinement" {
+    let sp = verify.spec<DueSpec, DueState, DueAct>(DueSpec { fault: .None })
+    let found = sp.try_explore(.{ name: "app_due_ns", deadlock: true })
+    found.verdict.assert_proved()
+    let (states, edges) = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => (states, edges)
+        _ => (0u64, 0u64)
+    }
+    assert states >= 500u64 && edges >= 5000u64
+
+    let live = sp.try_liveness(found.space, .{ name: "app_due_ns_liveness" })
+    live.assert_proved()
+    let (live_sccs, live_fair) = match live {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { sccs, fair, .. } } => (sccs, fair)
+        _ => (0u64, 0u64)
+    }
+    assert live_sccs >= 1u64 && live_fair == 0u64
+
+    let sut = DueSut.fresh()
+    let refined = sp.try_refine_out(
+        found.space,
+        mut sut,
+        .{ name: "app_due_ns_real_sut" },
+        |st: DueState| -> DueState { st },
+        |_pre: DueState, _a: DueAct, code: DueSut| -> bool {
+            due_output_sound(code.observe(), code)
+        },
+    )
+    refined.assert_proved()
+    let (d_depth, r_states, r_edges, r_depth) = match (found.verdict, refined) {
+        (
+            verify.Proof.Proved { stats: verify.ProofStats.Graph { depth: md, .. } },
+            verify.Proof.Proved { stats: verify.ProofStats.Graph { states: rs, edges: re, depth: rd, .. } },
+        ) => (md, rs, re, rd)
+        _ => (0u32, 0u64, 0u64, 0u32)
+    }
+    assert states == 640u64 && edges == 7936u64 && d_depth == 9u32
+    assert live_sccs == 4u64 && live_fair == 0u64
+    assert r_states == 640u64 && r_edges == 7936u64 && r_depth == 8u32
+}
+
+test "Wave-B Suite 3B: App.due_ns() extreme i64/u64 clock arithmetic property check & busy-spin regression gate" {
+    verify.property(.{ name: "due_ns_clock_extremes", seed: 703u64, trials: 1000u64 }) { mut t =>
+        let app = App.new()
+        let clock_ns: i64 = match t.pick(7) {
+            0 => 0
+            1 => 1_700_000_000_000_000_000
+            2 => std.i64.MIN
+            3 => std.i64.MIN + 1000
+            4 => std.i64.MAX - 1000
+            5 => std.i64.MAX
+            _ => t.draw<i64>()
+        }
+        let host_ns: u64 = match t.pick(6) {
+            0 => 0u64
+            1 => 10_000_000_000u64
+            2 => std.u64.MAX - 1_000_000_000u64
+            3 => std.u64.MAX - 10_000_000u64
+            4 => std.u64.MAX
+            _ => t.draw<u64>()
+        }
+        let is_overview = t.bool()
+        let active = t.bool()
+        let has_lanes = t.bool()
+        app.clock = ravine.presenter.Clock { now_ns: clock_ns, utc_offset_s: 0 }
+        app.host_ns = host_ns
+        app.s.place = if is_overview { .Overview } else { .Workspace { host: 0, computer: P_COMP } }
+        app.fleet = ravine.presenter.Fleet {
+            hosts: [ravine.presenter.FleetHost {
+                index: 0, is_followed: true, phase: .Live, reason: .None, code: 0
+                computers: [ravine.presenter.FleetComputer { id: P_COMP, name: "atlas", state: if active { .Running } else { .Stopped }, network_mode: .Limited }]
+            }]
+        }
+        app.lanes.lanes = if has_lanes { [ravine.parts.Lane { name: "atlas", from: 0.0, to: 1.0, lifecycle: .Running }] } else { [] }
+        app.lanes.to_ns = match t.pick(4) { 0 => clock_ns, 1 => std.i64.MIN, 2 => std.i64.MAX, _ => t.draw<i64>() }
+        app.toasts_until_ns = match t.pick(4) { 0 => std.i64.MAX, 1 => clock_ns.saturating_sub(500), 2 => clock_ns.saturating_add(1_000_000), _ => t.draw<i64>() }
+        let ag = match t.pick(4) { 0 => std.i64.MAX, 1 => clock_ns.saturating_sub(500), 2 => clock_ns.saturating_add(1_000_000), _ => t.draw<i64>() }
+        app.lanes.next_change_ns = ag
+        app.shown.next_change_ns = ag
+        let hover_on = is_overview && t.pick(4) == 0
+        if hover_on {
+            app.overview.preview = if t.bool() {
+                .Opening { host: 0, computer: P_COMP, y: 100.0, since_ns: host_ns }
+            } else {
+                .Closing { host: 0, computer: P_COMP, y: 100.0, since_ns: host_ns }
+            }
+        }
+        let due = app.due_ns()
+        let has_toast = app.toasts_until_ns < std.i64.MAX
+        let has_aging = ag < std.i64.MAX
+        let has_axis = is_overview && has_lanes && active
+        if !hover_on {
+            if !has_toast && !has_aging && !has_axis {
+                if due != std.u64.MAX { return false }
+            } else if has_toast {
+                if due < host_ns.saturating_add(TOAST_FLOOR_NS.to_u64()) { return false }
+            } else {
+                if due < host_ns.saturating_add(AGING_FLOOR_NS.to_u64()) { return false }
+            }
+        } else {
+            let .Some(pd) = app.overview.preview_due_ns() else { return false }
+            if due > pd { return false }
+        }
+        true
+    }
+
+    // Regression mutant: old 1ms spin formula fails immediately on idle_silence!
+    let m_spin = verify.spec<DueSpec, DueState, DueAct>(DueSpec { fault: .OldOneMsSpin })
+        .try_explore(.{ name: "due_ns_1ms_spin_mutant", deadlock: true }).verdict
+    verify.breaks("old_1ms_spin", m_spin, op: .Some("due_ns"), kind: .Some(.Custom("idle_silence"))).assert_caught()
+}

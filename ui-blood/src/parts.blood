@@ -1,0 +1,2238 @@
+/// What Ravine's window is built from: surfaces, rails, controls, apertures and timelines.
+///
+/// A part takes what it shows and a `Look`, and keeps nothing between frames. A part without a `key`
+/// paints on the open row, column or stack, so it comes before that group's first child. Lengths are in
+/// points, and a place along a timeline runs from 0 at its left end to 1 at its right.
+namespace ravine.parts
+
+/// How every part is drawn. `Look.of` starts one.
+pub struct Look {
+    pub appearance: ravine.theme.Appearance
+    /// The colors of `appearance`.
+    pub palette: ravine.theme.Palette
+    /// Whether the window holds Ravine's Metal surfaces. Without them a surface is a flat fill in a hairline.
+    pub materials: bool = false
+    /// The Mac's Reduce Motion: what would turn stands still.
+    pub reduce_motion: bool = false
+    pub text_face: u8 = ui.FACE_REGULAR
+    pub label_face: u8 = ui.FACE_MEDIUM
+    pub mono_face: u8 = ui.FACE_MONO
+    /// `mono_face` leaning, for what a program says and nobody checked. It stands upright until a window gives
+    /// the look one that leans.
+    pub italic_face: u8 = ui.FACE_MONO
+}
+
+pub fn Look.of(appearance: ravine.theme.Appearance) -> Look { Look { appearance, palette: appearance.palette() } }
+
+// Surfaces
+
+/// The slots `ravine_mac_register_materials` fills.
+priv const MATERIAL_RAISED: u32 = 1
+priv const MATERIAL_RECESSED: u32 = 2
+priv const MATERIAL_RIDGE: u32 = 3
+
+/// The shadow inside a recess, as the linear light the shader dims by.
+priv const RECESS_DARK: f32 = 0.42
+priv const RECESS_LIGHT: f32 = 0.15
+
+/// The shadow of a light key on what it stands on. In the dark its lit edge is enough.
+priv const CONTACT_LIGHT: f32 = 0.12
+
+/// Blood answers whether the mark was taken. It refuses one with a size that is no number, or after the
+/// group's first child, and there is nothing else to draw then.
+priv fn paint<Msg>(mut v: ui.View<Msg>, mark: ui.PaintRect) { let _ = v.paint_rect(mark) }
+
+priv fn fill<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    paint(mut v, ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ink })
+}
+
+priv fn disc<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, radius: f32, ink: ui.Color) {
+    paint(mut v, ui.PaintRect { at: ui.Rect.new(x - radius, y - radius, radius * 2.0, radius * 2.0), fill: ink, radius })
+}
+
+priv fn hoop<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, radius: f32, width: f32, ink: ui.Color, inside: ui.Color) {
+    paint(mut v, ui.PaintRect {
+        at: ui.Rect.new(x - radius, y - radius, radius * 2.0, radius * 2.0)
+        fill: inside, radius, border_w: width, border_color: ink
+    })
+}
+
+/// `edge` is how strongly the shader lights or shades the surface's edge. It travels as the width of a
+/// border, and Blood drops the hairline of a border with no width.
+priv fn plate<Msg>(mut v: ui.View<Msg>, at: ui.Rect, radius: f32, surface: ui.Color, line: ui.Color, material: u32, edge: f32, look: Look) {
+    paint(mut v, ui.PaintRect {
+        at, fill: surface, radius, border_color: line
+        border_w: if look.materials { std.num.max<f32>(edge, 0.001) } else { 1.0 }
+        material: if look.materials { material } else { 0 }
+    })
+}
+
+/// A key or a knob: it stands out of its surface, with light on its top edge.
+pub fn plate_raised<Msg>(mut v: ui.View<Msg>, at: ui.Rect, radius: f32, look: Look) {
+    let (surface, lit) = (look.palette.e3, look.palette.spec_on_e3)
+    let edge = if surface.g < 1.0 { (lit.g - surface.g) / (1.0 - surface.g) } else { 0.0 }
+    if !look.appearance.is_dark() {
+        let shade = ui.Color.from_rgb(0x000000, CONTACT_LIGHT)
+        paint(mut v, ui.PaintRect { at: ui.Rect { y: at.y + 1.0, ..at }, fill: shade, radius })
+    }
+    plate(mut v, at, radius, surface, look.palette.line_on_e3, MATERIAL_RAISED, edge, look)
+}
+
+/// A field or a track, cut into its surface.
+pub fn plate_recess<Msg>(mut v: ui.View<Msg>, at: ui.Rect, radius: f32, look: Look) {
+    let edge = if look.appearance.is_dark() { RECESS_DARK } else { RECESS_LIGHT }
+    plate(mut v, at, radius, look.palette.e0, look.palette.line_on_e0, MATERIAL_RECESSED, edge, look)
+}
+
+/// The floor of a whole instrument, such as the grain bench: cut half as deep as a field.
+pub fn plate_well<Msg>(mut v: ui.View<Msg>, at: ui.Rect, radius: f32, look: Look) {
+    let edge = 0.5 * (if look.appearance.is_dark() { RECESS_DARK } else { RECESS_LIGHT })
+    plate(mut v, at, radius, look.palette.e2, look.palette.line_on_e2, MATERIAL_RECESSED, edge, look)
+}
+
+// Rails
+
+/// What Ravine knows of a line of the record.
+@derive(Copy, Eq, Show)
+pub enum Rail {
+    /// Ravine saw it.
+    Fact
+    /// A program said it, and nobody checked.
+    Report
+    /// The record is missing lines here.
+    Gap
+    /// The app cannot read the line.
+    Unreadable
+}
+
+/// The rail at the left of a row `height` tall. Each kind has its own shape as well as its color, and
+/// rails of rows that follow each other join: `phase` is how far down the list the row starts, so the dots of
+/// a report keep their pitch from row to row. Where the record no longer holds, a `damaged` rail keeps the shape
+/// of its kind, turns carmine and breaks like a chain.
+pub fn epistemic_rail<Msg>(mut v: ui.View<Msg>, rail: Rail, damaged: bool, phase: f32, height: f32, look: Look) {
+    let width = ravine.geometry.EPISTEMIC_RAIL_LINE_WIDTH
+    let x = (ravine.geometry.EPISTEMIC_RAIL_COLUMN_WIDTH - width) / 2.0
+    let ink = if damaged { look.palette.bad } else {
+        match rail {
+            .Fact => look.palette.ink2
+            .Report | .Unreadable => look.palette.ink3
+            .Gap => look.palette.amber
+        }
+    }
+    match rail {
+        .Fact => fill(mut v, x, 0.0, width, height, ink)
+        .Report => {
+            let pitch = ravine.geometry.EPISTEMIC_RAIL_DOT_PITCH
+            let dot = ravine.geometry.EPISTEMIC_RAIL_DOT_SIZE
+            // A dot on the edge of two rows is drawn half by each.
+            let first = (pitch - dot) / 2.0 - (phase - std.f32.floor(phase / pitch) * pitch)
+            for i in 0..(std.f32.ceil(height / pitch) + 1.0).to_u64() {
+                let y = first + i.to_f32() * pitch
+                let (top, bottom) = (std.num.max<f32>(y, 0.0), std.num.min<f32>(y + dot, height))
+                if bottom > top { fill(mut v, x, top, dot, bottom - top, ink) }
+            }
+        }
+        .Gap => {
+            let dash = (height - std.num.min<f32>(ravine.geometry.EPISTEMIC_RAIL_GAP_BREAK, height / 3.0)) / 2.0
+            fill(mut v, x, 0.0, width, dash, ink)
+            fill(mut v, x, height - dash, width, dash, ink)
+        }
+        .Unreadable => {
+            fill(mut v, x - 1.0, 0.0, 1.0, height, ink)
+            fill(mut v, x + width, 0.0, 1.0, height, ink)
+        }
+    }
+    if damaged {
+        fill(mut v, 0.0, height / 2.0 - 3.0, x - 1.0, 1.0, ink)
+        fill(mut v, x + width + 1.0, height / 2.0 + 2.0, x - 1.0, 1.0, ink)
+    }
+}
+
+// Controls
+
+/// A setting as the engine holds it, beside what was last asked for. `is_outside` when turning it on puts
+/// something outside Ravine in control, such as an extension: its knob is Clay while it is on.
+@derive(Copy, Eq)
+pub struct Setting { pub done: bool = false, pub sent: bool = false, pub is_outside: bool = false }
+
+pub fn Setting.in_flight(s: Setting) -> bool { s.sent != s.done }
+
+/// The dashed outline of what was asked for and is not done yet, at `at` in the open stack.
+pub fn ghost_knob<Msg>(mut v: ui.View<Msg>, key: str, at: ui.Rect, radius: f32, look: Look) {
+    let dashes = ui.canvas.StrokeStyle { ink: look.palette.ink2, dash_period: 5.0, dash_duty: 0.6, caps: ui.CAP_DASH }
+    let place = ui.Box { w: .Fixed(at.right()), h: .Fixed(at.bottom()), pad: ui.Insets { left: at.x, top: at.y } }
+    v.stack(key, place) { mut v =>
+        v.decorative()
+        v.canvas_static("outline", ui.Size { w: at.w, h: at.h }) { mut c =>
+            let (near, right, bottom) = (0.5f32, at.w - 0.5, at.h - 0.5)
+            let r = std.num.max<f32>(std.num.min<f32>(radius, std.num.min<f32>(at.w, at.h) / 2.0) - 0.5, 0.0)
+            let turn = std.f32.PI / 2.0
+            c.line(ui.canvas.Pt.new(near + r, near), ui.canvas.Pt.new(right - r, near), dashes)
+            c.arc(ui.canvas.Pt.new(right - r, near + r), r, -turn, 0.0, dashes)
+            c.line(ui.canvas.Pt.new(right, near + r), ui.canvas.Pt.new(right, bottom - r), dashes)
+            c.arc(ui.canvas.Pt.new(right - r, bottom - r), r, 0.0, turn, dashes)
+            c.line(ui.canvas.Pt.new(right - r, bottom), ui.canvas.Pt.new(near + r, bottom), dashes)
+            c.arc(ui.canvas.Pt.new(near + r, bottom - r), r, turn, 2.0 * turn, dashes)
+            c.line(ui.canvas.Pt.new(near, bottom - r), ui.canvas.Pt.new(near, near + r), dashes)
+            c.arc(ui.canvas.Pt.new(near + r, near + r), r, 2.0 * turn, 3.0 * turn, dashes)
+        }
+    }
+}
+
+/// The whole of the open stack as one thing to press, focus and hear. It draws nothing: VoiceOver reads `label`,
+/// then `value`, and Return, Space or VoiceOver sends `msg`.
+priv fn action_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, move msg: Msg) {
+    let unseen = ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR) }
+    v.button_box("action", label, .Fill, .Fill, v.style(unseen), move msg)
+    if !value.is_empty() { v.describe(0u8, value) }
+}
+
+/// A row for a change that was sent and is not done yet, in the words of `ravine.copy.PROGRESS_*`.
+pub fn ghost_row<Msg>(mut v: ui.View<Msg>, key: str, progress: str, width: f32, look: Look) {
+    let height = ravine.theme.LAYOUT_ROW_HEIGHT
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        ghost_knob(mut v, "outline", ui.Rect.new(0.0, 0.0, width, height), ravine.theme.RADIUS_CONTROL, look)
+        v.row("line", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+            v.text("progress", progress, v.style(ui.Style { color: .Some(look.palette.ink2), font }))
+        }
+    }
+}
+
+priv const TOGGLE_WIDTH: f32 = 36.0
+priv const TOGGLE_KNOB: f32 = 16.0
+
+/// A row that turns a setting on or off. The solid knob is where the engine says it is; a dashed one shows
+/// where it was asked to go, and the switch cannot be pressed until the engine agrees. The Mac's VoiceOver reads
+/// only a switch's label and whether it is on, so meanwhile it is a dimmed button whose value is `progress`:
+/// what is under way is read after its name, and no frame joins the two into a text of its own.
+pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, move msg: Msg, look: Look) {
+    optical_toggle_id(mut v, key, label, progress, width, setting, "", move msg, look)
+}
+
+/// Like `optical_toggle`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the interactive control.
+pub fn optical_toggle_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, ax_id: str, move msg: Msg, look: Look) {
+    let track = ui.Rect.new(width - TOGGLE_WIDTH, 4.0, TOGGLE_WIDTH, TOGGLE_KNOB + 4.0)
+    let radius = TOGGLE_KNOB / 2.0
+    let label_w = ui.nonneg_f32(width - TOGGLE_WIDTH - 8.0)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT) }) { mut v =>
+        plate_recess(mut v, track, radius + 2.0, look)
+        let knob = toggle_knob(track, setting.done)
+        if setting.done {
+            disc(mut v, knob.x + radius, knob.y + radius, radius, if setting.is_outside { look.palette.clay } else { look.palette.inv })
+        } else {
+            plate_raised(mut v, knob, radius, look)
+        }
+        let font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        let text_style = v.style(ui.Style { color: .Some(look.palette.ink2), font })
+        if setting.in_flight() {
+            action_area(mut v, label, progress, move msg)
+            v.describe(if setting.done { ui.DISABLED | ui.CHECKED } else { ui.DISABLED }, "")
+            if !ax_id.is_empty() { v.identify(ax_id) }
+            v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
+                v.decorative()
+                cut_text(mut v, "text", label, label_w, text_style)
+            }
+            ghost_knob(mut v, "sent", toggle_knob(track, setting.sent), radius, look)
+        } else {
+            action_area(mut v, label, "", move msg)
+            v.describe_switch(setting.done)
+            if !ax_id.is_empty() { v.identify(ax_id) }
+            v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: TOGGLE_WIDTH + 8.0 } }) { mut v =>
+                v.decorative()
+                cut_text(mut v, "text", label, label_w, text_style)
+            }
+        }
+    }
+}
+
+priv fn toggle_knob(track: ui.Rect, is_on: bool) -> ui.Rect {
+    let x = if is_on { track.right() - TOGGLE_KNOB - 2.0 } else { track.x + 2.0 }
+    ui.Rect.new(x, track.y + 2.0, TOGGLE_KNOB, TOGGLE_KNOB)
+}
+
+@derive(Copy, Eq, Show)
+pub enum ButtonTone {
+    Raised
+    /// The one main action of a panel.
+    Primary
+    /// An action that cannot be undone.
+    Danger
+}
+
+@derive(Copy, Eq, Show)
+pub enum ButtonState {
+    Ready
+    /// It was pressed and the engine is not done: a dashed outline that cannot be pressed again.
+    InFlight
+    /// It loses the color of its tone, on which a dimmed label could not be read.
+    Disabled
+}
+
+priv const CONTROL_HEIGHT: f32 = 26.0
+
+/// How wide a control is around its label.
+priv fn control_width<Msg>(mut v: ui.View<Msg>, label: str, font: ui.Font) -> f32 { std.f32.ceil(v.measure_text(label, font)) + 22.0 }
+
+/// The black or white film that turns `from` into `to` and lets the light and the edges under it through.
+priv fn film(from: ui.Color, to: ui.Color) -> ui.Color {
+    if to.g <= from.g {
+        ui.Color.from_rgb(0x000000, 1.0).with_alpha(1.0 - to.g / from.g)
+    } else {
+        ui.Color.from_rgb(0xffffff, 1.0).with_alpha((to.g - from.g) / (1.0 - from.g))
+    }
+}
+
+/// A button as wide as its label. A main or a dangerous action is a solid fill under its label, and any
+/// other button a raised key.
+pub fn optical_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, 0u8, "", "", move msg, look)
+}
+
+/// Like `optical_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn optical_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, ax_id: str, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, 0u8, "", ax_id, move msg, look)
+}
+
+/// Like `optical_button`, attaching VoiceOver `flags` (such as `ui.CHECKED`) and/or a target `value` directly
+/// onto the button node so VoiceOver's Buttons rotor disambiguates repeated row actions.
+pub fn optical_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, flags, value, "", move msg, look)
+}
+
+/// Like `optical_button_described`, also attaching an explicit macOS `AXIdentifier` (`ax_id`).
+pub fn optical_button_described_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
+    button(mut v, key, label, tone, state, flags, value, ax_id, move msg, look)
+}
+
+/// One of a few things to pick from, as a button: the one picked rises cleanly on an elevated surface,
+/// unselected options sit recessed, and VoiceOver reads which is picked.
+pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked: bool, state: ButtonState, move msg: Msg, look: Look) {
+    let flags = if is_picked { ui.SELECTABLE | ui.SELECTED | ui.CHECKED } else { ui.SELECTABLE }
+    let radius = ravine.theme.RADIUS_CONTROL
+    let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+    let width = control_width(mut v, label, font)
+    let p = look.palette
+    let is_dark = look.appearance.is_dark()
+    if is_picked && state is .Ready {
+        let (bg, border, hover_bg, pressed_bg) = if is_dark {
+            (p.e4, p.line2_on_e4, ui.Color.over_srgb(p.e4, p.ink, 0.05), p.e3)
+        } else {
+            (p.e3, p.line2_on_e3, p.e2, p.e4)
+        }
+        v.button_box(key, label, .Fixed(width), .Fixed(CONTROL_HEIGHT), v.style(ui.Style {
+            bg: .Some(bg), hover_bg: .Some(hover_bg), pressed_bg: .Some(pressed_bg)
+            border_w: 1.0, border: .Some(border)
+            color: .Some(p.ink), radius, font
+        }), move msg)
+        v.describe(flags, "")
+        return
+    }
+    let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        if !(state is .InFlight) { plate_recess(mut v, at, radius, look) }
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(film(p.e0, p.e2))
+            pressed_bg: .Some(ui.Color.clear())
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            hover_border: .Some(p.line2_on_e2)
+            color: .Some(if state is .Ready { p.ink2 } else { p.ink3 })
+            hover_color: .Some(p.ink)
+            radius, font
+        }), move msg)
+        match state {
+            .Ready => v.describe(flags, "")
+            .Disabled => v.describe(ui.DISABLED | flags, "")
+            .InFlight => {
+                v.describe(ui.DISABLED | flags, "In progress")
+                ghost_knob(mut v, "sent", at, radius, look)
+            }
+        }
+    }
+}
+
+/// A compact 24pt close key (`×`) for docks, inspector and modals. VoiceOver reads `label`.
+pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, look: Look) {
+    close_button_id(mut v, key, label, "", move msg, look)
+}
+
+/// Like `close_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn close_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
+    let p = look.palette
+    let size: f32 = 24.0
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
+            pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, font: unseen_font()
+        }), move msg)
+        if !ax_id.is_empty() { v.identify(ax_id) }
+        v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.text_box("glyph", "×", .Fill, .Hug, v.style(ui.Style {
+                color: .Some(p.ink2), font: ui.Font.aligned(ravine.theme.FONT_SIZE_BODY, look.label_face, .Center)
+            }))
+        }
+    }
+}
+
+/// Ravine's 18pt brand mark (`R1` overhang `r` enclosing its Clay core). Decorative; VoiceOver skips it.
+pub fn brand_mark_18<Msg>(mut v: ui.View<Msg>, key: str, look: Look) {
+    let size = ravine.geometry.APERTURE_SIZES_TITLEBAR
+    let s = size / ravine.geometry.BRAND_MARK_VIEW_BOX
+    let p = look.palette
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.decorative()
+        paint(mut v, ui.PaintRect {
+            at: ui.Rect.new(30.0 * s, 29.2 * s, 22.4 * s, 24.4 * s), fill: p.clay, radius: 1.5
+        })
+        v.canvas_static("hood", ui.Size { w: size, h: size }) { mut c =>
+            let hood = ui.canvas.StrokeStyle { width: 11.6 * s, ink: p.ink }
+            c.line(ui.canvas.Pt.new(17.0 * s, 53.4 * s), ui.canvas.Pt.new(17.0 * s, 30.0 * s), hood)
+            c.quad_bezier(
+                ui.canvas.Pt.new(17.0 * s, 30.4 * s),
+                ui.canvas.Pt.new(17.0 * s, 16.2 * s),
+                ui.canvas.Pt.new(32.6 * s, 16.2 * s),
+                hood,
+            )
+            c.line(ui.canvas.Pt.new(32.2 * s, 16.2 * s), ui.canvas.Pt.new(52.2 * s, 16.2 * s), hood)
+        }
+    }
+}
+
+/// The font of a label that only VoiceOver reads, on a control whose words are drawn over it. It takes no
+/// room, in the middle of the control: a rounded key keeps as much surface at each side of it.
+pub fn unseen_font() -> ui.Font { ui.Font.aligned(0.0, ui.FACE_REGULAR, .Center) }
+
+/// A raised key that shows `shown`, such as a shortcut, and that VoiceOver reads as `label`.
+pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, move msg: Msg, look: Look) {
+    optical_key_id(mut v, key, shown, label, 0u8, "", "", move msg, look)
+}
+
+/// Like `optical_key`, with extra VoiceOver `flags` (such as `ui.CHECKED`), optional `value`, and
+/// an optional explicit macOS `AXIdentifier` (`ax_id`).
+pub fn optical_key_id<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
+    let radius = ravine.theme.RADIUS_CONTROL
+    let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+    let width = control_width(mut v, shown, font)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), radius, look)
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(film(look.palette.e3, look.palette.e4))
+            pressed_bg: .Some(film(look.palette.e3, look.palette.e2)), pad: ui.Insets.zero()
+            radius, font: unseen_font()
+        }), move msg)
+        if flags != 0 || !value.is_empty() { v.describe(flags, value) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
+        v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            v.text_box("words", shown, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
+        }
+    }
+}
+
+/// `flags` and `value` say more of the button to VoiceOver, such as that it is checked or which target it acts on.
+priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
+    let radius = ravine.theme.RADIUS_CONTROL
+    let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+    let width = control_width(mut v, label, font)
+    if state is .Ready && !(tone is .Raised) {
+        // White words hold on carmine as it darkens, and would fade as it lightens.
+        let (solid, ink, toward, hover, pressed) = if tone is .Danger {
+            (look.palette.danger_bg, ui.Color.from_rgb(0xffffff, 1.0), ui.Color.from_rgb(0x000000, 1.0), 0.12f32, 0.2f32)
+        } else {
+            (look.palette.inv, look.palette.inv_ink, look.palette.inv_ink, 0.08f32, 0.16f32)
+        }
+        v.button_box(key, label, .Fixed(width), .Fixed(CONTROL_HEIGHT), v.style(ui.Style {
+            bg: .Some(solid)
+            hover_bg: .Some(ui.Color.over_srgb(solid, toward, hover))
+            pressed_bg: .Some(ui.Color.over_srgb(solid, toward, pressed))
+            color: .Some(ink)
+            radius, font
+        }), move msg)
+        if flags != 0 || !value.is_empty() { v.describe(flags, value) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
+        return
+    }
+    let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        if !(state is .InFlight) { plate_raised(mut v, at, radius, look) }
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(film(look.palette.e3, look.palette.e4))
+            pressed_bg: .Some(film(look.palette.e3, look.palette.e2))
+            border_w: 1.0
+            border: .Some(ui.Color.clear())
+            hover_border: .Some(look.palette.line2_on_e4)
+            color: .Some(if state is .Ready { look.palette.ink } else { look.palette.ink3 })
+            radius, font
+        }), move msg)
+        match state {
+            .Ready => {
+                if flags != 0 || !value.is_empty() { v.describe(flags, value) }
+                if !ax_id.is_empty() { v.identify(ax_id) }
+            }
+            .Disabled => {
+                v.describe(ui.DISABLED | flags, value)
+                if !ax_id.is_empty() { v.identify(ax_id) }
+            }
+            .InFlight => {
+                v.describe(ui.DISABLED | flags, "In progress")
+                if !ax_id.is_empty() { v.identify(ax_id) }
+                ghost_knob(mut v, "sent", at, radius, look)
+            }
+        }
+    }
+}
+
+/// How wide `optical_pill` is for `text`.
+pub fn pill_width<Msg>(mut v: ui.View<Msg>, text: str, look: Look) -> f32 {
+    control_width(mut v, text, ui.Font.aligned(ravine.theme.FONT_SIZE_CAPTION, look.mono_face, .Center))
+}
+
+/// A recessed capsule in mono that copies or opens what it names, such as `ssh atlas`.
+pub fn optical_pill<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg, look: Look) {
+    optical_pill_id(mut v, key, text, "", move msg, look)
+}
+
+/// Like `optical_pill`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn optical_pill_id<Msg>(mut v: ui.View<Msg>, key: str, text: str, ax_id: str, move msg: Msg, look: Look) {
+    let radius = CONTROL_HEIGHT / 2.0
+    let font = ui.Font.aligned(ravine.theme.FONT_SIZE_CAPTION, look.mono_face, .Center)
+    let width = control_width(mut v, text, font)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_recess(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), radius, look)
+        v.button_box("action", text, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(film(look.palette.e0, look.palette.e2))
+            pressed_bg: .Some(ui.Color.clear())
+            border_w: 1.0
+            border: .Some(look.palette.line2)
+            hover_border: .Some(look.palette.line2_on_e2)
+            color: .Some(look.palette.ink)
+            radius, font
+        }), move msg)
+        if !ax_id.is_empty() { v.identify(ax_id) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BadgeTone {
+    Quiet
+    /// It waits for the person's answer.
+    Waiting
+    /// It was refused, or the record is damaged.
+    Damaged
+    /// Something outside Ravine is in control. Clay marks nothing else on a badge.
+    Outside
+}
+
+/// How far the words of a tinted badge step from their tint toward `ink`, to be read at 4.5:1 on its wash.
+priv const BADGE_INK_STEP: f32 = 0.2
+
+/// A few words beside a name. It cannot be pressed. Its tint is blended over `e1`.
+pub fn optical_badge<Msg>(mut v: ui.View<Msg>, key: str, text: str, tone: BadgeTone, look: Look) {
+    let (surface, tint) = match tone {
+        .Quiet => (look.palette.e2, look.palette.ink2)
+        .Waiting => (look.palette.amber_wash, look.palette.amber)
+        .Damaged => (look.palette.carmine_wash, look.palette.bad)
+        .Outside => (look.palette.clay_wash, look.palette.clay)
+    }
+    let ink = if tone is .Quiet { tint } else { ui.Color.over_srgb(tint, look.palette.ink, BADGE_INK_STEP) }
+    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style {
+        pad: ui.Insets.xy(6.0, 2.0), bg: .Some(surface), radius: ravine.theme.RADIUS_BADGE
+    }) }) { mut v =>
+        let font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
+        v.text("text", text, v.style(ui.Style { color: .Some(ink), font }))
+    }
+}
+
+/// A heading in capitals, which up to 23 bytes long costs no allocation.
+pub fn small_caps_label<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
+    let font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
+    let capitals = ""
+    for c in text.chars() { capitals.push_char(std.text.upper_char(c)) }
+    v.text(key, capitals, v.style(ui.Style { color: .Some(look.palette.ink3), font }))
+}
+
+/// The shadow under what floats over the page.
+priv const POP_DARK: f32 = 0.5
+priv const POP_LIGHT: f32 = 0.2
+
+/// What a control does, in six words at most. Mount it while the pointer rests on the control, in a stack
+/// with room for it: a stack squeezes what is taller than itself.
+pub fn tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
+    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(look.palette.e3)
+        border_w: 1.0
+        border: .Some(look.palette.line2_on_e3)
+        radius: ravine.theme.RADIUS_CONTROL
+        shadow_blur: 12.0
+        shadow_dy: 4.0
+        shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
+    }) }) { mut v =>
+        let font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+        v.text("text", text, v.style(ui.Style { color: .Some(look.palette.ink), font }))
+    }
+}
+
+/// What a control does, floated over the window or dock without taking clicks. Mount it in a stack that fills
+/// the surface, only while the control is pointed at.
+pub fn floating_tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, at: ui.Insets, justify: ui.Justify, align: ui.Align, look: Look) {
+    v.row(key, ui.Box { h: .Fill, align, justify, pad: at, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        tooltip(mut v, "tip", text, look)
+    }
+}
+
+// Pointers
+
+/// What the pointer or the arrow keys did on a part that shows many things at once.
+@derive(Copy, Eq)
+pub enum Pointing<T> {
+    Hover { at: T }
+    Leave
+    /// A click, once the button is let go, or Return.
+    Open { at: T }
+}
+
+// Aperture
+
+/// The computer's network mode: how far the aperture's gate stands open.
+@derive(Copy, Eq, Show)
+pub enum Boundary { Closed, Limited, Open }
+
+@derive(Copy, Eq, Show)
+pub enum Lifecycle {
+    Running
+    Paused
+    Stopped
+    /// Between two states, such as starting or being restored.
+    Changing
+    /// Nobody can see it now: what shows is the last state read.
+    Unobserved
+}
+
+/// One computer, drawn as a ring whose gate says its network mode and whose inside says what it did.
+@derive(Copy, Eq)
+pub struct Aperture {
+    pub boundary: Boundary
+    pub lifecycle: Lifecycle = .Running
+    /// Nothing happened lately.
+    pub is_idle: bool = false
+    /// A question waits for the person.
+    pub is_waiting: bool = false
+    pub has_gap: bool = false
+    /// It stands for a receipt, a finished span of the record: the chamber draws it in Clay corners and leaves out
+    /// what is true only of a computer now.
+    pub is_receipt: bool = false
+    /// Recent lines of the first three of `ravine.copy.STRATA`: models, tools and files.
+    pub counts: [u32; 3] = [0; 3]
+}
+
+priv fn Aperture.shows_activity(a: Aperture) -> bool { a.is_receipt || a.lifecycle is .Running | .Unobserved }
+
+priv fn Aperture.asks(a: Aperture) -> bool { a.is_waiting && !a.is_receipt }
+
+/// `gate` is half the opening, in radians either side of three o'clock.
+@derive(Copy)
+priv struct Ring { center: f32, radius: f32, width: f32, inner: f32, gate: f32 }
+
+priv fn radians(degrees: f32) -> f32 { degrees * std.f32.PI / 180.0 }
+
+priv fn Ring.of(size: f32, boundary: Boundary) -> Ring {
+    let center = size / 2.0
+    let is_large = size >= ravine.geometry.APERTURE_LOD_THRESHOLDS_LARGE_MIN
+    let unit = size / 28.0
+    let radius = center - (if is_large { 4.2 } else { 2.3 * unit })
+    let width = if is_large { 2.4 } else { std.num.max<f32>(1.45, 1.75 * unit) }
+    let gate = match boundary {
+        .Closed => ravine.geometry.APERTURE_GATE_ANGLES_DEG_CLOSED
+        .Limited => ravine.geometry.APERTURE_GATE_ANGLES_DEG_LIMITED
+        .Open => ravine.geometry.APERTURE_GATE_ANGLES_DEG_OPEN
+    }
+    let inner = radius - width / 2.0 - (if is_large { 6.5 } else { 2.5 * unit })
+    Ring { center, radius, width, inner, gate: radians(gate / 2.0) }
+}
+
+/// The dark chamber, and the two bars of a paused computer.
+priv fn Ring.paint_chamber<Msg>(ring: Ring, mut v: ui.View<Msg>, a: Aperture, look: Look) {
+    disc(mut v, ring.center, ring.center, ring.radius - ring.width / 2.0, look.palette.e0)
+    if a.lifecycle is .Paused && !a.is_receipt {
+        let width = std.num.clamp<f32>(ring.inner * 0.2, 1.6, 5.0)
+        let height = std.num.min<f32>(ring.inner * 0.95, 22.0)
+        for x in [ring.center - width * 1.6, ring.center + width * 0.6] {
+            let at = ui.Rect.new(x, ring.center - height / 2.0, width, height)
+            paint(mut v, ui.PaintRect { at, fill: look.palette.ink2, radius: width / 2.0 })
+        }
+    }
+}
+
+priv fn Ring.arc(ring: Ring, mut c: ui.canvas.Ctx, from: f32, to: f32, stroke: ui.canvas.StrokeStyle) {
+    c.arc(ui.canvas.Pt.new(ring.center, ring.center), ring.radius, from, to, stroke)
+}
+
+/// The ring, over the chamber: dashed when nobody can see the computer, turning while it changes.
+/// `marks` adds the amber arcs of a gap in the record and of a question, which need the room of the chamber.
+priv fn Ring.draw<Msg>(ring: Ring, mut v: ui.View<Msg>, a: Aperture, marks: bool, look: Look) {
+    let end = std.f32.TAU - ring.gate
+    let ink = match a.lifecycle {
+        .Running | .Unobserved => look.palette.ink
+        .Paused => look.palette.ink2
+        .Stopped | .Changing => look.palette.muted_ring
+    }
+    let wall = ui.canvas.StrokeStyle { width: ring.width, ink }
+    v.canvas_static("ring", ui.Size { w: ring.center * 2.0, h: ring.center * 2.0 }) { mut c =>
+        if a.lifecycle is .Unobserved {
+            let dash_period = ring.radius * std.f32.TAU / 10.0
+            ring.arc(mut c, ring.gate, end, ui.canvas.StrokeStyle { dash_period, dash_duty: 0.42, caps: ui.CAP_DASH, ..wall })
+        } else if marks && a.has_gap {
+            let from = radians(ravine.geometry.APERTURE_GAP_ARC_DEG_START)
+            let to = radians(ravine.geometry.APERTURE_GAP_ARC_DEG_END)
+            ring.arc(mut c, ring.gate, from, wall)
+            ring.arc(mut c, from, to, ui.canvas.StrokeStyle { ink: look.palette.amber, ..wall })
+            ring.arc(mut c, to, end, wall)
+        } else {
+            ring.arc(mut c, ring.gate, end, wall)
+        }
+        if a.boundary is .Limited {
+            for angle in [-ring.gate, ring.gate] {
+                let (x, y) = (std.f32.cos(angle), std.f32.sin(angle))
+                let (near, far) = (ring.radius - ring.width, ring.radius + ring.width)
+                c.line(
+                    ui.canvas.Pt.new(ring.center + x * near, ring.center + y * near),
+                    ui.canvas.Pt.new(ring.center + x * far, ring.center + y * far),
+                    wall,
+                )
+            }
+        }
+        if marks && a.asks() {
+            let latch = std.num.max<f32>(ring.gate, radians(16.0))
+            ring.arc(mut c, -latch, latch, ui.canvas.StrokeStyle { ink: look.palette.amber, ..wall })
+        }
+        if a.lifecycle is .Changing {
+            let drift: ui.canvas.Drift = if look.reduce_motion { .Still } else { .Spin { rad_per_s: std.f32.TAU / 1.2 } }
+            let turning = ui.canvas.StrokeStyle { ink: look.palette.ink, drift, ..wall }
+            ring.arc(mut c, -radians(90.0), -radians(46.0), turning)
+        }
+    }
+    v.decorative()
+}
+
+/// The aperture of a titlebar or a list: its ring, and a dot that is hollow when the computer is idle. VoiceOver
+/// passes over it, so the words beside it say the computer's state.
+pub fn aperture_glyph_18<Msg>(mut v: ui.View<Msg>, key: str, a: Aperture, look: Look) {
+    let size = ravine.geometry.APERTURE_SIZES_TITLEBAR
+    let ring = Ring.of(size, a.boundary)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.decorative()
+        ring.paint_chamber(mut v, a, look)
+        if a.shows_activity() {
+            if a.is_idle {
+                hoop(mut v, ring.center, ring.center, 2.6, 1.2, look.palette.ink2, ui.Color.clear())
+            } else {
+                disc(mut v, ring.center, ring.center, 2.4, look.palette.ink)
+            }
+        }
+        ring.draw(mut v, a, false, look)
+    }
+}
+
+/// The aperture of an Overview lane (32 points) or of the spine (34): a bar for models, tools and files,
+/// each as long as its share of the busiest of the three. VoiceOver passes over it.
+pub fn aperture_stratum_32<Msg>(mut v: ui.View<Msg>, key: str, size: f32, a: Aperture, look: Look) {
+    let ring = Ring.of(size, a.boundary)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.decorative()
+        ring.paint_chamber(mut v, a, look)
+        if a.shows_activity() {
+            let peak = std.num.max(a.counts[0], std.num.max(a.counts[1], a.counts[2]))
+            let width = ring.inner * 1.24
+            let height = std.num.max<f32>(2.0, 2.2 * size / 28.0)
+            let track = ui.Color.over_srgb(look.palette.e0, look.palette.ink3, 0.2)
+            for i in 0..a.counts.len() {
+                let y = ring.center + ravine.geometry.APERTURE_STRATUM_BAR_OFFSETS[i] * ring.inner - height / 2.0
+                let at = ui.Rect.new(ring.center - width / 2.0, y, width, height)
+                paint(mut v, ui.PaintRect { at, fill: track, radius: height / 2.0 })
+                if !a.is_idle && a.counts[i] > 0 {
+                    let share = std.f32.pow(a.counts[i].to_f32() / peak.to_f32(), 0.65)
+                    let filled = ui.Rect { w: width * std.num.max<f32>(0.18, share), ..at }
+                    paint(mut v, ui.PaintRect { at: filled, fill: look.palette.ink, radius: height / 2.0 })
+                }
+            }
+        }
+        ring.draw(mut v, a, false, look)
+    }
+}
+
+/// One line of the record in the chamber. The engine places it: `u` runs right and `v` down from the
+/// center, from -1 to 1.
+@derive(Copy, Eq)
+pub struct Particle { pub seq: u64, pub kind: ravine.presenter.LineKind, pub u: f32, pub v: f32 }
+
+/// How far from a particle the pointer still finds it.
+priv const PARTICLE_REACH: f32 = 6.0
+
+/// The word VoiceOver reads for a line.
+priv fn kind_word(kind: ravine.presenter.LineKind) -> str {
+    match kind {
+        .Model => ravine.copy.KINDS_MODEL_CALL_LABEL
+        .Tool => ravine.copy.KINDS_TOOL_CALL_LABEL
+        .File => ravine.copy.KINDS_FILE_CHANGE_LABEL
+        .Host => ravine.copy.KINDS_HOST_REACHED_LABEL
+        .Denied => "Refused host"
+        .Report => ravine.copy.KINDS_REPORT_LABEL
+        .Gap => ravine.copy.KINDS_GAP_LABEL
+        .Unreadable => "Unreadable line"
+    }
+}
+
+/// The chamber of one computer, a particle for each recent line, oldest first, with refused hosts over the
+/// others. `overflow` lines have no particle. `hover` is the line the pointer or the arrow keys read, and the others
+/// step back from it. `label` is the computer and its state in words, for VoiceOver.
+pub fn aperture_chamber_96<Msg>(mut v: ui.View<Msg>, key: str, label: str, a: Aperture, particles: [Particle], overflow: u64, hover: Option<u64>, look: Look, send: |Pointing<u64>| -> Msg) {
+    let size = ravine.geometry.APERTURE_SIZES_POPOVER
+    let ring = Ring.of(size, a.boundary)
+    let shown = if a.shows_activity() { particles } else { particles[0..0] }
+    let read = position(shown, hover)
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        ring.paint_chamber(mut v, a, look)
+        for refused in [false, true] {
+            for i in 0..shown.len() {
+                if (shown[i].kind is .Denied) != refused { continue }
+                let age = (i + 1).to_f32() / shown.len().to_f32()
+                let strength = if refused { 0.95 } else { 0.45 + 0.55 * age }
+                let dim: f32 = if read is .None || read == .Some(i) { 1.0 } else { 0.18 }
+                shown[i].paint(mut v, ring, strength * dim, read == .Some(i), look)
+            }
+        }
+        if a.asks() {
+            let latch = ui.Rect.new(ring.center + ring.inner * 0.84, ring.center - 5.0, 2.8, 10.0)
+            paint(mut v, ui.PaintRect { at: latch, fill: look.palette.amber, radius: 1.4 })
+        }
+        if a.is_receipt { paint_corners(mut v, size, look.palette.clay) }
+        if shown.len() == 0 {
+            action_area(mut v, label, "No recent activity", send(.Leave))
+            v.describe(ui.DISABLED, "")
+        } else {
+            let newest = shown[shown.len() - 1].seq
+            let (word, enter) = match read {
+                .Some(i) => (kind_word(shown[i].kind), Pointing.Open { at: shown[i].seq })
+                .None => ("", Pointing.Hover { at: newest })
+            }
+            action_area(mut v, label, word, send(enter))
+            v.on_input { move e =>
+                let near = nearest_particle(shown, ring, e.x, e.y)
+                match e.kind {
+                    .Down { button: .Left, .. } => .Take
+                    .Up { button: .Left } => match near {
+                        .Some(at) => .Send(send(.Open { at }))
+                        .None => .Take
+                    }
+                    .Move if near != hover => match near {
+                        .Some(at) => .Send(send(.Hover { at }))
+                        .None => .Send(send(.Leave))
+                    }
+                    .Leave if hover is .Some(_) => .Send(send(.Leave))
+                    .Key { key: .Left | .Up, .. } => .Send(send(.Hover { at: shown[(read ?? shown.len()).saturating_sub(1)].seq }))
+                    .Key { key: .Right | .Down, .. } => {
+                        let next = std.num.min((read ?? shown.len()) + 1, shown.len() - 1)
+                        .Send(send(.Hover { at: shown[next].seq }))
+                    }
+                    _ => .Pass
+                }
+            }
+            chamber_words(mut v, ring, overflow, look)
+        }
+        ring.draw(mut v, a, true, look)
+    }
+}
+
+/// Which of `particles` is `line`.
+priv fn position(particles: [Particle], line: Option<u64>) -> Option<u64> {
+    let seq = line?
+    for i in 0..particles.len() { if particles[i].seq == seq { return .Some(i) } }
+    .None
+}
+
+/// The initials of the first three strata down the chamber's left wall, and at its foot how many lines it does
+/// not show.
+priv fn chamber_words<Msg>(mut v: ui.View<Msg>, ring: Ring, overflow: u64, look: Look) {
+    v.stack("words", ui.Box.fill()) { mut v =>
+        v.decorative()
+        let reach = ring.radius - ring.width / 2.0 - 2.0
+        let mark = v.style(ui.Style {
+            color: .Some(look.palette.ink2)
+            font: ui.Font.sized(CHAMBER_FONT_SIZE, look.mono_face)
+        })
+        let offsets = [
+            ravine.geometry.APERTURE_RETICLE_OFFSETS_MODEL
+            ravine.geometry.APERTURE_RETICLE_OFFSETS_TOOL
+            ravine.geometry.APERTURE_RETICLE_OFFSETS_FILE
+        ]
+        for i in 0..offsets.len() {
+            let y = offsets[i] * ring.inner
+            let left = ring.center - std.f32.sqrt(reach * reach - y * y) + 5.0
+            let pad = ui.Insets { left, top: ring.center + y - 6.0 }
+            v.row_ix(i, ui.Box { h: .Fixed(ring.center + y + 6.0), align: .Center, pad }) { mut v =>
+                v.text("initial", ravine.copy.STRATA[i][0..1], mark)
+            }
+        }
+        if overflow > 0 {
+            let foot = ring.center + ring.inner * 0.96 + 4.0
+            v.row("overflow", ui.Box { h: .Fixed(foot), align: .Center, pad: ui.Insets { top: foot - 12.0 } }) { mut v =>
+                v.text_box("count", "+$overflow", .Fill, .Hug, v.style(ui.Style {
+                    color: .Some(look.palette.ink3)
+                    font: ui.Font.aligned(CHAMBER_FONT_SIZE, look.mono_face, .Center)
+                }))
+            }
+        }
+    }
+}
+
+priv const CHAMBER_FONT_SIZE: f32 = 8.5
+
+/// The four corners of a square `size` wide.
+priv fn paint_corners<Msg>(mut v: ui.View<Msg>, size: f32, ink: ui.Color) {
+    let (length, width) = (size * 0.14, 1.1f32)
+    for x in [0.0f32, size - length] {
+        for y in [0.0f32, size - width] { fill(mut v, x, y, length, width, ink) }
+    }
+    for x in [0.0f32, size - width] {
+        for y in [0.0f32, size - length] { fill(mut v, x, y, width, length, ink) }
+    }
+}
+
+/// A report is hollow, a gap is an amber bar and an unreadable line a hollow square, so none of them reads
+/// as a fact.
+priv fn Particle.paint<Msg>(particle: Particle, mut v: ui.View<Msg>, ring: Ring, strength: f32, is_read: bool, look: Look) {
+    let (x, y) = particle.center(ring)
+    let floor = look.palette.e0
+    let color = match particle.kind {
+        .Denied => look.palette.bad
+        .Gap => look.palette.amber
+        .Model | .Tool | .File | .Host | .Report | .Unreadable => look.palette.ink
+    }
+    let ink = ui.Color.over_srgb(floor, color, if is_read { 1.0 } else { strength })
+    match particle.kind {
+        .Model | .Tool | .File | .Host => disc(mut v, x, y, 2.6, ink)
+        .Denied => disc(mut v, x, y, 3.2, ink)
+        .Report => hoop(mut v, x, y, 3.0, 1.3, ink, floor)
+        .Gap => fill(mut v, x - 4.0, y - 1.2, 8.0, 2.4, ink)
+        .Unreadable => paint(mut v, ui.PaintRect {
+            at: ui.Rect.new(x - 3.0, y - 3.0, 6.0, 6.0), fill: floor, border_w: 1.3, border_color: ink
+        })
+    }
+    if is_read { hoop(mut v, x, y, 5.7, 1.2, look.palette.clay, ui.Color.clear()) }
+}
+
+priv fn Particle.center(particle: Particle, ring: Ring) -> (f32, f32) {
+    (ring.center + particle.u * ring.inner, ring.center + particle.v * ring.inner)
+}
+
+priv fn nearest_particle(particles: [Particle], ring: Ring, x: f32, y: f32) -> Option<u64> {
+    let near: Option<u64> = .None
+    let reach = PARTICLE_REACH
+    for particle in particles {
+        let (px, py) = particle.center(ring)
+        let away = std.f32.hypot(px - x, py - y)
+        if away <= reach {
+            near = .Some(particle.seq)
+            reach = away
+        }
+    }
+    near
+}
+
+// Grain bench
+
+/// The marks in `ravine.presenter.GrainColumn.flags` that the bench draws.
+priv const COLUMN_REFUSAL: u8 = 1
+priv const COLUMN_GAP: u8 = 8
+
+/// `is_inherited` is true for a checkpoint of a computer this one was forked from. A receipt can begin
+/// there and cannot end there. `parent` is the checkpoint before it on the causal chain.
+@derive(Copy, Eq)
+pub struct Checkpoint { pub number: u64, pub at: f32, pub is_inherited: bool = false, pub parent: Option<u64> = .None }
+
+/// Whether `from` is a strict ancestor of `to` along `.parent` links (with cycle guard).
+pub fn is_ancestor(checkpoints: [Checkpoint], from: u64, to: u64) -> bool {
+    if from == to { return false }
+    let cur = to
+    for _ in 0..checkpoints.len() {
+        let .Some(ix) = checkpoint_index(checkpoints, cur) else { return false }
+        let .Some(p) = checkpoints[ix].parent else { return false }
+        if p == from { return true }
+        cur = p
+    }
+    false
+}
+
+/// Whether `from` is proven NOT to be a causal ancestor of `to` from `checkpoints` alone.
+/// Returns `false` for `from == 0`, when `from` is a strict ancestor of `to`, or when walking `.parent`
+/// from `to` reaches an unloaded parent ID not in `checkpoints` and `from` itself is not loaded locally
+/// (deferring cross-fork validation to the engine's `ReceiptStatus.NotOnTheWay`).
+pub fn is_proven_off_path(checkpoints: [Checkpoint], from: u64, to: u64) -> bool {
+    if from == 0 { return false }
+    if from == to { return true }
+    let cur = to
+    for _ in 0..checkpoints.len() + 1 {
+        let .Some(ix) = checkpoint_index(checkpoints, cur) else {
+            return cur != to && checkpoint_index(checkpoints, from) is .Some(_)
+        }
+        let .Some(p) = checkpoints[ix].parent else { return true }
+        if p == from { return false }
+        cur = p
+    }
+    true
+}
+
+/// The checkpoints a receipt runs between, `#from → #to`. One that ends at the first checkpoint runs from the
+/// beginning of the record: its `from` is 0, which numbers none.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// The receipt the calipers hold, and the one a drag would open if it ended now.
+@derive(Copy, Eq)
+pub struct Receipt { pub held: Option<Span> = Option.None, pub preview: Option<Span> = Option.None }
+
+/// What a drag on the bench does to its receipt.
+@derive(Copy, Eq)
+pub enum Caliper {
+    Preview { span: Span }
+    Hold { span: Span }
+    /// The drag ended with nothing new to hold.
+    Release
+}
+
+pub fn Receipt.shown(r: Receipt) -> Option<Span> { if r.preview is .Some(_) { r.preview } else { r.held } }
+
+/// How far from a caliper the pointer still takes hold of it, and how far it moves before a press is a drag.
+priv const CALIPER_REACH: f32 = 6.5
+priv const DRAG_SLOP: f32 = 3.0
+
+priv fn bench_x(at: f32, width: f32) -> f32 {
+    let left = ravine.geometry.GRAIN_BENCH_PAD_LEFT
+    std.f32.round(left + at * (width - left - ravine.geometry.GRAIN_BENCH_PAD_RIGHT))
+}
+
+/// Which of `checkpoints` has `number`.
+priv fn checkpoint_index(checkpoints: [Checkpoint], number: u64) -> Option<u64> {
+    for i in 0..checkpoints.len() { if checkpoints[i].number == number { return .Some(i) } }
+    .None
+}
+
+priv fn checkpoint_x(checkpoints: [Checkpoint], number: u64, width: f32) -> Option<f32> {
+    .Some(bench_x(checkpoints[checkpoint_index(checkpoints, number)?].at, width))
+}
+
+/// Where the calipers of `span` stand, or nothing when `to` is not on the bench or `span.from` is proven off-path.
+/// When `span.from` is an unloaded ancestor (e.g. a dropped parent computer), the left caliper pins to the start of the bench.
+priv fn Span.jaws(span: Span, checkpoints: [Checkpoint], width: f32) -> Option<(f32, f32)> {
+    if is_proven_off_path(checkpoints, span.from, span.to) { return .None }
+    let to = checkpoint_x(checkpoints, span.to, width)?
+    let from = if span.from == 0 {
+        bench_x(0.0, width)
+    } else if checkpoint_x(checkpoints, span.from, width) is .Some(x) {
+        x
+    } else {
+        bench_x(0.0, width)
+    }
+    .Some((from, to))
+}
+
+/// The latest non-inherited checkpoint's causal receipt, for an initial arrow-key press on the bench.
+priv fn Span.latest(checkpoints: [Checkpoint]) -> Option<Span> {
+    let i = checkpoints.len()
+    while i > 0 {
+        i -= 1
+        if checkpoints[i].is_inherited { continue }
+        let to = checkpoints[i]
+        return .Some(Span { from: to.parent ?? 0, to: to.number })
+    }
+    .None
+}
+
+priv fn snap_x(at: f32, start_x: f32, end_x: f32) -> f32 {
+    std.f32.round(start_x + at * (end_x - start_x))
+}
+
+/// The causal receipt between checkpoints nearest to `a` and `b` across `[start_x, end_x]`: picks the closest
+/// non-inherited `to` to the right edge, then picks `from` strictly among causal ancestors of `to` closest to
+/// the left edge (never crossing an abandoned restore branch).
+pub fn Span.snap_in(a: f32, b: f32, checkpoints: [Checkpoint], start_x: f32, end_x: f32) -> Option<Span> {
+    let left = std.num.clamp<f32>(std.num.min<f32>(a, b), start_x, end_x)
+    let right = std.num.clamp<f32>(std.num.max<f32>(a, b), start_x, end_x)
+    let to: Option<Checkpoint> = .None
+    let to_away = std.f32.INFINITY
+    for c in checkpoints {
+        if c.is_inherited { continue }
+        let d = (snap_x(c.at, start_x, end_x) - right).abs()
+        if d < to_away { to = .Some(c); to_away = d }
+    }
+    let end = to?
+    let end_pos = snap_x(end.at, start_x, end_x)
+    if left >= end_pos { return .None }
+    let from: Option<Checkpoint> = .None
+    let from_away = std.f32.INFINITY
+    for c in checkpoints {
+        if !is_ancestor(checkpoints, c.number, end.number) { continue }
+        let d = (snap_x(c.at, start_x, end_x) - left).abs()
+        if d < from_away { from = .Some(c); from_away = d }
+    }
+    if from is .Some(start) {
+        if start.at < end.at { return .Some(Span { from: start.number, to: end.number }) }
+        return .None
+    }
+    match end.parent {
+        .None => .Some(Span { from: 0, to: end.number })
+        .Some(p) => if checkpoint_index(checkpoints, p) is .None { .Some(Span { from: p, to: end.number }) } else { .None }
+    }
+}
+
+/// The receipt between the checkpoints nearest to `a` and `b`, whichever is on the left: up to the first one,
+/// from the beginning. A place past an edge of the bench counts as that edge.
+priv fn Span.snap(a: f32, b: f32, checkpoints: [Checkpoint], width: f32) -> Option<Span> {
+    Span.snap_in(a, b, checkpoints, bench_x(0.0, width), bench_x(1.0, width))
+}
+
+/// What a drag from `x0` to `x` makes of the receipt `held` when it began: a caliper under the pointer
+/// moves alone, a press between the two slides both, and any other sweeps a new receipt.
+priv fn Span.drag(held: Option<Span>, x0: f32, x: f32, checkpoints: [Checkpoint], width: f32) -> Option<Span> {
+    if held is .Some(span) {
+        if span.jaws(checkpoints, width) is .Some((a, b)) {
+            let (to_a, to_b) = ((x0 - a).abs(), (x0 - b).abs())
+            if to_a <= CALIPER_REACH && to_a <= to_b { return Span.snap(x, b, checkpoints, width) }
+            if to_b <= CALIPER_REACH { return Span.snap(a, x, checkpoints, width) }
+            if x0 > a && x0 < b {
+                // Both stop when one of them reaches the first or the last checkpoint, or stands at the beginning.
+                let first = if span.from == 0 || checkpoint_index(checkpoints, span.from) is .None { a } else { bench_x(checkpoints[0].at, width) }
+                let last = bench_x(checkpoints[checkpoints.len() - 1].at, width)
+                let by = std.num.clamp<f32>(x - x0, first - a, last - b)
+                return Span.snap(a + by, b + by, checkpoints, width)
+            }
+        }
+    }
+    Span.snap(x0, x, checkpoints, width)
+}
+
+/// The immediate child of `from` on the causal chain toward `to`, strictly before `to`.
+priv fn child_towards(checkpoints: [Checkpoint], from: u64, to: u64) -> Option<u64> {
+    let cur = to
+    for _ in 0..checkpoints.len() {
+        let .Some(ix) = checkpoint_index(checkpoints, cur) else { return .None }
+        let .Some(p) = checkpoints[ix].parent else { return .None }
+        if p == from { return if cur != to { .Some(cur) } else { .None } }
+        cur = p
+    }
+    .None
+}
+
+/// The receipt after an arrow key: Left and Right move its end to the previous or next non-inherited checkpoint
+/// (snapping `from` to the new end's causal parent if `from` is not an ancestor), and Down/Up walk `from` along
+/// the causal ancestor chain of `to` without crossing abandoned restore branches.
+pub fn Span.step(span: Span, key: ui.KeyIn, checkpoints: [Checkpoint]) -> Option<Span> {
+    let to = checkpoint_index(checkpoints, span.to)?
+    if span.from == 0 {
+        if !(key is .Right) { return .None }
+        for i in to + 1..checkpoints.len() {
+            if checkpoints[i].is_inherited { continue }
+            let next = checkpoints[i]
+            let from = if is_ancestor(checkpoints, span.to, next.number) { span.to } else { next.parent ?? 0 }
+            return .Some(Span { from, to: next.number })
+        }
+        return .None
+    }
+    match key {
+        .Left => {
+            let i = to
+            while i > 0 {
+                i -= 1
+                if checkpoints[i].is_inherited { continue }
+                let prev = checkpoints[i]
+                if is_ancestor(checkpoints, span.from, prev.number) {
+                    return .Some(Span { from: span.from, to: prev.number })
+                }
+                if prev.parent is .Some(p) { return .Some(Span { from: p, to: prev.number }) }
+                return .Some(Span { from: 0, to: prev.number })
+            }
+            .None
+        }
+        .Right => {
+            for i in to + 1..checkpoints.len() {
+                if checkpoints[i].is_inherited { continue }
+                let next = checkpoints[i]
+                if is_ancestor(checkpoints, span.from, next.number) {
+                    return .Some(Span { from: span.from, to: next.number })
+                }
+                if next.parent is .Some(p) { return .Some(Span { from: p, to: next.number }) }
+                return .Some(Span { from: 0, to: next.number })
+            }
+            .None
+        }
+        .Down => {
+            let from_ix = checkpoint_index(checkpoints, span.from)?
+            let p = checkpoints[from_ix].parent?
+            let p_ix = checkpoint_index(checkpoints, p)?
+            Span.between(checkpoints, p_ix, to)
+        }
+        .Up => {
+            let child = child_towards(checkpoints, span.from, span.to)?
+            let child_ix = checkpoint_index(checkpoints, child)?
+            Span.between(checkpoints, child_ix, to)
+        }
+        _ => .None
+    }
+}
+
+/// The receipt from one of `checkpoints` to a causal descendant, when it can end there.
+priv fn Span.between(checkpoints: [Checkpoint], from: u64, to: u64) -> Option<Span> {
+    if from >= checkpoints.len() || to >= checkpoints.len() || checkpoints[to].is_inherited { return .None }
+    let (a, b) = (checkpoints[from].number, checkpoints[to].number)
+    if !is_ancestor(checkpoints, a, b) { return .None }
+    .Some(Span { from: a, to: b })
+}
+
+/// A computer's whole record across the window: `checkpoints` in the order they were taken on a rail, a row of
+/// marks for each of `ravine.copy.STRATA`, and Clay calipers around a receipt. From `damage` on, the record no
+/// longer holds. A drag trims the receipt or sweeps a new one, and `send` hears of it as it goes. The arrow keys
+/// trim it too, Return holds it and Escape lets it go. `label` names the bench for VoiceOver.
+/// `scale` optionally holds `(from_ns, to_ns, utc_offset_s)` for the clock scale strip at the foot.
+pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, columns: [ravine.presenter.GrainColumn], checkpoints: [Checkpoint], receipt: Receipt, damage: Option<f32>, scale: Option<(i64, i64, i64)>, look: Look, send: |Caliper| -> Msg) {
+    let height = ravine.geometry.GRAIN_BENCH_HEIGHT
+    let floor = ravine.geometry.GRAIN_BENCH_SCALE_TOP
+    let rail = ravine.geometry.GRAIN_BENCH_RAIL_BASELINE
+    let (start, end) = (bench_x(0.0, width), bench_x(1.0, width))
+    let shown = receipt.shown()
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        plate_well(mut v, ui.Rect.new(0.0, 0.0, width, height), 0.0, look)
+        let jaws: Option<(f32, f32)> = if shown is .Some(span) { span.jaws(checkpoints, width) } else { .None }
+        if jaws is .Some((a, b)) { fill(mut v, a, 0.0, b - a, floor, look.palette.clay_wash_on_e2) }
+        fill(mut v, start, rail, end - start, 1.0, look.palette.ink3)
+        if damage is .Some(at) {
+            let x = bench_x(at, width)
+            fill(mut v, x, 0.0, end - x, floor, look.palette.carmine_wash_on_e2)
+            fill(mut v, x, rail, end - x, 1.0, look.palette.bad)
+            fill(mut v, x - 1.0, 0.0, 2.0, rail, look.palette.bad)
+        }
+        let ink = ui.Color.over_srgb(look.palette.e2, look.palette.ink, 0.86)
+        for i in 0..columns.len() {
+            paint_column(mut v, columns[i], std.f32.floor(start + i.to_f32() * (end - start) / columns.len().to_f32()), ink, look)
+        }
+        for c in checkpoints {
+            let x = bench_x(c.at, width)
+            if c.is_inherited {
+                fill(mut v, x, 6.0, 1.0, 5.0, look.palette.ink2)
+            } else {
+                fill(mut v, x - 1.0, 2.0, 2.0, 9.0, look.palette.ink)
+            }
+        }
+        if jaws is .Some((a, b)) { paint_calipers(mut v, a, b, floor, look) }
+        if !checkpoints.is_empty() && width >= 80.0 {
+            let cp_font = ui.Font.sized(9.0, look.mono_face)
+            let cp_ink = v.style(ui.Style { color: .Some(look.palette.ink2), font: cp_font })
+            v.row("cp_labels", ui.Box { h: .Fixed(12.0), align: .Start }) { mut v =>
+                v.decorative()
+                let cursor: f32 = 0.0
+                for i in 0..checkpoints.len() {
+                    let c = checkpoints[i]
+                    let x = bench_x(c.at, width)
+                    let tag = "#${c.number}"
+                    let tw = std.f32.ceil(v.measure_text(tag, cp_font)) + 2.0
+                    let lx = if x + 4.0 + tw <= width - 2.0 { x + 4.0 } else { x - 4.0 - tw }
+                    if lx >= cursor + 2.0 && lx + tw <= width - 2.0 {
+                        v.row_ix(i, ui.Box { w: .Fixed(lx - cursor + tw), h: .Fixed(12.0), pad: ui.Insets { left: lx - cursor } }) { mut v =>
+                            v.text_box("tag", tag, .Fixed(tw), .Fixed(12.0), cp_ink)
+                        }
+                        cursor = lx + tw
+                    }
+                }
+            }
+        }
+        if scale is .Some((from_ns, to_ns, offset_s)) && to_ns > from_ns && width >= 180.0 {
+            let scale_font = ui.Font.sized(8.5, look.mono_face)
+            let scale_left = v.style(ui.Style { color: .Some(look.palette.ink2), font: scale_font })
+            let scale_mid = v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.aligned(8.5, look.mono_face, .Center) })
+            let scale_right = v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.aligned(8.5, look.mono_face, .Right) })
+            let mid_ns = from_ns + (to_ns - from_ns) / 2
+            v.col("scale_wrap", ui.Box { h: .Fill, pad: ui.Insets { top: floor - 1.0, left: start, right: ravine.geometry.GRAIN_BENCH_PAD_RIGHT } }) { mut v =>
+                v.decorative()
+                v.row("scale", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v =>
+                    v.text_box("start", clock(from_ns, offset_s), .Fill, .Fixed(11.0), scale_left)
+                    v.text_box("mid", clock(mid_ns, offset_s), .Fill, .Fixed(11.0), scale_mid)
+                    v.text_box("end", clock(to_ns, offset_s), .Fill, .Fixed(11.0), scale_right)
+                }
+            }
+        }
+        if shown is .Some(span) {
+            action_area(mut v, label, if span.from == 0 { "Up to #${span.to}" } else { "#${span.from} → #${span.to}" }, send(.Hold { span }))
+        } else {
+            action_area(mut v, label, "", send(.Release))
+        }
+        // Focus-owned Up/Down keep caliper stepping ahead of the workspace list's Up/Down shortcuts,
+        // including at caliper boundaries so pressing Up/Down at a limit does not leak to the list.
+        for pressed in [ui.KeyIn.Up, .Down] {
+            let next = match shown {
+                .Some(span) => span.step(pressed, checkpoints)
+                .None => Span.latest(checkpoints)
+            }
+            if next is .Some(span) {
+                v.on_key(pressed, ui.Mods {}, send(.Preview { span }))
+            } else if receipt.preview is .Some(span) {
+                v.on_key(pressed, ui.Mods {}, send(.Preview { span }))
+            } else {
+                v.on_key(pressed, ui.Mods {}, send(.Release))
+            }
+        }
+        v.on_input { move e =>
+            let .Key { key: pressed, .. } = e.kind else { return .Pass }
+            if pressed is .Escape && receipt.preview is .Some(_) { return .Send(send(.Release)) }
+            if !(pressed is .Left | .Right | .Up | .Down) { return .Pass }
+            let next = match shown {
+                .Some(span) => span.step(pressed, checkpoints)
+                .None => Span.latest(checkpoints)
+            }
+            if next is .Some(span) { .Send(send(.Preview { span })) } else { .Take }
+        }
+        v.on_drag { ev =>
+            // Back where it began, a drag asks for nothing.
+            let span: Option<Span> = if ev.dx.abs() > DRAG_SLOP {
+                Span.drag(receipt.held, ev.start_x - ev.rect.x, ev.x - ev.rect.x, checkpoints, width)
+            } else {
+                .None
+            }
+            match ev.kind {
+                .Start => .None
+                .Move => match span {
+                    .Some(span) => if receipt.preview == .Some(span) { .None } else { .Some(send(.Preview { span })) }
+                    .None => if receipt.preview is .Some(_) { .Some(send(.Release)) } else { .None }
+                }
+                .End => .Some(send(if span is .Some(span) { .Hold { span } } else { .Release }))
+                .Cancel => .Some(send(.Release))
+            }
+        }
+    }
+}
+
+priv fn paint_column<Msg>(mut v: ui.View<Msg>, column: ravine.presenter.GrainColumn, x: f32, ink: ui.Color, look: Look) {
+    let pitch = ravine.geometry.GRAIN_BENCH_STRATUM_PITCH
+    let top = ravine.geometry.GRAIN_BENCH_STRATA_TOP + pitch / 2.0
+    let host = ravine.copy.KINDS_HOST_REACHED_STRATUM.to_f32()
+    let report = ravine.copy.KINDS_REPORT_STRATUM.to_u64()
+    for stratum in 0..report {
+        let count = column.counts[stratum]
+        if count > 0 {
+            let height: f32 = if count == 1 { 2.0 } else if count <= 3 { 3.0 } else { 4.0 }
+            let bar_w: f32 = if count == 1 { 1.5 } else { 2.0 }
+            fill(mut v, x, top + stratum.to_f32() * pitch - height / 2.0, bar_w, height, ink)
+        }
+    }
+    // What a program said and nobody checked is dotted, never a bar.
+    if column.counts[report] > 0 {
+        let y = top + report.to_f32() * pitch
+        fill(mut v, x, y - 1.5, 1.0, 1.0, ink)
+        fill(mut v, x, y + 0.5, 1.0, 1.0, ink)
+    }
+    if (column.flags & COLUMN_REFUSAL) != 0 {
+        fill(mut v, x - 1.0, top + host * pitch - 1.5, 3.0, 1.0, look.palette.bad)
+        fill(mut v, x - 1.0, top + host * pitch + 0.5, 3.0, 1.0, look.palette.bad)
+    }
+    if (column.flags & COLUMN_GAP) != 0 {
+        let floor = ravine.geometry.GRAIN_BENCH_SCALE_TOP
+        for i in 0..(floor / 4.0).to_u64() { fill(mut v, x, i.to_f32() * 4.0, 1.0, 2.0, look.palette.amber) }
+    }
+}
+
+priv fn paint_calipers<Msg>(mut v: ui.View<Msg>, a: f32, b: f32, floor: f32, look: Look) {
+    let clay = look.palette.clay
+    fill(mut v, a, 0.0, b - a, 1.0, clay)
+    fill(mut v, a, floor - 1.0, b - a, 1.0, clay)
+    // The grips of two calipers that nearly touch move apart, so each can be taken.
+    let apart: f32 = if b - a < 8.0 { 2.0 } else { 0.0 }
+    for (jaw, grip) in [(a, a - apart), (b, b + apart)] {
+        fill(mut v, jaw - 1.0, 0.0, 2.0, floor, clay)
+        paint(mut v, ui.PaintRect { at: ui.Rect.new(grip - 3.0, 16.5, 6.0, 14.0), fill: clay, radius: 2.0 })
+        for y in [21.0f32, 23.5, 26.0] { fill(mut v, grip - 1.0, y, 2.0, 1.0, look.palette.e2) }
+    }
+}
+
+// Overview
+
+/// The most columns one lane counts its lines in.
+pub const RIDGE_COLUMNS_MAX: u64 = 4096
+
+/// One computer of the Overview, from where its record starts to where it ends.
+pub struct Lane {
+    /// The computer's name, which VoiceOver reads when the lane is pointed at.
+    pub name: str = ""
+    pub from: f32
+    pub to: f32
+    /// The height of its ridge at evenly spaced points, from `ridge_crest`.
+    pub crest: Vec<f32> = []
+    pub lifecycle: Lifecycle = .Running
+    pub fork: Option<Fork> = Option.None
+    /// Checkpoints on this lane's rail, in chronological order.
+    pub checkpoints: Vec<Checkpoint> = []
+    /// Record gap moments along the shared axis (`0.0..=1.0`), from `Query.GrainGaps`.
+    pub gap_ats: Vec<f32> = []
+}
+
+/// Where a computer left the one it was forked from, which is lane number `parent`. A fork from itself or from a
+/// lane that is not there is not drawn.
+@derive(Copy, Eq)
+pub struct Fork { pub parent: u64, pub at: f32 }
+
+/// A moment on a lane.
+@derive(Copy, Eq)
+pub struct Place { pub lane: u64, pub at: f32 }
+
+/// A receipt span (or Shift+click anchor when `from == to`) on one lane of Overview.
+@derive(Copy, Eq, Show)
+pub struct LaneSpan { pub lane: u64, pub from: u64, pub to: u64 }
+
+/// What the pointer or keyboard did on Overview's lanes.
+@derive(Copy, Eq)
+pub enum OverviewAction {
+    Hover { at: Place }
+    Leave
+    Open { at: Place }
+    Sweep(Option<LaneSpan>)
+    OpenReceipt(LaneSpan)
+}
+
+priv fn Lifecycle.strength(lifecycle: Lifecycle) -> f32 {
+    match lifecycle {
+        .Running | .Changing => 0.94
+        .Paused => 0.67
+        .Unobserved => 0.55
+        .Stopped => 0.5
+    }
+}
+
+/// The ridge of a lane, from 0 to 1, for how many facts each of its columns holds. A lone burst spreads
+/// over its neighbors, and a quiet record stays low. Call it when the record grows, not in each frame.
+pub fn ridge_crest(counts: [u64]) -> Vec<f32> requires counts.len() <= RIDGE_COLUMNS_MAX {
+    let busiest: u64 = 1
+    for n in counts { busiest = std.num.max(busiest, n) }
+    let radius = ravine.geometry.OVERVIEW_TIMELINE_RIDGE_SMOOTH_RADIUS
+    let weight = ravine.geometry.OVERVIEW_TIMELINE_RIDGE_SMOOTH_WEIGHT
+    let reach = (radius + 1).to_f32()
+    let peak = ravine.geometry.OVERVIEW_TIMELINE_RIDGE_PEAK_FLOOR
+    let crest = Vec.with_capacity<f32>(counts.len())
+    for i in 0..counts.len() {
+        let near: f32 = 0.0
+        for k in i.saturating_sub(radius)..std.num.min(counts.len(), i + radius + 1) {
+            let away = std.num.max(i, k) - std.num.min(i, k)
+            near += counts[k].to_f32() * (reach - away.to_f32())
+        }
+        let height = (near / (reach * reach) * weight + counts[i].to_f32() * (1.0 - weight)) / busiest.to_f32()
+        crest.push(height)
+        peak = std.num.max<f32>(peak, height)
+    }
+    for height in mut crest { height = std.f32.pow(height / peak, ravine.geometry.OVERVIEW_TIMELINE_RIDGE_EXPONENT) }
+    crest
+}
+
+/// The color a lane is drawn on. A lane under the pointer lights up.
+priv fn lane_surface(lane: u64, hover: Option<Place>, look: Look) -> ui.Color {
+    if hover is .Some(place) { if place.lane == lane { return look.palette.e2 } }
+    look.palette.e1
+}
+
+/// The fork that lane `i` shows.
+priv fn fork_of(lanes: [Lane], i: u64) -> Option<Fork> {
+    let fork = lanes[i].fork?
+    if fork.parent < lanes.len() && fork.parent != i { .Some(fork) } else { .None }
+}
+
+/// How far the Left and Right arrows move along a lane, in points.
+priv const PLACE_STEP: f32 = 8.0
+/// How far from a checkpoint tick on Overview a click still hits that checkpoint.
+priv const CHECKPOINT_REACH: f32 = 8.0
+
+priv fn hit_checkpoint(checkpoints: [Checkpoint], x: f32, width: f32) -> Option<Checkpoint> {
+    let best: Option<Checkpoint> = .None
+    let dist = CHECKPOINT_REACH
+    for c in checkpoints {
+        let d = (std.f32.round(ui.clamp01(c.at) * width) - x).abs()
+        if d <= dist {
+            best = .Some(c)
+            dist = d
+        }
+    }
+    best
+}
+
+/// Every computer on one axis of time: each lane's activity as a ridge on its rail, checkpoint ticks,
+/// amber record-gap ticks, live Clay sweep preview, and forks between lanes. `hover` follows the pointer
+/// or arrow keys, `selected` holds the moment picked in History, and `sweep` holds a dragged span or
+/// Shift+click anchor. Clicking a checkpoint or sweeping across checkpoints opens that receipt; clicking
+/// elsewhere or pressing Return opens the lane. `label` names the whole for VoiceOver.
+pub fn overview_ridge<Msg>(
+    mut v: ui.View<Msg>, key: str, label: str, width: f32, lanes: [Lane],
+    hover: Option<Place>, selected: Option<Place>, sweep: Option<LaneSpan>,
+    look: Look, send: |OverviewAction| -> Msg,
+) {
+    let pitch = ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT
+    let height = lanes.len().to_f32() * pitch
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+        // Each kind of mark is painted for all lanes at once: a change of material costs the GPU a new draw call.
+        for i in 0..lanes.len() {
+            let y = i.to_f32() * pitch
+            fill(mut v, 0.0, y, width, pitch, lane_surface(i, hover, look))
+            fill(mut v, 0.0, y + pitch - 1.0, width, 1.0, look.palette.line)
+        }
+        for i in 0..lanes.len() { lanes[i].paint_ridge(mut v, i.to_f32() * pitch, width, lane_surface(i, hover, look), look) }
+        let has_forks = false
+        for i in 0..lanes.len() {
+            let fork = fork_of(lanes, i)
+            has_forks = has_forks || fork is .Some(_)
+            let start = if fork is .Some(fork) { lanes[i].landing(fork, width) } else { lanes[i].from * width }
+            let rail = ravine.geometry.OVERVIEW_TIMELINE_RAIL_STROKE_WIDTH
+            fill(mut v, start, rail_y(i) - rail / 2.0, lanes[i].to * width - start, rail, look.palette.ink2)
+        }
+        // Batched amber gap ticks across all lanes.
+        for i in 0..lanes.len() {
+            let top = i.to_f32() * pitch + 2.0
+            let dashes = ((pitch - 4.0) / 4.0).to_u64()
+            for g in lanes[i].gap_ats {
+                let x = std.f32.round(ui.clamp01(g) * width)
+                for d in 0..dashes { fill(mut v, x, top + d.to_f32() * 4.0, 1.0, 2.0, look.palette.amber) }
+            }
+        }
+        // Batched checkpoint ticks across all lanes (own vs inherited).
+        for i in 0..lanes.len() {
+            let ry = rail_y(i)
+            for c in lanes[i].checkpoints {
+                let x = std.f32.round(ui.clamp01(c.at) * width)
+                if c.is_inherited {
+                    fill(mut v, x, ry - 3.0, 1.0, 6.0, look.palette.ink2)
+                } else {
+                    fill(mut v, x - 1.0, ry - 5.0, 2.0, 10.0, look.palette.ink)
+                }
+            }
+        }
+        // Live drag-sweep Clay receipt band or Shift+click anchor tick.
+        if sweep is .Some(span) && span.lane < lanes.len() {
+            let lane_cps = lanes[span.lane].checkpoints
+            if checkpoint_index(lane_cps, span.to) is .Some(to_ix) {
+                let sy = span.lane.to_f32() * pitch
+                let b = std.f32.round(ui.clamp01(lane_cps[to_ix].at) * width)
+                if span.from == span.to {
+                    fill(mut v, b - 1.0, sy, 2.0, pitch - 1.0, look.palette.clay)
+                } else {
+                    let a = if span.from == 0 {
+                        std.f32.round(ui.clamp01(lanes[span.lane].from) * width)
+                    } else if checkpoint_index(lane_cps, span.from) is .Some(from_ix) {
+                        std.f32.round(ui.clamp01(lane_cps[from_ix].at) * width)
+                    } else {
+                        std.f32.round(ui.clamp01(lanes[span.lane].from) * width)
+                    }
+                    if a < b {
+                        fill(mut v, a, sy, b - a, pitch - 1.0, look.palette.clay_wash_on_e2)
+                        fill(mut v, a - 1.0, sy, 2.0, pitch - 1.0, look.palette.clay)
+                        fill(mut v, b - 1.0, sy, 2.0, pitch - 1.0, look.palette.clay)
+                    }
+                }
+            }
+        }
+        if lanes.len() > 0 {
+            let place = hover ?? selected ?? Place { lane: 0, at: 1.0 }
+            let lane = std.num.min(place.lane, lanes.len() - 1)
+            let value = if hover is .Some(_) { lanes[lane].name } else { "" }
+            action_area(mut v, label, value, send(.Open { at: Place { lane, ..place } }))
+            v.on_input { move e =>
+                let under = Place { lane: std.num.min((ui.nonneg_f32(e.y) / pitch).to_u64(), lanes.len() - 1), at: ui.clamp01(e.x / width) }
+                match e.kind {
+                    .Down { button: .Left, .. } if e.mods.shift => {
+                        let lane_cps = lanes[under.lane].checkpoints
+                        if hit_checkpoint(lane_cps, e.x, width) is .Some(c) && !c.is_inherited {
+                            if sweep is .Some(prev) && prev.lane == under.lane && prev.from == prev.to {
+                                if is_ancestor(lane_cps, prev.from, c.number) {
+                                    return .Send(send(.OpenReceipt(LaneSpan { lane: under.lane, from: prev.from, to: c.number })))
+                                }
+                                if is_ancestor(lane_cps, c.number, prev.from) {
+                                    return .Send(send(.OpenReceipt(LaneSpan { lane: under.lane, from: c.number, to: prev.from })))
+                                }
+                            }
+                            if selected is .Some(sel) && sel.lane == under.lane {
+                                if hit_checkpoint(lane_cps, sel.at * width, width) is .Some(anchor) && is_ancestor(lane_cps, anchor.number, c.number) {
+                                    return .Send(send(.OpenReceipt(LaneSpan { lane: under.lane, from: anchor.number, to: c.number })))
+                                }
+                            }
+                            return .Send(send(.Sweep(.Some(LaneSpan { lane: under.lane, from: c.number, to: c.number }))))
+                        }
+                        .Pass
+                    }
+                    .Move => if hover is .Some(last) && last.is_beside(under, width) { .Pass } else { .Send(send(.Hover { at: under })) }
+                    .Leave if hover is .Some(_) => .Send(send(.Leave))
+                    .Key { key: .Up, .. } => .Send(send(.Hover { at: Place { lane: lane.saturating_sub(1), ..place } }))
+                    .Key { key: .Down, .. } => .Send(send(.Hover { at: Place { lane: std.num.min(lane + 1, lanes.len() - 1), ..place } }))
+                    .Key { key: .Left, .. } => .Send(send(.Hover { at: Place { lane, at: ui.clamp01(place.at - PLACE_STEP / width) } }))
+                    .Key { key: .Right, .. } => .Send(send(.Hover { at: Place { lane, at: ui.clamp01(place.at + PLACE_STEP / width) } }))
+                    _ => .Pass
+                }
+            }
+            v.on_drag { ev =>
+                let start_lane = std.num.min((ui.nonneg_f32(ev.start_y - ev.rect.y) / pitch).to_u64(), lanes.len() - 1)
+                let is_drag = ev.dx.abs() > DRAG_SLOP
+                let dragged: Option<LaneSpan> = if is_drag {
+                    match Span.snap_in(ev.start_x - ev.rect.x, ev.x - ev.rect.x, lanes[start_lane].checkpoints, 0.0, width) {
+                        .Some(span) => .Some(LaneSpan { lane: start_lane, from: span.from, to: span.to })
+                        .None => .None
+                    }
+                } else { .None }
+                match ev.kind {
+                    .Start => .None
+                    .Move => match dragged {
+                        .Some(next) => if sweep == .Some(next) { .None } else { .Some(send(.Sweep(.Some(next)))) }
+                        .None => if sweep is .Some(cur) && cur.from != cur.to { .Some(send(.Sweep(.None))) } else { .None }
+                    }
+                    .End => if is_drag {
+                        if dragged is .Some(span) { .Some(send(.OpenReceipt(span))) }
+                        else if sweep is .Some(_) { .Some(send(.Sweep(.None))) }
+                        else { .None }
+                    } else if ev.dy.abs() > DRAG_SLOP {
+                        if sweep is .Some(_) { .Some(send(.Sweep(.None))) } else { .None }
+                    } else {
+                        let (lx, ly) = (ev.x - ev.rect.x, ev.y - ev.rect.y)
+                        if !ui.Rect.new(0.0, 0.0, width, height).contains(lx, ly) {
+                            return if sweep is .Some(_) { .Some(send(.Sweep(.None))) } else { .None }
+                        }
+                        let under = Place { lane: std.num.min((ui.nonneg_f32(ly) / pitch).to_u64(), lanes.len() - 1), at: ui.clamp01(lx / width) }
+                        if hit_checkpoint(lanes[under.lane].checkpoints, lx, width) is .Some(c) && !c.is_inherited {
+                            .Some(send(.OpenReceipt(LaneSpan { lane: under.lane, from: c.parent ?? 0, to: c.number })))
+                        } else {
+                            .Some(send(.Open { at: under }))
+                        }
+                    }
+                    .Cancel => if sweep is .Some(_) { .Some(send(.Sweep(.None))) } else { .None }
+                }
+            }
+        }
+        if has_forks { draw_forks(mut v, width, lanes, hover, look) }
+        let has_cp = lanes.any { lane => !lane.checkpoints.is_empty() }
+        if has_cp && width >= 80.0 {
+            let cp_font = ui.Font.sized(9.0, look.mono_face)
+            let cp_ink = v.style(ui.Style { color: .Some(look.palette.ink2), font: cp_font })
+            v.col("cp_labels", ui.Box.fill()) { mut v =>
+                v.decorative()
+                for i in 0..lanes.len() {
+                    let cps = lanes[i].checkpoints
+                    v.row_ix(i, ui.Box { h: .Fixed(pitch), align: .End, pad: ui.Insets { bottom: 2.0 } }) { mut v =>
+                        let cursor: f32 = 0.0
+                        for k in 0..cps.len() {
+                            let c = cps[k]
+                            if c.is_inherited { continue }
+                            let x = std.f32.round(ui.clamp01(c.at) * width)
+                            let tag = "#${c.number}"
+                            let tw = std.f32.ceil(v.measure_text(tag, cp_font)) + 2.0
+                            let has_fork_here = false
+                            for j in 0..lanes.len() {
+                                if fork_of(lanes, j) is .Some(fk) && fk.parent == i && (fk.at * width - x).abs() <= 10.0 {
+                                    has_fork_here = true
+                                }
+                            }
+                            let lx = if !has_fork_here && x + 4.0 + tw <= width - 2.0 { x + 4.0 } else { x - 4.0 - tw }
+                            if lx >= cursor + 2.0 && lx + tw <= width - 2.0 {
+                                v.row_ix(k, ui.Box { w: .Fixed(lx - cursor + tw), h: .Fixed(12.0), pad: ui.Insets { left: lx - cursor } }) { mut v =>
+                                    v.text_box("tag", tag, .Fixed(tw), .Fixed(12.0), cp_ink)
+                                }
+                                cursor = lx + tw
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if hover is .Some(_) || selected is .Some(_) {
+            v.stack("crosshair", ui.Box.fill()) { mut v =>
+                v.decorative()
+                if hover is .Some(place) { fill(mut v, std.f32.round(place.at * width), 0.0, 1.0, height, look.palette.ink3) }
+                if selected is .Some(place) {
+                    let x = std.f32.round(place.at * width)
+                    fill(mut v, x, 0.0, 1.0, height, look.palette.clay)
+                    if place.lane < lanes.len() {
+                        hoop(mut v, x + 0.5, rail_y(place.lane), 3.5, 1.0, look.palette.clay, lane_surface(place.lane, hover, look))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether two moments are drawn on the same point of the same lane.
+priv fn Place.is_beside(a: Place, b: Place, width: f32) -> bool {
+    a.lane == b.lane && std.f32.round(a.at * width) == std.f32.round(b.at * width)
+}
+
+/// The middle of a lane's rail.
+priv fn rail_y(lane: u64) -> f32 {
+    lane.to_f32() * ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT + ravine.geometry.OVERVIEW_TIMELINE_RAIL_OFFSET + 0.5
+}
+
+/// Where the bend of a lane's fork meets its rail.
+priv fn Lane.landing(lane: Lane, fork: Fork, width: f32) -> f32 {
+    let start = fork.at * width
+    start + std.num.clamp<f32>(lane.from * width - start, 6.0, ravine.geometry.OVERVIEW_TIMELINE_FORK_MAX_ELBOW)
+}
+
+/// One quad for each column of the ridge. The shader draws its eight contours between the heights of the
+/// column's two edges, which travel as the corner radius and the width of the border. It blends its ink over
+/// the color the lane stands on, which travels as the color of the border, in sRGB as the flat ridge does.
+priv fn Lane.paint_ridge<Msg>(lane: Lane, mut v: ui.View<Msg>, y: f32, width: f32, surface: ui.Color, look: Look) {
+    let offset = ravine.geometry.OVERVIEW_TIMELINE_RAIL_OFFSET
+    let tallest = offset - ravine.geometry.OVERVIEW_TIMELINE_RIDGE_TOP_INSET
+    let base = y + offset
+    let ink = ui.Color.over_srgb(surface, look.palette.ink2, lane.lifecycle.strength())
+    let body = ui.Color.over_srgb(surface, ink, ravine.geometry.OVERVIEW_TIMELINE_RIDGE_FILL_OPACITY)
+    let step = (lane.to - lane.from) * width / std.num.max<f32>(lane.crest.len().to_f32() - 1.0, 1.0)
+    for i in 1..lane.crest.len() {
+        let (h0, h1) = (lane.crest[i - 1] * tallest, lane.crest[i] * tallest)
+        let x = lane.from * width + (i - 1).to_f32() * step
+        let middle = (h0 + h1) / 2.0
+        if middle <= 0.0 { continue }
+        if look.materials {
+            paint(mut v, ui.PaintRect {
+                at: ui.Rect.new(x, base - tallest, step, tallest)
+                fill: ink, radius: h0, border_w: h1, border_color: surface, material: MATERIAL_RIDGE
+            })
+        } else {
+            fill(mut v, x, base - middle, step, middle, body)
+            fill(mut v, x, base - middle, step, 1.0, ink)
+        }
+    }
+}
+
+/// How many lanes share one canvas. A fork takes six strokes at most, and a canvas holds 256.
+priv const LANES_PER_CANVAS: u64 = 42
+
+/// A fork bends from its parent's rail to its own over a halo in the color of the lanes it crosses, so the
+/// ridges it passes stay apart from it. The lane under the pointer has a color of its own.
+priv fn draw_forks<Msg>(mut v: ui.View<Msg>, width: f32, lanes: [Lane], hover: Option<Place>, look: Look) {
+    let pitch = ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT
+    let line = ui.canvas.StrokeStyle { width: ravine.geometry.OVERVIEW_TIMELINE_FORK_STROKE_WIDTH, ink: look.palette.ink2 }
+    let halo = ui.canvas.StrokeStyle { width: ravine.geometry.OVERVIEW_TIMELINE_FORK_HALO_WIDTH, ink: look.palette.e1 }
+    let lit = ui.canvas.StrokeStyle { ink: look.palette.e2, ..halo }
+    v.stack("forks", ui.Box.fill()) { mut v =>
+        v.decorative()
+        for page in 0..(lanes.len() + LANES_PER_CANVAS - 1) / LANES_PER_CANVAS {
+            v.canvas_static("$page", ui.Size { w: width, h: lanes.len().to_f32() * pitch }) { mut c =>
+                let from = page * LANES_PER_CANVAS
+                for i in from..std.num.min(from + LANES_PER_CANVAS, lanes.len()) {
+                    let .Some(fork) = fork_of(lanes, i) else { continue }
+                    let start = ui.canvas.Pt.new(fork.at * width, rail_y(fork.parent))
+                    let end = ui.canvas.Pt.new(lanes[i].landing(fork, width), rail_y(i))
+                    draw_fork(mut c, start, end, halo)
+                    if hover is .Some(place) {
+                        if place.lane >= std.num.min(fork.parent, i) && place.lane <= std.num.max(fork.parent, i) {
+                            c.set_clip(ui.Rect.new(0.0, place.lane.to_f32() * pitch, width, pitch))
+                            draw_fork(mut c, start, end, lit)
+                            c.clear_clip()
+                        }
+                    }
+                    draw_fork(mut c, start, end, line)
+                }
+            }
+        }
+    }
+}
+
+/// Two quarter bends, level at both ends.
+priv fn draw_fork(mut c: ui.canvas.Ctx, start: ui.canvas.Pt, end: ui.canvas.Pt, stroke: ui.canvas.StrokeStyle) {
+    let middle = ui.canvas.Pt.mid(start, end)
+    c.quad_bezier(start, ui.canvas.Pt.new(middle.x, start.y), middle, stroke)
+    c.quad_bezier(middle, ui.canvas.Pt.new(middle.x, end.y), end, stroke)
+}
+
+// Controls that more than one screen draws
+
+/// Whether a control that stays pressed is: `On` for one that is picked, `Open` for one whose menu or panel is open.
+@derive(Copy, Eq, Show)
+pub enum Held { Off, On, Open }
+
+/// A one-point line in the open group, before its first child.
+pub fn hairline<Msg>(mut v: ui.View<Msg>, at: ui.Rect, look: Look) { fill(mut v, at.x, at.y, at.w, at.h, look.palette.line) }
+
+/// A line one point thick across its column, as a child of its own.
+pub fn rule<Msg>(mut v: ui.View<Msg>, key: str, color: ui.Color) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(color) }) })
+}
+
+/// The style of words in one ink, size and face.
+pub fn ink<Msg>(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+/// The time of day of `ns` on a clock `offset` seconds east of UTC.
+pub fn clock(ns: i64, offset: i64) -> str {
+    std.time.format_time(std.time.at_offset(std.time.Timestamp { ns }, offset).time)
+}
+
+/// `n` with a comma between its thousands.
+pub fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let (head, tail) = (grouped(n / 1000), n % 1000)
+    if tail < 10 { "$head,00$tail" } else if tail < 100 { "$head,0$tail" } else { "$head,$tail" }
+}
+
+priv fn label_font(look: Look) -> ui.Font { ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center) }
+
+/// How wide a button of these parts is for `label`.
+pub fn button_width<Msg>(mut v: ui.View<Msg>, label: str, look: Look) -> f32 { control_width(mut v, label, label_font(look)) }
+
+/// `text` on one line `width` wide. One that is longer is cut after a whole letter, as a person reads
+/// letters, and an ellipsis after it says so. A width below nothing is nothing.
+pub fn cut_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, width: f32, style: ui.StyleId) {
+    let room = ui.nonneg_f32(width)
+    let font = v.lookup_style(style).font
+    let height = std.f32.ceil(font.effective_pt() * 1.35)
+    let end = fitting(mut v, text, font, room)
+    if end == text.len() {
+        v.text_box(key, text, .Fixed(room), .Fixed(height), style)
+        return
+    }
+    // A place too narrow for the ellipsis alone holds nothing: what would overrun it is not drawn.
+    if v.measure_text(ELLIPSIS, font) > room {
+        v.spacer(key, .Fixed(room), .Fixed(height))
+        return
+    }
+    v.stack(key, ui.Box { w: .Fixed(room), h: .Fixed(height) }) { mut v =>
+        v.text_box("full", text, .Fill, .Fill, v.style(ui.Style { font: unseen_font() }))
+        v.row("shown", ui.Box { w: .Fixed(room), h: .Fixed(height) }) { mut v =>
+            v.decorative()
+            let shown: view str = text[0..end]
+            v.text("cut", shown, style)
+            v.text("more", ELLIPSIS, style)
+        }
+    }
+}
+
+priv const ELLIPSIS: str = "…"
+
+/// Whether `text` is drawn whole on one line `width` wide, in the font of `style`.
+pub fn fits<Msg>(mut v: ui.View<Msg>, text: str, width: f32, style: ui.StyleId) -> bool {
+    let font = v.lookup_style(style).font
+    v.measure_text(text, font) <= ui.nonneg_f32(width)
+}
+
+/// How many bytes of `text` fit in `width` without an ellipsis, breaking cleanly after `?`, `&`, or `/`
+/// near the end of line 1 when wrapping URLs. Always advances by at least one grapheme cluster on
+/// non-empty input with positive width, and never splits a UTF-8 codepoint or grapheme cluster. Allocates nothing.
+pub fn fit_prefix<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    let room = ui.nonneg_f32(width)
+    if v.measure_text(text, font) <= room { return text.len() }
+    let (low, high) = (0u64, text.len())
+    loop {
+        if high <= low { break }
+        let half = ui.snap_utf8_cluster(text, 0, text.len(), low + (high - low) / 2)
+        let middle = if half > low { half } else { ui.snap_utf8_cluster(text, 0, text.len(), high - 1) }
+        if middle <= low { break }
+        let shown: view str = text[0..middle]
+        if v.measure_text(shown, font) <= room { low = middle } else { high = middle }
+    }
+    if low == 0 {
+        return if room > 0.0 && !text.is_empty() { ui.next_utf8_cluster(text, 0, text.len()) } else { 0u64 }
+    }
+    if low >= text.len() { return low }
+    let floor = low * 3 / 5
+    let i = low
+    while i > floor {
+        let ch = text.byte(i - 1)
+        if (ch == '?' || ch == '&' || ch == '/') && ui.snap_utf8_cluster(text, 0, text.len(), i) == i { return i }
+        i -= 1
+    }
+    low
+}
+
+/// How many bytes of `text` fit in `width` with an ellipsis after them: all of them when the whole fits. The
+/// widest start is found by halving, since text only grows wider with each letter, and each cut falls where
+/// one letter ends, never inside an accent or an emoji.
+priv fn fitting<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) -> u64 {
+    if v.measure_text(text, font) <= width { return text.len() }
+    let room = width - v.measure_text(ELLIPSIS, font)
+    // `low` bytes fit, and `high` do not.
+    let (low, high) = (0u64, text.len())
+    loop {
+        if high <= low { return low }
+        let half = ui.snap_utf8_cluster(text, 0, text.len(), low + (high - low) / 2)
+        // With no letter ending in the lower half, the one before `high` is tried.
+        let middle = if half > low { half } else { ui.snap_utf8_cluster(text, 0, text.len(), high - 1) }
+        if middle <= low { return low }
+        let shown: view str = text[0..middle]
+        if v.measure_text(shown, font) <= room { low = middle } else { high = middle }
+    }
+}
+
+/// One of a few views to show, as keys in one recess. The one numbered `on` stands out of it, and the one
+/// numbered `alert` carries a carmine dot.
+pub fn optical_segments<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    let none: [str; 0] = []
+    optical_segments_inner(mut v, key, names, none, on, alert, look, send)
+}
+
+/// Like `optical_segments`, showing each segment's shortcut keycap decoratively so VoiceOver speaks only the
+/// segment's name (for example "Record" rather than "Record 1").
+pub fn optical_segments_keys<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    optical_segments_inner(mut v, key, names, keys, on, alert, look, send)
+}
+
+priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    let radius = ravine.theme.RADIUS_CONTROL
+    let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
+    let (track, start, picked) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..names.len() {
+        let shortcut: view str = if i < keys.len() { keys[i] } else { "" }
+        let width = segment_width(mut v, names[i], shortcut, alert == .Some(i), key_font, look)
+        if i == on { start = track; picked = width }
+        track += width
+    }
+    let style = ui.Style {
+        bg: .Some(ui.Color.clear()), radius, font: label_font(look)
+        color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink)
+    }
+    // The words of the alert stand left of its dot.
+    let pad = ui.Insets { right: SEGMENT_DOT }
+    let on_ink = ui.Style { color: .Some(look.palette.ink), ..style }
+    let (off, held) = (v.style(style), v.style(on_ink))
+    let (off_alert, held_alert) = (v.style(ui.Style { pad, ..style }), v.style(ui.Style { pad, ..on_ink }))
+    let unseen_btn_on = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius, pad: ui.Insets.zero(), font: unseen_font() })
+    let unseen_btn_off = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(film(look.palette.e3, look.palette.e4))
+        pressed_bg: .Some(film(look.palette.e3, look.palette.e2)), radius, pad: ui.Insets.zero(), font: unseen_font()
+    })
+    let txt_on = ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    let txt_off = ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    let cap_ink = v.style(ui.Style { color: .Some(look.palette.ink2), font: key_font })
+    v.stack(key, ui.Box { w: .Fixed(track), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_recess(mut v, ui.Rect.new(0.0, 0.0, track, CONTROL_HEIGHT), radius, look)
+        plate_raised(mut v, ui.Rect.new(start + 2.0, 2.0, picked - 4.0, CONTROL_HEIGHT - 4.0), radius - 2.0, look)
+        v.row("names", ui.Box { h: .Fill }) { mut v =>
+            for i in 0..names.len() {
+                let is_alert = alert == .Some(i)
+                let shortcut: view str = if i < keys.len() { keys[i] } else { "" }
+                let width = segment_width(mut v, names[i], shortcut, is_alert, key_font, look)
+                let flags = if i == on { ui.SELECTABLE | ui.SELECTED | ui.CHECKED } else { ui.SELECTABLE }
+                v.stack_ix(i, ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
+                    if is_alert { disc(mut v, width - 13.0, CONTROL_HEIGHT / 2.0, 3.0, look.palette.bad) }
+                    if shortcut.is_empty() {
+                        let ink = if is_alert { if i == on { held_alert } else { off_alert } } else if i == on { held } else { off }
+                        v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
+                        v.describe(flags, if is_alert { "damaged" } else { "" })
+                    } else {
+                        v.button_box("segment", names[i], .Fill, .Fill, if i == on { unseen_btn_on } else { unseen_btn_off }, send(i))
+                        v.describe(flags, if is_alert { "damaged" } else { "" })
+                        let shown_pad = if is_alert { ui.Insets { right: SEGMENT_DOT } } else { ui.Insets.zero() }
+                        v.row("shown", ui.Box { h: .Fill, gap: 4.0, align: .Center, justify: .Center, pad: shown_pad }) { mut v =>
+                            v.decorative()
+                            v.text("name", names[i], if i == on { txt_on } else { txt_off })
+                            v.text("shortcut", shortcut, cap_ink)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn segment_width<Msg>(mut v: ui.View<Msg>, name: str, shortcut: str, is_alert: bool, key_font: ui.Font, look: Look) -> f32 {
+    let key_w: f32 = if shortcut.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(shortcut, key_font)) + 6.0 }
+    button_width(mut v, name, look) + key_w + (if is_alert { SEGMENT_DOT } else { 0.0 })
+}
+
+/// How much wider a segment is for its dot.
+priv const SEGMENT_DOT: f32 = 14.0
+
+/// A button that is words alone until the pointer is on it, or a raised key while it is held.
+pub fn flat_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, move msg: Msg, look: Look) {
+    flat_button_inner(mut v, key, label, held, "", "", move msg, look)
+}
+
+/// Like `flat_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+pub fn flat_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, ax_id: str, move msg: Msg, look: Look) {
+    flat_button_inner(mut v, key, label, held, "", ax_id, move msg, look)
+}
+
+/// Like `flat_button`, attaching an optional target description for VoiceOver's Buttons rotor.
+pub fn flat_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, target: str, move msg: Msg, look: Look) {
+    flat_button_inner(mut v, key, label, held, target, "", move msg, look)
+}
+
+priv fn flat_button_inner<Msg>(mut v: ui.View<Msg>, key: str, label: str, held: Held, target: str, ax_id: str, move msg: Msg, look: Look) {
+    let width = button_width(mut v, label, look)
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        if held != .Off { plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look) }
+        v.button_box("action", label, .Fill, .Fill, v.style(flat_style(held, look)), move msg)
+        let flags: u8 = match held {
+            .Off => 0u8
+            .On => ui.SELECTABLE | ui.SELECTED | ui.CHECKED
+            .Open => ui.EXPANDED | ui.CHECKED
+        }
+        if flags != 0 || !target.is_empty() { v.describe(flags, target) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
+    }
+}
+
+/// The style of the words of `flat_button`, for a key drawn by hand.
+pub fn flat_style(held: Held, look: Look) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(if held != .Off { film(look.palette.e3, look.palette.e4) } else { look.palette.e3 })
+        color: .Some(if held != .Off { look.palette.ink } else { look.palette.ink2 }), hover_color: .Some(look.palette.ink)
+        radius: ravine.theme.RADIUS_CONTROL, font: label_font(look)
+    }
+}
+
+/// The whole of the open stack as a row to pick, which lights under the pointer and stays lit while held.
+/// VoiceOver reads `label`, then `value`.
+pub fn pick_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, held: Held, move msg: Msg, look: Look) {
+    let p = look.palette
+    let is_dark = look.appearance.is_dark()
+    let sel_bg = if is_dark { p.e3 } else { p.e4 }
+    let sel_border = if is_dark { p.line2_on_e3 } else { p.line2_on_e4 }
+    let hover_bg = if is_dark { p.e2 } else { p.e4 }
+    v.button_box("pick", label, .Fill, .Fill, v.style(ui.Style {
+        bg: .Some(if held != .Off { sel_bg } else { ui.Color.clear() })
+        hover_bg: .Some(if held != .Off { sel_bg } else { hover_bg })
+        border_w: 1.0
+        border: .Some(if held != .Off { sel_border } else { ui.Color.clear() })
+        pad: ui.Insets.zero(), font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+    }), move msg)
+    let flags = match held { .Off => ui.SELECTABLE, .On => ui.SELECTABLE | ui.SELECTED, .Open => ui.SELECTABLE | ui.EXPANDED }
+    v.describe(flags, value)
+}
+
+/// A line of text to type in, cut into its surface. `label` stands in it until something is typed, Return sends
+/// `enter` and Escape `escape`, each while the field has the keyboard.
+pub fn text_input<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, move enter: Option<Msg>, move escape: Option<Msg>, look: Look, send: |move str| -> Msg) {
+    text_input_id(mut v, key, label, value, width, "", move enter, move escape, look) { move text => send(move text) }
+}
+
+/// Like `text_input`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the text field node.
+pub fn text_input_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, ax_id: str, move enter: Option<Msg>, move escape: Option<Msg>, look: Look, send: |move str| -> Msg) {
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        color: .Some(if value.is_empty() { look.palette.ink3 } else { look.palette.ink }), caret_ink: .Some(look.palette.ink)
+    })
+    v.stack(key, ui.Box { w: .Fixed(ui.nonneg_f32(width)), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        plate_recess(mut v, ui.Rect.new(0.0, 0.0, ui.nonneg_f32(width), CONTROL_HEIGHT), ravine.theme.RADIUS_CONTROL, look)
+        v.field("field", label, value, ui.FieldSpec { h: .Fill, style }) { move text => send(move text) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
+        if move enter is .Some(msg) { v.on_key(.Enter, ui.Mods {}, move msg) }
+        if move escape is .Some(msg) { v.on_key(.Escape, ui.Mods {}, move msg) }
+    }
+}
+
+priv const CAPTION_HEIGHT: f32 = 14.0
+/// How tall the field of `field` is, under its caption.
+pub const FIELD_HEIGHT: f32 = 28.0
+
+/// A caption over a recessed field as wide as its column, which holds `value` and sends each change of it.
+@inline
+pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, send: |move str| -> Msg) {
+    field_id(mut v, key, caption, value, look, "") { move text => send(move text) }
+}
+
+/// Like `field`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the text field node.
+@inline
+pub fn field_id<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, ax_id: str, send: |move str| -> Msg) {
+    let p = look.palette
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("caption", caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+        v.decorative()
+        let recess = v.style(ui.Style {
+            pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
+            border: .Some(p.line_on_e0)
+            color: .Some(if value.is_empty() { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
+            font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        })
+        v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
+        if !ax_id.is_empty() { v.identify(ax_id) }
+    }
+}
+
+priv const CHECK_BOX: f32 = 16.0
+
+/// A box to tick beside its label, as wide as both. VoiceOver reads it as a switch.
+pub fn optical_check<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_on: bool, move msg: Msg, look: Look) {
+    let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let width = CHECK_BOX + 8.0 + std.f32.ceil(v.measure_text(label, font)) + 2.0
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
+        let top = (CONTROL_HEIGHT - CHECK_BOX) / 2.0
+        plate_recess(mut v, ui.Rect.new(0.0, top, CHECK_BOX, CHECK_BOX), 4.0, look)
+        if is_on {
+            paint(mut v, ui.PaintRect { at: ui.Rect.new(3.0, top + 3.0, CHECK_BOX - 6.0, CHECK_BOX - 6.0), fill: look.palette.inv, radius: 2.0 })
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            pad: ui.Insets { left: CHECK_BOX + 8.0 }, bg: .Some(ui.Color.clear())
+            color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink), font
+        }), move msg)
+        v.describe_switch(is_on)
+    }
+}
+
+/// What hangs over the window at `at`, as tall as what `body` draws. A press beside it and Escape send
+/// `close`. It is mounted in a stack that fills the window, over everything else: `at` is in that stack's
+/// points. VoiceOver reads it as a dialog named `label`.
+@inline
+pub fn popover<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, at: ui.Rect, move close: Msg, look: Look, body: |mut ui.View<Msg>| -> ()) {
+    let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) })
+    defer v.end(move over)
+    v.rect("beside", ui.Box.fill())
+    v.on_click(close.clone())
+    v.decorative()
+    let left = ui.nonneg_f32(at.x)
+    let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top: ui.nonneg_f32(at.y) } })
+    defer v.end(move place)
+    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(card_style(look)) })
+    defer v.end(move card)
+    v.describe_dialog()
+    v.describe(ui.EXPANDED, label)
+    v.key(.Escape, ui.Mods {}, move close)
+    body(mut v)
+}
+
+priv fn card_style(look: Look) -> ui.Style {
+    ui.Style {
+        overlay: true, bg: .Some(look.palette.e2), radius: ravine.theme.RADIUS_POPOVER, pad: ui.Insets.all(6.0)
+        border_w: 1.0, border: .Some(look.palette.line2_on_e2)
+        shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
+    }
+}
+
+/// The card of a `popover` that came up by itself: only the card takes the pointer, and a press beside it goes to
+/// what is there. Escape sends `close`; `met` answers what the pointer does over it. Its parts have the ids they
+/// have in a `popover`.
+@inline
+pub fn hover_card<Msg>(mut v: ui.View<Msg>, key: str, at: ui.Rect, move close: Msg, look: Look, met: |move ui.InputEvent| -> ui.Reply<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let (left, top) = (ui.nonneg_f32(at.x), ui.nonneg_f32(at.y))
+    let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) })
+    defer v.end(move over)
+    let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top } })
+    defer v.end(move place)
+    v.col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(card_style(look)) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, move close)
+        body(mut v)
+    }
+    v.on_input { move e => met(move e) }
+}
+
+/// How far the window steps back behind a card that floats over all of it.
+priv const SCRIM_DARK: f32 = 0.56
+priv const SCRIM_LIGHT: f32 = 0.3
+
+/// A card `width` wide in the middle of the window, over a scrim that takes every click meant for what is
+/// behind. A click on the scrim and Escape send `close`. VoiceOver reads it as a dialog named `title`.
+@inline
+pub fn floating<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, width: f32, look: Look, move close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let is_dark = look.appearance.is_dark()
+    let scrim = ui.Color.from_rgb(0x000000, if is_dark { SCRIM_DARK } else { SCRIM_LIGHT })
+    let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(scrim) }) })
+    defer v.end(move over)
+    v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+    v.on_click(close.clone())
+    v.decorative()
+    let middle: ui.Group = v.open_col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center })
+    defer v.end(move middle)
+    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(width), gap: 12.0, style: v.style(ui.Style {
+        overlay: true, pad: ui.Insets.all(16.0), radius: ravine.theme.RADIUS_POPOVER, bg: .Some(look.palette.e2)
+        border_w: 1.0, border: .Some(look.palette.line2_on_e2), shadow_blur: 24.0, shadow_dy: 8.0
+        shadow_alpha: if is_dark { POP_DARK } else { POP_LIGHT }
+    }) })
+    defer v.end(move card)
+    v.describe_dialog()
+    v.describe(0u8, title)
+    v.key(.Escape, ui.Mods {}, move close)
+    body(mut v)
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowState {
+    Ready
+    /// It is on.
+    Picked
+    /// It cannot be undone.
+    Danger
+    Disabled
+}
+
+/// One line of a menu.
+pub fn menu_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: RowState, move msg: Msg, look: Look) {
+    let ink = match state { .Ready | .Picked => look.palette.ink, .Danger => look.palette.bad, .Disabled => look.palette.ink3 }
+    let style = v.style(ui.Style {
+        bg: .Some(if state == .Picked { look.palette.e3 } else { ui.Color.clear() })
+        hover_bg: .Some(if state == .Disabled { ui.Color.clear() } else { look.palette.e4 })
+        color: .Some(ink), radius: ravine.theme.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 0.0)
+        font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+    })
+    v.button_box(key, label, .Fill, .Fixed(CONTROL_HEIGHT), style, move msg)
+    match state {
+        .Ready | .Danger => {}
+        .Picked => v.describe(ui.SELECTABLE | ui.SELECTED, "")
+        .Disabled => v.describe(ui.DISABLED, "")
+    }
+}
+
+/// What the lines under it are about.
+pub fn menu_title<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
+    v.row(key, ui.Box { pad: ui.Insets.xy(8.0, 5.0) }) { mut v => small_caps_label(mut v, "text", text, look) }
+}
+
+/// The line between two groups of a menu.
+pub fn menu_rule<Msg>(mut v: ui.View<Msg>, key: str, look: Look) {
+    let line = v.style(ui.Style { bg: .Some(look.palette.line_on_e2) })
+    v.row(key, ui.Box { h: .Fixed(9.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: line })
+    }
+}
+
+// A computer in words and marks
+
+/// How `computer` of `host` is drawn as an aperture, from the lines it recorded lately. A screen that reads
+/// no counts gives none: the aperture then says nothing of what the computer did.
+pub fn aperture_of(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, counts: ravine.presenter.StratumCounts) -> Aperture {
+    Aperture {
+        boundary: match computer.network_mode { .Open => .Open, .Limited => .Limited, .Closed => .Closed }
+        // Nobody sees the computers of a host that is not reached: what shows is the last state read.
+        lifecycle: if host.phase != .Live { .Unobserved } else {
+            match computer.state {
+                .Running => .Running
+                .Paused => .Paused
+                .Stopped => .Stopped
+                .NotObserved => .Unobserved
+                .SettingUp | .Starting | .Stopping | .Pausing | .Resuming | .Dropping | .Restoring => .Changing
+            }
+        }
+        is_idle: counts.is_idle, has_gap: counts.has_gap || computer.has_gap == .Some(true)
+        is_waiting: computer.waiting_links > 0
+        counts: [counts.of_kind[0], counts.of_kind[1], counts.of_kind[2]]
+    }
+}
+
+/// A computer's state in the words of `ravine.copy`.
+pub fn state_word(computer: ravine.presenter.FleetComputer) -> str {
+    match computer.state {
+        .SettingUp => ravine.copy.STATE_WORDS_SETTING_UP
+        .Stopped => ravine.copy.STATE_WORDS_STOPPED
+        .Starting => ravine.copy.STATE_WORDS_STARTING
+        .Running => ravine.copy.STATE_WORDS_RUNNING
+        .Stopping => ravine.copy.STATE_WORDS_STOPPING
+        .Pausing => ravine.copy.PROGRESS_PAUSE
+        .Paused => match computer.pause_cause {
+            .Some(.DiskFull) => ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
+            .Some(.DiskFailed) => ravine.copy.STATE_WORDS_PAUSED_DISK_FAILED
+            .None => ravine.copy.STATE_WORDS_PAUSED
+        }
+        .Resuming => ravine.copy.PROGRESS_RESUME
+        .Dropping => ravine.copy.STATE_WORDS_DROPPING
+        .Restoring => ravine.copy.STATE_WORDS_RESTORING
+        .NotObserved => ravine.copy.STATE_WORDS_NOT_OBSERVED
+    }
+}
+
+/// A host's name as words: a server's own, and for the engine of this Mac the words for it.
+pub fn host_text<Msg>(mut v: ui.View<Msg>, key: str, host: ravine.presenter.FleetHost, style: ui.StyleId) {
+    if host.name is .Some(name) { v.text(key, name, style) } else { v.text(key, ravine.copy.ONBOARDING_THIS_MAC, style) }
+}

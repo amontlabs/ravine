@@ -1,0 +1,311 @@
+/// Experiment 4: Causal checkpoint DAG differential oracle & property verification.
+///
+/// Generates randomized forked & restored checkpoint DAGs (with abandoned restore branches,
+/// multi-hop dropped parents, post-fork ancestor checkpoints, interleaved/duplicate timestamps,
+/// empty stretches, and `i64` extremes) and verifies via `verify.compare` and `verify.property`:
+///   - `Bench.of`
+///   - `Bench.before`
+///   - `Bench.is_on_way`
+///   - `is_proven_off_path`
+///   - `Span.snap_in`
+///   - `Span.step`
+/// NEVER cross an abandoned restore branch!
+namespace ravine.parts
+
+/// Independent DAG scenario drawn from a `std.Tape`: full ground-truth parent map + loaded stretches.
+priv struct DagScenario {
+    stretches: Vec<ravine.workspace.Stretch>
+    /// Ground-truth parent map over ALL checkpoints (including dropped ancestors & abandoned branches).
+    all_ids: Vec<u64>
+    all_parents: Vec<Option<u64>>
+    /// Pairs `(abandoned, current)` known to lie on divergent restore branches.
+    divergent_pairs: Vec<(u64, u64)>
+    /// Drag coordinates `(a, b)` for `Span.snap_in` testing.
+    drag_a: f32
+    drag_b: f32
+    /// Query pair `(from, to)` for differential oracle comparison.
+    query_from: u64
+    query_to: u64
+}
+
+impl std.Show for DagScenario {
+    fn show(sc: DagScenario, mut out: str) {
+        out.push("Dag(stretches=${sc.stretches.len()}, ids=${sc.all_ids.len()}, q=${sc.query_from}->${sc.query_to})")
+    }
+}
+
+priv fn true_parent_of(all_ids: [u64], all_parents: [Option<u64>], id: u64) -> Option<u64> {
+    for i in 0..all_ids.len() {
+        if all_ids[i] == id { return all_parents[i] }
+    }
+    .None
+}
+
+/// Independent BFS/chain reachability oracle over the loaded checkpoint list (mirrors exact contract).
+priv fn oracle_proven_off_path(cps: [Checkpoint], from: u64, to: u64) -> bool {
+    if from == 0 { return false }
+    if from == to { return true }
+    let visited: Vec<u64> = []
+    let cur = to
+    loop {
+        if visited.contains(cur) { return true }
+        visited.push(cur)
+        let found: Option<Checkpoint> = .None
+        for c in cps { if c.number == cur { found = .Some(c); break } }
+        let .Some(node) = found else {
+            // Reached an unloaded checkpoint: if `cur == to`, `to` itself is unloaded (unknown);
+            // otherwise if `from` IS locally loaded, it cannot be an ancestor above the unloaded boundary.
+            if cur == to { return false }
+            for c in cps { if c.number == from { return true } }
+            return false
+        }
+        let .Some(p) = node.parent else { return true }
+        if p == from { return false }
+        cur = p
+    }
+}
+
+/// Ground-truth ancestor check over the FULL DAG (including dropped ancestor computers).
+priv fn true_is_ancestor(all_ids: [u64], all_parents: [Option<u64>], from: u64, to: u64) -> bool {
+    if from == 0 { return true }
+    if from == to { return false }
+    let cur = to
+    for _ in 0..all_ids.len() + 2 {
+        let .Some(p) = true_parent_of(all_ids, all_parents, cur) else { return false }
+        if p == from { return true }
+        cur = p
+    }
+    false
+}
+
+priv fn gen_dag(mut t: std.Tape) -> DagScenario {
+    let all_ids: Vec<u64> = []
+    let all_parents: Vec<Option<u64>> = []
+    let divergent: Vec<(u64, u64)> = []
+    let next_id: u64 = 1
+
+    // Optional 0..=2 dropped ancestor checkpoints above the oldest loaded stretch.
+    let dropped_hops = t.pick(3)
+    let root_parent: Option<u64> = .None
+    for _ in 0..dropped_hops {
+        let id = next_id
+        next_id += 1
+        all_ids.push(id)
+        all_parents.push(root_parent)
+        root_parent = .Some(id)
+    }
+
+    // Choose time base including i64 extremes.
+    let base_ns: i64 = match t.pick(5) {
+        0 => 0
+        1 => 1_700_000_000_000_000_000
+        2 => std.i64.MIN / 4
+        3 => std.i64.MAX - 10_000_000_000
+        _ => -5_000_000_000
+    }
+    let step_ns: i64 = 1_000_000
+
+    let n_stretches = t.uint_span(1u64, 3u64)
+    let stretches: Vec<ravine.workspace.Stretch> = []
+    let cur_t = base_ns
+    let carry_parent = root_parent
+
+    for s_idx in 0..n_stretches {
+        let is_own = s_idx + 1 == n_stretches
+        let from_ns = cur_t
+        let cps: Vec<ravine.presenter.CheckpointRow> = []
+        let stretch_ids: Vec<u64> = []
+        let n_cps = if is_own { t.uint_span(1u64, 7u64) } else { t.uint_span(0u64, 4u64) }
+        let head: Option<u64> = .None
+        let branch_tips: Vec<u64> = []
+        let stretch_parent_cp = carry_parent
+
+        for c_i in 0..n_cps {
+            // Optionally restore back to an earlier checkpoint in this stretch, abandoning the current tip!
+            let restored = false
+            if is_own && stretch_ids.len() >= 2 && t.pick(3) == 0 {
+                let abandoned = stretch_ids[stretch_ids.len() - 1]
+                let target_ix = t.pick(stretch_ids.len() - 1)
+                head = .Some(stretch_ids[target_ix])
+                branch_tips.push(abandoned)
+                restored = true
+            }
+            let id = next_id
+            next_id += 1
+            // Occasionally create equal or slightly interleaved timestamps.
+            let dt: i64 = match t.pick(6) {
+                0 => 0
+                1 => if cur_t > from_ns + step_ns { -step_ns / 2 } else { step_ns }
+                _ => step_ns * (t.uint_span(1u64, 5u64).to_i64())
+            }
+            cur_t = cur_t.saturating_add(dt)
+            // First checkpoint in a forked stretch may have `row.parent == .None` (bridged by `Bench.of` via `parent_checkpoint`).
+            let row_parent: Option<u64> = if c_i == 0 && t.bool() { .None } else if head is .Some(h) { .Some(h) } else { stretch_parent_cp }
+            let eff_parent: Option<u64> = if row_parent is .Some(p) { .Some(p) } else { stretch_parent_cp }
+            cps.push(ravine.presenter.CheckpointRow {
+                id, created_at_ns: cur_t
+                trigger: if restored { .BeforeRestore } else { .Asked }
+                parent: row_parent
+            })
+            all_ids.push(id)
+            all_parents.push(eff_parent)
+            stretch_ids.push(id)
+            head = .Some(id)
+            for tip in branch_tips {
+                if !true_is_ancestor(all_ids, all_parents, tip, id) {
+                    divergent.push((tip, id))
+                }
+            }
+        }
+
+        let fork_to_ns = std.num.max(cur_t, from_ns.saturating_add(step_ns))
+        // For ancestor stretches, optionally append a post-fork checkpoint (> to_ns) that `Bench.of` MUST ignore!
+        if !is_own && t.bool() {
+            let post_id = next_id
+            next_id += 1
+            let post_t = fork_to_ns.saturating_add(step_ns * 20)
+            cps.push(ravine.presenter.CheckpointRow {
+                id: post_id, created_at_ns: post_t, trigger: .Asked, parent: head
+            })
+            all_ids.push(post_id)
+            all_parents.push(head)
+        }
+
+        // Next forked stretch forks from the last checkpoint before `fork_to_ns` (if any).
+        if !stretch_ids.is_empty() { carry_parent = .Some(stretch_ids[stretch_ids.len() - 1]) }
+        cur_t = fork_to_ns.saturating_add(step_ns)
+        stretches.push(ravine.workspace.Stretch {
+            computer: 10 + s_idx, name: "vm-$s_idx", from_ns, to_ns: fork_to_ns
+            checkpoints: cps, parent_checkpoint: stretch_parent_cp
+        })
+    }
+
+    let query_from: u64 = if all_ids.is_empty() || t.pick(6) == 0 {
+        0u64
+    } else if t.pick(8) == 0 {
+        9999u64
+    } else {
+        all_ids[t.pick(all_ids.len())]
+    }
+    let query_to: u64 = if all_ids.is_empty() || t.pick(8) == 0 {
+        9999u64
+    } else {
+        all_ids[t.pick(all_ids.len())]
+    }
+    let drag_a = (t.uint_span(0u64, 1000u64).to_f32()) - 50.0
+    let drag_b = (t.uint_span(0u64, 1000u64).to_f32()) - 50.0
+
+    DagScenario { stretches, all_ids, all_parents, divergent_pairs: divergent, drag_a, drag_b, query_from, query_to }
+}
+
+/// Naive buggy chronological `before` mutant (ignores `.parent` links and picks index `i - 1`).
+priv fn buggy_chronological_before(cps: [Checkpoint], number: u64) -> Option<u64> {
+    for i in 0..cps.len() {
+        if cps[i].number == number {
+            return if i > 0 { .Some(cps[i - 1].number) } else { .None }
+        }
+    }
+    .None
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+test "Exp 4A: differential oracle (verify.compare) proves is_proven_off_path and Bench.is_on_way match graph reachability" {
+    verify.compare<DagScenario, (bool, bool)>(
+        .{ name: "bench_proven_off_path_diff", seed: 404u64, trials: 300u64, shrink_replays: 256u64 },
+        |mut t: std.Tape| -> DagScenario { gen_dag(mut t) },
+        |sc: DagScenario| -> (bool, bool) {
+            let bench = ravine.workspace.Bench.of(sc.stretches.clone(), .None)
+            let off = is_proven_off_path(bench.checkpoints, sc.query_from, sc.query_to)
+            let on_way = bench.is_on_way(sc.query_from, sc.query_to)
+            (off, on_way)
+        },
+        |sc: DagScenario| -> (bool, bool) {
+            let bench = ravine.workspace.Bench.of(sc.stretches.clone(), .None)
+            let off = oracle_proven_off_path(bench.checkpoints, sc.query_from, sc.query_to)
+            (off, !off)
+        },
+    )
+}
+
+test "Exp 4B: randomized forked & restored checkpoint DAGs prove Bench.of, Bench.before, Span.snap_in, and Span.step never cross abandoned restore branches" {
+    verify.property(.{ name: "bench_dag_never_crosses_restore_branch", seed: 405u64, trials: 300u64 }) { mut t =>
+        let sc = gen_dag(mut t)
+        let stretches_len = sc.stretches.len()
+        // Record post-fork cutoff of every ancestor stretch before moving into Bench.of.
+        let ancestor_cutoffs: Vec<(u64, i64)> = []
+        for i in 0..stretches_len - 1 {
+            for cp in sc.stretches[i].checkpoints {
+                if cp.created_at_ns > sc.stretches[i].to_ns {
+                    ancestor_cutoffs.push((cp.id, cp.created_at_ns))
+                }
+            }
+        }
+        let bench = ravine.workspace.Bench.of(sc.stretches, .None)
+        let cps = bench.checkpoints
+
+        // 1. Every loaded checkpoint has finite `at` in [0, 1], exact `Bench.before == true_parent`,
+        //    and excludes post-fork ancestor checkpoints.
+        for c in cps {
+            if !std.f32.is_finite(c.at) || c.at < 0.0 || c.at > 1.0 { return false }
+            for (dropped_id, _) in ancestor_cutoffs {
+                if c.number == dropped_id { return false }
+            }
+            let want_parent = true_parent_of(sc.all_ids, sc.all_parents, c.number)
+            if bench.before(c.number) != want_parent { return false }
+        }
+
+        // 2. Divergent restore-branch pairs MUST be proven off-path by Bench.is_on_way & is_proven_off_path!
+        for (abandoned, current) in sc.divergent_pairs {
+            if checkpoint_index(cps, abandoned) is .Some(_) && checkpoint_index(cps, current) is .Some(_) {
+                if !is_proven_off_path(cps, abandoned, current) { return false }
+                if bench.is_on_way(abandoned, current) { return false }
+            }
+        }
+
+        // 3. `Span.snap_in` NEVER crosses an abandoned restore branch or ends on an inherited checkpoint!
+        if Span.snap_in(sc.drag_a, sc.drag_b, cps, 10.0, 910.0) is .Some(sp) {
+            let .Some(to_ix) = checkpoint_index(cps, sp.to) else { return false }
+            if cps[to_ix].is_inherited { return false }
+            if sp.from == sp.to { return false }
+            if !true_is_ancestor(sc.all_ids, sc.all_parents, sp.from, sp.to) { return false }
+            if is_proven_off_path(cps, sp.from, sp.to) { return false }
+        }
+
+        // 4. `Span.step` across all 4 arrow keys from every valid causal span NEVER crosses a restore branch!
+        let keys: [ui.KeyIn; 4] = [.Left, .Right, .Up, .Down]
+        for c in cps {
+            if c.is_inherited { continue }
+            let starts: Vec<Span> = [Span { from: 0, to: c.number }]
+            if c.parent is .Some(p) { starts.push(Span { from: p, to: c.number }) }
+            for st in starts {
+                for k in keys {
+                    if st.step(k, cps) is .Some(next) {
+                        let .Some(nix) = checkpoint_index(cps, next.to) else { return false }
+                        if cps[nix].is_inherited { return false }
+                        if next.from == next.to { return false }
+                        if !true_is_ancestor(sc.all_ids, sc.all_parents, next.from, next.to) { return false }
+                        if is_proven_off_path(cps, next.from, next.to) { return false }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+test "Exp 4C: fail-first mutation gate proves naive chronological before() fails on restored branch DAG" {
+    let m_chrono = verify.check(.{ name: "mutant_chrono_before", seed: 406u64, trials: 120u64 }) { mut t =>
+        let sc = gen_dag(mut t)
+        let bench = ravine.workspace.Bench.of(sc.stretches, .None)
+        for c in bench.checkpoints {
+            let got = buggy_chronological_before(bench.checkpoints, c.number)
+            let want = true_parent_of(sc.all_ids, sc.all_parents, c.number)
+            if got != want { return false }
+        }
+        true
+    }
+    verify.breaks("naive_chronological_before", m_chrono, op: .Some("property"), kind: .Some(.Custom("falsified"))).assert_caught()
+}

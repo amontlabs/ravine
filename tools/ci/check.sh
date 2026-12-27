@@ -3,15 +3,22 @@
 #
 #   check.sh          every part, in parallel waves with content-addressed caching
 #   check.sh PART     one part: all, parallel, fast-gate, deps, typecheck, tests, build,
-#                     engine, engine-tests, engine-sims, app, plan, commits, links or acceptance
+#                     engine, engine-tests, engine-sims, app, blood-pin, blood-check,
+#                     blood-refusals, blood-shim-tests, blood-linux-shim-tests, blood-tests,
+#                     blood-app-bundle, plan, commits, links or acceptance
 #
 # Set RAVINE_NO_CACHE=1 to bypass the content-addressed verdict cache (tools/ci/cache.mjs).
 # Set RAVINE_FAIL_FAST=0 to wait for remaining parallel siblings after a failure (default: 1).
 # Set RAVINE_SIM_THREADS=<n> to override the per-simulator worker thread cap.
+# Set BLOOD_TEST_SHARD=k/n to run shard k of n in blood-tests (1 <= k <= n).
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
-# The engine and app parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
+# The engine, app and blood-{shim-tests,linux-shim-tests,tests,app-bundle} parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 # The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
 # on PATH, and elsewhere it says it is skipped.
+# The blood-pin part runs in all/fast-gate without `blood` or network. The blood-linux-shim-tests
+# part runs only when explicitly requested and needs only `cc` ($CC) and `zig` ($ZIG). The other
+# blood-* parts run only when explicitly requested and fail loudly if the pinned Blood compiler
+# ($BLOOD) or fork ($BLOOD_FORK_SRC) is missing or mismatched.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 source "$CI_DIR/lib/swift-tests.sh"
 
@@ -390,7 +397,7 @@ ci_checks_suite() {
     trap "rm -f $log_q" EXIT
     trap "rm -f $log_q; exit 130" INT
     trap "rm -f $log_q; exit 143" TERM
-    node --test "$ROOT/tools/ci/verify-checks.test.mjs" "$ROOT/tools/ci/cache.test.mjs" "$ROOT/tools/ci/ci-router.test.mjs" "$ROOT/tools/ci/install-zig.test.mjs" "$ROOT/tools/ci/common.test.mjs" 2>&1 | tee "$log"
+    node --test "$ROOT/tools/ci/verify-checks.test.mjs" "$ROOT/tools/ci/cache.test.mjs" "$ROOT/tools/ci/ci-router.test.mjs" "$ROOT/tools/ci/install-zig.test.mjs" "$ROOT/tools/ci/install-blood.test.mjs" "$ROOT/tools/ci/common.test.mjs" 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
     if [ "$status" -eq 0 ]; then
       if verdict=$(node_tests_verdict "$log" 1); then
@@ -1621,6 +1628,517 @@ mac_app() {
 
 app() { step app mac_app; }
 
+# The commit of Blood's fork that ui-blood is built from: its manifest and its lock name the one in ui-blood/PIN,
+# and no checkout of one computer. It needs neither `blood` nor the network.
+blood_pin_check() { "$ROOT/ui-blood/bump.sh" --check; }
+
+blood_pin() { step blood-pin blood_pin_check; }
+
+# Resolves and strictly verifies the pinned Blood compiler via install-blood.sh (version prefix +
+# 3 sibling license files). Never skips silently.
+blood_resolve_compiler() {
+  "$ROOT/tools/ci/install-blood.sh" --verify --compiler-only --print-blood
+}
+
+# Resolves and strictly verifies BLOOD_FORK_SRC (or cached fork) against BLOOD_FORK_COMMIT in ui-blood/PIN.
+blood_resolve_fork() {
+  "$ROOT/tools/ci/install-blood.sh" --verify --fork-only --print-fork
+}
+
+# Prepares sealed BLOOD_STD_STORE (once per run) and offline BLOOD_PKG_CACHE from the verified
+# pinned Blood fork checkout inside WORK, exporting BLOOD_FORK_SRC / BLOOD_STD_STORE / BLOOD_PKG_CACHE.
+# Fails closed if the fork lacks std/package.blood or BLOOD_FORK_COMMIT.
+blood_prepare_fork_env() {
+  local work=$1 blood=$2 fork_src=$3 fork_commit fork_repo mirror
+  fork_commit=$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ROOT/ui-blood/PIN")
+  fork_repo=$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ROOT/ui-blood/PIN")
+  if [ ! -d "$fork_src" ] || [ ! -f "$fork_src/std/package.blood" ]; then
+    echo "blood-ci: Blood fork checkout $fork_src is missing std/package.blood" >&2
+    return 1
+  fi
+  if ! git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null 2>&1; then
+    echo "blood-ci: Blood fork checkout $fork_src does not contain pinned commit $fork_commit" >&2
+    return 1
+  fi
+  export BLOOD_FORK_SRC="$fork_src"
+  if [ -z "${BLOOD_STD_STORE:-}" ] || [ "${BLOOD_STD_STORE:-}" = "0" ]; then
+    mkdir -p "$work/std-src" || return 1
+    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src" || return 1
+    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood" || return 1
+    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$work/std-db" build --std-store "$work/std-store") || return 1
+    [ -s "$work/std-store/sysroot.k2" ] || {
+      echo "blood-ci: failed to seal std-store from $fork_src ($fork_commit)" >&2
+      return 1
+    }
+    export BLOOD_STD_STORE="$work/std-store"
+  fi
+  if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ "$fork_repo" = "amontlabs/blood" ]; then
+    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
+    mkdir -p "$work/pkg-cache/git" || return 1
+    git clone --bare --quiet "$fork_src" "$mirror" || return 1
+    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git" || return 1
+    (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" --color never pkg fetch --offline >/dev/null) || return 1
+    export BLOOD_PKG_CACHE="$work/pkg-cache"
+  fi
+}
+
+# blood_check_run: verifies pinned Blood compiler + fork + ui-blood/PIN, seals fork std-store once,
+# then runs `blood check .` and `blood lint src/` in an isolated store with BLOOD_DAEMON=0.
+blood_check_run() {
+  local blood fork_src
+  blood_pin_check || return 1
+  blood=$(blood_resolve_compiler) || return 1
+  fork_src=$(blood_resolve_fork) || return 1
+  (
+    local work work_q log rc
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-check.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
+
+    log="$work/check.log"
+    rc=0
+    (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 "$blood" --db "$work/db" --color never check .) >"$log" 2>&1 || rc=$?
+    cat "$log"
+    if [ "$rc" -ne 0 ] || grep -q '^blood trap:' "$log"; then
+      echo "blood-check: blood check . failed (rc=$rc)" >&2
+      exit 1
+    fi
+
+    log="$work/lint.log"
+    rc=0
+    (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 "$blood" --db "$work/db" --color never lint src/) >"$log" 2>&1 || rc=$?
+    cat "$log"
+    if [ "$rc" -ne 0 ] || grep -q '^blood trap:' "$log"; then
+      echo "blood-check: blood lint src/ failed (rc=$rc)" >&2
+      exit 1
+    fi
+  )
+}
+
+blood_check() { step blood-check blood_check_run; }
+
+# blood_refusals_run: verifies pinned Blood compiler + fork + PIN, seals fork std-store once,
+# then runs ui-blood/refusals/check.sh.
+blood_refusals_run() {
+  local blood fork_src
+  blood_pin_check || return 1
+  blood=$(blood_resolve_compiler) || return 1
+  fork_src=$(blood_resolve_fork) || return 1
+  (
+    local work work_q
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-refusals.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
+    "$ROOT/ui-blood/refusals/check.sh" "$blood"
+  )
+}
+
+blood_refusals() { step blood-refusals blood_refusals_run; }
+
+# blood_shim_tests_run (Darwin): verifies BLOOD_FORK_SRC HEAD == BLOOD_FORK_COMMIT, stages
+# libravine_client.a, and compiles + executes ui-blood/mac/shim_tests.m TWICE:
+#   1. Unsanitized (-O1 -fno-omit-frame-pointer -Wall -Wextra -Werror) so SANITIZED == 0 and Mach VM
+#      copies_in_memory(...) == 0 zero-secret-residue checks actually execute.
+#   2. Sanitized (-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all).
+blood_shim_tests_run() {
+  if [ "$(uname -s)" != "Darwin" ]; then
+    echo "blood-shim-tests: skipped on $(uname -s) (macOS only)"
+    return 0
+  fi
+  local zig=${ZIG:-zig} fork_src
+  blood_pin_check || return 1
+  if [ -n "${BLOOD:-}" ]; then
+    blood_resolve_compiler >/dev/null || return 1
+  fi
+  fork_src=$(blood_resolve_fork) || return 1
+  zig_present "$zig" || return 1
+  RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
+  ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
+
+  (
+    local work work_q
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-shim-tests.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    local common_sources=(
+      -std=c23 -fobjc-arc -Wall -Wextra -Werror
+      -I"$fork_src/pkg/ui/mac"
+      "$ROOT/ui-blood/mac/shim_tests.m"
+      "$ROOT/ui-blood/mac/shell_shim.m"
+      "$ROOT/ui-blood/mac/text_pane.m"
+      "$ROOT/ui-blood/lib/libravine_client.a"
+      "$fork_src/pkg/ui/mac/shell_mac.m"
+      "$fork_src/pkg/ui/mac/metal_mac.m"
+      "$fork_src/pkg/ui/mac/a11y_mac.m"
+      -Wl,-framework,Cocoa -Wl,-framework,Metal -Wl,-framework,QuartzCore
+      -Wl,-framework,CoreText -Wl,-framework,ImageIO -Wl,-framework,Carbon
+      -Wl,-framework,UniformTypeIdentifiers -Wl,-framework,CoreVideo
+      -Wl,-framework,IOSurface -Wl,-framework,Network -Wl,-framework,WebKit
+    )
+    local fonts_dir="$ROOT/app/Sources/RavineAppUI/Resources/Fonts"
+
+    run_shim_pass() {
+      local label=$1 subdir=$2 sanitize=$3 bin log rc summary
+      shift 3
+      mkdir -p "$work/$subdir"
+      # Exact basename `shim_tests` ensures shim_tests.m cleans ~/Library/*/shim_tests on exit.
+      bin="$work/$subdir/shim_tests"
+      log="$work/$subdir/run.log"
+      echo "blood-shim-tests [$label]: compiling..."
+      (cd "$ROOT/ui-blood/mac" && xcrun clang "$@" "${common_sources[@]}" -o "$bin") || {
+        echo "blood-shim-tests [$label]: compilation failed" >&2
+        return 1
+      }
+      echo "blood-shim-tests [$label]: running..."
+      rc=0
+      if [ "$sanitize" -eq 1 ]; then
+        (cd "$ROOT/ui-blood/mac" && \
+          ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" \
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+          "$bin" "$fonts_dir") >"$log" 2>&1 || rc=$?
+      else
+        (cd "$ROOT/ui-blood/mac" && "$bin" "$fonts_dir") >"$log" 2>&1 || rc=$?
+      fi
+      cat "$log"
+      if [ "$rc" -ne 0 ]; then
+        echo "blood-shim-tests [$label]: failed (rc=$rc)" >&2
+        return 1
+      fi
+      summary=$(grep -E '^[1-9][0-9]* checks, 0 failed$' "$log" | tail -n 1 || true)
+      if [ -z "$summary" ] || grep -qE '^  FAILED |^FAIL ' "$log"; then
+        echo "blood-shim-tests [$label]: missing clean pass summary or recorded failure" >&2
+        return 1
+      fi
+      echo "blood-shim-tests [$label]: $summary"
+    }
+
+    run_shim_pass "unsanitized (SANITIZED=0)" unsanitized 0 \
+      -O1 -fno-omit-frame-pointer || exit 1
+    run_shim_pass "asan+ubsan" sanitized 1 \
+      -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all || exit 1
+  )
+}
+
+blood_shim_tests() { step blood-shim-tests blood_shim_tests_run; }
+
+# blood_linux_shim_tests_run (macOS & Linux): compiles and executes ui-blood/linux/ C11 + WGSL
+# shim tests in 4 native configurations (plain, -O2, ASan+UBSan, -DRAVINE_LINUX_WITH_CLIENT=1)
+# and cross-compiles + links static Linux musl ELFs for both x86_64-linux-musl and
+# aarch64-linux-musl with zero warnings.
+blood_linux_shim_tests_run() {
+  local cc=${CC:-cc} zig=${ZIG:-zig} key_before=""
+  if ! command -v "$cc" >/dev/null 2>&1; then
+    echo "blood-linux-shim-tests: C compiler '$cc' is not installed" >&2
+    return 1
+  fi
+  zig_present "$zig" || return 1
+  if cache_get blood-linux-shim-tests; then
+    return 0
+  fi
+  key_before=$RAVINE_CACHE_KEY
+
+  (
+    local work work_q linux_dir="$ROOT/ui-blood/linux" total_checks=0
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-linux-shim-tests.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    local linux_sources=(
+      linux_shim_tests.c
+      shell_shim_linux.c
+      recipe_linux.c
+      secret_linux.c
+      text_pane_linux.c
+      preview_linux.c
+    )
+
+    run_native_pass() {
+      local label=$1 subdir=$2 sanitize=$3 bin log rc summary count
+      shift 3
+      mkdir -p "$work/$subdir/home" "$work/$subdir/xdg-config" "$work/$subdir/xdg-state" "$work/$subdir/xdg-data"
+      bin="$work/$subdir/linux_shim_tests"
+      log="$work/$subdir/run.log"
+      echo "blood-linux-shim-tests [$label]: compiling..."
+      (cd "$linux_dir" && "$cc" -std=c11 -Wall -Wextra -Werror "$@" "${linux_sources[@]}" -lpthread -lm -o "$bin") || {
+        echo "blood-linux-shim-tests [$label]: compilation failed" >&2
+        return 1
+      }
+      echo "blood-linux-shim-tests [$label]: running..."
+      rc=0
+      (
+        cd "$linux_dir" || exit 1
+        unset RAVINE_DATA RAVINE_RESOURCES RAVINE_TRACE RAVINE_TRACE_FILE RAVINE_NO_AUTOSTART_ENGINE RAVINE_RECIPE_TIMEOUT_MS
+        export HOME="$work/$subdir/home"
+        export XDG_CONFIG_HOME="$work/$subdir/xdg-config"
+        export XDG_STATE_HOME="$work/$subdir/xdg-state"
+        export XDG_DATA_HOME="$work/$subdir/xdg-data"
+        export DBUS_SESSION_BUS_ADDRESS=""
+        if [ "$sanitize" -eq 1 ]; then
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1"
+          export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+        fi
+        "$bin"
+      ) >"$log" 2>&1 || rc=$?
+      cat "$log"
+      if [ "$rc" -ne 0 ]; then
+        echo "blood-linux-shim-tests [$label]: failed (rc=$rc)" >&2
+        return 1
+      fi
+      summary=$(grep -E '^[1-9][0-9]* checks, 0 failed$' "$log" | tail -n 1 || true)
+      if [ -z "$summary" ] || grep -qE '^  FAILED |^FAIL ' "$log"; then
+        echo "blood-linux-shim-tests [$label]: missing clean pass summary or recorded failure" >&2
+        return 1
+      fi
+      count=${summary%% checks, 0 failed}
+      total_checks=$((total_checks + count))
+      echo "blood-linux-shim-tests [$label]: $summary"
+    }
+
+    run_musl_cross() {
+      local label=$1 target=$2 subdir=$3 want_machine=$4 bin log rc size
+      shift 4
+      mkdir -p "$work/$subdir"
+      bin="$work/$subdir/linux_shim_tests"
+      log="$work/$subdir/build.log"
+      echo "blood-linux-shim-tests [$label]: cross-compiling static ELF..."
+      rc=0
+      (cd "$linux_dir" && "$zig" cc -target "$target" -static -std=c11 -Wall -Wextra -Werror "$@" "${linux_sources[@]}" -lpthread -lm -o "$bin") >"$log" 2>&1 || rc=$?
+      if [ -s "$log" ]; then
+        cat "$log"
+      fi
+      if [ "$rc" -ne 0 ]; then
+        echo "blood-linux-shim-tests [$label]: cross-compile failed (rc=$rc)" >&2
+        return 1
+      fi
+      if grep -qi 'warning:' "$log"; then
+        echo "blood-linux-shim-tests [$label]: compiler emitted warnings" >&2
+        return 1
+      fi
+      if [ ! -s "$bin" ]; then
+        echo "blood-linux-shim-tests [$label]: missing or empty ELF binary" >&2
+        return 1
+      fi
+      if ! perl -e '
+        my ($path, $want) = @ARGV;
+        open my $fh, "<:raw", $path or exit 1;
+        my $hdr = "";
+        read($fh, $hdr, 20) == 20 or exit 1;
+        substr($hdr, 0, 4) eq "\x7fELF" or exit 1;
+        my $ei_class = unpack("C", substr($hdr, 4, 1));
+        my $ei_data = unpack("C", substr($hdr, 5, 1));
+        my $machine = unpack("v", substr($hdr, 18, 2));
+        exit(($ei_class == 2 && $ei_data == 1 && $machine == $want) ? 0 : 1);
+      ' "$bin" "$want_machine"; then
+        echo "blood-linux-shim-tests [$label]: invalid 64-bit little-endian ELF header (expected e_machine=$want_machine)" >&2
+        return 1
+      fi
+      size=$(wc -c <"$bin" | tr -d ' ')
+      echo "blood-linux-shim-tests [$label]: static ELF ok (${size} bytes, e_machine=${want_machine}, 0 warnings)"
+    }
+
+    run_native_pass "native plain" plain 0 || exit 1
+    run_native_pass "native -O2" o2 0 -O2 || exit 1
+    run_native_pass "native asan+ubsan" asan 1 \
+      -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all || exit 1
+    run_native_pass "native with-client" client 0 -DRAVINE_LINUX_WITH_CLIENT=1 || exit 1
+    run_musl_cross "x86_64-linux-musl" x86_64-linux-musl musl-x86_64 62 || exit 1
+    run_musl_cross "x86_64-linux-musl with-client" x86_64-linux-musl musl-x86_64-client 62 -DRAVINE_LINUX_WITH_CLIENT=1 || exit 1
+    run_musl_cross "aarch64-linux-musl" aarch64-linux-musl musl-aarch64 183 || exit 1
+    run_musl_cross "aarch64-linux-musl with-client" aarch64-linux-musl musl-aarch64-client 183 -DRAVINE_LINUX_WITH_CLIENT=1 || exit 1
+
+    local verdict="blood-linux-shim-tests: 4 native passes (${total_checks} checks, 0 failed) + 4 musl static ELFs ok"
+    echo "$verdict"
+    cache_put blood-linux-shim-tests "$verdict" "$total_checks" "$key_before"
+  )
+}
+
+blood_linux_shim_tests() { step blood-linux-shim-tests blood_linux_shim_tests_run; }
+
+# blood_test_verdict SUITE LOG: extracts positive passing test count from `blood test` output,
+# failing closed on `^blood trap:`, `0 passed`, `passed=0`, non-zero failures/refusals, or missing count.
+blood_test_verdict() {
+  local suite=$1 log=$2 summary passed=""
+  if grep -q '^blood trap:' "$log"; then
+    echo "blood-tests ($suite): compiler or runtime trapped (^blood trap:)" >&2
+    return 1
+  fi
+  if grep -qE '(^|[^0-9])0 passed([^0-9]|$)|passed=0([^0-9]|$)|executed=0([^0-9]|$)' "$log"; then
+    echo "blood-tests ($suite): 0 tests passed" >&2
+    return 1
+  fi
+  if grep -qE 'failed=[1-9][0-9]*|refused=[1-9][0-9]*' "$log"; then
+    echo "blood-tests ($suite): reported test failure or refusal" >&2
+    return 1
+  fi
+  summary=$(grep -E '^ok .*passed=[1-9][0-9]*' "$log" | tail -n 1 || true)
+  if [ -n "$summary" ]; then
+    passed=$(printf '%s\n' "$summary" | sed -nE 's/.*passed=([1-9][0-9]*).*/\1/p')
+  else
+    summary=$(grep -E '(^|[^0-9])[1-9][0-9]* passed([^0-9]|$)' "$log" | tail -n 1 || true)
+    if [ -n "$summary" ]; then
+      passed=$(printf '%s\n' "$summary" | sed -nE 's/.*(^|[^0-9])([1-9][0-9]*) passed.*/\2/p')
+    fi
+  fi
+  case "$passed" in
+    '' | *[!0-9]* | 0)
+      echo "blood-tests ($suite): could not verify positive passing test count" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$passed"
+}
+
+# blood_tests_run (Darwin): stages libravine_client.a, auto-discovers ui-blood/src/*_tests.blood
+# (asserting >= 13 suites), supports optional BLOOD_TEST_SHARD=k/n, warms package cache once,
+# and runs each suite with BLOOD_DAEMON=0 and an isolated --db.
+blood_tests_run() {
+  if [ "$(uname -s)" != "Darwin" ]; then
+    echo "blood-tests: skipped on $(uname -s) (macOS only)"
+    return 0
+  fi
+  local zig=${ZIG:-zig} blood fork_src suite suites=() selected=() total_suites shard_note=""
+  local shard_idx=1 shard_total=1 i
+  blood_pin_check || return 1
+  blood=$(blood_resolve_compiler) || return 1
+  fork_src=$(blood_resolve_fork) || return 1
+  zig_present "$zig" || return 1
+  RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
+  ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
+
+  while IFS= read -r suite; do
+    [ -n "$suite" ] && suites+=("$suite")
+  done < <(cd "$ROOT/ui-blood" && find src -maxdepth 1 -type f -name '*_tests.blood' | LC_ALL=C sort)
+
+  total_suites=${#suites[@]}
+  if [ "$total_suites" -lt 13 ]; then
+    echo "blood-tests: found only $total_suites suites under ui-blood/src/*_tests.blood (expected >= 13)" >&2
+    return 1
+  fi
+
+  if [ -n "${BLOOD_TEST_SHARD:-}" ]; then
+    if [[ ! "$BLOOD_TEST_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+      echo "blood-tests: invalid BLOOD_TEST_SHARD '$BLOOD_TEST_SHARD' (expected k/n with 1 <= k <= n)" >&2
+      return 1
+    fi
+    shard_idx=${BASH_REMATCH[1]}
+    shard_total=${BASH_REMATCH[2]}
+    if [ "$shard_idx" -lt 1 ] || [ "$shard_idx" -gt "$shard_total" ]; then
+      echo "blood-tests: invalid BLOOD_TEST_SHARD '$BLOOD_TEST_SHARD' (requires 1 <= k <= n)" >&2
+      return 1
+    fi
+    i=0
+    while [ "$i" -lt "$total_suites" ]; do
+      if [ $((i % shard_total)) -eq $((shard_idx - 1)) ]; then
+        selected+=("${suites[$i]}")
+      fi
+      i=$((i + 1))
+    done
+    if [ "${#selected[@]}" -eq 0 ]; then
+      echo "blood-tests: BLOOD_TEST_SHARD=$BLOOD_TEST_SHARD selected 0 of $total_suites suites" >&2
+      return 1
+    fi
+    shard_note=", shard $shard_idx/$shard_total"
+  else
+    selected=("${suites[@]}")
+  fi
+
+  (
+    local work work_q suites_passed=0 tests_passed=0 idx=0 rc suite_log count
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-tests.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
+    if [ -z "${BLOOD_PKG_CACHE:-}" ]; then
+      (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 "$blood" --color never pkg fetch) || exit 1
+    fi
+
+    for suite in "${selected[@]}"; do
+      idx=$((idx + 1))
+      suite_log="$work/suite-$idx.log"
+      rc=0
+      (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 BLOOD_NO_VERDICT_CACHE=1 "$blood" --db "$work/db-$idx" --color never test "$suite") >"$suite_log" 2>&1 || rc=$?
+      if [ "$rc" -ne 0 ]; then
+        cat "$suite_log" >&2
+        echo "blood-tests: FAILED $suite (rc=$rc)" >&2
+        exit 1
+      fi
+      if ! count=$(blood_test_verdict "$suite" "$suite_log"); then
+        cat "$suite_log" >&2
+        exit 1
+      fi
+      suites_passed=$((suites_passed + 1))
+      tests_passed=$((tests_passed + count))
+      printf 'ok   %-34s %s passed\n' "$suite" "$count"
+    done
+
+    echo "blood-tests: ${suites_passed}/${#selected[@]} suites passed (${tests_passed} tests passed, ${total_suites} total suites${shard_note})"
+  )
+}
+
+blood_tests() { step blood-tests blood_tests_run; }
+
+# blood_app_bundle_run (Darwin): builds RavineBlood.app via ui-blood/Scripts/build-blood-app.sh,
+# runs codesign --verify --deep --strict, and asserts 0 Swift/SwiftUI dylibs in otool -L.
+blood_app_bundle_run() {
+  if [ "$(uname -s)" != "Darwin" ]; then
+    echo "blood-app-bundle: skipped on $(uname -s) (macOS only)"
+    return 0
+  fi
+  local zig=${ZIG:-zig} blood fork_src bundle="$ROOT/ui-blood/dist/RavineBlood.app"
+  blood_pin_check || return 1
+  blood=$(blood_resolve_compiler) || return 1
+  fork_src=$(blood_resolve_fork) || return 1
+  zig_present "$zig" || return 1
+
+  (
+    local work work_q linked swift_refs swift_count
+    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-bundle.XXXXXX") || exit 1
+    work_q=$(printf '%q' "$work")
+    trap "rm -rf $work_q" EXIT
+    trap "rm -rf $work_q; exit 130" INT
+    trap "rm -rf $work_q; exit 143" TERM
+
+    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
+    BLOOD="$blood" BLOOD_DB="$work/db" BLOOD_DAEMON=0 ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --engine || exit 1
+    [ -x "$bundle/Contents/MacOS/Ravine" ] || {
+      echo "blood-app-bundle: missing executable $bundle/Contents/MacOS/Ravine" >&2
+      exit 1
+    }
+    [ -s "$bundle/Contents/Resources/ravine_materials.metallib" ] || {
+      echo "blood-app-bundle: missing precompiled $bundle/Contents/Resources/ravine_materials.metallib" >&2
+      exit 1
+    }
+    codesign --verify --deep --strict "$bundle" || exit 1
+    linked=$(otool -L "$bundle/Contents/MacOS/Ravine") || exit 1
+    swift_refs=$(printf '%s\n' "$linked" | tail -n +2 | grep -iE 'libswift|SwiftUI|/Swift\.framework|\bSwift\b' || true)
+    if [ -n "$swift_refs" ]; then
+      echo "blood-app-bundle: RavineBlood.app unexpectedly links Swift/SwiftUI:" >&2
+      printf '%s\n' "$swift_refs" >&2
+      exit 1
+    fi
+    swift_count=$(printf '%s\n' "$linked" | tail -n +2 | grep -ciE 'libswift|SwiftUI|/Swift\.framework|\bSwift\b' || true)
+    echo "blood-app-bundle: ok ($bundle, codesign --verify --deep --strict ok, ${swift_count:-0} Swift/SwiftUI dylibs)"
+  )
+}
+
+blood_app_bundle() { step blood-app-bundle blood_app_bundle_run; }
+
 # The plan of this checkout: always run live because governance depends on git history/HEAD.
 plan_check() {
   (cd "$ROOT" && "$ROOT/tools/plan/bin/plan" check) || return 1
@@ -1724,10 +2242,11 @@ commits_check() {
 
 commits() { step commits commits_check; }
 
-# Relative links in every tracked Markdown file, offline so web links never
+# Relative links in every tracked Markdown and MDX file, offline so web links never
 # make the check flaky.
 lychee_links() {
-  local lychee=${LYCHEE:-lychee} version key_before="" files=()
+  local lychee=${LYCHEE:-lychee} version key_before="" file
+  local all_files=() md_files=() docs_mdx_files=()
   if ! command -v "$lychee" >/dev/null 2>&1; then
     echo "lychee $LYCHEE_VERSION is not installed (https://github.com/lycheeverse/lychee/releases/tag/lychee-v$LYCHEE_VERSION); put it on PATH or set LYCHEE" >&2
     return 1
@@ -1741,13 +2260,45 @@ lychee_links() {
     return 0
   fi
   key_before=$RAVINE_CACHE_KEY
-  while IFS= read -r -d '' file; do files+=("$file"); done < <(git -C "$ROOT" ls-files -z -- '*.md')
-  if [ "${#files[@]}" -eq 0 ]; then
-    echo "no tracked Markdown file found" >&2
+  while IFS= read -r -d '' file; do
+    all_files+=("$file")
+    case "$file" in
+      docs/src/pages/*.mdx) docs_mdx_files+=("$file") ;;
+      *) md_files+=("$file") ;;
+    esac
+  done < <(git -C "$ROOT" ls-files -z -- '*.md' '*.mdx')
+  if [ "${#all_files[@]}" -eq 0 ]; then
+    echo "no tracked Markdown/MDX file found" >&2
     return 1
   fi
-  (cd "$ROOT" && "$lychee" --offline --no-progress "${files[@]}") || return 1
-  cache_put links "lychee $LYCHEE_VERSION: ${#files[@]} markdown files ok" "${#files[@]}" "$key_before"
+  if [ "${#md_files[@]}" -gt 0 ]; then
+    (cd "$ROOT" && "$lychee" --offline --no-progress "${md_files[@]}") || return 1
+  fi
+  if [ "${#docs_mdx_files[@]}" -gt 0 ]; then
+    # Vocs docs/src/pages/*.mdx resolve root-relative links against docs/src/pages/ (pages with
+    # .mdx/.md extensions and index.mdx) and docs/public/ (static assets such as /screenshots/...).
+    local pages_dir="$ROOT/docs/src/pages" public_dir="$ROOT/docs/public"
+    local pages_re remap_args=() pub base base_re
+    pages_re=$(printf '%s' "$pages_dir" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+    if [ -d "$public_dir" ]; then
+      while IFS= read -r -d '' pub; do
+        base=$(basename "$pub")
+        base_re=$(printf '%s' "$base" | sed 's/[][\\.^$*+?(){}|]/\\&/g')
+        if [ -d "$pub" ]; then
+          remap_args+=(--remap "^file://${pages_re}/${base_re}/ file://${public_dir}/${base}/")
+        elif [ -f "$pub" ]; then
+          remap_args+=(--remap "^file://${pages_re}/${base_re}$ file://${public_dir}/${base}")
+        fi
+      done < <(find "$public_dir" -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
+    fi
+    (cd "$ROOT" && "$lychee" --offline --no-progress \
+      --root-dir "$pages_dir" \
+      --fallback-extensions mdx,md \
+      --index-files index.mdx,index.md \
+      ${remap_args[@]+"${remap_args[@]}"} \
+      "${docs_mdx_files[@]}") || return 1
+  fi
+  cache_put links "lychee $LYCHEE_VERSION: ${#all_files[@]} markdown/mdx files ok" "${#all_files[@]}" "$key_before"
 }
 
 links() { step links lychee_links; }
@@ -1932,6 +2483,7 @@ run_parallel_waves() {
   launch fast workshop-tests cached_node_suite workshop-tests 1 "$ROOT/tools/workshop"
   launch fast ci-checks-tests ci_checks_suite
   launch fast vm-stage-tests vm_stage_tests
+  launch fast blood-pin blood_pin_check
   launch fast plan-check plan_check
   launch fast commits commits_check
   launch fast links lychee_links
@@ -2018,14 +2570,29 @@ run_parallel_waves() {
 fast_gate() { run_parallel_waves fast; }
 run_parallel_all() { run_parallel_waves all; }
 
+usage() {
+  echo "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|blood-pin|blood-check|blood-refusals|blood-shim-tests|blood-linux-shim-tests|blood-tests|blood-app-bundle|plan|commits|links|acceptance]" >&2
+}
+
 part=${1:-all}
-[ $# -le 1 ] || die "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|plan|commits|links|acceptance]"
+if [ $# -gt 1 ]; then
+  usage
+  exit 2
+fi
 case "$part" in
+  -h | --help) usage; exit 0 ;;
   all | parallel) run_parallel_all ;;
   fast-gate) fast_gate ;;
   engine-tests) engine_tests ;;
   engine-sims) engine_sims ;;
+  blood-pin) blood_pin ;;
+  blood-check) blood_check ;;
+  blood-refusals) blood_refusals ;;
+  blood-shim-tests) blood_shim_tests ;;
+  blood-linux-shim-tests) blood_linux_shim_tests ;;
+  blood-tests) blood_tests ;;
+  blood-app-bundle) blood_app_bundle ;;
   deps | typecheck | tests | build | engine | app | plan | commits | links | acceptance) "$part" ;;
-  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, plan, commits, links or acceptance)" ;;
+  *) die "unknown part '$part' (all, parallel, fast-gate, deps, typecheck, tests, build, engine, engine-tests, engine-sims, app, blood-pin, blood-check, blood-refusals, blood-shim-tests, blood-linux-shim-tests, blood-tests, blood-app-bundle, plan, commits, links or acceptance)" ;;
 esac
 finish

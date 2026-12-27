@@ -1,0 +1,247 @@
+/// Ravine's windows: the main one, the deck under the menu bar's item, and Settings. They show one
+/// `ravine.app.App`, and wait on two descriptors: the presenter's, which is readable once what may be shown is
+/// another, and the Mac's, which is once a menu or a view of the Mac's own told something. Nothing is polled.
+namespace ravine
+
+@derive(Copy, Eq, Show)
+pub enum Win { Main, Deck, Settings }
+
+/// What the windows are declared from: the app, and how far each was made ready.
+pub struct Windows {
+    pub app: ravine.app.App
+    /// The presenter's descriptor and the Mac's, -1 for none.
+    pub presenter_fd: i32 = -1
+    pub mac_fd: i32 = -1
+    /// The main window's chrome is in place, so it can show; the same of the deck, which hangs under the menu bar's
+    /// item each time it opens.
+    priv is_ready: bool = false
+    priv is_deck_placed: bool = false
+    /// Ravine's materials were asked for, whether the Mac has them or not.
+    priv asked_materials: bool = false
+}
+
+pub fn Windows.new() -> Windows { Windows { app: ravine.app.App.new() } }
+
+priv const MAIN_MIN: ui.app.Size = ui.app.Size { w: ravine.theme.LAYOUT_MIN_WINDOW_WIDTH, h: 620.0 }
+priv const DECK_HEIGHT: f32 = 460.0
+
+/// The faces the windows draw with: IBM Plex Sans for words and for names, and IBM Plex Mono, upright and leaning.
+priv const FACE_TEXT: u8 = ui.FACE_USER
+priv const FACE_LABEL: u8 = ui.FACE_USER + 1
+priv const FACE_MONO: u8 = ui.FACE_USER + 2
+priv const FACE_ITALIC: u8 = ui.FACE_USER + 3
+
+priv fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
+    let s = w.app.s
+    let theme: ui.tokens.Theme = if s.dark { .Dark } else { .Light }
+    let motion: ui.MotionPref = if s.reduced_motion { .Reduced } else { .Full }
+    // Closed, it hides, and goes on under the menu bar's item: ⌘Q reaches a window that is there.
+    sh.window_with(.Main, "Ravine", ui.app.WindowSpec {
+        theme, motion, capacity: 4096
+        kind: .Standard {
+            initial_size: ui.app.Size { w: ravine.app.MAIN_SIZE.w, h: ravine.app.MAIN_SIZE.h }, min: .Some(MAIN_MIN), toolbar: .Unified {}
+            close: .Hide, visible: w.is_ready && s.window_visible
+        }
+    })
+    sh.on_close(.State(.WindowClosed))
+    sh.on_change { window => .State(.Resized(window)) }
+    if s.deck_open {
+        sh.window_with(.Deck, "Ravine", ui.app.WindowSpec {
+            theme, motion, capacity: 1024
+            kind: .FloatingPanel { size: ui.app.Size { w: ravine.chrome.DECK_WIDTH, h: DECK_HEIGHT }, visible: w.is_deck_placed }
+        })
+        sh.on_close(.State(.Deck(false)))
+        sh.on_change { window => .DeckFocus(window.focused) }
+    }
+    if s.settings_open {
+        sh.window_with(.Settings, "Settings", ui.app.WindowSpec {
+            theme, motion
+            kind: .Standard { initial_size: ui.app.Size { w: ravine.chrome.SETTINGS_SIZE.w, h: ravine.chrome.SETTINGS_SIZE.h } }
+        })
+        sh.on_close(.State(.Settings(false)))
+    }
+    sh.on_quit(.State(.Quit))
+    if w.mac_fd >= 0 { sh.fd(w.mac_fd, .Woken) }
+    if w.app.leaving is .Some(_) {
+        // The presenter is closed once nothing waits on its descriptor, which takes one more turn.
+        sh.frame()
+        return
+    }
+    if w.presenter_fd >= 0 { sh.fd(w.presenter_fd, .Woken) }
+    if !w.is_ready || (s.deck_open && !w.is_deck_placed) { sh.frame() }
+    if s.window_visible || s.deck_open {
+        let due = w.app.due_ns()
+        if due < std.u64.MAX { sh.at("due", due, .Due) }
+    }
+}
+
+priv fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
+    match win {
+        .Main => draw_main(app, mut v)
+        .Deck => {
+            ravine.chrome.draw_deck_window(mut v, app.s, app.chrome(), app.look) { move event => .Chrome(event) }
+            v.key(.Escape, ui.Mods {}, .State(.Deck(false)))
+        }
+        .Settings => {
+            ravine.chrome.draw_settings_window(mut v, app.s, app.look) { move event => .Chrome(event) }
+            v.key(.Escape, ui.Mods {}, .State(.Settings(false)))
+        }
+    }
+}
+
+priv fn draw_main(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
+    let s = app.s
+    let look = app.look
+    ravine.chrome.draw_window(
+        mut v, s, app.chrome(), app.frame(), look, { move event => .Chrome(event) },
+        { mut v => if app.workspace_data() is .Some(data) {
+            ravine.workspace.draw_spine(mut v, s, data, look) { move event => .Workspace(event) }
+        } },
+        { mut v =>
+            if s.place == .Overview {
+                ravine.overview.draw_overview(mut v, s, app.overview_data(), look) { move event => .Overview(event) }
+            } else if app.workspace_data() is .Some(data) {
+                ravine.workspace.draw_workspace(mut v, s, data, look) { move event => .Workspace(event) }
+            }
+        },
+        { mut v => match s.dock {
+            .Some(.Boundary) => ravine.dock.draw_boundary_dock(mut v, s, app.dock_data(), look) { move event => .Dock(event) }
+            .Some(.Secrets { .. }) => {
+                let _ = ravine.dock.draw_secrets_dock(mut v, s, app.dock_data(), look) { move event => .Dock(event) }
+            }
+            .None => {}
+        } },
+        { mut v =>
+            if s.place == .Overview {
+                ravine.overview.draw_overview_menus(mut v, s, app.overview_data(), look) { move event => .Overview(event) }
+            } else if app.workspace_data() is .Some(data) {
+                ravine.workspace.draw_workspace_menus(mut v, s, data, look) { move event => .Workspace(event) }
+            }
+            ravine.panels.draw_overlay(mut v, s, app.panels_data(), look) { move event => .Panels(event) }
+        },
+    )
+    v.key(.Escape, ui.Mods {}, .Escape)
+    if s.place != .Overview { bind_letters(app, mut v) }
+}
+
+priv const LETTERS: [str; 5] = [
+    ravine.copy.SHORTCUTS_BOUNDARY, ravine.copy.SHORTCUTS_TOGGLE_RECEIPT, ravine.copy.SHORTCUTS_TAKE_CHECKPOINT, ravine.copy.SHORTCUTS_FILTER
+    ravine.copy.SHORTCUTS_JUMP_LATEST,
+]
+priv const LENS_CODES: [u32; 4] = [ravine.state.KEY_LENS_1, ravine.state.KEY_LENS_2, ravine.state.KEY_LENS_3, ravine.state.KEY_LENS_4]
+
+/// The letters of a computer, in either case, and the four keys that pick a lens, whatever they type in the
+/// keyboard's layout. What is typed in a field comes as text and reaches none of them.
+priv fn bind_letters(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
+    for letter in LETTERS {
+        let upper = letter.byte(0).to_u32()
+        for ch in [upper, upper + 32] { v.key(.Char { ch }, ui.Mods {}, .State(.Typed(ch))) }
+        v.key(.Char { ch: upper }, ui.Mods { shift: true }, .State(.Typed(upper)))
+    }
+    for i in 0..LENS_CODES.len() {
+        if app.lens_keys[i] != 0 { v.key(.Char { ch: app.lens_keys[i] }, ui.Mods {}, .State(.Key(LENS_CODES[i]))) }
+        let digit: u32 = 49 + i.to_u32()
+        if app.lens_keys[i] != digit { v.key(.Char { ch: digit }, ui.Mods { shift: true }, .State(.Key(LENS_CODES[i]))) }
+    }
+}
+
+bundle Outside = { ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs }
+
+/// The italic face name to register given how many bundled font files were registered: only use
+/// `IBMPlexMono-Italic` when all 4 bundled fonts (including italic) are present; fall back to `Menlo-Italic`.
+pub fn italic_font_name(registered: u32) -> str {
+    if registered >= 4 { "IBMPlexMono-Italic" } else { "Menlo-Italic" }
+}
+
+/// Opens the presenter, and the faces the windows draw with. It fails when there is no presenter.
+pub fn open(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } fails { ravine.presenter.Error } {
+    // ⌘Q asks the state, and a window that closes ends nothing.
+    r.set_quit_policy(.Explicit)
+    ravine.app.start(mut w.app)?
+    w.presenter_fd = ravine.presenter.PresenterApi.wake_fd()
+    let registered = ravine.presenter.MacShellApi.register_fonts("${w.app.resources}/Fonts")
+    let italic = italic_font_name(registered)
+    if registered > 0 {
+        r.font(FACE_TEXT, "IBM Plex Sans")
+        r.font(FACE_LABEL, "IBM Plex Sans", 1)
+        r.font(FACE_MONO, "IBM Plex Mono")
+        // By its own name: the family's would give the upright one.
+        r.font(FACE_ITALIC, italic)
+        w.app.look = ravine.parts.Look { text_face: FACE_TEXT, label_face: FACE_LABEL, mono_face: FACE_MONO, italic_face: FACE_ITALIC, ..w.app.look }
+    } else {
+        // An app that holds no fonts draws in the Mac's, and so does what leans.
+        r.font(FACE_ITALIC, italic)
+        w.app.look = ravine.parts.Look { italic_face: FACE_ITALIC, ..w.app.look }
+    }
+}
+
+/// One turn of the windows: waits for something to happen, takes it, and draws what came of it. False once they
+/// are to close.
+pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool needs { Outside } {
+    let is_leaving = w.app.leaving is .Some(_)
+    let goes_on = r.next(
+        mut w,
+        { w, mut sh => declare(w, mut sh) },
+        { win, w, mut v => draw(win, w.app, mut v) },
+        { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) },
+    )
+    // This turn waited on the presenter's descriptor no more, so the presenter can go.
+    if is_leaving {
+        let _ = ravine.app.close(mut w.app)
+        return false
+    }
+    if !goes_on { return false }
+    ready(mut r, mut w)
+    ravine.app.after_frame(mut w.app, w.is_deck_placed, ui.WindowHost.now_ns())
+    true
+}
+
+/// Has the Mac do its part for the windows that are open now: the chrome, the menus and the materials of the main
+/// one, and the place of the deck.
+priv fn ready(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } {
+    let main = r.window_handle(.Main)
+    w.app.window = main
+    if main != 0 && !w.is_ready {
+        let _ = ravine.presenter.MacShellApi.configure_main_window(main)
+        w.mac_fd = ravine.presenter.MacShellApi.open_events()
+        w.is_ready = true
+        r.wake_now()
+    } else if main != 0 && !w.asked_materials {
+        // After the first frame: a Mac that never ran them compiles them for a moment.
+        w.asked_materials = true
+        w.app.look.materials = ravine.presenter.MacShellApi.register_materials(main)
+        r.invalidate(.Main)
+    }
+    // Shown again, a window that is open comes to the front, and the app with it.
+    if w.app.comes_forward && w.is_ready {
+        w.app.comes_forward = false
+        let _ = ui.WindowHost.set_visible(main, 1)
+    }
+    let deck = r.window_handle(.Deck)
+    let is_placed = deck != 0 && w.app.s.deck_open && (w.is_deck_placed || ravine.presenter.MacShellApi.configure_deck(deck))
+    if is_placed != w.is_deck_placed {
+        w.is_deck_placed = is_placed
+        w.app.has_moved = true
+        r.wake_now()
+    }
+    let keys = ravine.presenter.MacShellApi.lens_keys()
+    if keys != w.app.lens_keys {
+        w.app.lens_keys = keys
+        r.invalidate(.Main)
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterSys, ravine.presenter.MacSys, ravine.presenter.PresenterApi.Live, ravine.presenter.MacShellApi.Live
+        ui.desktop.DesktopSys, ui.desktop.Host.Live, std.sys.Host
+    } {
+        let r = ui.app.Runner.open<Win, ravine.app.Msg>()
+        defer r.close()
+        let w = Windows.new()
+        // Only the memory of this Mac can keep the presenter from opening: there is nothing to show without it.
+        if (try open(mut r, mut w)).is_err() { return 1 }
+        while turn(mut r, mut w) {}
+        0
+    }
+}

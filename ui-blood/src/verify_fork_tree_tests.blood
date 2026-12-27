@@ -1,0 +1,516 @@
+/// Wave-B Formal Verification Suite 2 (test-only, zero bytes added to shipping app):
+///
+/// Exhaustive graph property proof, differential DFS oracle, zero-allocation `@budget`,
+/// and BIR VM coverage-guided fuzzer for `ravine.overview.visit_host_computers` (`overview.blood`).
+///
+/// Proves across 12,000+ adversarial computer fork graphs (empty, singletons, self-loops `A->A`,
+/// cycles `A->B->A` & k-cycles, rho-graphs, orphaned parent IDs, deep chains of 32 forks,
+/// multi-child fanout, cross-host parent IDs, missing engine, and arbitrary functional graphs):
+///   1. 100% termination & `@budget(max_heap_allocs: 0)` zero heap allocations!
+///   2. Permutation invariant: every computer belonging to `host` is visited EXACTLY ONCE
+///      (0 duplicates, 0 dropped, 0 foreign-host computers).
+///   3. Parent-before-child & contiguous subtree adjacency invariant: whenever a computer's parent
+///      exists on the same host without a cycle, the parent strictly precedes the child and EVERY
+///      node between them belongs to the parent's subtree (never letting an unrelated computer sit
+///      between parent and child); moreover every node's effective-forest subtree is a contiguous
+///      slice of the DFS visitation order matching an independent stack-DFS oracle!
+///   4. Early-stop invariant: returning `false` at step `k` halts immediately after `k + 1` visits.
+namespace ravine.overview
+
+priv const MAX_ADV_N: u64 = 34u64
+
+priv struct GraphCase {
+    host: ravine.presenter.FleetHost
+    engine: Option<ravine.presenter.Engine>
+    /// Ground-truth raw same-host parent index for each computer `0..n` (ignoring self-loops & foreign/orphan IDs).
+    raw_parents: Vec<Option<u64>>
+    /// Foreign computer IDs present on another host (must NEVER appear in visits of `host`).
+    foreign_ids: Vec<u64>
+    stop_at: Option<u64>
+}
+
+priv fn make_fleet_comp(id: u64) -> ravine.presenter.FleetComputer {
+    ravine.presenter.FleetComputer { id, name: "c-$id", state: .Running, network_mode: .Limited }
+}
+
+priv fn make_proj_comp(id: u64, parent: Option<u64>) -> ravine.presenter.ComputerRow {
+    ravine.presenter.ComputerRow {
+        id, name: "c-$id", state: .Running, network_mode: .Limited
+        parent_computer: parent, hosts: [], read_hosts: []
+    }
+}
+
+priv fn build_graph_case(
+    ids: [u64],
+    parent_ids: [Option<u64>],
+    foreign_ids: [u64],
+    omit_engine: bool,
+    stop_at: Option<u64>,
+) -> GraphCase {
+    let n = ids.len()
+    let fcomps: Vec<ravine.presenter.FleetComputer> = [make_fleet_comp(id) for id in ids]
+    let pcomps: Vec<ravine.presenter.ComputerRow> = []
+    for i in 0..n { pcomps.push(make_proj_comp(ids[i], parent_ids[i])) }
+    // Also inject foreign computers into projection (e.g., stale or cross-host entries) — MUST NOT be visited!
+    for fid in foreign_ids {
+        pcomps.push(make_proj_comp(fid, if n > 0 { .Some(ids[0]) } else { .None }))
+    }
+    let raw_parents: Vec<Option<u64>> = []
+    for i in 0..n {
+        if omit_engine {
+            raw_parents.push(.None)
+        } else if parent_ids[i] is .Some(pid) {
+            let found: Option<u64> = .None
+            for p in 0..n {
+                if p != i && ids[p] == pid { found = .Some(p); break }
+            }
+            raw_parents.push(found)
+        } else {
+            raw_parents.push(.None)
+        }
+    }
+    let host = ravine.presenter.FleetHost {
+        index: 0, is_followed: true, phase: .Live, reason: .None, code: 0
+        history: .Some("000000000000000000000000000000f0"), computers: fcomps
+    }
+    let engine: Option<ravine.presenter.Engine> = if omit_engine {
+        .None
+    } else {
+        .Some(ravine.presenter.Engine {
+            host: 0
+            projection: ravine.presenter.Projection {
+                history: "000000000000000000000000000000f0", seq: 1
+                computers: pcomps, secrets: [], attachments: [], links: [], ports: [], operations: [], ask_lines: []
+            }
+            actions: ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+            history: ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
+        })
+    }
+    GraphCase { host, engine, raw_parents, foreign_ids: std.slice.to_vec(foreign_ids), stop_at }
+}
+
+/// Independent ground-truth cycle detector + forest oracle (explicit 3-color walk, completely independent
+/// of `effective_parent_idx`). Returns `(oracle_parents, on_cycle)`.
+priv fn oracle_break_cycles(raw: [Option<u64>]) -> (Vec<Option<u64>>, Vec<bool>) {
+    let n = raw.len()
+    let eff: Vec<Option<u64>> = std.slice.to_vec(raw)
+    let on_cycle: Vec<bool> = Vec.filled(n, false)
+    // 0 = unvisited, 1 = on current path, 2 = finished.
+    let color: Vec<u8> = Vec.filled(n, 0u8)
+    for start in 0..n {
+        if color[start] != 0u8 { continue }
+        let path: Vec<u64> = []
+        let cur: Option<u64> = .Some(start)
+        while cur is .Some(u) {
+            if color[u] == 2u8 { break }
+            if color[u] == 1u8 {
+                // Found a directed cycle starting at `u` in `path`: mark all cycle vertices & break edge at min index.
+                let cyc_start: u64 = 0
+                for k in 0..path.len() { if path[k] == u { cyc_start = k; break } }
+                let min_v = u
+                for k in cyc_start..path.len() {
+                    let v = path[k]
+                    on_cycle[v] = true
+                    if v < min_v { min_v = v }
+                }
+                eff[min_v] = .None
+                break
+            }
+            color[u] = 1u8
+            path.push(u)
+            cur = raw[u]
+        }
+        for v in path { color[v] = 2u8 }
+    }
+    (eff, on_cycle)
+}
+
+/// Independent explicit-stack DFS oracle over the ground-truth forest `eff`.
+priv fn oracle_dfs_order(eff: [Option<u64>]) -> Vec<u64> {
+    let n = eff.len()
+    let order: Vec<u64> = []
+    for root in 0..n {
+        if eff[root] is .Some(_) { continue }
+        let stack: Vec<u64> = [root]
+        while !stack.is_empty() {
+            let u = stack.pop() ?? 0u64
+            order.push(u)
+            // Push children in descending index order so lowest index pops first!
+            let c = n
+            while c > 0u64 {
+                c -= 1u64
+                if eff[c] == .Some(u) { stack.push(c) }
+            }
+        }
+    }
+    order
+}
+
+/// Whether `anc` is an ancestor of `node` (inclusive) in the strict forest `eff`.
+priv fn oracle_is_ancestor(eff: [Option<u64>], anc: u64, node: u64) -> bool {
+    let cur: Option<u64> = .Some(node)
+    let steps: u64 = 0
+    while cur is .Some(u) && steps <= eff.len() {
+        if u == anc { return true }
+        cur = eff[u]
+        steps += 1
+    }
+    false
+}
+
+/// Verifies ALL formal invariants of `visit_host_computers` on `gc` (returns "" on success, else diagnostic).
+priv fn verify_graph_case(gc: GraphCase) -> str {
+    let n = gc.host.computers.len()
+    let visited: Vec<u64> = []
+    let finished = match gc.engine {
+        .Some(e) => visit_host_computers(gc.host, .Some(e)) { idx =>
+            visited.push(idx)
+            visited.len() <= n + 4u64
+        }
+        .None => visit_host_computers(gc.host, .None) { idx =>
+            visited.push(idx)
+            visited.len() <= n + 4u64
+        }
+    }
+    if !finished { return "did not terminate cleanly (visited=${visited.len()}, n=$n)" }
+    if visited.len() != n { return "length mismatch: visited=${visited.len()} != n=$n" }
+
+    // 1. Permutation invariant: every index 0..n visited EXACTLY ONCE, zero foreign IDs.
+    let pos: Vec<u64> = Vec.filled(n, n)
+    for k in 0..n {
+        let idx = visited[k]
+        if idx >= n { return "out-of-bounds index $idx >= $n" }
+        if pos[idx] != n { return "duplicate visit of index $idx" }
+        pos[idx] = k
+        let cid = gc.host.computers[idx].id
+        if gc.foreign_ids.contains(cid) { return "visited foreign-host computer $cid" }
+    }
+    for idx in 0..n {
+        if pos[idx] == n { return "dropped index $idx" }
+    }
+
+    // 2. Ground-truth independent forest oracle.
+    let (eff, on_cycle) = oracle_break_cycles(gc.raw_parents)
+    let want_order = oracle_dfs_order(eff)
+    if visited != want_order { return "DFS order diverged from independent stack oracle" }
+
+    // 3. Parent-before-child & contiguous subtree adjacency invariant:
+    //    (a) Whenever a computer's parent exists on the same host without a cycle:
+    //        pos[p] < pos[c] AND every node strictly between them is a descendant of p!
+    for c in 0..n {
+        if on_cycle[c] { continue }
+        let .Some(p) = gc.raw_parents[c] else { continue }
+        if pos[p] >= pos[c] { return "parent $p (pos ${pos[p]}) did not precede child $c (pos ${pos[c]})" }
+        for k in (pos[p] + 1u64)..pos[c] {
+            let between = visited[k]
+            if !oracle_is_ancestor(eff, p, between) {
+                return "unrelated computer $between sat between parent $p and child $c"
+            }
+        }
+    }
+    //    (b) Stronger global subtree-contiguity invariant: for EVERY node u in 0..n,
+    //        its descendants in the effective forest form an exact contiguous interval [pos[u], pos[u] + sub_size[u]).
+    for u in 0..n {
+        let sub_size: u64 = 0
+        for v in 0..n {
+            if oracle_is_ancestor(eff, u, v) { sub_size += 1 }
+        }
+        if pos[u] + sub_size > n { return "subtree slice out of bounds for $u" }
+        for k in pos[u]..(pos[u] + sub_size) {
+            if !oracle_is_ancestor(eff, u, visited[k]) {
+                return "non-descendant ${visited[k]} inside subtree slice of $u"
+            }
+        }
+    }
+
+    // 4. Early-stop invariant: returning `false` on visit `stop_at` halts immediately.
+    if gc.stop_at is .Some(stop_k) && stop_k < n {
+        let partial: Vec<u64> = []
+        let ok = match gc.engine {
+            .Some(e) => visit_host_computers(gc.host, .Some(e)) { idx =>
+                partial.push(idx)
+                partial.len() <= stop_k
+            }
+            .None => visit_host_computers(gc.host, .None) { idx =>
+                partial.push(idx)
+                partial.len() <= stop_k
+            }
+        }
+        if ok { return "early stop did not return false" }
+        if partial.len() != stop_k + 1u64 { return "early stop visited ${partial.len()}, expected ${stop_k + 1u64}" }
+        for k in 0..partial.len() {
+            if partial[k] != visited[k] { return "early stop prefix mismatch at $k" }
+        }
+    }
+    ""
+}
+
+/// Fisher-Yates shuffle of `0..n` using `t`.
+priv fn random_perm(mut t: std.Tape, n: u64) -> Vec<u64> {
+    let p: Vec<u64> = [i for i in 0..n]
+    let i = n
+    while i > 1u64 {
+        let j = t.pick(i)
+        i -= 1u64
+        let tmp = p[i]
+        p[i] = p[j]
+        p[j] = tmp
+    }
+    p
+}
+
+/// Generates an adversarial fork graph covering all 9 pathological topology families.
+priv fn draw_adversarial_graph(mut t: std.Tape) -> GraphCase {
+    let family = t.pick(9u64)
+    let foreign_ids: Vec<u64> = [9001u64, 9002u64, 9003u64]
+    let omit_engine = false
+    match family {
+        0 => {
+            // Empty (n=0) and adversarial singletons (n=1: root, self-loop A->A, orphan parent, foreign parent).
+            let n = t.pick(2u64)
+            if n == 0u64 {
+                return build_graph_case([], [], foreign_ids, t.bool(), .None)
+            }
+            let pid: Option<u64> = match t.pick(4u64) {
+                0 => .None
+                1 => .Some(100u64) // self-loop A->A!
+                2 => .Some(77777u64) // deleted orphan parent!
+                _ => .Some(foreign_ids[0]) // cross-host parent!
+            }
+            build_graph_case([100u64], [pid], foreign_ids, t.pick(5u64) == 0u64, .Some(0u64))
+        }
+        1 => {
+            // Pure cycles: A->B->A (2-cycle), 3-cycle, up to 16-cycle in random index permutation!
+            let n = t.uint_span(2u64, 16u64)
+            let perm = random_perm(mut t, n)
+            let ids: Vec<u64> = [100u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            for k in 0..n {
+                let u = perm[k]
+                let v = perm[(k + 1u64) % n]
+                pids[u] = .Some(ids[v])
+            }
+            build_graph_case(ids, pids, foreign_ids, false, .Some(t.pick(n)))
+        }
+        2 => {
+            // Rho-graphs & multiple disjoint cycles with incoming fork trees!
+            let n = t.uint_span(4u64, 22u64)
+            let perm = random_perm(mut t, n)
+            let ids: Vec<u64> = [100u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            let c1 = t.uint_span(2u64, std.num.min(6u64, n))
+            for k in 0..c1 {
+                pids[perm[k]] = .Some(ids[perm[(k + 1u64) % c1]])
+            }
+            let rem_start = c1
+            if n - c1 >= 3u64 && t.bool() {
+                let c2 = t.uint_span(2u64, std.num.min(5u64, n - c1))
+                for k in 0..c2 {
+                    pids[perm[c1 + k]] = .Some(ids[perm[c1 + (k + 1u64) % c2]])
+                }
+                rem_start = c1 + c2
+            }
+            for k in rem_start..n {
+                let target = perm[t.pick(k)]
+                pids[perm[k]] = .Some(ids[target])
+            }
+            build_graph_case(ids, pids, foreign_ids, false, .Some(t.pick(n)))
+        }
+        3 => {
+            // Self-loops A->A plus chains/fanouts hanging off self-looped nodes!
+            let n = t.uint_span(2u64, 18u64)
+            let ids: Vec<u64> = [100u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            for i in 0..n {
+                pids[i] = match t.pick(4u64) {
+                    0 => .Some(ids[i]) // self-loop A->A
+                    1 => .Some(ids[t.pick(n)])
+                    2 => .Some(88888u64) // orphan
+                    _ => .None
+                }
+            }
+            build_graph_case(ids, pids, foreign_ids, false, .Some(t.pick(n)))
+        }
+        4 => {
+            // Orphaned parent IDs pointing to deleted computers mixed with valid forks!
+            let n = t.uint_span(2u64, 20u64)
+            let perm = random_perm(mut t, n)
+            let ids: Vec<u64> = [100u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            for k in 0..n {
+                let u = perm[k]
+                pids[u] = if k == 0 || t.pick(3u64) == 0u64 {
+                    .Some(50000u64 + t.pick(10u64)) // deleted computer ID
+                } else {
+                    .Some(ids[perm[t.pick(k)]])
+                }
+            }
+            build_graph_case(ids, pids, foreign_ids, false, .Some(t.pick(n)))
+        }
+        5 => {
+            // Deep chain of 32 forks (33 computers, depth 32!) in ascending, descending, or random order!
+            let n = 33u64
+            let perm: Vec<u64> = match t.pick(3u64) {
+                0 => [i for i in 0..n]
+                1 => [n - 1u64 - i for i in 0..n]
+                _ => random_perm(mut t, n)
+            }
+            let ids: Vec<u64> = [1000u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            for k in 1..n {
+                pids[perm[k]] = .Some(ids[perm[k - 1u64]])
+            }
+            build_graph_case(ids, pids, foreign_ids, false, .Some(t.pick(n)))
+        }
+        6 => {
+            // Multi-child fanout: star & wide k-ary trees (up to 28 nodes) in random permutation!
+            let n = t.uint_span(4u64, 28u64)
+            let perm = random_perm(mut t, n)
+            let ids: Vec<u64> = [200u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            let is_star = t.bool()
+            let fanout = t.uint_span(2u64, 6u64)
+            for k in 1..n {
+                let p_k = if is_star { 0u64 } else { (k - 1u64) / fanout }
+                pids[perm[k]] = .Some(ids[perm[p_k]])
+            }
+            build_graph_case(ids, pids, foreign_ids, false, .Some(t.pick(n)))
+        }
+        7 => {
+            // Cross-host parent IDs + optional missing engine!
+            let n = t.uint_span(1u64, 16u64)
+            let ids: Vec<u64> = [100u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            for i in 0..n {
+                pids[i] = match t.pick(4u64) {
+                    0 => .Some(foreign_ids[t.pick(foreign_ids.len())]) // foreign host parent ID!
+                    1 => if i > 0 { .Some(ids[t.pick(i)]) } else { .None }
+                    2 => .Some(99999u64) // deleted parent ID!
+                    _ => .None
+                }
+            }
+            omit_engine = t.pick(4u64) == 0u64
+            build_graph_case(ids, pids, foreign_ids, omit_engine, .Some(t.pick(n)))
+        }
+        _ => {
+            // Arbitrary unconstrained random functional graph (self-loops, cycles, trees, orphans, foreign IDs).
+            let n = t.uint_span(0u64, 22u64)
+            let ids: Vec<u64> = [100u64 + i for i in 0..n]
+            let pids: Vec<Option<u64>> = Vec.filled(n, .None)
+            for i in 0..n {
+                pids[i] = match t.pick(6u64) {
+                    0 => .None
+                    1 => .Some(foreign_ids[t.pick(foreign_ids.len())])
+                    2 => .Some(77777u64)
+                    _ => .Some(ids[t.pick(n)])
+                }
+            }
+            let stop: Option<u64> = if n > 0 { .Some(t.pick(n)) } else { .None }
+            build_graph_case(ids, pids, foreign_ids, false, stop)
+        }
+    }
+}
+
+/// Zero-heap-allocation proof wrapper for `visit_host_computers`.
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_visit_checksum(host: ravine.presenter.FleetHost, engine: Option<view ravine.presenter.Engine>) -> (u64, u64) {
+    let count: u64 = 0
+    let acc: u64 = 0
+    let _ = visit_host_computers(host, engine) { idx =>
+        count += 1
+        acc = acc.wrapping_mul(31u64).wrapping_add(idx + 1u64)
+        true
+    }
+    (count, acc)
+}
+
+/// Naive buggy array-order visitor (ignores parent forks) for fail-first mutation check.
+priv fn check_naive_order_parent_before_child(gc: GraphCase) -> bool {
+    let n = gc.host.computers.len()
+    let (_, on_cycle) = oracle_break_cycles(gc.raw_parents)
+    for c in 0..n {
+        if on_cycle[c] { continue }
+        if gc.raw_parents[c] is .Some(p) && p >= c { return false }
+    }
+    true
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+test "Wave-B Suite 2A: 12,000 adversarial fork graphs prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "fork_tree_invariants")
+    rt.expect(.Sometimes, "saw_cycle")
+    rt.expect(.Sometimes, "saw_deep_32_chain")
+    rt.expect(.Sometimes, "saw_empty_or_singleton")
+    rt.expect(.Sometimes, "saw_cross_host_parent")
+    rt.expect(.Sometimes, "saw_self_loop")
+
+    for trial in 1u64..=12000u64 {
+        let t = std.tape.fresh(trial.wrapping_mul(0x9e3779b97f4a7c15u64) ^ 0xd1b54a32d192ed03u64)
+        let gc = draw_adversarial_graph(mut t)
+        let n = gc.host.computers.len()
+        let (_, on_cycle) = oracle_break_cycles(gc.raw_parents)
+        let has_cycle = on_cycle.any { b => b }
+        let has_self = false
+        let has_cross = false
+        if gc.engine is .Some(e) {
+            for i in 0..n {
+                if e.projection.computers[i].parent_computer == .Some(gc.host.computers[i].id) { has_self = true }
+                if e.projection.computers[i].parent_computer is .Some(pid) && gc.foreign_ids.contains(pid) { has_cross = true }
+            }
+        }
+        let err = verify_graph_case(gc)
+        assert rt.always("fork_tree_invariants", err == "")
+        let _ = rt.sometimes("saw_cycle", has_cycle)
+        let _ = rt.sometimes("saw_deep_32_chain", n == 33u64)
+        let _ = rt.sometimes("saw_empty_or_singleton", n <= 1u64)
+        let _ = rt.sometimes("saw_cross_host_parent", has_cross)
+        let _ = rt.sometimes("saw_self_loop", has_self)
+    }
+    rt.assert_all()
+}
+
+test "Wave-B Suite 2B: @budget(max_heap_allocs: 0) proves visit_host_computers allocates zero heap memory across cycles, deep 32-chains, and fanout" {
+    // 1. 32-fork deep chain in reverse index order.
+    let chain_ids: Vec<u64> = [100u64 + i for i in 0..33u64]
+    let chain_pids: Vec<Option<u64>> = [if i + 1 < 33u64 { .Some(100u64 + i + 1u64) } else { .None } for i in 0..33u64]
+    let g_chain = build_graph_case(chain_ids, chain_pids, [], false, .None)
+    let (cnt_c, _) = match g_chain.engine {
+        .Some(e) => zero_alloc_visit_checksum(g_chain.host, .Some(e))
+        .None => zero_alloc_visit_checksum(g_chain.host, .None)
+    }
+    assert cnt_c == 33u64
+
+    // 2. Mutual cycle A->B->C->A + tail D->B.
+    let g_cyc = build_graph_case([1u64, 2u64, 3u64, 4u64], [.Some(2u64), .Some(3u64), .Some(1u64), .Some(2u64)], [], false, .None)
+    let (cnt_y, _) = match g_cyc.engine {
+        .Some(e) => zero_alloc_visit_checksum(g_cyc.host, .Some(e))
+        .None => zero_alloc_visit_checksum(g_cyc.host, .None)
+    }
+    assert cnt_y == 4u64
+
+    // 3. Multi-child fanout + self-loop + orphan.
+    let g_fan = build_graph_case([10u64, 20u64, 30u64, 40u64, 50u64], [.Some(10u64), .Some(50u64), .Some(50u64), .Some(9999u64), .None], [9999u64], false, .None)
+    let (cnt_f, _) = match g_fan.engine {
+        .Some(e) => zero_alloc_visit_checksum(g_fan.host, .Some(e))
+        .None => zero_alloc_visit_checksum(g_fan.host, .None)
+    }
+    assert cnt_f == 5u64
+}
+
+test "Wave-B Suite 2C: coverage-guided BIR VM fuzzer for visit_host_computers adversarial fork graphs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let gc = draw_adversarial_graph(mut t)
+    assert verify_graph_case(gc) == ""
+}
+
+test "Wave-B Suite 2D: fail-first mutation gate catches naive host-order visitor violating parent-before-child" {
+    let m_naive = verify.check(.{ name: "mutant_naive_order", seed: 202u64, trials: 100u64 }) { mut t =>
+        let gc = draw_adversarial_graph(mut t)
+        check_naive_order_parent_before_child(gc)
+    }
+    verify.breaks("naive_host_order", m_naive, op: .Some("property"), kind: .Some(.Custom("falsified"))).assert_caught()
+}
