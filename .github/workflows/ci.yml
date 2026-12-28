@@ -25,6 +25,8 @@ env:
   ZIG_VERSION: '0.17.1'
   ZIG_LINUX_X64_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
   ZIG_MACOS_ARM64_SHA256: '75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d'
+  BLOOD_VERSION: '0.0.22'
+  BLOOD_MACOS_ARM64_SHA256: 'c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4'
   LYCHEE_RELEASE: 'lychee-v0.24.2'
   LYCHEE_SHA256: '1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a'
 
@@ -44,6 +46,8 @@ jobs:
       run_engine_tests: ${{ steps.route.outputs.run_engine_tests }}
       run_engine_sims: ${{ steps.route.outputs.run_engine_sims }}
       run_app_macos: ${{ steps.route.outputs.run_app_macos }}
+      run_blood_macos: ${{ steps.route.outputs.run_blood_macos }}
+      run_blood_linux: ${{ steps.route.outputs.run_blood_linux }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -451,10 +455,222 @@ jobs:
           path: ~/.cache/ravine/check-cache
           key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
 
+  blood-macos:
+    name: Blood on macOS
+    needs: detect
+    if: ${{ needs.detect.outputs.run_blood_macos == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Restore Zig toolchain
+        id: restore-zig
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig-archives
+          key: tool-zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_MACOS_ARM64_SHA256 }}
+      - name: Install Zig
+        run: bash tools/ci/install-zig.sh aarch64-macos "$ZIG_MACOS_ARM64_SHA256"
+      - name: Save Zig toolchain
+        if: ${{ github.event_name != 'pull_request' && steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig-archives
+          key: ${{ steps.restore-zig.outputs.cache-primary-key }}
+      - name: Restore Blood archive and fork
+        id: restore-blood
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cache/ravine/tools/blood/archives
+            ~/.cache/ravine/tools/blood/blood-fork-*
+          key: tool-blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_MACOS_ARM64_SHA256 }}-${{ hashFiles('ui-blood/PIN') }}
+      - name: Verify and install Blood and the pinned fork
+        env:
+          BLOOD_ARCHIVE_URL: https://github.com/anomalyco/blood/releases/download/v${{ env.BLOOD_VERSION }}/blood-${{ env.BLOOD_VERSION }}-macos-arm64.tar.gz
+          BLOOD_ARCHIVE_SHA256: ${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+        run: |
+          export BLOOD_ARCHIVE_CACHE="$HOME/.cache/ravine/tools/blood/archives"
+          tools/ci/install-blood.sh --cache-dir "$HOME/.cache/ravine/tools/blood"
+      - name: Save Blood archive and fork
+        if: ${{ github.event_name != 'pull_request' && steps.restore-blood.outcome == 'success' && steps.restore-blood.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.cache/ravine/tools/blood/archives
+            ~/.cache/ravine/tools/blood/blood-fork-*
+          key: ${{ steps.restore-blood.outputs.cache-primary-key }}
+      # On macOS the boundary links Homebrew's static OpenSSL, zstd and brotli from /opt/homebrew
+      # and the SDK's zlib (`linkBoundary` in engine/build.zig).
+      - name: Install the boundary's C libraries
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+        run: |
+          if test -f /opt/homebrew/opt/openssl@3.6/lib/libssl.a \
+            && test -f /opt/homebrew/lib/libzstd.a \
+            && test -f /opt/homebrew/lib/libbrotlidec.a; then
+            echo "Boundary C libraries already installed."
+          else
+            brew install openssl@3.6 zstd brotli
+          fi
+          test -f /opt/homebrew/opt/openssl@3.6/lib/libssl.a
+          test -f /opt/homebrew/lib/libzstd.a
+          test -f /opt/homebrew/lib/libbrotlidec.a
+      - name: Check Xcode and Metal
+        id: toolchain
+        run: |
+          xcodebuild -version
+          if ! xcrun metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun metal --version
+          fi
+          tc_hash=$( (xcodebuild -version; xcrun metal --version) | shasum -a 256 | awk '{print substr($1, 1, 12)}' )
+          echo "hash=$tc_hash" >> "$GITHUB_OUTPUT"
+      - name: Restore Zig build cache
+        id: restore-blood-build
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+          key: blood-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('ui-blood/PIN', 'engine/build.zig', 'engine/build.zig.zon') }}-${{ github.sha }}
+          restore-keys: |
+            blood-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('ui-blood/PIN', 'engine/build.zig', 'engine/build.zig.zon') }}-
+            blood-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-
+      - name: Restore check verdicts
+        id: restore-verdicts
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: check-cache-${{ runner.os }}-blood-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            check-cache-${{ runner.os }}-blood-macos-
+      - name: Run Blood checks and build the Mac app
+        id: run-check
+        run: |
+          export RAVINE_CHECK_CACHE_DIR="$HOME/.cache/ravine/check-cache"
+          mkdir -p "$RAVINE_CHECK_CACHE_DIR"
+          touch "$RUNNER_TEMP/pre-check"
+          tools/ci/check.sh blood-check
+          tools/ci/check.sh blood-refusals
+          tools/ci/check.sh blood-shim-tests
+          tools/ci/check.sh blood-tests
+          tools/ci/check.sh blood-app-bundle
+      - name: Check if build cache was updated
+        id: check-build-cache
+        if: ${{ always() && !cancelled() && steps.restore-blood-build.outcome == 'success' && steps.restore-blood-build.outputs.cache-hit != 'true' && (steps.run-check.outcome == 'success' || steps.run-check.outcome == 'failure') }}
+        run: |
+          cache_dirs=()
+          for d in engine/.zig-cache "$HOME/.cache/zig"; do
+            [ -d "$d" ] && cache_dirs+=("$d")
+          done
+          if [ -f "$RUNNER_TEMP/pre-check" ] && [ "${#cache_dirs[@]}" -gt 0 ] \
+            && [ -n "$(find "${cache_dirs[@]}" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null || true)" ]; then
+            echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Zig build cache
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-blood-build.outcome == 'success' && steps.restore-blood-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            engine/.zig-cache
+            ~/.cache/zig
+          key: ${{ steps.restore-blood-build.outputs.cache-primary-key }}
+      - name: Save check verdicts
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
+
+  blood-linux:
+    name: Blood Linux shims
+    needs: detect
+    if: ${{ needs.detect.outputs.run_blood_linux == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+      - name: Restore Zig toolchain
+        id: restore-zig
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig-archives
+          key: tool-zig-archive-${{ runner.os }}-${{ runner.arch }}-${{ env.ZIG_VERSION }}-${{ env.ZIG_LINUX_X64_SHA256 }}
+      - name: Install Zig
+        run: bash tools/ci/install-zig.sh x86_64-linux "$ZIG_LINUX_X64_SHA256"
+      - name: Save Zig toolchain
+        if: ${{ github.event_name != 'pull_request' && steps.restore-zig.outcome == 'success' && steps.restore-zig.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/tools/zig-archives
+          key: ${{ steps.restore-zig.outputs.cache-primary-key }}
+      - name: Restore Zig build cache
+        id: restore-zig-build
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/zig
+          key: zig-build-blood-linux-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('ui-blood/linux/**', 'engine/include/ravine_client.h') }}-${{ github.sha }}
+          restore-keys: |
+            zig-build-blood-linux-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-${{ hashFiles('ui-blood/linux/**', 'engine/include/ravine_client.h') }}-
+            zig-build-blood-linux-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-
+      - name: Restore check verdicts
+        id: restore-verdicts
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: check-cache-${{ runner.os }}-blood-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            check-cache-${{ runner.os }}-blood-linux-
+      - name: Run Blood Linux shim tests
+        id: run-check
+        run: |
+          export RAVINE_CHECK_CACHE_DIR="$HOME/.cache/ravine/check-cache"
+          mkdir -p "$RAVINE_CHECK_CACHE_DIR"
+          touch "$RUNNER_TEMP/pre-check"
+          tools/ci/check.sh blood-linux-shim-tests
+      - name: Check if build cache was updated
+        id: check-build-cache
+        if: ${{ always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && (steps.run-check.outcome == 'success' || steps.run-check.outcome == 'failure') }}
+        run: |
+          if [ -f "$RUNNER_TEMP/pre-check" ] && [ -d "$HOME/.cache/zig" ] \
+            && [ -n "$(find "$HOME/.cache/zig" -type f -newer "$RUNNER_TEMP/pre-check" -print -quit 2>/dev/null || true)" ]; then
+            echo "build_cache_present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build_cache_present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Zig build cache
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-zig-build.outcome == 'success' && steps.restore-zig-build.outputs.cache-hit != 'true' && steps.check-build-cache.outputs.build_cache_present == 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/zig
+          key: ${{ steps.restore-zig-build.outputs.cache-primary-key }}
+      - name: Save check verdicts
+        if: ${{ github.event_name != 'pull_request' && always() && !cancelled() && steps.restore-verdicts.outcome == 'success' && steps.restore-verdicts.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/ravine/check-cache
+          key: ${{ steps.restore-verdicts.outputs.cache-primary-key }}
+
   # Aggregator job preserving the `Check` status check name for branch protection rules.
   check:
     name: Check
-    needs: [detect, fast, engine-tests, engine-sims, app-macos]
+    needs: [detect, fast, engine-tests, engine-sims, app-macos, blood-macos, blood-linux]
     if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -466,16 +682,22 @@ jobs:
           RUN_ENGINE_TESTS: ${{ needs.detect.outputs.run_engine_tests }}
           RUN_ENGINE_SIMS: ${{ needs.detect.outputs.run_engine_sims }}
           RUN_APP_MACOS: ${{ needs.detect.outputs.run_app_macos }}
+          RUN_BLOOD_MACOS: ${{ needs.detect.outputs.run_blood_macos }}
+          RUN_BLOOD_LINUX: ${{ needs.detect.outputs.run_blood_linux }}
           FAST_RESULT: ${{ needs.fast.result }}
           ENGINE_TESTS_RESULT: ${{ needs.engine-tests.result }}
           ENGINE_SIMS_RESULT: ${{ needs.engine-sims.result }}
           APP_MACOS_RESULT: ${{ needs.app-macos.result }}
+          BLOOD_MACOS_RESULT: ${{ needs.blood-macos.result }}
+          BLOOD_LINUX_RESULT: ${{ needs.blood-linux.result }}
         run: |
           echo "detect: $DETECT_RESULT"
           echo "fast: $FAST_RESULT (requested=$RUN_FAST)"
           echo "engine-tests: $ENGINE_TESTS_RESULT (requested=$RUN_ENGINE_TESTS)"
           echo "engine-sims: $ENGINE_SIMS_RESULT (requested=$RUN_ENGINE_SIMS)"
           echo "app-macos: $APP_MACOS_RESULT (requested=$RUN_APP_MACOS)"
+          echo "blood-macos: $BLOOD_MACOS_RESULT (requested=$RUN_BLOOD_MACOS)"
+          echo "blood-linux: $BLOOD_LINUX_RESULT (requested=$RUN_BLOOD_LINUX)"
           test "$DETECT_RESULT" = "success"
           test "$RUN_FAST" = "true"
           check_job() {
@@ -506,3 +728,5 @@ jobs:
           check_job engine-tests "$RUN_ENGINE_TESTS" "$ENGINE_TESTS_RESULT"
           check_job engine-sims "$RUN_ENGINE_SIMS" "$ENGINE_SIMS_RESULT"
           check_job app-macos "$RUN_APP_MACOS" "$APP_MACOS_RESULT"
+          check_job blood-macos "$RUN_BLOOD_MACOS" "$BLOOD_MACOS_RESULT"
+          check_job blood-linux "$RUN_BLOOD_LINUX" "$BLOOD_LINUX_RESULT"

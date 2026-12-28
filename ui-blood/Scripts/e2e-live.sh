@@ -54,41 +54,6 @@ bundle="$ui_blood/dist/RavineBlood.app"
 app_exe="$bundle/Contents/MacOS/Ravine"
 probe_src="$ui_blood/e2e/live_e2e_probe.blood"
 
-resolve_blood() {
-  if [[ -n "${BLOOD:-}" ]]; then
-    if [[ -x "$BLOOD" ]]; then
-      printf '%s\n' "$BLOOD"
-      return 0
-    fi
-    if command -v "$BLOOD" >/dev/null 2>&1; then
-      command -v "$BLOOD"
-      return 0
-    fi
-    return 1
-  fi
-  if command -v blood >/dev/null 2>&1; then
-    command -v blood
-    return 0
-  fi
-  local pinned candidate
-  pinned="$(sed -n 's/^BLOOD_TOOLCHAIN_VERSION=//p' "$ui_blood/PIN")"
-  for candidate in \
-    "$(dirname -- "$repo")/toolchain/blood-$pinned/blood" \
-    "$repo/.worktrees/toolchain/blood-$pinned/blood"; do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
-
-blood_bin="$(resolve_blood)" || die "no Blood compiler found: set BLOOD or put blood on PATH"
-pinned_blood="$(sed -n 's/^BLOOD_TOOLCHAIN_VERSION=//p' "$ui_blood/PIN")"
-case "$("$blood_bin" --version 2>/dev/null)" in
-  "blood $pinned_blood "*) ;;
-  *) die "\`$blood_bin\` is not Blood $pinned_blood (as ui-blood/PIN requires)" ;;
-esac
 [[ -f "$probe_src" ]] || die "missing $probe_src"
 
 # ---------------------------------------------------------------------------------------------
@@ -144,7 +109,7 @@ elif [[ "$zig_out/lib/libravine_client.a" -nt "$ui_blood/lib/libravine_client.a"
 fi
 if [[ $need_stage -eq 1 ]]; then
   echo "==> Staging ui-blood/lib/libravine_client.a"
-  BLOOD="$blood_bin" "$here/build-blood-app.sh" --stage-only
+  "$here/build-blood-app.sh" --stage-only
 fi
 
 need_app=0
@@ -162,7 +127,7 @@ if [[ $skip_app -eq 0 ]]; then
 fi
 if [[ $need_app -eq 1 ]]; then
   echo "==> Building RavineBlood.app"
-  BLOOD="$blood_bin" "$here/build-blood-app.sh"
+  "$here/build-blood-app.sh"
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -236,45 +201,13 @@ grep -q 'entry: "ravine.e2e.main"' "$probe_pkg/package.blood" || die "failed to 
 grep -q 'caps: \[.Fs, .Env, .Process, .Clock, .Stdio\]' "$probe_pkg/package.blood" || die "failed to patch probe package.blood caps"
 
 probe_bin="$work/live_e2e_probe"
-probe_env=()
-fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ui_blood/PIN")"
-fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ui_blood/PIN")"
-fork_src=""
-if [[ -n "${BLOOD_FORK_SRC:-}" ]]; then
-  fork_src="$BLOOD_FORK_SRC"
-else
-  cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
-  if [[ -d "$cached_fork" ]]; then
-    fork_src="$cached_fork"
-  fi
-fi
-if [[ -n "$fork_src" ]]; then
-  [[ -d "$fork_src" ]] || die "BLOOD_FORK_SRC directory does not exist: $fork_src"
-  [[ -f "$fork_src/std/package.blood" ]] || die "Blood fork checkout $fork_src is missing std/package.blood"
-  git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null ||
-    die "Blood fork checkout $fork_src does not contain pinned commit $fork_commit"
-  if [[ -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ]]; then
-    mkdir -p "$work/std-src"
-    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
-    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
-    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood_bin" --db "$work/std-db" build --std-store "$work/std-store")
-    [[ -s "$work/std-store/sysroot.k2" ]] || die "failed to seal std-store from $fork_src ($fork_commit)"
-    probe_env+=("BLOOD_STD_STORE=$work/std-store")
-  fi
-  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]]; then
-    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
-    mkdir -p "$work/pkg-cache/git"
-    git clone --bare --quiet "$fork_src" "$mirror"
-    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git"
-    (cd -- "$probe_pkg" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood_bin" pkg fetch --offline >/dev/null)
-    probe_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
-  fi
-fi
+blood_bin="$("$repo/tools/ci/install-blood.sh" --prepare "$work" --print-blood)"
 (
+  export BLOOD_STD_STORE="$work/std-store" BLOOD_PKG_CACHE="$work/pkg-cache"
   cd -- "$probe_pkg"
-  env ${probe_env[@]+"${probe_env[@]}"} "$blood_bin" --db "$work/probe-db" check .
-  env ${probe_env[@]+"${probe_env[@]}"} "$blood_bin" --db "$work/probe-db" lint src/live_e2e_probe.blood
-  env ${probe_env[@]+"${probe_env[@]}"} "$blood_bin" --db "$work/probe-db" build ravine.e2e.main --release -o "$probe_bin"
+  "$blood_bin" --db "$work/probe-db" check .
+  "$blood_bin" --db "$work/probe-db" lint src/live_e2e_probe.blood
+  "$blood_bin" --db "$work/probe-db" build ravine.e2e.main --release -o "$probe_bin"
 )
 
 start_mock_engine() {

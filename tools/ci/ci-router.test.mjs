@@ -434,6 +434,7 @@ test('vm/stage.sh, vm/kernel/, vm/libkrun/, and vm/gvproxy/ trigger app-macos on
 test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
   const appOnlyFiles = [
     'app/Package.swift',
+    'app/Sources/RavineAppUI/Resources/Fonts/ibm-plex-sans-400-normal.woff2',
     'app/Sources/RavineAppUI/AppView.swift',
     'app/Tests/RavineAppTests/StoreTests.swift',
   ];
@@ -505,6 +506,7 @@ test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
 test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swift app-macos or engine jobs', () => {
   const bloodOnlyFiles = [
     'ui-blood/PIN',
+    'ui-blood/resources/Fonts/ibm-plex-sans-400-normal.woff2',
     'ui-blood/package.blood',
     'ui-blood/package.lock',
     'ui-blood/src/app.blood',
@@ -599,12 +601,11 @@ test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swif
     );
   }
 
-  // Shared app/ bundle scripts, resources, and fonts trigger BOTH app-macos and blood-macos.
+  // Shared app/ bundle scripts and resources trigger BOTH app-macos and blood-macos.
   const sharedAppFiles = [
     'app/Scripts/build-engine-lib.sh',
     'app/Scripts/signing-common.sh',
     'app/Resources/Info.plist',
-    'app/Sources/RavineAppUI/Resources/Fonts/IBMPlexSans-Regular.woff2',
   ];
   for (const file of sharedAppFiles) {
     assert.deepEqual(
@@ -1231,4 +1232,41 @@ test('the scheduled and forced runs of CI rerun every check, taking no earlier v
   const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
   const env = workflow.slice(workflow.indexOf('\nenv:\n'), workflow.indexOf('\nconcurrency:'));
   assert.match(env, /^ {2}RAVINE_NO_CACHE: \$\{\{ \(github\.event_name == 'schedule' \|\| inputs\.force_all == true\) && '1' \|\| '0' \}\}$/m);
+});
+
+test('Check enforces both Blood jobs selected by a workflow change', () => {
+  const file = '.github/workflows/ci.yml';
+  const workflow = readFileSync(join(REPO_ROOT, file), 'utf8');
+  const check = workflow.slice(workflow.indexOf('\n  check:\n'));
+  const script = check.split('        run: |\n')[1];
+  const run = (event, statuses = {}) => {
+    const env = { DETECT_RESULT: 'success' };
+    for (const [output, requested] of Object.entries(classifyChangedFiles([file], event))) {
+      const job = output.slice(4).toUpperCase();
+      env[output.toUpperCase()] = String(requested);
+      env[`${job}_RESULT`] = requested ? 'success' : 'skipped';
+    }
+    return spawnSync('bash', ['-e', '-c', script], { env: { ...env, ...statuses } }).status;
+  };
+  for (const os of ['macos', 'linux']) {
+    const job = `blood-${os}`;
+    const output = `run_blood_${os}`;
+    const result = `BLOOD_${os.toUpperCase()}_RESULT`;
+    assert.ok(workflow.includes(`${output}: \${{ steps.route.outputs.${output} }}`));
+    const steps = workflow.split(`\n  ${job}:\n`)[1].split('\n\n')[0];
+    assert.ok(steps.includes(`if: \${{ needs.detect.outputs.${output} == 'true' }}`));
+    const parts = Array.from(steps.matchAll(/tools\/ci\/check\.sh (blood-[a-z-]+)/g), match => match[1]);
+    assert.deepEqual(parts, os === 'macos'
+      ? ['blood-check', 'blood-refusals', 'blood-shim-tests', 'blood-tests', 'blood-app-bundle']
+      : ['blood-linux-shim-tests']);
+    assert.ok(check.match(/needs: \[(.*)\]/)[1].split(', ').includes(job));
+    assert.ok(check.includes(`${result}: \${{ needs.${job}.result }}`));
+    assert.ok(check.includes(`${output.toUpperCase()}: \${{ needs.detect.outputs.${output} }}`));
+    for (const status of ['skipped', 'failure', 'cancelled']) {
+      assert.equal(run('pull_request', { [result]: status }), 1, `${job} ${status}`);
+    }
+  }
+  assert.equal(run('pull_request'), 0);
+  assert.equal(run('push'), 0);
+  assert.equal(run('push', { BLOOD_LINUX_RESULT: 'skipped' }), 1);
 });

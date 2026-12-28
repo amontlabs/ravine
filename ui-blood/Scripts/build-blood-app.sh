@@ -31,9 +31,8 @@
 #   - app/.linux-x86_64-out passes `app/Scripts/stage-linux-server.sh --check` and matches `--source-hash`;
 #   - engine binaries are rebuilt safe (unless RAVINE_SKIP_ENGINE_LIB=1) and `ravine --version`
 #     matches the release version;
-#   - BLOOD_FORK_COMMIT from ui-blood/PIN is verified and sealed into a fresh std-store (auto-fetching
-#     BLOOD_FORK_REPO at BLOOD_FORK_COMMIT if absent, never silently falling back to upstream stdlib);
 #   - otool -L Contents/MacOS/Ravine links zero libswift / SwiftUI frameworks.
+# Debug and release both seal the standard library from the fork commit in ui-blood/PIN.
 set -euo pipefail
 export BLOOD_DAEMON=0
 
@@ -395,60 +394,11 @@ echo "staged ui-blood/lib/libravine_client.a ($library_size bytes)"
 # ---------------------------------------------------------------------------------------------
 
 "$here/bump.sh" --check
-pinned="$(sed -n 's/^BLOOD_TOOLCHAIN_VERSION=//p' "$here/PIN")"
-fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$here/PIN")"
-fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$here/PIN")"
-fork_tag="$(sed -n 's/^BLOOD_FORK_TAG=//p' "$here/PIN")"
-
-resolve_blood() {
-  if [[ -n "${BLOOD:-}" ]]; then
-    if [[ -x "$BLOOD" && ! -d "$BLOOD" ]]; then
-      printf '%s\n' "$BLOOD"
-      return 0
-    fi
-    if command -v "$BLOOD" >/dev/null 2>&1; then
-      command -v "$BLOOD"
-      return 0
-    fi
-    return 1
-  fi
-  local cache_bin="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-${pinned}/blood"
-  if [[ -x "$cache_bin" && ! -d "$cache_bin" ]]; then
-    printf '%s\n' "$cache_bin"
-    return 0
-  fi
-  if command -v blood >/dev/null 2>&1; then
-    command -v blood
-    return 0
-  fi
-  local common_git main_root wt_blood
-  common_git="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-  if [[ -n "$common_git" ]]; then
-    main_root="$(dirname -- "$common_git")"
-    wt_blood="$main_root/.worktrees/toolchain/blood-${pinned}/blood"
-    if [[ -x "$wt_blood" && ! -d "$wt_blood" ]]; then
-      printf '%s\n' "$wt_blood"
-      return 0
-    fi
-  fi
-  return 1
-}
-
-blood_bin="$(resolve_blood)" || die "no Blood ${pinned} compiler found: put it on PATH or set BLOOD"
-blood_ver="$("$blood_bin" --version 2>&1 || true)"
-case "$blood_ver" in
-  "blood ${pinned} "*) ;;
-  *) die "Blood version mismatch at \`$blood_bin\`: expected prefix 'blood ${pinned} ', got '${blood_ver:-<empty>}'" ;;
-esac
-
+work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-app.XXXXXX")"
+blood_bin="$("$repo/tools/ci/install-blood.sh" --prepare "$work" --print-blood)"
 blood_dir="$(cd "$(dirname -- "$blood_bin")" && pwd -P)"
-license="$blood_dir/LICENSE"
 notices="$blood_dir/THIRD-PARTY-NOTICES.md"
 unicode="$blood_dir/UNICODE-LICENSE.txt"
-for file in "$license" "$notices" "$unicode"; do
-  [[ -s "$file" ]] || die "$file is missing: the app must carry Blood's license, which its archive has beside the compiler"
-done
-
 blood_notices_src="$here/resources/BLOOD_NOTICES.txt"
 [[ -s "$blood_notices_src" ]] || die "missing $blood_notices_src"
 [[ -s "$app/Resources/THIRD_PARTY_NOTICES.txt" ]] || die "missing $app/Resources/THIRD_PARTY_NOTICES.txt"
@@ -464,8 +414,6 @@ for font_file in "${required_fonts[@]}"; do
   [[ -s "$here/resources/Fonts/$font_file" ]] || die "missing font asset: $here/resources/Fonts/$font_file"
 done
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-app.XXXXXX")"
-
 # Precompile Ravine's 3 Metal fragment materials (`rv_raised`, `rv_recess`, `rv_ridge`) into
 # `ravine_materials.metallib` so startup loads precompiled GPU bytecode with zero runtime LLVM compiles.
 metal_bin="$(xcrun --find metal)" || die "metal compiler not found (xcrun --find metal)"
@@ -476,85 +424,9 @@ macos_sdk="$(xcrun --sdk macosx --show-sdk-path)" || die "macOS SDK not found"
 "$metallib_bin" "$work/ravine_materials.air" -o "$work/ravine_materials.metallib"
 "$metallib_bin" --app-store-validate "$work/ravine_materials.metallib"
 
-# Resolve pinned Blood fork checkout (explicit BLOOD_FORK_SRC, cached tool dir, or in release mode
-# auto-fetch BLOOD_FORK_REPO at BLOOD_FORK_COMMIT). In release mode, ALWAYS seal a fresh std-store
-# directly from git archive of BLOOD_FORK_COMMIT — never silently fall back to upstream stdlib.
-build_env=()
-fork_remote="${BLOOD_FORK_URL:-https://github.com/${fork_repo}.git}"
-[[ -n "$fork_remote" && "$fork_remote" != -* ]] || die "invalid BLOOD_FORK_URL: $fork_remote"
-cache_root="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}"
-cached_fork="${cache_root}/blood-fork-${fork_commit}"
-fork_src=""
-
-fetch_fork_fallback() {
-  local dest="$1" remote="$2" got_head
-  [[ -n "$remote" && "$remote" != -* ]] || die "invalid Blood fork remote: $remote"
-  mkdir -p -- "$dest"
-  git init -q -- "$dest"
-  git -C "$dest" remote add -- origin "$remote"
-  if GIT_TERMINAL_PROMPT=0 git -C "$dest" fetch -q --depth 1 --no-tags -- origin "$fork_commit" 2>/dev/null; then
-    :
-  elif GIT_TERMINAL_PROMPT=0 git -C "$dest" fetch -q --depth 1 -- origin "refs/tags/${fork_tag}:refs/tags/${fork_tag}" 2>/dev/null; then
-    :
-  elif [[ -d "$remote" ]] && GIT_TERMINAL_PROMPT=0 git -C "$dest" fetch -q --no-tags -- "$remote" "$fork_commit" 2>/dev/null; then
-    :
-  else
-    die "failed to fetch pinned Blood fork commit $fork_commit ($fork_tag) from $remote"
-  fi
-  git -C "$dest" checkout -q --detach "$fork_commit" ||
-    die "fetched remote $remote did not contain pinned Blood fork commit $fork_commit"
-  got_head="$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)"
-  [[ "$got_head" == "$fork_commit" ]] ||
-    die "fetched Blood fork HEAD mismatch: expected $fork_commit, got ${got_head:-<none>}"
-}
-
-if [[ -n "${BLOOD_FORK_SRC:-}" ]]; then
-  fork_src="$BLOOD_FORK_SRC"
-elif [[ -d "$cached_fork" ]]; then
-  fork_src="$cached_fork"
-elif [[ "$config" == "release" ]]; then
-  echo "build-blood-app.sh: fetching pinned Blood fork $fork_repo @ $fork_commit..." >&2
-  if [[ -x "$repo/tools/ci/install-blood.sh" ]]; then
-    fork_src="$("$repo/tools/ci/install-blood.sh" --fork-only \
-      --pin "$here/PIN" \
-      --fork-remote "$fork_remote" \
-      --cache-dir "$cache_root" \
-      --print-fork)" || die "failed to fetch verified Blood fork $fork_repo @ $fork_commit"
-  else
-    fetch_fork_fallback "$work/blood-fork" "$fork_remote"
-    fork_src="$work/blood-fork"
-  fi
-fi
-
-if [[ "$config" == "release" && -z "$fork_src" ]]; then
-  die "release build requires verified Blood fork checkout at $fork_commit ($fork_repo)"
-fi
-
-if [[ -n "$fork_src" ]]; then
-  [[ "$fork_src" != -* && -d "$fork_src" ]] || die "BLOOD_FORK_SRC directory does not exist: $fork_src"
-  [[ -f "$fork_src/std/package.blood" ]] || die "Blood fork checkout $fork_src is missing std/package.blood"
-  git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null ||
-    die "Blood fork checkout $fork_src does not contain pinned commit $fork_commit"
-  if [[ "$config" == "release" || -z "${BLOOD_STD_STORE:-}" || "${BLOOD_STD_STORE:-}" == "0" ]]; then
-    mkdir -p "$work/std-src"
-    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
-    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
-    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood_bin" --db "$work/std-db" build --std-store "$work/std-store")
-    [[ -s "$work/std-store/sysroot.k2" ]] || die "failed to seal std-store from $fork_src ($fork_commit)"
-    build_env+=("BLOOD_STD_STORE=$work/std-store")
-  fi
-  if [[ -z "${BLOOD_PKG_CACHE:-}" && "$fork_repo" == "amontlabs/blood" ]]; then
-    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
-    mkdir -p "$work/pkg-cache/git"
-    git clone --bare --quiet -- "$fork_src" "$mirror"
-    git -C "$mirror" remote set-url -- origin "https://github.com/$fork_repo.git"
-    (cd "$here" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood_bin" pkg fetch --offline >/dev/null)
-    build_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
-  fi
-fi
-
 # From the package's folder: Blood looks for its manifest there and above, not where the entry is.
-(cd "$here" && env ${build_env[@]+"${build_env[@]}"} "$blood_bin" --db "${BLOOD_DB:-$work/db}" build ravine.main --release -o "$work/Ravine")
+(cd "$here" && BLOOD_STD_STORE="$work/std-store" BLOOD_PKG_CACHE="$work/pkg-cache" \
+  "$blood_bin" --db "${BLOOD_DB:-$work/db}" build ravine.main --release -o "$work/Ravine")
 
 # ---------------------------------------------------------------------------------------------
 # Assemble macOS bundle payload

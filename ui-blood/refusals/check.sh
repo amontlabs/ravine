@@ -15,27 +15,14 @@
 # preview's key is known only when its answer is read: `ravine.presenter.read` refuses that one then, and
 # `src/secret_tests.blood` checks that it does.
 #
-#   ui-blood/refusals/check.sh [path/to/blood]      default: $BLOOD, then `blood` on PATH
+#   ui-blood/refusals/check.sh [path/to/blood]
 set -u
 unset CDPATH BLOOD_DB
 BLOOD_DAEMON=0
 export BLOOD_DAEMON
-blood=${1:-${BLOOD:-blood}}
 script_dir=$(dirname -- "$0") || exit 1
 here=$(cd -- "$script_dir" && pwd -P) || exit 1
 pkg=$(cd -- "$here/.." && pwd -P) || exit 1
-case "$blood" in
-    */*)
-        blood_dir=$(cd -- "$(dirname -- "$blood")" && pwd -P) || { echo "FAIL: no Blood compiler at $blood" >&2; exit 2; }
-        blood="$blood_dir/$(basename -- "$blood")"
-        ;;
-esac
-command -v "$blood" >/dev/null 2>&1 || { echo "FAIL: no Blood compiler at \`$blood\`: put it on PATH or name it" >&2; exit 2; }
-pinned=$(sed -n 's/^BLOOD_TOOLCHAIN_VERSION=//p' "$pkg/PIN")
-case "$("$blood" --version 2>/dev/null)" in
-    "blood $pinned "*) ;;
-    *) echo "FAIL: \`$blood\` is not Blood $pinned, the version ui-blood/PIN names" >&2; exit 2 ;;
-esac
 tmp=$(mktemp -d) || exit 1
 [ -n "$tmp" ] || exit 1
 cleanup() { [ -n "${tmp:-}" ] && rm -rf -- "$tmp"; }
@@ -63,51 +50,8 @@ done
 fail=0
 checked=0
 
-# Resolve pinned Blood fork checkout (explicit BLOOD_FORK_SRC or cached tool dir), seal its std/
-# into $tmp/std-store when BLOOD_STD_STORE is unset or 0, and seed an offline package mirror when
-# BLOOD_PKG_CACHE is unset. Fail closed if an explicit or cached fork lacks std/ or BLOOD_FORK_COMMIT.
-fork_commit=$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$pkg/PIN")
-fork_repo=$(sed -n 's/^BLOOD_FORK_REPO=//p' "$pkg/PIN")
-fork_src=""
-if [ -n "${BLOOD_FORK_SRC:-}" ]; then
-    fork_src=$BLOOD_FORK_SRC
-else
-    cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
-    if [ -d "$cached_fork" ]; then
-        fork_src=$cached_fork
-    fi
-fi
-if [ -n "$fork_src" ]; then
-    if [ ! -d "$fork_src" ] || [ ! -f "$fork_src/std/package.blood" ]; then
-        echo "FAIL: Blood fork checkout $fork_src is missing std/package.blood" >&2
-        exit 2
-    fi
-    if ! git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null 2>&1; then
-        echo "FAIL: Blood fork checkout $fork_src does not contain pinned commit $fork_commit" >&2
-        exit 2
-    fi
-    if [ -z "${BLOOD_STD_STORE:-}" ] || [ "${BLOOD_STD_STORE:-}" = "0" ]; then
-        mkdir -p -- "$tmp/std-src" || exit 1
-        git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$tmp/std-src" || exit 1
-        printf 'Workspace { members: ["std"] }\n' > "$tmp/std-src/workspace.blood" || exit 1
-        (cd -- "$tmp/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$tmp/std-db" build --std-store "$tmp/std-store" >/dev/null) || {
-            echo "FAIL: could not seal std-store from $fork_src ($fork_commit)" >&2
-            exit 2
-        }
-        [ -s "$tmp/std-store/sysroot.k2" ] || { echo "FAIL: sealed std-store missing sysroot.k2" >&2; exit 2; }
-        BLOOD_STD_STORE="$tmp/std-store"
-        export BLOOD_STD_STORE
-    fi
-    if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ "$fork_repo" = "amontlabs/blood" ]; then
-        mirror="$tmp/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
-        mkdir -p -- "$tmp/pkg-cache/git" || exit 1
-        git clone --bare --quiet "$fork_src" "$mirror" || exit 1
-        git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git" || exit 1
-        (cd -- "$ws" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$tmp/pkg-cache" "$blood" pkg fetch --offline >/dev/null) || exit 1
-        BLOOD_PKG_CACHE="$tmp/pkg-cache"
-        export BLOOD_PKG_CACHE
-    fi
-fi
+blood=$(BLOOD="${1:-${BLOOD:-}}" "$pkg/../tools/ci/install-blood.sh" --prepare "$tmp" --print-blood) || exit 2
+export BLOOD_STD_STORE="$tmp/std-store" BLOOD_PKG_CACHE="$tmp/pkg-cache"
 
 # Runs `blood check` on the copy: sets `out` and `rc`.
 check_copy() {
@@ -214,8 +158,8 @@ my @rules = (
     # The text of any answer, a job's among them.
     ['raw answer', qr{\bread_into$gap\(|\bjob_result\b}, 1, $presenter, $fakes],
     ['JobResult', qr{\bJobResult\b}, 1, $presenter, $fakes, $jobs],
-    # The C functions under the two services, and any that a file declares for itself.
-    ['C functions', qr{\b(?:PresenterSys|MacSys)\b}, 1, $presenter, $main],
+    # The C functions under the services, and any that a file declares for itself.
+    ['C functions', qr{\b(?:PresenterSys|MacSys|HotSys)\b}, 1, $presenter, $main],
     ['extern', qr{\bextern\b}, 1, $presenter],
     # The bytes given with an action may be a secret's. `%no_secret` has the files that may give none.
     ['secret of an action', qr{(?:\b(?:presenter|PresenterApi|PresenterSys)$dot|(?<![\w.]))act$gap(?=\()}, 1, $presenter, $fakes, $secret],
@@ -264,6 +208,7 @@ my @mistakes = (
     ['JobResult', 'src/reads.blood', "got<ravine.presenter.JobResult>(query, mut scratch)\n"],
     ['JobResult', 'src/app.blood', "got<Mine>(.JobResult(ravine.presenter.JobQuery { id }), mut scratch)\n"],
     ['C functions', 'src/jobs.blood', "ravine.presenter.PresenterSys.read(p, query, mut out, mut len)\n"],
+    ['C functions', 'src/jobs.blood', "ravine.presenter.HotSys.poll_cmd()\n"],
     ['extern', 'src/fakes.blood', "pub extern service Mine { fn take(host: u64) = \"ravine_\\u{6d}ac_secret_take\" }\n"],
     ['secret of an action', 'src/panels.blood', "ravine.presenter.act(action, mut none)\n"],
     ['secret of an action', 'src/a.blood', "namespace ravine.presenter\npub fn send(mut s: [u8]) { act(it, mut s) }\n"],

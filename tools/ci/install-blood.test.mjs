@@ -41,6 +41,7 @@ function cleanEnv(extra = {}) {
     'BLOOD_FORK_URL',
     'BLOOD_ARCHIVE_URL',
     'BLOOD_ARCHIVE_SHA256',
+    'BLOOD_ARCHIVE_CACHE',
     'RUNNER_TOOL_CACHE',
     'GITHUB_PATH',
     'GITHUB_ENV',
@@ -346,7 +347,9 @@ cp ${JSON.stringify(tarball)} "$out"
 
   const archiveCacheRel = './archive-cache';
   const archiveCacheAbs = join(caseDir, 'archive-cache');
+  const archives = join(caseDir, 'archives');
   const archiveEnv = cleanEnv({
+    BLOOD_ARCHIVE_CACHE: archives,
     PATH: `${fakeBinDir}${delimiter}${process.env.PATH}`,
     BLOOD_ARCHIVE_URL: 'https://blood.example/blood-0.0.22.tar.gz',
     BLOOD_ARCHIVE_SHA256: tarSha,
@@ -364,4 +367,78 @@ cp ${JSON.stringify(tarball)} "$out"
   }
   assert.deepEqual(readdirSync(archiveCacheAbs), ['blood-0.0.22']);
   assert.equal(existsSync(join(archiveCacheAbs, 'blood-0.0.22/blood-0.0.22')), false, 'must never nest blood-0.0.22 inside blood-0.0.22');
+
+  // Each runner starts without an unpacked toolchain. A warm cache must work offline,
+  // and a different but valid tarball must never be unpacked in place of the pinned one.
+  const restore = cache => spawnSync('bash', [
+    SCRIPT, '--compiler-only', '--pin', pinPath, '--cache-dir', join(caseDir, cache), '--print-blood',
+  ], { env: archiveEnv, encoding: 'utf8' });
+  assert.deepEqual(readFileSync(join(archives, tarSha)), readFileSync(tarball));
+  writeFileSync(fakeCurl, '#!/bin/sh\nexit 1\n');
+  const warm = restore('warm');
+  assert.equal(warm.status, 0, warm.stderr);
+  writeFileSync(join(stageDir, 'blood-0.0.22', 'LICENSE'), 'changed\n');
+  execFileSync('tar', ['-czf', join(archives, tarSha), '-C', stageDir, 'blood-0.0.22']);
+  const tampered = restore('tampered');
+  assert.equal(tampered.status, 1);
+  assert.match(tampered.stderr, /failed to download/);
+  assert.equal(existsSync(join(caseDir, 'tampered/blood-0.0.22/blood')), false);
+});
+
+test('main and linked worktrees share verified Blood tools without overriding explicit paths or caches', () => {
+  const root = join(tmp, 'main checkout');
+  const linked = join(tmp, 'elsewhere', 'linked');
+  const tools = join(root, '.worktrees');
+  const compiler = makeFakeCompiler(join(tools, 'toolchain/blood-0.0.22'), 'blood 0.0.22 (local)');
+  const fork = join(tools, 'blood-fork');
+  const { pinnedCommit, newerCommit } = makeFakeForkRepo(fork);
+  execFileSync('git', ['-C', fork, 'checkout', '-q', '--detach', pinnedCommit]);
+  mkdirSync(join(root, 'tools/ci'), { recursive: true });
+  mkdirSync(join(root, 'ui-blood'));
+  writeFileSync(join(root, 'tools/ci/install-blood.sh'), readFileSync(SCRIPT));
+  writeFileSync(join(root, 'ui-blood/PIN'), [
+    'BLOOD_TOOLCHAIN_VERSION=0.0.22',
+    'BLOOD_FORK_REPO=amontlabs/blood',
+    'BLOOD_UPSTREAM_TAG=v0.0.22',
+    'BLOOD_FORK_TAG=ravine-v0.0.22-r2',
+    `BLOOD_FORK_COMMIT=${pinnedCommit}`,
+  ].join('\n') + '\n');
+  const git = (...args) => execFileSync('git', ['-C', root, ...args]);
+  git('init', '-q');
+  git('add', 'tools', 'ui-blood');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'test: fixture');
+  git('worktree', 'add', '-q', '--detach', linked);
+  const home = join(tmp, 'empty home');
+  const verify = (dir, ...args) => spawnSync('bash', [join(dir, 'tools/ci/install-blood.sh'), '--verify', ...args], {
+    cwd: tmp, env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8',
+  });
+  for (const dir of [root, linked]) {
+    const res = verify(dir, '--require-fork');
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes(compiler));
+    assert.ok(res.stdout.includes(fork));
+  }
+  assert.equal(verify(linked, '--blood', join(tmp, 'missing')).status, 1);
+  assert.equal(verify(linked, '--fork-only', '--fork-dir', join(tmp, 'missing')).status, 1);
+  const cache = join(home, '.cache/ravine-tools');
+  assert.equal(verify(linked, '--compiler-only', '--cache-dir', cache).status, 1);
+  assert.equal(verify(linked, '--fork-only', '--cache-dir', cache).status, 1);
+  const optional = ['--compiler-only', '--if-installed', '--print-blood', '--cache-dir', cache];
+  const absent = verify(linked, ...optional);
+  assert.equal(absent.status, 0, absent.stderr);
+  assert.equal(absent.stdout, '');
+  makeFakeCompiler(join(cache, 'blood-0.0.22'), 'blood 0.0.23 (wrong version)');
+  assert.match(verify(linked, ...optional).stderr, /version mismatch/);
+  const cached = makeFakeCompiler(join(cache, 'blood-0.0.22'), 'blood 0.0.22 (cached)');
+  assert.equal(verify(linked, '--compiler-only', '--print-blood').stdout.trim(), cached);
+  execFileSync('git', ['-C', fork, 'checkout', '-q', '--detach', newerCommit]);
+  assert.match(verify(linked, '--fork-only').stderr, /commit mismatch/);
+  const staged = spawnSync('bash', [join(linked, 'tools/ci/install-blood.sh'), '--fork-only', '--print-fork'], {
+    cwd: tmp, env: { HOME: home, PATH: '/usr/bin:/bin', BLOOD_FORK_URL: join(tmp, 'offline') }, encoding: 'utf8',
+  });
+  assert.equal(staged.status, 0, staged.stderr);
+  const head = dir => execFileSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.equal(head(staged.stdout.trim()), pinnedCommit);
+  assert.equal(head(fork), newerCommit);
+  assert.match(verify(linked, '--fork-only', '--fork-dir', fork).stderr, /commit mismatch/);
 });

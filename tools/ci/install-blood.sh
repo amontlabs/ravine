@@ -8,11 +8,14 @@
 #   tools/ci/install-blood.sh --self-test           run hermetic pin, license, version & fork mismatch self-tests
 #
 # Options:
+#   --prepare <dir>         seal std-store and populate pkg-cache in a fresh working directory
 #   --pin <path>            path to ui-blood/PIN (default: <repo>/ui-blood/PIN)
 #   --blood <path>          Blood compiler binary (default: $BLOOD, cached tool dir, or `blood` on PATH)
 #   --fork-dir <dir>        Blood fork checkout dir (default: $BLOOD_FORK_SRC or cached tool dir)
 #   --fork-remote <url>     fork git remote URL or local repo (default: https://github.com/$BLOOD_FORK_REPO.git)
 #   --cache-dir <dir>       tool cache root (default: ${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools})
+#   By default, also look for missing tools under the main checkout's .worktrees/ directory.
+#   An explicit --cache-dir restricts lookup to the requested cache, overrides and PATH.
 #   --require-fork          with --verify, require the fork checkout to exist and match BLOOD_FORK_COMMIT
 #   --print-blood           print resolved verified compiler path to stdout (suppressing status chatter)
 #   --print-fork            print resolved verified fork checkout path to stdout (suppressing status chatter)
@@ -24,6 +27,7 @@
 #   BLOOD_FORK_URL          Blood fork git remote override
 #   BLOOD_ARCHIVE_URL       optional https:// archive URL to install compiler when absent (requires SHA-256)
 #   BLOOD_ARCHIVE_SHA256    expected 64-hex SHA-256 digest of BLOOD_ARCHIVE_URL
+#   BLOOD_ARCHIVE_CACHE     directory for CI to keep verified archives between jobs
 #   GITHUB_PATH / GITHUB_ENV  updated on GitHub runners when set (outside --self-test / --print-*)
 set -euo pipefail
 
@@ -52,6 +56,8 @@ usage: tools/ci/install-blood.sh [options]
   --fork-only           fetch/verify pinned BLOOD_FORK_COMMIT only
   --compiler-only       verify/install pinned Blood compiler only
   --require-fork        with --verify, require fork checkout to exist and match BLOOD_FORK_COMMIT
+  --if-installed        with --verify --compiler-only, allow an absent compiler but reject an invalid one
+  --prepare <dir>       seal std-store and populate pkg-cache under <dir> from the pinned commit
   --pin <path>          override path to ui-blood/PIN
   --blood <path>        override Blood compiler path
   --fork-dir <dir>      override Blood fork checkout directory
@@ -266,7 +272,7 @@ place_dir_locked() {
 # atomically under a sibling lock without disrupting concurrent readers or nesting directories.
 install_blood_from_archive() {
   local target_dir=$1 url=${BLOOD_ARCHIVE_URL:-} sha=${BLOOD_ARCHIVE_SHA256:-}
-  local parent lock_dir lock_q tmp_root tmp_q archive extract_dir found_blood found_dir
+  local parent lock_dir lock_q tmp_root tmp_q archive extract_dir found_blood found_dir cached_archive=""
   [[ "$url" =~ ^https:// ]] || die "BLOOD_ARCHIVE_URL must use https:// (got: '$url')"
   [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "BLOOD_ARCHIVE_SHA256 must be a 64-char hex digest"
 
@@ -294,10 +300,23 @@ install_blood_from_archive() {
     extract_dir="$tmp_root/extract"
     mkdir -p "$extract_dir"
 
-    curl --fail --silent --show-error --location --globoff --proto '=https' \
-      --connect-timeout 15 --max-time 300 -o "$archive" -- "$url" ||
-      die "failed to download Blood archive from $url"
-    sha256_verify "$sha" "$archive" || die "SHA-256 mismatch for Blood archive $url"
+    # Cache the archive, never a previously unpacked executable. Check its digest on every restore.
+    if [ -n "${BLOOD_ARCHIVE_CACHE:-}" ]; then
+      cached_archive="$BLOOD_ARCHIVE_CACHE/$sha"
+    fi
+    if [ -f "$cached_archive" ] && [ ! -L "$cached_archive" ] && sha256_verify "$sha" "$cached_archive" 2>/dev/null; then
+      archive="$cached_archive"
+    else
+      curl --fail --silent --show-error --location --globoff --proto '=https' \
+        --connect-timeout 15 --max-time 300 -o "$archive" -- "$url" ||
+        die "failed to download Blood archive from $url"
+      sha256_verify "$sha" "$archive" || die "SHA-256 mismatch for Blood archive $url"
+      if [ -n "$cached_archive" ]; then
+        mkdir -p "$BLOOD_ARCHIVE_CACHE"
+        mv -f "$archive" "$cached_archive"
+        archive="$cached_archive"
+      fi
+    fi
 
     case "$url" in
       *.tar.gz | *.tgz) tar -xzf "$archive" -C "$extract_dir" ;;
@@ -414,6 +433,12 @@ ensure_compiler() {
     return 0
   fi
 
+  if [ -n "$worktrees" ] && resolved="$(resolve_binary_path "$worktrees/toolchain/blood-$PIN_TOOLCHAIN_VERSION/blood")"; then
+    verify_blood_binary "$resolved"
+    printf '%s\n' "$resolved"
+    return 0
+  fi
+
   if [ "$verify_only" -eq 0 ] && [ -n "${BLOOD_ARCHIVE_URL:-}" ]; then
     install_blood_from_archive "$cached_dir"
     resolved="$(resolve_binary_path "$cached_bin")" ||
@@ -422,6 +447,7 @@ ensure_compiler() {
     return 0
   fi
 
+  if [ "$if_installed" -eq 1 ]; then return 0; fi
   die "Blood ${PIN_TOOLCHAIN_VERSION} compiler not found; set BLOOD=/path/to/blood, put blood ${PIN_TOOLCHAIN_VERSION} on PATH, populate $cached_dir, or set BLOOD_ARCHIVE_URL + BLOOD_ARCHIVE_SHA256"
 }
 
@@ -452,6 +478,18 @@ ensure_fork() {
       printf '%s\n' "$(cd "$cached_fork" && pwd -P)"
       return 0
     fi
+  elif [ -n "$worktrees" ] && [ -d "$worktrees/blood-fork" ]; then
+    local checkout="$worktrees/blood-fork"
+    if [ "$verify_only" -eq 1 ] || (verify_fork_checkout "$checkout") >/dev/null 2>&1; then
+      verify_fork_checkout "$checkout"
+      (cd "$checkout" && pwd -P)
+      return 0
+    fi
+    # A developer may be working ahead of the pin. Fetch that object into a separate checkout
+    # so native shims also see the pinned headers, without changing the developer's worktree.
+    if git -C "$checkout" cat-file -e "$PIN_FORK_COMMIT^{commit}" 2>/dev/null; then
+      fork_remote="$checkout"
+    fi
   elif [ "$verify_only" -eq 1 ]; then
     die "Blood fork checkout missing at $cached_fork (run tools/ci/install-blood.sh --fork-only or set BLOOD_FORK_SRC)"
   fi
@@ -460,10 +498,32 @@ ensure_fork() {
   printf '%s\n' "$(cd "$cached_fork" && pwd -P)"
 }
 
+# Both the standard library and the locked packages come from Git objects at the pin.
+# Never reuse a caller's store or package receipts from another checkout.
+prepare_packages() (
+  local work=$1 blood=$2 fork=$3 mirror
+  export BLOOD_DAEMON=0 BLOOD_STD_STORE=0 BLOOD_PKG_CACHE="$work/pkg-cache"
+  unset BLOOD_DB
+  mkdir "$work/std-src" "$work/pkg-cache"
+  git -C "$fork" archive "$PIN_FORK_COMMIT" std package.blood | tar -x -C "$work/std-src"
+  printf 'Workspace { members: ["std"] }\n' >"$work/std-src/workspace.blood"
+  (cd "$work/std-src" && "$blood" --db "$work/std-db" build --std-store "$work/std-store")
+  [ -s "$work/std-store/sysroot.k2" ] || die "failed to seal std-store from $fork ($PIN_FORK_COMMIT)"
+  export BLOOD_STD_STORE="$work/std-store"
+
+  # Blood keys the bare mirror by the repository URL in package.lock.
+  [ "$PIN_FORK_REPO" = "amontlabs/blood" ] || die "unknown Blood package mirror key for $PIN_FORK_REPO"
+  mirror="$BLOOD_PKG_CACHE/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
+  mkdir -p "$BLOOD_PKG_CACHE/git"
+  git clone --bare --quiet -- "$fork" "$mirror"
+  git -C "$mirror" remote set-url origin "https://github.com/$PIN_FORK_REPO.git"
+  (cd "$ROOT/ui-blood" && "$blood" pkg fetch --offline >/dev/null)
+)
+
 # run_self_test: hermetic verification of PIN parsing, compiler version/license checks, and fork pin checks.
 run_self_test() {
   (
-    unset BLOOD BLOOD_FORK_SRC BLOOD_FORK_URL BLOOD_ARCHIVE_URL BLOOD_ARCHIVE_SHA256 RUNNER_TOOL_CACHE GITHUB_PATH GITHUB_ENV
+    unset BLOOD BLOOD_FORK_SRC BLOOD_FORK_URL BLOOD_ARCHIVE_URL BLOOD_ARCHIVE_SHA256 BLOOD_ARCHIVE_CACHE RUNNER_TOOL_CACHE GITHUB_PATH GITHUB_ENV
     local tmp_root tmp_q repo_dir good_commit bad_commit pin_good cache_dir
     tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/ravine-install-blood-selftest.XXXXXX")"
     tmp_root="$(cd "$tmp_root" && pwd -P)"
@@ -583,7 +643,8 @@ EOF
 
 main() {
   local verify_only=0 fork_only=0 compiler_only=0 require_fork=0 self_test=0
-  local print_blood=0 print_fork=0
+  local print_blood=0 print_fork=0 explicit_cache=0 if_installed=0
+  local common_dir worktrees="" prepare_dir=""
   local pin_path="$ROOT/ui-blood/PIN"
   local blood_opt="${BLOOD:-}"
   local fork_dir_opt="${BLOOD_FORK_SRC:-}"
@@ -596,9 +657,13 @@ main() {
       --fork-only) fork_only=1; shift ;;
       --compiler-only) compiler_only=1; shift ;;
       --require-fork) require_fork=1; shift ;;
+      --if-installed) if_installed=1; shift ;;
       --self-test) self_test=1; shift ;;
       --print-blood) print_blood=1; shift ;;
       --print-fork) print_fork=1; shift ;;
+      --prepare)
+        [ $# -ge 2 ] && [ -n "$2" ] || usage
+        prepare_dir=$2; require_fork=1; shift 2 ;;
       --pin)
         [ $# -ge 2 ] || usage
         pin_path=$2; shift 2 ;;
@@ -613,7 +678,7 @@ main() {
         fork_remote_opt=$2; shift 2 ;;
       --cache-dir)
         [ $# -ge 2 ] || usage
-        cache_root=$2; shift 2 ;;
+        cache_root=$2; explicit_cache=1; shift 2 ;;
       -h | --help) usage ;;
       *) echo "install-blood.sh: unknown option: $1" >&2; usage ;;
     esac
@@ -631,7 +696,17 @@ main() {
     die "--print-blood and --print-fork cannot be combined"
   fi
 
+  if [ "$if_installed" -eq 1 ] && { [ "$verify_only" -ne 1 ] || [ "$compiler_only" -ne 1 ]; }; then
+    die "--if-installed requires --verify --compiler-only"
+  fi
+  if [ -n "$prepare_dir" ] && [ "$((fork_only + compiler_only))" -ne 0 ]; then
+    die "--prepare requires both the compiler and fork"
+  fi
   read_pin_file "$pin_path"
+  if [ "$explicit_cache" -eq 0 ] && [ "$pin_path" = "$ROOT/ui-blood/PIN" ] &&
+      common_dir=$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+    worktrees="$(dirname "$common_dir")/.worktrees"
+  fi
   cache_root="$(canonicalize_path "$cache_root")"
   if [ -z "$fork_remote_opt" ]; then
     fork_remote_opt="https://github.com/${PIN_FORK_REPO}.git"
@@ -640,17 +715,22 @@ main() {
   local resolved_blood="" resolved_fork=""
   if [ "$fork_only" -eq 0 ]; then
     resolved_blood="$(ensure_compiler "$verify_only" "$blood_opt" "$cache_root")"
+    if [ "$if_installed" -eq 1 ] && [ -z "$resolved_blood" ]; then return 0; fi
   fi
 
   if [ "$compiler_only" -eq 0 ]; then
     if [ "$verify_only" -eq 1 ] && [ "$fork_only" -eq 0 ] && [ "$require_fork" -eq 0 ] && [ -z "$fork_dir_opt" ]; then
       # In `--verify` without explicit fork request, still validate cached fork if present so corruption never slips by.
-      if [ -d "$cache_root/blood-fork-${PIN_FORK_COMMIT}" ]; then
+      if [ -d "$cache_root/blood-fork-${PIN_FORK_COMMIT}" ] || { [ -n "$worktrees" ] && [ -d "$worktrees/blood-fork" ]; }; then
         resolved_fork="$(ensure_fork 1 "" "$fork_remote_opt" "$cache_root")"
       fi
     else
       resolved_fork="$(ensure_fork "$verify_only" "$fork_dir_opt" "$fork_remote_opt" "$cache_root")"
     fi
+  fi
+
+  if [ -n "$prepare_dir" ]; then
+    prepare_packages "$(canonicalize_path "$prepare_dir")" "$resolved_blood" "$resolved_fork" >&2
   fi
 
   if [ "$print_blood" -eq 1 ]; then

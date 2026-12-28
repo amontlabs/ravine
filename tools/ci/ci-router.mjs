@@ -95,7 +95,6 @@ export const BLOOD_MACOS_PREFIXES = Object.freeze([
   'ui-blood/',
   'engine/',
   'app/Resources/',
-  'app/Sources/RavineAppUI/Resources/Fonts/',
   'extensions/',
   'tools/ci/',
 ]);

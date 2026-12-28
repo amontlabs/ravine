@@ -15,10 +15,8 @@
 # The engine, app and blood-{shim-tests,linux-shim-tests,tests,app-bundle} parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 # The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
 # on PATH, and elsewhere it says it is skipped.
-# The blood-pin part runs in all/fast-gate without `blood` or network. The blood-linux-shim-tests
-# part runs only when explicitly requested and needs only `cc` ($CC) and `zig` ($ZIG). The other
-# blood-* parts run only when explicitly requested and fail loudly if the pinned Blood compiler
-# ($BLOOD) or fork ($BLOOD_FORK_SRC) is missing or mismatched.
+# fast-gate checks only the Blood pin. all also runs the Linux shims with cc and Zig on either
+# platform, plus the macOS Blood checks when the compiler is installed. Explicit checks require it.
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 source "$CI_DIR/lib/swift-tests.sh"
 
@@ -1637,67 +1635,28 @@ blood_pin() { step blood-pin blood_pin_check; }
 # Resolves and strictly verifies the pinned Blood compiler via install-blood.sh (version prefix +
 # 3 sibling license files). Never skips silently.
 blood_resolve_compiler() {
-  "$ROOT/tools/ci/install-blood.sh" --verify --compiler-only --print-blood
+  "$ROOT/tools/ci/install-blood.sh" --verify --compiler-only --print-blood "$@"
 }
 
-# Resolves and strictly verifies BLOOD_FORK_SRC (or cached fork) against BLOOD_FORK_COMMIT in ui-blood/PIN.
+# The shim compiles against the fork headers and needs no Blood compiler.
 blood_resolve_fork() {
-  "$ROOT/tools/ci/install-blood.sh" --verify --fork-only --print-fork
-}
-
-# Prepares sealed BLOOD_STD_STORE (once per run) and offline BLOOD_PKG_CACHE from the verified
-# pinned Blood fork checkout inside WORK, exporting BLOOD_FORK_SRC / BLOOD_STD_STORE / BLOOD_PKG_CACHE.
-# Fails closed if the fork lacks std/package.blood or BLOOD_FORK_COMMIT.
-blood_prepare_fork_env() {
-  local work=$1 blood=$2 fork_src=$3 fork_commit fork_repo mirror
-  fork_commit=$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ROOT/ui-blood/PIN")
-  fork_repo=$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ROOT/ui-blood/PIN")
-  if [ ! -d "$fork_src" ] || [ ! -f "$fork_src/std/package.blood" ]; then
-    echo "blood-ci: Blood fork checkout $fork_src is missing std/package.blood" >&2
-    return 1
-  fi
-  if ! git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null 2>&1; then
-    echo "blood-ci: Blood fork checkout $fork_src does not contain pinned commit $fork_commit" >&2
-    return 1
-  fi
-  export BLOOD_FORK_SRC="$fork_src"
-  if [ -z "${BLOOD_STD_STORE:-}" ] || [ "${BLOOD_STD_STORE:-}" = "0" ]; then
-    mkdir -p "$work/std-src" || return 1
-    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src" || return 1
-    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood" || return 1
-    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$work/std-db" build --std-store "$work/std-store") || return 1
-    [ -s "$work/std-store/sysroot.k2" ] || {
-      echo "blood-ci: failed to seal std-store from $fork_src ($fork_commit)" >&2
-      return 1
-    }
-    export BLOOD_STD_STORE="$work/std-store"
-  fi
-  if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ "$fork_repo" = "amontlabs/blood" ]; then
-    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
-    mkdir -p "$work/pkg-cache/git" || return 1
-    git clone --bare --quiet "$fork_src" "$mirror" || return 1
-    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git" || return 1
-    (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" --color never pkg fetch --offline >/dev/null) || return 1
-    export BLOOD_PKG_CACHE="$work/pkg-cache"
-  fi
+  "$ROOT/tools/ci/install-blood.sh" --fork-only --print-fork
 }
 
 # blood_check_run: verifies pinned Blood compiler + fork + ui-blood/PIN, seals fork std-store once,
 # then runs `blood check .` and `blood lint src/` in an isolated store with BLOOD_DAEMON=0.
 blood_check_run() {
-  local blood fork_src
   blood_pin_check || return 1
-  blood=$(blood_resolve_compiler) || return 1
-  fork_src=$(blood_resolve_fork) || return 1
   (
-    local work work_q log rc
+    local work work_q log rc blood
     work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-check.XXXXXX") || exit 1
     work_q=$(printf '%q' "$work")
     trap "rm -rf $work_q" EXIT
     trap "rm -rf $work_q; exit 130" INT
     trap "rm -rf $work_q; exit 143" TERM
 
-    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
+    blood=$("$ROOT/tools/ci/install-blood.sh" --prepare "$work" --print-blood) || exit 1
+    export BLOOD_STD_STORE="$work/std-store" BLOOD_PKG_CACHE="$work/pkg-cache"
 
     log="$work/check.log"
     rc=0
@@ -1721,24 +1680,9 @@ blood_check_run() {
 
 blood_check() { step blood-check blood_check_run; }
 
-# blood_refusals_run: verifies pinned Blood compiler + fork + PIN, seals fork std-store once,
-# then runs ui-blood/refusals/check.sh.
 blood_refusals_run() {
-  local blood fork_src
   blood_pin_check || return 1
-  blood=$(blood_resolve_compiler) || return 1
-  fork_src=$(blood_resolve_fork) || return 1
-  (
-    local work work_q
-    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-refusals.XXXXXX") || exit 1
-    work_q=$(printf '%q' "$work")
-    trap "rm -rf $work_q" EXIT
-    trap "rm -rf $work_q; exit 130" INT
-    trap "rm -rf $work_q; exit 143" TERM
-
-    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
-    "$ROOT/ui-blood/refusals/check.sh" "$blood"
-  )
+  "$ROOT/ui-blood/refusals/check.sh"
 }
 
 blood_refusals() { step blood-refusals blood_refusals_run; }
@@ -1802,15 +1746,16 @@ blood_shim_tests_run() {
         return 1
       }
       echo "blood-shim-tests [$label]: running..."
+      # Every shim_tests process uses the same WebKit data store identifiers and removes the
+      # stores on exit. Serialize just the executions across worktrees belonging to this user.
       rc=0
-      if [ "$sanitize" -eq 1 ]; then
-        (cd "$ROOT/ui-blood/mac" && \
-          ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" \
-          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-          "$bin" "$fonts_dir") >"$log" 2>&1 || rc=$?
-      else
-        (cd "$ROOT/ui-blood/mac" && "$bin" "$fonts_dir") >"$log" 2>&1 || rc=$?
-      fi
+      (
+        cd "$ROOT/ui-blood/mac" || exit 1
+        if [ "$sanitize" -eq 1 ]; then
+          export ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+        fi
+        /usr/bin/lockf "$HOME/Library/Caches/ravine-blood-shim-tests.lock" "$bin" "$fonts_dir"
+      ) >"$log" 2>&1 || rc=$?
       cat "$log"
       if [ "$rc" -ne 0 ]; then
         echo "blood-shim-tests [$label]: failed (rc=$rc)" >&2
@@ -1877,6 +1822,10 @@ blood_shim_tests() { step blood-shim-tests blood_shim_tests_run; }
 # and cross-compiles + links static Linux musl ELFs for both x86_64-linux-musl and
 # aarch64-linux-musl with zero warnings.
 blood_linux_shim_tests_run() {
+  # Match the Linux runner when Clang is available. The verdict key reads CC too.
+  if [ -z "${CC:-}" ] && [ "$(uname -s)" = Linux ] && command -v clang >/dev/null 2>&1; then
+    local -x CC=clang
+  fi
   local cc=${CC:-cc} zig=${ZIG:-zig} key_before=""
   if ! command -v "$cc" >/dev/null 2>&1; then
     echo "blood-linux-shim-tests: C compiler '$cc' is not installed" >&2
@@ -2049,11 +1998,9 @@ blood_tests_run() {
     echo "blood-tests: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} blood fork_src suite suites=() selected=() total_suites shard_note=""
+  local zig=${ZIG:-zig} blood suite suites=() selected=() total_suites shard_note=""
   local shard_idx=1 shard_total=1 i
   blood_pin_check || return 1
-  blood=$(blood_resolve_compiler) || return 1
-  fork_src=$(blood_resolve_fork) || return 1
   zig_present "$zig" || return 1
   RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
   ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
@@ -2103,10 +2050,8 @@ blood_tests_run() {
     trap "rm -rf $work_q; exit 130" INT
     trap "rm -rf $work_q; exit 143" TERM
 
-    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
-    if [ -z "${BLOOD_PKG_CACHE:-}" ]; then
-      (cd "$ROOT/ui-blood" && BLOOD_DAEMON=0 "$blood" --color never pkg fetch) || exit 1
-    fi
+    blood=$("$ROOT/tools/ci/install-blood.sh" --prepare "$work" --print-blood) || exit 1
+    export BLOOD_STD_STORE="$work/std-store" BLOOD_PKG_CACHE="$work/pkg-cache"
 
     for suite in "${selected[@]}"; do
       idx=$((idx + 1))
@@ -2140,22 +2085,14 @@ blood_app_bundle_run() {
     echo "blood-app-bundle: skipped on $(uname -s) (macOS only)"
     return 0
   fi
-  local zig=${ZIG:-zig} blood fork_src bundle="$ROOT/ui-blood/dist/RavineBlood.app"
+  local zig=${ZIG:-zig} bundle="$ROOT/ui-blood/dist/RavineBlood.app"
   blood_pin_check || return 1
-  blood=$(blood_resolve_compiler) || return 1
-  fork_src=$(blood_resolve_fork) || return 1
   zig_present "$zig" || return 1
 
   (
-    local work work_q linked swift_refs swift_count
-    work=$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-bundle.XXXXXX") || exit 1
-    work_q=$(printf '%q' "$work")
-    trap "rm -rf $work_q" EXIT
-    trap "rm -rf $work_q; exit 130" INT
-    trap "rm -rf $work_q; exit 143" TERM
-
-    blood_prepare_fork_env "$work" "$blood" "$fork_src" || exit 1
-    BLOOD="$blood" BLOOD_DB="$work/db" BLOOD_DAEMON=0 ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --engine || exit 1
+    local linked swift_refs swift_count
+    unset BLOOD_DB
+    ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --engine || exit 1
     [ -x "$bundle/Contents/MacOS/Ravine" ] || {
       echo "blood-app-bundle: missing executable $bundle/Contents/MacOS/Ravine" >&2
       exit 1
@@ -2501,6 +2438,7 @@ run_parallel_waves() {
     if [ "$engine_plan_ok" -eq 1 ]; then
       unset RAVINE_ENGINE_PLAN_FILE
     fi
+    launch heavy blood-linux-shim-tests blood_linux_shim_tests_run
     launch heavy app mac_app "$ready_file" "$engine_pid" "" "$fast_done_file" "$parent_pid" "$app_done_file"
   fi
 
@@ -2608,7 +2546,22 @@ run_parallel_waves() {
 }
 
 fast_gate() { run_parallel_waves fast; }
-run_parallel_all() { run_parallel_waves all; }
+run_parallel_all() {
+  local blood check
+  run_parallel_waves all || return 1
+  [ "$(uname -s)" = Darwin ] || return 0
+
+  # The app and Blood both write app/.zig-out. Finish the app wave before staging Blood's client.
+  blood=$(blood_resolve_compiler --if-installed) || { failed+=(blood-macos); return 1; }
+  if [ -z "$blood" ]; then
+    echo "blood-macos: skipped (Blood compiler absent, set BLOOD or install the version in ui-blood/PIN)"
+    return 0
+  fi
+  for check in blood_check blood_refusals blood_shim_tests blood_tests blood_app_bundle; do
+    "$check"
+    if [ "${RAVINE_FAIL_FAST:-1}" != 0 ] && [ "${#failed[@]}" -ne 0 ]; then return 1; fi
+  done
+}
 
 usage() {
   echo "usage: check.sh [all|parallel|fast-gate|deps|typecheck|tests|build|engine|engine-tests|engine-sims|app|blood-pin|blood-check|blood-refusals|blood-shim-tests|blood-linux-shim-tests|blood-tests|blood-app-bundle|plan|commits|links|acceptance]" >&2

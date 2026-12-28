@@ -25,28 +25,62 @@ the fork lists each change and where it stands upstream.
 | `lib/` | Staged engine client library and header from `app/.zig-out` (git-ignored) | No, `Scripts/build-blood-app.sh` fills it |
 | `dist/` | Built `.app` bundles and `.dmg` images (git-ignored) | No, `Scripts/build-blood-app.sh` and `release-dmg.sh` write here |
 
+## Set up Blood on macOS
+
+Run these commands from the repository root. You need Xcode with the Metal toolchain, Zig 0.17.1
+and Node.js 26. Unpack [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
+and keep the compiler beside its license files.
+
+`tools/ci/install-blood.sh` checks the compiler version and the fork commit against
+[`PIN`](PIN). Run it once before development to fetch the fork if needed. You can skip this
+step for the app build, which calls the installer itself.
+
+| Tool | Where the installer looks, in order |
+|---|---|
+| Compiler | `BLOOD` (path to the executable), `$cache/blood-0.0.22/blood`, `blood` on `PATH`, then `.worktrees/toolchain/blood-0.0.22/blood` |
+| Fork | `BLOOD_FORK_SRC` (path to the checkout), `$cache/blood-fork-<commit>`, then `.worktrees/blood-fork` |
+
+`$cache` means `$RUNNER_TOOL_CACHE` when set and `~/.cache/ravine-tools` otherwise.
+All linked worktrees share the main checkout's `.worktrees/` folder. If its fork has moved
+past the pin, the installer stages the pinned commit in the cache and leaves the checkout alone.
+
+## Run and inspect the app
+
+For hot reload, run `ui-blood/Scripts/dev-hot.sh --engine mock`. Edit the Blood interface or
+Metal materials while the app runs. Press `r` to reload the interface, `R` to rebuild and restart
+the host, `s` to dump state, or `q` to quit. Pass `--clean` to discard the previous dev build.
+
+For a signed debug bundle with a trace, run `ui-blood/Scripts/launch-traced.sh --engine mock --build`.
+The script prints the trace path and commands to dump state, stop the processes and remove the
+run folder. Omit `--build` to reuse an existing bundle. Both launchers use isolated data by
+default. Choose `--engine local` for `ravine-engine`, `--engine mock` for `ravine-e2e-engine`,
+or omit the option to start without an engine.
+
 ## Check and test
 
-The package links the engine's client library, so stage it into `lib/` first and rebuild whenever
-`engine/` changes:
-
 ```sh
-ui-blood/Scripts/build-blood-app.sh --stage-only           # first time (builds engine if app/.zig-out is absent)
-ui-blood/Scripts/build-blood-app.sh --engine --stage-only  # whenever engine/ changes
+tools/ci/check.sh blood-check             # Check the package and lint src/.
+tools/ci/check.sh blood-refusals          # Run the compiler refusals and source scan.
+tools/ci/check.sh blood-shim-tests        # Test the macOS shims and hot reload host.
+tools/ci/check.sh blood-tests             # Run all Blood suites on macOS.
+tools/ci/check.sh blood-app-bundle        # Build and verify the signed app.
+tools/ci/check.sh blood-linux-shim-tests  # Run on Linux or macOS with cc and Zig.
 ```
 
-`--engine --stage-only` rebuilds `app/.zig-out` in `safe` mode and strips debug symbols from
-`libravine_client.a` so the archive stays below Blood's 16 MiB test cache limit.
+The Linux shims need no Blood compiler. On Linux they use Clang if available, then `cc`.
+Set `CC` to choose another C compiler.
 
-Run `blood` from inside `ui-blood/`. Blood searches the current folder and its parents for
-`package.blood`, not the path passed as an argument.
+`ui-blood/Scripts/e2e-live.sh` runs a Blood probe against an isolated test engine, then checks
+the signed app's trace against a second engine. It checks both processes for leaks. Pass
+`--skip-app` to run only the probe or `--rebuild` to rebuild the engine and app first.
+
+The visual check renders 11 screens in light and dark mode without opening a window. It checks
+layout, contrast and decoded pixels, then writes the PNGs and `manifest.json` to the output folder.
+Pass the fork path explicitly if it lives under `.worktrees/`.
 
 ```sh
-cd ui-blood
-blood check .
-blood lint src/
-blood test src/state_tests.blood
-sh refusals/check.sh
+fork="$(tools/ci/install-blood.sh --fork-only --print-fork)" &&
+  BLOOD_FORK_SRC="$fork" ui-blood/Scripts/visual-regression.sh --out-dir "$HOME/Pictures/Ravine"
 ```
 
 Each `src/*_tests.blood` file is a test suite, and several can run at once. `src/live_tests.blood`
@@ -62,7 +96,9 @@ secret bytes (dropping them, using them twice, printing them, or reading them ou
 preflight guards, inside-out signing checks, and `release-dmg.sh` guards without needing network
 access or Apple Developer ID certificates.
 
-If you pass `--db <dir>`, use a store dedicated to this checkout.
+To stage the engine client library for a single suite, run
+`ui-blood/Scripts/build-blood-app.sh --engine --stage-only`. Run direct `blood` commands from
+`ui-blood/` so Blood finds `package.blood`. Use a separate `--db <dir>` for each checkout.
 
 ## Build the app
 
@@ -78,8 +114,11 @@ signs it ad hoc inside-out, verifies the signature and hypervisor entitlement, a
 `Contents/MacOS/Ravine` links only macOS system libraries and zero Swift or SwiftUI libraries.
 
 Pass `--product-name Ravine` to build `ui-blood/dist/Ravine.app` (`com.amontlabs.ravine`),
-`--bundle-id <id>` to override `CFBundleIdentifier` explicitly, `--engine` to rebuild `engine/`
-first, or `BLOOD=/path/to/blood` to select a specific Blood compiler binary.
+`--bundle-id <id>` to override `CFBundleIdentifier`, or `--engine` to rebuild the engine first.
+
+Debug and release builds both seal the pinned commit's `std/` into a fresh `BLOOD_STD_STORE`.
+They run `blood pkg fetch --offline` against a local mirror of the fork to fill a private
+`BLOOD_PKG_CACHE`. The build ignores inherited values of both variables.
 
 `RavineBlood.app` uses `com.amontlabs.ravine.blood`, so macOS stores its preferences separately
 from `Ravine.app` (`com.amontlabs.ravine`). Both share the engine data directory; set `RAVINE_DATA`
@@ -130,9 +169,6 @@ Release mode enforces the same fail-closed guards as `app/Scripts/bundle-app.sh`
   `vm/stage.sh --target darwin-arm64 --check` with pinned `libkrun` (never local), and
   `app/.linux-x86_64-out` must pass `app/Scripts/stage-linux-server.sh --check` and match
   `--source-hash`.
-- The pinned `BLOOD_FORK_COMMIT` from `ui-blood/PIN` is verified (and auto-fetched from
-  `BLOOD_FORK_REPO` if absent) and sealed into a fresh `std-store`, so release builds never fall
-  back to an unpatched upstream standard library.
 - Developer ID signing embeds the `com.amontlabs.ravine.engine` provisioning profile and Data
   Protection Keychain entitlements into `Contents/Helpers/RavineEngine.app` (via
   `RAVINE_ENGINE_PROVISIONING_PROFILE` or `RAVINE_ENGINE_PROVISIONPROFILE`), signs every library,

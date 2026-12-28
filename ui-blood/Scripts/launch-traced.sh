@@ -271,28 +271,6 @@ engine_program() {
   return 1
 }
 
-resolve_blood() {
-  if [[ -n "${BLOOD:-}" ]]; then
-    printf '%s\n' "$BLOOD"
-    return 0
-  fi
-  if command -v blood >/dev/null 2>&1; then
-    command -v blood
-    return 0
-  fi
-  local pinned candidate
-  pinned="$(sed -n 's/^BLOOD_TOOLCHAIN_VERSION=//p' "$ui_blood/PIN")"
-  for candidate in \
-    "$(dirname -- "$repo")/toolchain/blood-$pinned/blood" \
-    "$repo/.worktrees/toolchain/blood-$pinned/blood"; do
-    if [[ -x "$candidate" ]]; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
-
 build_mock_engine() {
   (
     RAVINE_NO_TRAPS=1 source "$repo/tools/ci/common.sh"
@@ -324,8 +302,7 @@ if [[ $need_local_build -eq 1 ]]; then
   "$app/Scripts/build-engine-lib.sh" safe >&2
 fi
 if [[ $need_app_build -eq 1 ]]; then
-  blood_bin="$(resolve_blood)" || fail "no Blood compiler found: set BLOOD or put blood on PATH"
-  BLOOD="$blood_bin" "$here/build-blood-app.sh" >&2
+  "$here/build-blood-app.sh" >&2
 fi
 if [[ $need_mock_build -eq 1 ]]; then
   build_mock_engine

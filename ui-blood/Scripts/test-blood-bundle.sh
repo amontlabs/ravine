@@ -500,20 +500,23 @@ if [[ "\${1:-}" == "--version" ]]; then
   exit 0
 fi
 if [[ "\${1:-}" == "--db" ]]; then shift 2; fi
-if [[ "\${1:-}" == "pkg" && "\${2:-}" == "fetch" ]]; then exit 0; fi
+if [[ "\${1:-}" == "pkg" && "\${2:-}" == "fetch" ]]; then
+  [[ "\${3:-}" == "--offline" ]]
+  mirror=( "\$BLOOD_PKG_CACHE"/git/*.git )
+  [[ "\$(git -C "\${mirror[0]}" rev-parse HEAD)" == "$fake_fork_commit" ]]
+  touch "\$BLOOD_PKG_CACHE/fetched"
+  exit 0
+fi
 if [[ "\${1:-}" == "build" && "\${2:-}" == "--std-store" ]]; then
-  out_store="\$3"
-  mkdir -p "\$out_store"
-  printf 'sealed-sysroot-from-fork\n' >"\$out_store/sysroot.k2"
+  [[ "\${BLOOD_STD_STORE:-}" == 0 ]]
+  git -C "$fake_fork" show "$fake_fork_commit:std/package.blood" | cmp - std/package.blood
+  mkdir -p "\$3"
+  printf 'sealed-sysroot-from-fork\\n' >"\$3/sysroot.k2"
   exit 0
 fi
 if [[ "\${1:-}" == "build" ]]; then
-  if [[ -n "\${REQUIRE_SEALED_STD_STORE:-}" ]]; then
-    if [[ -z "\${BLOOD_STD_STORE:-}" || ! -s "\${BLOOD_STD_STORE}/sysroot.k2" ]]; then
-      echo "fake-blood: missing sealed BLOOD_STD_STORE" >&2
-      exit 1
-    fi
-  fi
+  grep -qx 'sealed-sysroot-from-fork' "\$BLOOD_STD_STORE/sysroot.k2"
+  [[ -f "\$BLOOD_PKG_CACHE/fetched" ]]
   out_bin=""
   while [[ \$# -gt 0 ]]; do
     if [[ "\$1" == "-o" ]]; then out_bin="\$2"; shift 2; continue; fi
@@ -949,6 +952,7 @@ env PATH="$stubs:$PATH" \
   BLOOD_FORK_SRC="$fake_fork" \
   RAVINE_SKIP_ENGINE_LIB=1 \
   RAVINE_LINUX_BUNDLE_DIR="$stamped_linux" \
+  BLOOD_STD_STORE="$tmp/untrusted-store" BLOOD_PKG_CACHE="$tmp/untrusted-cache" \
   "$build_script" debug >"$tmp/debug-stale.log" 2>&1 || {
     cat "$tmp/debug-stale.log" >&2
     fail "debug build failed on stale Linux bundle"
@@ -957,6 +961,18 @@ if [[ -e "$tree/ui-blood/dist/RavineBlood.app/Contents/Resources/linux_x86_64" ]
   fail "debug build bundled stale Contents/Resources/linux_x86_64 despite .source mismatch"
 fi
 "$tree/app/Scripts/stage-linux-server.sh" --source-hash >"$stamped_linux/.source"
+
+# An ordinary checkout can keep both tools beside its common Git directory.
+mkdir -p "$tree/.worktrees/toolchain" "$tmp/debug-home"
+ln -s "$fake_tc" "$tree/.worktrees/toolchain/blood-$pin_ver"
+ln -s "$fake_fork" "$tree/.worktrees/blood-fork"
+printf '// uncommitted edit\n' >>"$fake_fork/std/package.blood"
+env -i HOME="$tmp/debug-home" PATH="$stubs:/usr/bin:/bin:/usr/sbin:/sbin" \
+  "$build_script" debug >"$tmp/debug-discovery.log" 2>&1 || {
+    cat "$tmp/debug-discovery.log" >&2
+    fail "debug build did not use the tools in .worktrees and seal the pinned std/"
+  }
+rm "$tree/.worktrees/toolchain/blood-$pin_ver" "$tree/.worktrees/blood-fork"
 
 # 5g. Release refuses stale .zig-out/bin/ravine when RAVINE_SKIP_ENGINE_LIB=1.
 printf '#!/bin/sh\necho "ravine 0.0.0-stale, protocol 1"\n' >"$tree/app/.zig-out/bin/ravine"
@@ -988,7 +1004,7 @@ if env PATH="$stubs:$PATH" \
   RAVINE_VERSION="$engine_version" \
   RAVINE_LINUX_BUNDLE_DIR="$stamped_linux" \
   "$build_script" release >"$tmp/guard.log" 2>&1 ||
-  ! grep -Fq "does not contain pinned commit" "$tmp/guard.log"; then
+  ! grep -Fq "Blood fork commit mismatch" "$tmp/guard.log"; then
   cat "$tmp/guard.log" >&2 || true
   fail "release accepted Blood fork missing pinned BLOOD_FORK_COMMIT"
 fi
@@ -1023,7 +1039,6 @@ env PATH="$stubs:$PATH" \
   RUNNER_TOOL_CACHE="$tmp/release-cache" \
   BLOOD="$fake_tc/blood" \
   BLOOD_FORK_URL="$fake_fork" \
-  REQUIRE_SEALED_STD_STORE=1 \
   RAVINE_VERSION="$engine_version" \
   RAVINE_BUILD_NUMBER="42" \
   RAVINE_SIGN_IDENTITY="auto" \
