@@ -100,7 +100,11 @@ priv struct HostEntry {
 }
 
 @derive(std.Json)
-priv struct HostList { hosts: Vec<HostEntry> }
+priv struct HostList {
+    whole: bool
+    hosts: Vec<HostEntry>
+    error: Option<str> = .None
+}
 
 @derive(std.Json)
 priv struct HostEdit { change: str, host: HostEntry }
@@ -295,6 +299,9 @@ pub fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
                 app.links.adding = .Checking
                 app.links.says = ""
                 app.links.checked = .Some(entry)
+            } else {
+                app.servers_draft.finish_check_failed("Could not start server check.")
+                fail_server(mut app, "Could not start server check.")
             }
         }
         .AddServer => {
@@ -305,6 +312,9 @@ pub fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
                 if register(mut app, move entry) is .Some(id) {
                     app.links.active_server_job_id = .Some(id)
                     app.links.adding = .Installing
+                } else {
+                    app.servers_draft.finish_install_start_failed(.Failed { detail: "Could not start server registration." })
+                    fail_server(mut app, "Could not start server registration.")
                 }
                 return
             }
@@ -312,6 +322,9 @@ pub fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
             if ask_job_id(mut app, "server_install", args, .Install { entry }) is .Some(id) {
                 app.links.active_server_job_id = .Some(id)
                 app.links.adding = .Installing
+            } else {
+                app.servers_draft.finish_install_start_failed(.Failed { detail: "Could not start server install." })
+                fail_server(mut app, "Could not start server install.")
             }
         }
         .Update(host) => {
@@ -321,10 +334,15 @@ pub fn ask_local(mut app: App, local: ravine.panels.Local) needs { Outside } {
             if ask_job(mut app, "server_update", args, .Update { name: entry.name.clone() }) { say(mut app, words) }
         }
         .Uninstall(host) => {
-            let .Some(entry) = server_of(app.links, host) else { return }
+            let .Some(entry) = server_of(app.links, host) else {
+                app.servers_draft.finish_uninstall(host, false, "Could not start uninstall.")
+                return
+            }
             if ask_job(mut app, "server_uninstall", ServerArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone() }, .Uninstall { host }) {
                 app.links.uninstalling = .Some(host)
                 tell(mut app, .Uninstalling(true))
+            } else {
+                app.servers_draft.finish_uninstall(host, false, "Could not start uninstall.")
             }
         }
         .Grow(host) => {
@@ -406,6 +424,9 @@ priv fn ask_servers_command(mut app: App, move cmd: ravine.servers_panel.LocalCo
                 app.links.adding = .Checking
                 app.links.says = ""
                 app.links.checked = .Some(entry)
+            } else {
+                app.servers_draft.finish_check_failed("Could not start server check.")
+                fail_server(mut app, "Could not start server check.")
             }
         }
         .StartInstall { ssh_target, name, remote_data_dir, remote_ravine_path, already_installed } => {
@@ -423,6 +444,9 @@ priv fn ask_servers_command(mut app: App, move cmd: ravine.servers_panel.LocalCo
                     app.links.active_server_job_id = .Some(id)
                     app.servers_draft.begin_job(id)
                     app.links.adding = .Installing
+                } else {
+                    app.servers_draft.finish_install_start_failed(.Failed { detail: "Could not start server registration." })
+                    fail_server(mut app, "Could not start server registration.")
                 }
                 return
             }
@@ -431,6 +455,9 @@ priv fn ask_servers_command(mut app: App, move cmd: ravine.servers_panel.LocalCo
                 app.links.active_server_job_id = .Some(id)
                 app.servers_draft.begin_job(id)
                 app.links.adding = .Installing
+            } else {
+                app.servers_draft.finish_install_start_failed(.Failed { detail: "Could not start server install." })
+                fail_server(mut app, "Could not start server install.")
             }
         }
         .CancelActiveJob(_) => cancel_server_job(mut app)
@@ -486,7 +513,11 @@ priv fn import_extension_from_panel(mut app: App) needs { Outside } {
             app.ext_import_manifest = manifest.clone()
             app.ext_draft.import_status = .Importing
             let host = app.ext_cache.host
+            let before_waited = app.links.waited.len()
             tell(mut app, .Act(ravine.presenter.Action { host, do: .ImportExtension(ravine.presenter.Manifest { manifest }) }))
+            if app.ext_draft.import_status is .Importing && app.links.waited.len() == before_waited {
+                app.ext_draft.import_status = .Failed { message: refusal(ravine.presenter.ENGINE_UNREACHABLE) }
+            }
         }
         .Err(status) => {
             app.ext_draft.import_status = move status
@@ -593,17 +624,16 @@ priv fn register(mut app: App, move entry: HostEntry) -> Option<u64> needs { Out
     ask_job_id(mut app, "hosts_change", args, .Register { entry })
 }
 
-/// Follows a server of the list: its number is the action's. Skips duplicates if already followed.
-priv fn follow_server(mut app: App, move entry: HostEntry) -> Option<u32> needs { Outside } {
-    for existing in app.links.servers {
-        if existing.entry.name == entry.name { return existing.host }
+/// Unfollows `host` in the presenter without editing `hosts.json` (used during `hosts.json` sync).
+priv fn unfollow_host_quiet(host: u32) needs { ravine.presenter.PresenterApi } {
+    let none: [u8; 0] = []
+    match try ravine.presenter.act(ravine.presenter.Action { host, do: .UnfollowHost }, mut none) {
+        .Ok(_) | .Err(_) => {}
     }
-    for h in app.fleet.hosts {
-        if h.is_followed && h.name == .Some(entry.name.clone()) {
-            app.links.servers.push(Server { host: .Some(h.index), entry })
-            return .Some(h.index)
-        }
-    }
+}
+
+/// Unconditionally issues `FollowHost` for `entry` without short-circuiting on stale `app.fleet.hosts`.
+priv fn follow_server_fresh(mut app: App, move entry: HostEntry) -> Option<u32> needs { Outside } {
     let ssh = ravine.presenter.SshConfig { target: entry.ssh_target.clone(), remote_data: entry.remote_data_dir.clone(), remote_ravine: entry.remote_ravine_path.clone() }
     let none: [u8; 0] = []
     let config = ravine.presenter.HostConfig { name: .Some(entry.name.clone()), ssh: .Some(ssh) }
@@ -616,6 +646,63 @@ priv fn follow_server(mut app: App, move entry: HostEntry) -> Option<u32> needs 
         .Err(error) => {
             say(mut app, refusal(error.code))
             .None
+        }
+    }
+}
+
+/// Follows a server of the list: its number is the action's. Skips duplicates if already followed.
+priv fn follow_server(mut app: App, move entry: HostEntry) -> Option<u32> needs { Outside } {
+    for existing in app.links.servers {
+        if existing.entry.name == entry.name { return existing.host }
+    }
+    for h in app.fleet.hosts {
+        if h.is_followed && h.name == .Some(entry.name.clone()) {
+            app.links.servers.push(Server { host: .Some(h.index), entry })
+            return .Some(h.index)
+        }
+    }
+    follow_server_fresh(mut app, move entry)
+}
+
+/// Reconciles followed remote servers against `hosts.json` on startup and `MacEvent.BecameActive`:
+/// unfollows servers removed from `hosts.json`, re-follows servers whose SSH target or paths changed,
+/// and follows newly added servers without disturbing any server currently mid-uninstall.
+priv fn reconcile_servers(mut app: App, move entries: Vec<HostEntry>) needs { Outside } {
+    let kept: Vec<Server> = []
+    let unfollowed_hosts: Vec<u32> = []
+    for srv in move std.mem.take(mut app.links.servers) {
+        let still_listed = entries.any { e => e.name == srv.entry.name }
+        let is_uninstalling = srv.host is .Some(h) && app.links.uninstalling == .Some(h)
+        if still_listed || is_uninstalling {
+            kept.push(move srv)
+        } else if srv.host is .Some(h) {
+            unfollow_host_quiet(h)
+            unfollowed_hosts.push(h)
+        }
+    }
+    app.links.servers = move kept
+    for fh in app.fleet.hosts {
+        if !fh.is_followed || app.links.uninstalling == .Some(fh.index) || unfollowed_hosts.contains(fh.index) { continue }
+        let .Some(fname) = fh.name else { continue }
+        if !(entries.any { e => e.name == fname }) {
+            unfollow_host_quiet(fh.index)
+            unfollowed_hosts.push(fh.index)
+        }
+    }
+    for entry in move entries {
+        let existing_idx = app.links.servers.find_index { s => s.entry.name == entry.name }
+        match existing_idx {
+            .Some(ix) => {
+                if app.links.servers[ix].entry == entry { continue }
+                let old_host = app.links.servers[ix].host
+                if old_host is .Some(h) && app.links.uninstalling == .Some(h) { continue }
+                app.links.servers.retain { s => s.entry.name != entry.name }
+                if old_host is .Some(h) { unfollow_host_quiet(h) }
+                let _ = follow_server_fresh(mut app, move entry)
+            }
+            .None => {
+                let _ = follow_server(mut app, move entry)
+            }
         }
     }
 }
@@ -734,8 +821,15 @@ priv fn finish(mut app: App, job_id: u64, move what: Purpose, code: i32, result:
             build_servers_cache(mut app)
         } else { say(mut app, "Ravine could not read or change the link to its command.") }
         .Servers => if move answered<HostList>(code, result) is .Some(list) {
-            for entry in move list.hosts { let _ = follow_server(mut app, move entry) }
-            build_servers_cache(mut app)
+            if list.error is .Some(_) {
+                say(mut app, "Ravine could not read its list of servers.")
+            } else if list.whole {
+                reconcile_servers(mut app, move list.hosts)
+                build_servers_cache(mut app)
+            } else {
+                for entry in move list.hosts { let _ = follow_server(mut app, move entry) }
+                build_servers_cache(mut app)
+            }
         } else { say(mut app, "Ravine could not read its list of servers.") }
         .Recipes => if move answered<RecipeList>(code, result) is .Some(list) {
             if list.error is .Some(_) {

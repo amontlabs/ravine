@@ -412,11 +412,12 @@ pub fn Screen.has_text_focus(screen: Screen) -> bool {
     screen.filter_text_focused || screen.inspector_text_focused || screen.panel_text_focused
 }
 
-/// Reconciles `Screen`'s cached text-focus flags directly against the live `Scene.focused` node ID,
+/// Reconciles `Screen`'s cached text-focus flags directly against the live `Scene.focused` node ID
+/// and whether `Scene` reports that focused node as a text field or selectable text control,
 /// clearing stale flags even when a focused control unmounts silently without emitting `.Blur`.
-pub fn Screen.sync_focus(mut screen: Screen, focused: ui.Id, stage: ui.Id) {
+pub fn Screen.sync_focus(mut screen: Screen, focused: ui.Id, stage: ui.Id, focused_is_text: bool = false) {
     screen.filter_text_focused = focused == filter_field(stage)
-    if focused == ui.Id.none() {
+    if focused == ui.Id.none() || !focused_is_text {
         screen.inspector_text_focused = false
         screen.panel_text_focused = false
         screen.panel_focus_slot = .None
@@ -694,8 +695,10 @@ priv fn flush_live_scroll(mut screen: Screen, s: ravine.state.State) -> Vec<ravi
     let record = s.rows[0]
     let at_top = record.top == 0 && record.within == 0.0
     if at_top {
-        if screen.now_ns > 0 { screen.row_standing.note_shift(screen.now_ns) }
-        else { screen.row_standing.note_shift_unsettled() }
+        if s.lens == .Record {
+            if screen.now_ns > 0 { screen.row_standing.note_shift(screen.now_ns) }
+            else { screen.row_standing.note_shift_unsettled() }
+        }
     } else if s.span == .Live {
         screen.arrived = screen.arrived.saturating_add(flushed)
     }
@@ -743,6 +746,9 @@ pub fn Screen.settle(mut screen: Screen, s: ravine.state.State) {
         screen.inspector_scroller.reset()
         screen.copied_target = .None
         screen.copied_until_ns = 0u64
+        if lens_changed {
+            screen.row_standing = LensStanding {}
+        }
         if lens_changed || span_changed {
             screen.inspector_text_focused = false
             screen.panel_text_focused = false
@@ -1252,6 +1258,7 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, reads: Reads, mov
             let look_motion = ravine.parts.Look { reduce_motion: reads.reduce_motion, ..ravine.parts.Look.of(s.appearance()) }
 
             let out: Vec<ravine.state.Msg> = []
+            let flushed_msgs: Vec<ravine.state.Msg> = []
             if is_scroll_phase_active(phase, momentum_phase) {
                 screen.live_scroll_paused = true
                 let next_raw = cur_y + dy
@@ -1264,12 +1271,15 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, reads: Reads, mov
                 }
             } else if is_scroll_phase_ended(phase, momentum_phase) {
                 screen.list_overscroll[slot] = 0.0
-                for flushed_msg in move flush_live_scroll(mut screen, s) { out.push(move flushed_msg) }
+                flushed_msgs = flush_live_scroll(mut screen, s)
             } else {
                 screen.list_overscroll[slot] = 0.0
             }
             if s.lens == .Record && cur_y + dy <= 0.0 { screen.arrived = 0 }
+            // Emit `.Scrolled` BEFORE flushed `.Arrived` so clamping against the frozen count cannot erase
+            // newly arrived entries near the bottom of the list.
             out.push(.Scrolled { dy, count, height })
+            for flushed_msg in move flushed_msgs { out.push(move flushed_msg) }
             return out
         }
         .ListScroll(ev) => {

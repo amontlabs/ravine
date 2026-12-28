@@ -429,7 +429,7 @@ priv fn is_letter(ch: u32, shortcut: str) -> bool {
 }
 
 /// Whether a key pressed in a computer is a shortcut: nothing floats, hangs, asks or is typed in over it.
-priv fn takes_keys(s: State) -> bool {
+pub fn takes_keys(s: State) -> bool {
     s.place != .Overview && s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None
 }
 
@@ -714,8 +714,9 @@ priv fn forget(mut s: State, host: u32) {
     s.stopping.retain { place => !of_host(place, host) }
     let asks_of_it = s.confirm is .Some(confirm) && confirm.action.host == host
     if asks_of_it { s.confirm = .None }
-    if s.extension_computer is .Some((h, _)) && h == host { s.extension_computer = .None }
-    if (s.place == .Overview && host == 0) || of_host(s.place, host) { s.selected_extension = .None }
+    let ext_was_on_host = s.extension_computer is .Some((h, _)) && h == host
+    if ext_was_on_host { s.extension_computer = .None }
+    if ext_was_on_host || (s.place == .Overview && host == 0) || of_host(s.place, host) { s.selected_extension = .None }
     if of_host(s.place, host) { arrive(mut s, .Overview) }
 }
 
@@ -1006,7 +1007,11 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         .Form(form) => if s.dock is .Some(_) { s.dock_form = form }
         .Toggle(overlay) => return toggle(mut s, overlay)
         .SelectExtension(id) => s.selected_extension = id
-        .SelectExtensionComputer(computer) => s.extension_computer = computer
+        .SelectExtensionComputer(computer) => {
+            let prev_host = s.extension_target().0
+            s.extension_computer = computer
+            if s.extension_target().0 != prev_host { s.selected_extension = .None }
+        }
         .RecipeStarted => {
             s.active_recipe = true
             s.recipe_stop_sent = false
@@ -1102,26 +1107,56 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
     []
 }
 
+/// Resolved `(host, optional computer)` targeted by the Extensions overlay:
+/// explicit `s.extension_computer` if still present, else active workspace computer if still present,
+/// else first followed computer in `s.computers`, else `(active_host, .None)`.
+pub fn State.extension_target(s: State) -> (u32, Option<u64>) {
+    if s.extension_computer is .Some((h, c)) && has(s.computers, .Workspace { host: h, computer: c }) {
+        return (h, .Some(c))
+    }
+    if s.place is .Workspace { host, computer } && has(s.computers, .Workspace { host, computer }) {
+        return (host, .Some(computer))
+    }
+    if !s.computers.is_empty() {
+        return (s.computers[0].host, .Some(s.computers[0].id))
+    }
+    let fallback_host: u32 = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
+    (fallback_host, .None)
+}
+
 /// What the presenter is told to keep fresh: the computer and the lens shown, the receipt read, the
 /// line looked at, and what the docks read beside. Overview has the record of every computer that runs
 /// read on, and so does the deck.
 pub fn State.view(s: State) -> ravine.presenter.View {
-    let docks: Vec<ravine.presenter.Ask> = []
-    if s.dock is .Some(_) { docks.push(.Secrets) }
-    let view_host: u32 = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
+    let place_host: u32 = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
     if s.overlay == .Some(.Extensions) {
-        docks.push(.Extensions)
+        let (ext_host, ext_comp) = s.extension_target()
+        let ext_docks: Vec<ravine.presenter.Ask> = []
+        if s.dock is .Some(_) && ext_host == place_host { ext_docks.push(.Secrets) }
+        ext_docks.push(.Extensions)
         if s.selected_extension is .Some(id) && !id.is_empty() && id.len() <= 64 {
-            let target: Option<u64> = match s.extension_computer {
-                .Some((h, c)) if h == view_host && has(s.computers, .Workspace { host: h, computer: c }) => .Some(c)
-                _ => match s.place {
-                    .Workspace { computer, .. } => .Some(computer)
-                    .Overview => .None
+            ext_docks.push(.Extension(ravine.presenter.ExtensionAsk { id: id.clone(), computer: ext_comp }))
+        }
+        if s.place is .Workspace { host, computer } && ext_host == host {
+            let of = ravine.presenter.OfComputer { computer }
+            let selected: Option<u64> = if s.rows[slot(s.lens)].selected is .Some(line) { .Some(line.seq) } else { .None }
+            ext_docks.push(.Checkpoints(of))
+            if s.dock == .Some(.Boundary) { ext_docks.push(.Hosts(of)) }
+            return ravine.presenter.View {
+                host, computer: .Some(computer), lens: s.lens
+                scope: match s.span {
+                    .Live => .None
+                    .Receipt { from, to } => .Some(ravine.presenter.Scope { from, to })
                 }
+                record: clamp_filter(s.filter), selected, docks: ext_docks, poll_fleet: s.deck_open
             }
-            docks.push(.Extension(ravine.presenter.ExtensionAsk { id: id.clone(), computer: target }))
+        }
+        return ravine.presenter.View {
+            host: ext_host, docks: ext_docks, poll_fleet: s.window_visible || s.deck_open
         }
     }
+    let docks: Vec<ravine.presenter.Ask> = []
+    if s.dock is .Some(_) { docks.push(.Secrets) }
     let .Workspace { host, computer } = s.place else {
         return ravine.presenter.View { docks, poll_fleet: s.window_visible || s.deck_open }
     }

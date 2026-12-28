@@ -247,6 +247,18 @@ priv struct Looked {
     selected: Option<ravine.state.LineSelection> = .None
 }
 
+/// Snapshot signature of `Shown.window` used to skip redundant full-window `RecordRows` reads
+/// on unrelated `TOPIC_RECORD` wakes (e.g. another computer emitting lines).
+@derive(Eq)
+priv struct WindowMetaSig {
+    place: ravine.state.Place = .Overview
+    span: ravine.state.Span = .Live
+    filter: ravine.presenter.Filter = ravine.presenter.Filter {}
+    log_version: u64 = 0
+    last_seq: u64 = 0
+    lines: u32 = 0
+}
+
 /// The computer shown, as its engine last answered of it.
 pub struct Shown {
     pub meta: ravine.presenter.FeedMeta = ravine.presenter.FeedMeta {}
@@ -278,6 +290,7 @@ pub struct Shown {
     priv newest: u64 = 0
     priv looked: Looked = Looked {}
     priv window_filter: ravine.presenter.Filter = ravine.presenter.Filter {}
+    priv window_meta_sig: Option<WindowMetaSig> = .None
 }
 
 /// Nothing read of any computer.
@@ -442,19 +455,28 @@ priv fn covers(s: ravine.state.State, window: ravine.workspace.Window) -> bool {
     at.first >= window.first && (at.end <= end || end >= window.count)
 }
 
-/// The lines of the record's list: reads the full held window (`first: 0, count: max(2000, held)`)
-/// whenever the scroll position fits so `!window.is_paged()` enables seamless `>= 3` folding without
-/// 256-line page-flip jumps, falling back to a paged window only past `FULL_WINDOW_CAP`.
+/// The lines of the record's list: reads the full held window (`first: 0, count: max(2000, held + LINES_OLDER)`)
+/// whenever the scroll position fits (with one full-held retry if `has_more && held <= FULL_WINDOW_CAP`) so
+/// `!window.is_paged()` enables seamless `>= 3` folding across `LoadOlder` without page-flip jumps, falling
+/// back to a paged window only past `FULL_WINDOW_CAP`.
 priv fn read_window(s: ravine.state.State, offset: i64, count: u64, meta_held: u64, mut scratch: std.bytes.Bytes) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi } {
     // The end of the list may not be known yet: it is asked for as if it went on past what is in view.
     let query = s.rows_query(std.num.max(count, s.rows[0].top + LINES_BEYOND))?
     let .RecordRows(asked) = query else { return .None }
-    let held_u32: u32 = if meta_held > FULL_WINDOW_CAP.to_u64() { FULL_WINDOW_CAP } else { meta_held.to_u32() }
+    let est = meta_held.saturating_add(LINES_OLDER.to_u64())
+    let held_u32: u32 = if est > FULL_WINDOW_CAP.to_u64() { FULL_WINDOW_CAP } else { est.to_u32() }
     let full_count: u32 = std.num.max(FULL_WINDOW_MIN, held_u32)
     if s.rows[0].top < full_count.to_u64() {
         let answer = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
             host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: 0, count: full_count, filter: asked.filter.clone()
         }), mut scratch)?
+        if answer.has_more && answer.held > full_count.to_u64() && answer.held <= FULL_WINDOW_CAP.to_u64() {
+            if move got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
+                host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: 0, count: answer.held.to_u32(), filter: asked.filter.clone()
+            }), mut scratch) is .Some(full_answer) {
+                answer = move full_answer
+            }
+        }
         let whole = count_of(s, 0, answer)
         return .Some(ravine.workspace.Window.of(0, whole, answer, offset))
     }
@@ -748,15 +770,18 @@ priv fn build_extensions_cache(mut app: App) {
 
     let engine = ravine.presenter.engine_of(app.engines, target_host)
     let proj_view: Option<view ravine.presenter.Projection> = if engine is .Some(e) { .Some(e.projection) } else { .None }
-    if app.ext_list_kept.value is .Some(list) {
+    let kept_matches_host = app.ext_loaded_host == .Some(target_host)
+    if kept_matches_host && app.ext_list_kept.value is .Some(list) {
         cache.list_loaded = true
         cache.store_loaded = list.store.loaded
         cache.store_refused = if list.store.refused is .Some(r) { r.clone() } else { "" }
         cache.rows = ravine.boundary_reads.extension_catalog_rows(.Some(list), proj_view, target_comp)
     } else {
         cache.list_loaded = false
-        cache.list_error = if app.ext_list_kept.code != 0 { ravine.boundary_reads.read_error_message(app.ext_list_kept.code) } else { "" }
-        if !app.extensions.extensions.is_empty() {
+        cache.list_error = if kept_matches_host && app.ext_list_kept.code != 0 {
+            ravine.boundary_reads.read_error_message(app.ext_list_kept.code)
+        } else { "" }
+        if app.extensions_host == .Some(target_host) && !app.extensions.extensions.is_empty() {
             cache.list_loaded = true
             cache.rows = ravine.boundary_reads.extension_catalog_rows(.Some(app.extensions), proj_view, target_comp)
         } else {
@@ -767,11 +792,11 @@ priv fn build_extensions_cache(mut app: App) {
 
     let target_name = if target is .Some((th, tc)) { app.s.computer_name(th, tc).to_owned() } else { "" }
     let remote = remote_host_of(app.fleet, target_host)
-    if app.ext_inspect_kept.value is .Some(insp) {
+    if kept_matches_host && app.ext_inspect_kept.value is .Some(insp) {
         cache.inspect = .Some(ravine.boundary_reads.format_extension_inspect(insp, target_name, remote))
         cache.inspect_loading = false
         cache.inspect_error = ""
-    } else if app.ext_inspect_kept.code != 0 {
+    } else if kept_matches_host && app.ext_inspect_kept.code != 0 {
         cache.inspect_loading = false
         cache.inspect_error = ravine.boundary_reads.read_error_message(app.ext_inspect_kept.code)
     } else {

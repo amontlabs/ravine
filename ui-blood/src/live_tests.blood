@@ -1398,3 +1398,613 @@ test "pasting >256-byte multi-byte UTF-8 into Workspace filter keeps real C Pres
         assert (try ravine.presenter.read<ravine.presenter.RecordRows>(q, mut scratch)).is_ok()
     }
 }
+
+/// Clicks the center of `node_id` in `.Main`'s `Scene` via `WindowHost.post_event` (`EV_DOWN` + `EV_UP`).
+priv fn click_node(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, node_id: ui.Id) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    let rect: Option<ui.Rect> = .None
+    if r.find_slot(.Main) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            defer r.restore_slot(ix, move lw)
+            rect = lw.session.scene.rect_of(node_id)
+        }
+    }
+    let .Some(box_r) = rect else { assert false; return }
+    let x = ((box_r.x + box_r.w * 0.5) * 16.0).to_i64()
+    let y = ((box_r.y + box_r.h * 0.5) * 16.0).to_i64()
+    let h = r.window_handle(.Main)
+    assert ui.WindowHost.post_event(h, ui.engine.EV_DOWN.to_u64(), 0, x, y) != 0
+    assert ui.WindowHost.post_event(h, ui.engine.EV_UP.to_u64(), 0, x, y) != 0
+    assert ravine.turn(mut r, mut w)
+}
+
+test "Fix 2: root bind_letters never hijacks Filter, Boundary Dock, or Secrets Dock fields, blocks Option+Up/Down under forms, and wires scroller due_ns" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // 1. Open workspace (0, 7) and click DIRECTLY into Filter `v.field` (without Shortcut.Filter):
+        //    `sync_scene_metrics` MUST detect `focused_is_text` and invalidate `.Main` BEFORE the very first keystroke!
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        assert !w.app.any_text_focused()
+        click_node(mut r, mut w, ravine.workspace.filter_field(ravine.app.stage_id()))
+        assert w.app.any_text_focused() && w.app.scene_text_focused
+        // First keystroke `b`, then digits `1`..`4`, then `j` and `⌥↓` MUST NOT hijack into shortcuts!
+        let fkeys: [u32; 4] = ['b', '1', '2', 'j']
+        for ch in fkeys { typed(mut r, mut w, ch) }
+        assert ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_KEY.to_u64(), 4, ui.engine.HOST_KEY_DOWN.to_i64(), 0) != 0
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.lens == .Record && w.app.s.dock is .None
+        assert w.app.s.place == .Workspace { host: 0, computer: 7 }
+        assert w.app.s.filter.search == "b12j"
+
+        // 2. Open Boundary Dock (`s.dock_form` stays `.None`!), click its inline `host_field` (`v.field`),
+        //    and type `1`, `b`, `j`, plus `⌥↓`: zero lens switch, zero dock close, zero peer switch!
+        send(mut r, mut w, .State(.Filter(ravine.presenter.Filter {})))
+        send(mut r, mut w, .State(.ToggleBoundary))
+        assert w.app.s.dock == .Some(.Boundary) && w.app.s.dock_form is .None
+        let bd_host_field = ravine.boundary_dock.body_scroll_id(ravine.app.boundary_dock_root())
+            .child("hosts_sec").child("add_host").child("host_field")
+        click_node(mut r, mut w, bd_host_field)
+        assert w.app.any_text_focused() && w.app.scene_text_focused
+        let bkeys: [u32; 3] = ['1', 'b', 'j']
+        for ch in bkeys { typed(mut r, mut w, ch) }
+        assert ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_KEY.to_u64(), 4, ui.engine.HOST_KEY_DOWN.to_i64(), 0) != 0
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.lens == .Record && w.app.s.dock == .Some(.Boundary)
+        assert w.app.s.place == .Workspace { host: 0, computer: 7 }
+        assert w.app.boundary_draft.host_input == "1bj"
+
+        // 3. Open Secrets Dock AddSecret form (`s.dock_form == .Some(.AddSecret)`): `⌥↓` MUST NOT switch computers!
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .State(.Form(.Some(.AddSecret))))
+        assert ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_KEY.to_u64(), 4, ui.engine.HOST_KEY_DOWN.to_i64(), 0) != 0
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.place == .Workspace { host: 0, computer: 7 }
+
+        // 4. `App.due_ns()` wires `overview.history_scroller`, `boundary_draft.scroller`, and `ext_draft.{list,detail}_scroller`.
+        let due_app = ravine.app.App.new()
+        due_app.s.place = .Overview
+        assert due_app.due_ns() == std.u64.MAX
+        due_app.overview.history_scroller.on_scroll(1_000_000_000u64)
+        assert due_app.due_ns() < std.u64.MAX
+
+        let bd_app = ravine.app.App.new()
+        bd_app.s.place = .Workspace { host: 0, computer: 7 }
+        bd_app.s.dock = .Some(.Boundary)
+        assert bd_app.due_ns() == std.u64.MAX
+        bd_app.boundary_draft.scroller.on_scroll(1_000_000_000u64)
+        assert bd_app.due_ns() < std.u64.MAX
+
+        let ext_app = ravine.app.App.new()
+        ext_app.s.place = .Overview
+        ext_app.s.overlay = .Some(.Extensions)
+        assert ext_app.due_ns() == std.u64.MAX
+        ext_app.ext_draft.list_scroller.on_scroll(1_000_000_000u64)
+        assert ext_app.due_ns() < std.u64.MAX
+        ext_app.ext_draft.list_scroller.reset()
+        assert ext_app.due_ns() == std.u64.MAX
+        ext_app.ext_draft.detail_scroller.on_scroll(1_000_000_000u64)
+        assert ext_app.due_ns() < std.u64.MAX
+    }
+}
+
+test "Fix 3: Escape priority everywhere — Extensions modal Escape, PaneKey(.Escape), Secrets Attach non-resurrection, and s.confirm priority" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+
+        // 1. Extensions modal (`overlay: true`) keyboard Escape unwinds `ext_draft` sub-state BEFORE closing!
+        send(mut r, mut w, .State(.Toggle(.Extensions)))
+        assert w.app.s.overlay == .Some(.Extensions)
+        send(mut r, mut w, .ExtensionsPanel(.ToggleComputerPicker))
+        assert w.app.ext_draft.computer_picker_open
+        assert ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_KEY.to_u64(), 0, 27, 0) != 0
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overlay == .Some(.Extensions) && !w.app.ext_draft.computer_picker_open
+
+        // 2. `.Mac(.PaneKey(.Escape))` routes through the SAME `handle_escape` path (unwinds `ext_draft` first, then closes)!
+        send(mut r, mut w, .ExtensionsPanel(.ToggleComputerPicker))
+        assert w.app.ext_draft.computer_picker_open
+        ravine.presenter.MacShellApi.FakeControl.tell(.PaneKey(.Escape))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.overlay == .Some(.Extensions) && !w.app.ext_draft.computer_picker_open
+        // Next keyboard Escape closes the Extensions overlay!
+        assert ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_KEY.to_u64(), 0, 27, 0) != 0
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overlay is .None
+
+        // 3. `s.confirm` has higher Escape priority than Boundary Dock sub-state, AND `.PaneKey(.Escape)` unwinds Boundary sub-state!
+        send(mut r, mut w, .State(.ToggleBoundary))
+        w.app.boundary_draft.confirming_read_host = .Some((7, "api.github.com"))
+        let stop_act = ravine.presenter.Action {
+            host: 0, history: w.app.s.histories.lookup(0)
+            do: .Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: 7 })))
+        }
+        send(mut r, mut w, .State(.Confirm(.Some(ravine.state.Confirm { title: "Stop api-refactor?", action: stop_act.clone() }))))
+        assert w.app.s.confirm is .Some(_) && w.app.boundary_draft.confirming_read_host is .Some(_)
+        // Escape 1: dismisses `s.confirm` while keeping `confirming_read_host` intact!
+        send(mut r, mut w, .Escape)
+        assert w.app.s.confirm is .None && w.app.boundary_draft.confirming_read_host is .Some(_)
+        // Escape 2 via `.PaneKey(.Escape)`: unwinds `boundary_draft.confirming_read_host` without closing Boundary Dock!
+        ravine.presenter.MacShellApi.FakeControl.tell(.PaneKey(.Escape))
+        send(mut r, mut w, .Woken)
+        assert w.app.boundary_draft.confirming_read_host is .None && w.app.s.dock == .Some(.Boundary)
+        // Escape 3: closes Boundary Dock!
+        send(mut r, mut w, .Escape)
+        assert w.app.s.dock is .None
+
+        // 4. Secrets Dock Attach Escape MUST clear BOTH `attach_secret` AND `s.dock_form` (never resurrects in `settle`!)
+        //    and MUST respect `s.confirm` priority over Attach!
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .SecretsDock(.OpenAttach { secret: 2 }))
+        assert w.app.s.dock_form == .Some(.AttachToComputer { secret: 2 })
+        assert w.app.secrets_draft.attach_secret == .Some(2)
+        send(mut r, mut w, .State(.Confirm(.Some(ravine.state.Confirm { title: "Delete NPM_TOKEN?", action: stop_act }))))
+        // Escape 1: dismisses `s.confirm`, Attach remains open.
+        send(mut r, mut w, .Escape)
+        assert w.app.s.confirm is .None && w.app.secrets_draft.attach_secret == .Some(2)
+        // Escape 2: clears Attach AND `dock_form` — `settle` MUST NOT resurrect Attach!
+        send(mut r, mut w, .Escape)
+        assert w.app.secrets_draft.attach_secret is .None && w.app.s.dock_form is .None
+        assert w.app.s.dock is .Some(.Secrets { .. })
+        // Escape 3: closes Secrets Dock cleanly!
+        send(mut r, mut w, .Escape)
+        assert w.app.s.dock is .None
+    }
+}
+
+priv fn v10(json: str) -> str { "{\"v\":10,${json[1..]}" }
+
+test "Fix 5: Multi-host Extensions polls target host 1, never leaks host 0 catalog onto host 1, and works from remote-only Overview" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let h0_list = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionList> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionList {
+                extensions: [ravine.presenter.ExtensionSummary {
+                    id: "com.local.one", origin: .Shipped, name: .Some("Local One")
+                    about: .Some("Host 0 ext"), digest: .Some("d0"), grants: .Some(ravine.presenter.ExtensionGrants {})
+                }]
+            })
+        }))
+        let h0_insp = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionInspect> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionInspect {
+                id: "com.local.one", origin: .Shipped, digest: "d0"
+                grants: ravine.presenter.ExtensionGrants {}
+                files: [ravine.presenter.ExtensionFile { name: "manifest.json", text: "{\"id\":\"com.local.one\"}" }]
+            })
+        }))
+        let h1_list = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionList> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionList {
+                extensions: [ravine.presenter.ExtensionSummary {
+                    id: "com.remote.two", origin: .Imported, name: .Some("Remote Two")
+                    about: .Some("Host 1 ext"), digest: .Some("d1"), grants: .Some(ravine.presenter.ExtensionGrants {})
+                }]
+            })
+        }))
+        let h1_insp = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionInspect> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionInspect {
+                id: "com.remote.two", origin: .Imported, digest: "d1"
+                grants: ravine.presenter.ExtensionGrants {}
+                files: [ravine.presenter.ExtensionFile { name: "manifest.json", text: "{\"id\":\"com.remote.two\"}" }]
+            })
+        }))
+        ravine.presenter.PresenterApi.FakeControl.set_extensions_result(.Some(h0_list))
+        ravine.presenter.PresenterApi.FakeControl.set_extension_inspect_result(.Some(h0_insp))
+        ravine.presenter.PresenterApi.FakeControl.set_host1_extensions_result(.Some(h1_list.clone()))
+        ravine.presenter.PresenterApi.FakeControl.set_host1_extension_inspect_result(.Some(h1_insp.clone()))
+
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // 1. Open Extensions from host 0 workspace (0, 7) -> shows host 0's catalog.
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Toggle(.Extensions)))
+        send(mut r, mut w, .Woken)
+        assert w.app.ext_cache.host == 0
+        assert w.app.ext_cache.rows.len() == 1 && w.app.ext_cache.rows[0].id == "com.local.one"
+
+        // 2. Pick remote computer `(1, 3)` ("docs-site"): MUST poll `view.host == 1`, NEVER show host 0's catalog,
+        //    and load host 1's `"com.remote.two"` + Inspect!
+        let remote_idx = w.app.ext_cache.computers.find_index { c => c.host == 1 && c.id == 3 }
+        assert remote_idx is .Some(_)
+        if remote_idx is .Some(idx) { send(mut r, mut w, .ExtensionsPanel(.SelectComputer(idx))) }
+        send(mut r, mut w, .Woken)
+        assert w.app.ext_cache.host == 1
+        assert ravine.presenter.PresenterApi.FakeControl.shown().contains("\"host\":1")
+        assert w.app.ext_cache.rows.len() == 1 && w.app.ext_cache.rows[0].id == "com.remote.two"
+        assert w.app.ext_cache.inspect is .Some(insp) && insp.id == "com.remote.two"
+
+        // 3. Even when host 1's catalog has NOT arrived yet, host 0's `app.extensions` MUST NEVER bleed onto host 1!
+        ravine.presenter.PresenterApi.FakeControl.set_host1_extensions_result(.None)
+        ravine.presenter.PresenterApi.FakeControl.set_host1_extension_inspect_result(.None)
+        send(mut r, mut w, .Woken)
+        assert w.app.ext_cache.host == 1 && !w.app.ext_cache.list_loaded && w.app.ext_cache.rows.is_empty()
+
+        // 4. Opening Extensions from Overview when ONLY server 1 has computers polls `view.host == 1` immediately!
+        send(mut r, mut w, .Escape)
+        send(mut r, mut w, .State(.Open(.Overview)))
+        ravine.presenter.PresenterApi.FakeControl.set_host1_extensions_result(.Some(h1_list.clone()))
+        ravine.presenter.PresenterApi.FakeControl.set_host1_extension_inspect_result(.Some(h1_insp.clone()))
+        ravine.presenter.PresenterApi.FakeControl.set_mac_empty_computers(true)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .State(.Toggle(.Extensions)))
+        send(mut r, mut w, .Woken)
+        assert w.app.ext_cache.host == 1
+        assert ravine.presenter.PresenterApi.FakeControl.shown().contains("\"host\":1")
+        assert w.app.ext_cache.rows.len() == 1 && w.app.ext_cache.rows[0].id == "com.remote.two"
+        assert w.app.ext_cache.inspect is .Some(insp2) && insp2.id == "com.remote.two"
+    }
+}
+
+test "Fix 6: non-quadratic pending_arrived during live_scroll_paused, 700ms standing at Live top, Live scroll_to_line, and redundant read skip" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // 1. Live scroll_to_line via Overview.ShowLine works when RecordLine.computer is .None!
+        send(mut r, mut w, .Overview(.ShowLine { host: 0, computer: 7, seq: 2 }))
+        assert w.app.s.place == .Workspace { host: 0, computer: 7 } && w.app.s.lens == .Record
+        assert w.app.s.rows[0].selected == .Some(ravine.state.LineSelection.at(2))
+        assert w.app.s.rows[0].top > 0
+
+        // 2. Unrelated TOPIC_RECORD wake with unchanged FeedMeta performs ZERO redundant `record_rows` reads!
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        ravine.presenter.PresenterApi.FakeControl.bump_record()
+        send(mut r, mut w, .Woken)
+        assert !(ravine.presenter.PresenterApi.FakeControl.reads().any { rd => rd.contains("\"record_rows\"") })
+
+        // 3. Quadratic `pending_arrived` regression check during `live_scroll_paused`:
+        //    anchor away from top (`rows.top = 2`), begin trackpad scroll, arrive 3 wakes of 5 lines each ->
+        //    total `pending_arrived` MUST be exact entry shift (NOT quadratic sum!).
+        send(mut r, mut w, .Workspace(.Newest))
+        send(mut r, mut w, .State(.Scrolled { dy: 2.0 * ravine.theme.LAYOUT_ROW_HEIGHT, count: 8, height: 100.0 }))
+        let before_top = w.app.s.rows[0].top
+        assert before_top == 2
+        let .Some((_, anc_comp, anc_seq)) = ravine.workspace.top_anchor(w.app.workspace.active_entries(w.app.shown.window), before_top) else {
+            assert false
+            return
+        }
+        let t_now = ui.WindowHost.now_ns()
+        send(mut r, mut w, .Workspace(.Wheel {
+            dy: 0.0, count: 8, height: 100.0
+            phase: .Began, momentum_phase: .None, precise: true, time_ns: t_now
+        }))
+        assert w.app.workspace.live_scroll_paused
+        for _ in 0..3 {
+            ravine.presenter.PresenterApi.FakeControl.arrive(5)
+            send(mut r, mut w, .Woken)
+        }
+        // Release trackpad scroll: pending window swaps in and `s.rows[0].top` lands on the EXACT anchored line!
+        let held_delta = w.app.workspace.pending_arrived
+        assert held_delta > 0 && held_delta <= 15
+        send(mut r, mut w, .Workspace(.Wheel {
+            dy: 0.0, count: 23, height: 100.0
+            phase: .Ended, momentum_phase: .None, precise: true, time_ns: ui.WindowHost.now_ns()
+        }))
+        assert !w.app.workspace.live_scroll_paused
+        assert w.app.s.rows[0].top == before_top + held_delta
+        let .Some((_, after_comp, after_seq)) = ravine.workspace.top_anchor(w.app.workspace.active_entries(w.app.shown.window), w.app.s.rows[0].top) else {
+            assert false
+            return
+        }
+        assert after_comp == anc_comp && after_seq == anc_seq
+
+        // 4. 700ms `arm_streaming_shift` at Live top (`rows.top == 0, within == 0.0`):
+        //    - In Record lens when visible top row changes -> arms (50ms blocked, 5s accepted)
+        //    - In Diff / Network lenses (Probes A, A2) -> NEVER arms!
+        //    - In filtered Record when arriving line is hidden by filter (Probe B) -> NEVER arms!
+        send(mut r, mut w, .Workspace(.Newest))
+        assert w.app.s.rows[0].top == 0 && w.app.s.rows[0].within == 0.0
+        ravine.presenter.PresenterApi.FakeControl.arrive(1)
+        send(mut r, mut w, .Woken)
+        assert w.app.workspace.row_standing.has_shifted && !w.app.workspace.row_standing.pending_shift_arm
+        let shift_t = w.app.workspace.row_standing.last_shift_ns
+        assert shift_t > 0
+        assert !w.app.workspace.row_standing.takes_click(shift_t + 50_000_000u64)
+        assert w.app.workspace.row_standing.takes_click(shift_t + 5_000_000_000u64)
+
+        // Probe A (Diff lens) & A2 (Network lens): streaming Record arrivals MUST NOT arm row_standing,
+        // even across lens switches or after a trackpad scroll in Network/Diff while lines arrive!
+        send(mut r, mut w, .State(.Lens(.Diff)))
+        assert !w.app.workspace.row_standing.has_shifted
+        ravine.presenter.PresenterApi.FakeControl.arrive(1)
+        send(mut r, mut w, .Woken)
+        assert !w.app.workspace.row_standing.has_shifted
+        send(mut r, mut w, .State(.Lens(.Network)))
+        assert !w.app.workspace.row_standing.has_shifted
+        send(mut r, mut w, .Workspace(.Wheel {
+            dy: 0.0, count: 5, height: 100.0
+            phase: .Began, momentum_phase: .None, precise: true, time_ns: ui.WindowHost.now_ns()
+        }))
+        ravine.presenter.PresenterApi.FakeControl.arrive(1)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Workspace(.Wheel {
+            dy: 0.0, count: 5, height: 100.0
+            phase: .Ended, momentum_phase: .None, precise: true, time_ns: ui.WindowHost.now_ns()
+        }))
+        assert !w.app.workspace.row_standing.has_shifted
+
+        // Probe B (filtered Record where arriving line is hidden): MUST NOT arm row_standing!
+        send(mut r, mut w, .State(.Lens(.Record)))
+        send(mut r, mut w, .State(.Filter(ravine.presenter.Filter { search: "unmatched_sentinel_xyz" })))
+        w.app.workspace.row_standing = ravine.workspace.LensStanding {}
+        ravine.presenter.PresenterApi.FakeControl.arrive(1)
+        send(mut r, mut w, .Woken)
+        assert !w.app.workspace.row_standing.has_shifted
+        send(mut r, mut w, .State(.Filter(ravine.presenter.Filter {})))
+
+        // Probe D: held scroll starts at Live top (`rows.top == 0`), 3 wakes of 5 lines arrive,
+        // user scrolls down 2 rows before releasing -> lands on exact anchored row (NOT off by 10)!
+        send(mut r, mut w, .Workspace(.Newest))
+        assert w.app.s.rows[0].top == 0
+        let .Some((_, top0_comp, top0_seq)) = ravine.workspace.top_anchor(w.app.workspace.active_entries(w.app.shown.window), 0) else {
+            assert false
+            return
+        }
+        send(mut r, mut w, .Workspace(.Wheel {
+            dy: 0.0, count: 25, height: 100.0
+            phase: .Began, momentum_phase: .None, precise: true, time_ns: ui.WindowHost.now_ns()
+        }))
+        assert w.app.workspace.live_scroll_paused
+        for _ in 0..3 {
+            ravine.presenter.PresenterApi.FakeControl.arrive(5)
+            send(mut r, mut w, .Woken)
+        }
+        assert w.app.workspace.pending_arrived == 15
+        send(mut r, mut w, .State(.Scrolled { dy: 2.0 * ravine.theme.LAYOUT_ROW_HEIGHT, count: 25, height: 100.0 }))
+        assert w.app.s.rows[0].top == 2
+        let .Some((_, top2_comp, top2_seq)) = ravine.workspace.top_anchor(w.app.workspace.active_entries(w.app.shown.window), 2) else {
+            assert false
+            return
+        }
+        send(mut r, mut w, .Workspace(.Wheel {
+            dy: 0.0, count: 40, height: 100.0
+            phase: .Ended, momentum_phase: .None, precise: true, time_ns: ui.WindowHost.now_ns()
+        }))
+        assert !w.app.workspace.live_scroll_paused
+        assert w.app.s.rows[0].top == 17
+        let .Some((_, landed_comp, landed_seq)) = ravine.workspace.top_anchor(w.app.workspace.active_entries(w.app.shown.window), w.app.s.rows[0].top) else {
+            assert false
+            return
+        }
+        assert landed_comp == top2_comp && landed_seq == top2_seq && top0_seq != top2_seq && top0_comp == top2_comp
+
+        // Neon WindowMetaSig safety: NEVER skip TOPIC_RECORD when span is .Receipt, disk.has_older is true,
+        // or on the post-`show(view)` wake right after a Filter change!
+        give(mut r, mut w, .State(.Filter(ravine.presenter.Filter { search: "a" })))
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        ravine.presenter.PresenterApi.FakeControl.bump_record()
+        give(mut r, mut w, .Woken)
+        assert ravine.presenter.PresenterApi.FakeControl.reads().any({ rd => rd.contains("\"record_rows\"") })
+        send(mut r, mut w, .State(.Filter(ravine.presenter.Filter {})))
+        send(mut r, mut w, .State(.Span(.Receipt { from: 1, to: 3 })))
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        ravine.presenter.PresenterApi.FakeControl.bump_record()
+        send(mut r, mut w, .Woken)
+        assert ravine.presenter.PresenterApi.FakeControl.reads().any({ rd => rd.contains("\"record_rows\"") })
+        send(mut r, mut w, .State(.Span(.Live)))
+        w.app.shown.window.answer.disk.has_older = true
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+        ravine.presenter.PresenterApi.FakeControl.bump_record()
+        send(mut r, mut w, .Woken)
+        assert ravine.presenter.PresenterApi.FakeControl.reads().any({ rd => rd.contains("\"record_rows\"") })
+    }
+}
+
+priv struct LargeLoadState {
+    held: u64 = 9000
+    reads: Vec<u32> = []
+}
+
+priv service LargeLoadCtl {
+    fn set_held(n: u64)
+    fn counts() -> Vec<u32>
+}
+
+priv layer LargeLoadMock(move init: LargeLoadState): ravine.presenter.PresenterApi, LargeLoadCtl {
+    let cell: Shared<Mutex<LargeLoadState>> = Shared.new_mutex(move init)
+
+    fn set_held(n: u64) { cell.with_mutex { s => s.held = n } }
+    fn counts() -> Vec<u32> { cell.with_mutex { s => s.reads.clone() } }
+
+    fn open(_c: str) fails { ravine.presenter.Error } {}
+    fn wake_fd() -> i32 { -1 }
+    fn poll_versions() -> ravine.presenter.Versions fails { ravine.presenter.Error } { ravine.presenter.Versions {} }
+    fn show(_v: str) fails { ravine.presenter.Error } {}
+    fn act(_a: str, mut secret: [u8]) -> u64 fails { ravine.presenter.Error } { std.mem.volatile_zero(mut secret); 1 }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { ravine.presenter.Error } {
+        out.clear()
+        let q = try { std.json.decode<ravine.presenter.Query>(query)? } catch {
+            std.json.Bad { .. } => fail ravine.presenter.Error { code: ravine.presenter.INVALID_ARGUMENT }
+        }
+        let .RecordRows(rq) = q else {
+            out.push_str("{\"v\":10,\"is_shown\":false,\"code\":0}")
+            return
+        }
+        let held = cell.with_mutex { s =>
+            s.reads.push(rq.count)
+            s.held
+        }
+        let has_more = held > rq.count.to_u64()
+        let row = ravine.presenter.RecordLine {
+            seq: held, sub: 0
+            row: .Some(ravine.presenter.RecordRow { seq: held, time_ns: 1_000_000_000, shown: .Report, query: .Report })
+            raw: "{\"kind\":\"report\",\"is\":\"report\",\"say\":\"ok\"}"
+        }
+        let encoded = v10(std.json.encode(ravine.presenter.RecordRows {
+            rows: [row], has_more, is_read: true, code: 0, held, may_lack_lines: false
+            total_lines: held, total_reports: 1, disk: ravine.presenter.DiskReading { reached_start: true }
+        }))
+        out.push_str(encoded)
+    }
+    fn grain_project(_r: ravine.presenter.GrainRequest, mut _c: [ravine.presenter.GrainColumn]) fails { ravine.presenter.Error } {}
+    fn stratum_counts(_h: u32, _c: u64, _n: i64, mut _p: [ravine.presenter.ApertureParticle]) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        (ravine.presenter.StratumCounts { next_change_ns: std.i64.MAX }, 0)
+    }
+    fn receipt_aperture(_h: u32, _c: u64, _f: u64, _t: u64, mut _s: [ravine.presenter.ReceiptSlot]) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        (ravine.presenter.StratumCounts { next_change_ns: std.i64.MAX }, 0)
+    }
+    fn feed_meta(_h: u32, _c: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } {
+        let held = cell.with_mutex { s => s.held }
+        ravine.presenter.FeedMeta { log_version: held, last_seq: held, lines: held.to_u32() }
+    }
+    fn close(_m: ravine.presenter.QuitMode, _t: u32) fails { ravine.presenter.Error } {}
+}
+
+test "Fix 6B: LoadOlder at 9,000->9,500 and 10,000 lines never sets has_more or flips to paged unfolding" {
+    provide { ui.WindowHost, LargeLoadMock(LargeLoadState { held: 9500 }), ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let app = ravine.app.App.new()
+        let _ = ravine.state.reduce(mut app.s, .Fleet([ravine.state.HostSeen {
+            host: 0, history: .Some("000000000000000000000000000000a1"), is_local: true, is_live: true
+            computers: [ravine.state.ComputerSeen { host: 0, id: 7, name: "atlas", state: .Running }]
+        }]))
+        let _ = ravine.state.reduce(mut app.s, .Open(.Workspace { host: 0, computer: 7 }))
+        // Simulate meta previously at 9,000 while presenter now holds 9,500 after ReadOlder(500):
+        // `read_window` requests `9000 + 500 == 9500` in ONE call with `has_more: false`!
+        app.shown.meta = ravine.presenter.FeedMeta { log_version: 9000, last_seq: 9000, lines: 9000 }
+        let cmds = ui.Cmds.new<ravine.app.Msg>()
+        ravine.app.update(mut app, .State(.Filter(ravine.presenter.Filter { search: "a" })), mut cmds)
+        assert !app.shown.window.answer.has_more && app.shown.window.answer.held == 9500
+
+        // Now burst to 10,000 lines while old meta had 9,500 -> `read_window` asks 10,000 (or retries once
+        // if held jumped past est, e.g. 12,000!) and finishes with `has_more == false`!
+        LargeLoadCtl.set_held(12_000)
+        ravine.app.update(mut app, .State(.Filter(ravine.presenter.Filter { search: "ok" })), mut cmds)
+        assert !app.shown.window.answer.has_more && app.shown.window.answer.held == 12_000
+        let seen_counts = LargeLoadCtl.counts()
+        assert seen_counts.any({ c => c >= 12_000 })
+    }
+}
+
+test "Fix 7: Overview History scroll-to-bottom triggers TOPIC_HISTORY refresh with stepped history_limit" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        ravine.presenter.PresenterApi.FakeControl.set_history_has_more(true)
+        send(mut r, mut w, .Woken)
+        assert w.app.overview.history_limit == ravine.overview.HISTORY_INITIAL
+        ravine.presenter.PresenterApi.FakeControl.clear_reads()
+
+        send(mut r, mut w, .Overview(.Scroll { dy: 600.0, most: 500.0, at_ns: 1_000_000_000u64 }))
+        let stepped = ravine.overview.HISTORY_INITIAL + ravine.overview.HISTORY_PAGE_STEP
+        assert w.app.overview.history_limit == stepped
+        assert ravine.presenter.PresenterApi.FakeControl.reads().any({ rd => rd.contains("\"history_rows\"") && rd.contains("\"count\":$stepped") })
+    }
+}
+
+test "Fix 8: Servers sync failure recovery, Extension Importing sync failure recovery, and BecameActive server reconciliation" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let initial_hosts = r#"{"v":10,"whole":true,"hosts":[{"name":"alpha","ssh_target":"u@old-alpha"},{"name":"beta","ssh_target":"u@beta"}],"error":null}"#
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some(initial_hosts))
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .Woken)
+
+        // 1. `UninstallAndRemove` on an untracked host clears `uninstalling_host` immediately (never wedges!).
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        send(mut r, mut w, .ServersPanel(.UninstallAndRemove(99)))
+        assert w.app.servers_draft.uninstalling_host is .None
+        assert !w.app.servers_draft.error_banner.is_empty()
+
+        // 2. Synchronous presenter failure on `StartCheck`, `StartInstall`, and `ImportExtension`:
+        //    none of them stick on `.Pending` / installing / `.Importing`!
+        ravine.presenter.PresenterApi.FakeControl.set_fail_act_code(.Some(ravine.presenter.ENGINE_UNREACHABLE))
+        send(mut r, mut w, .ServersPanel(.OpenAdd))
+        send(mut r, mut w, .ServersPanel(.Target("me@example.com")))
+        send(mut r, mut w, .ServersPanel(.StartCheck))
+        assert w.app.servers_draft.check_outcome is .Unreachable { .. }
+
+        send(mut r, mut w, .ServersPanel(.StartInstall))
+        assert w.app.servers_draft.install_failure is .Some(.Failed { .. })
+
+        send(mut r, mut w, .Escape)
+        send(mut r, mut w, .State(.Toggle(.Extensions)))
+        w.app.ext_draft.import_status = .Importing
+        send(mut r, mut w, .State(.Act(ravine.presenter.Action { host: 0, do: .ImportExtension(ravine.presenter.Manifest { manifest: "{}" }) })))
+        assert w.app.ext_draft.import_status is .Failed { .. }
+
+        // 3. Probes F & G: damaged (`error: "damaged"`) OR partial (`whole: false`) `hosts.json`
+        //    on `BecameActive` MUST NEVER unfollow any followed server!
+        ravine.presenter.PresenterApi.FakeControl.set_fail_act_code(.None)
+        ravine.presenter.PresenterApi.FakeControl.clear_acts()
+        let damaged_hosts = r#"{"v":10,"whole":false,"hosts":[],"error":"damaged"}"#
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some(damaged_hosts))
+        ravine.presenter.MacShellApi.FakeControl.tell(.BecameActive)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        assert !(ravine.presenter.PresenterApi.FakeControl.acts().any({ a => a.contains("\"unfollow_host\"") }))
+
+        ravine.presenter.PresenterApi.FakeControl.clear_acts()
+        let partial_hosts = r#"{"v":10,"whole":false,"hosts":[{"name":"alpha","ssh_target":"u@old-alpha"}],"error":null}"#
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some(partial_hosts))
+        ravine.presenter.MacShellApi.FakeControl.tell(.BecameActive)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        assert !(ravine.presenter.PresenterApi.FakeControl.acts().any({ a => a.contains("\"unfollow_host\"") }))
+
+        // Malformed HostList missing `whole`/`hosts` fails closed (0 unfollows)!
+        ravine.presenter.PresenterApi.FakeControl.clear_acts()
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some(r#"{"v":10}"#))
+        ravine.presenter.MacShellApi.FakeControl.tell(.BecameActive)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        assert !(ravine.presenter.PresenterApi.FakeControl.acts().any({ a => a.contains("\"unfollow_host\"") }))
+
+        // 4. `BecameActive` with `whole: true, error: null` reconciles `hosts.json`: unfollows removed `"beta"`,
+        //    unfollows + re-follows `"alpha"` with its updated `ssh_target` and `remote_data_dir`!
+        ravine.presenter.PresenterApi.FakeControl.clear_acts()
+        let updated_hosts = r#"{"v":10,"whole":true,"hosts":[{"name":"alpha","ssh_target":"u@new-alpha","remote_data_dir":"/srv/ravine"}],"error":null}"#
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some(updated_hosts))
+        ravine.presenter.MacShellApi.FakeControl.tell(.BecameActive)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        let acts = ravine.presenter.PresenterApi.FakeControl.acts()
+        let unfollows: u64 = 0
+        for a in acts { if a.contains("\"unfollow_host\"") { unfollows += 1 } }
+        assert unfollows >= 2
+        assert acts.any({ a => a.contains("\"follow_host\"") && a.contains("\"u@new-alpha\"") && a.contains("\"/srv/ravine\"") })
+    }
+}
+
+test "Probe E: Extensions panel opened on remote host stays locked to host 1 when a local computer appears" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let app = ravine.app.App.new()
+        let remote_only = ravine.presenter.Fleet {
+            hosts: [
+                ravine.presenter.FleetHost { index: 0, is_followed: true, phase: .Live, reason: .None, code: 0, history: .Some("h0"), computers: [] }
+                ravine.presenter.FleetHost {
+                    index: 1, name: .Some("srv"), is_followed: true, phase: .Live, reason: .None, code: 0, history: .Some("h1")
+                    computers: [ravine.presenter.FleetComputer { id: 3, name: "docs-site", state: .Running, network_mode: .Limited }]
+                }
+            ]
+        }
+        app.fleet = remote_only
+        let cmds = ui.Cmds.new<ravine.app.Msg>()
+        ravine.app.update(mut app, .State(.Fleet(ravine.state.seen(app.fleet))), mut cmds)
+        ravine.app.update(mut app, .State(.Toggle(.Extensions)), mut cmds)
+        assert app.ext_draft.target_computer == .Some((1, 3))
+        assert app.s.extension_computer == .Some((1, 3))
+        assert app.s.view().host == 1
+
+        // Now a local computer (0, 7) appears -> BOTH ext_draft and State.view MUST stay pinned on host 1!
+        app.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 7, name: "local-box", state: .Running, network_mode: .Limited })
+        ravine.app.update(mut app, .State(.Fleet(ravine.state.seen(app.fleet))), mut cmds)
+        assert app.ext_draft.target_computer == .Some((1, 3))
+        assert app.s.extension_computer == .Some((1, 3))
+        assert app.s.view().host == 1
+    }
+}

@@ -96,11 +96,11 @@ pub fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
 }
 
 priv fn draw_extensions_modal(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
-    let p = app.look.palette
     let veil = ui.Color.from_rgb(0x000000, if app.look.appearance.is_dark() { 0.45 } else { 0.25 })
     v.stack("extensions_overlay", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(veil) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Escape)
         v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
-        v.on_click(.State(.Escape))
+        v.on_click(.Escape)
         v.decorative()
         v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
             let _ = ravine.extensions_panel.draw(
@@ -108,7 +108,6 @@ priv fn draw_extensions_modal(app: ravine.app.App, mut v: ui.View<ravine.app.Msg
             ) { move event => .ExtensionsPanel(event) }
         }
     }
-    let _ = p
 }
 
 priv fn draw_main(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
@@ -169,18 +168,19 @@ priv const LETTERS: [str; 9] = [
 ]
 priv const LENS_CODES: [u32; 4] = [ravine.state.KEY_LENS_1, ravine.state.KEY_LENS_2, ravine.state.KEY_LENS_3, ravine.state.KEY_LENS_4]
 
-/// The letters of a computer, in either case, and the four keys that pick a lens, whatever they type in the
-/// keyboard's layout. Never binds window-level Space or bare Left/Right/Up/Down arrows (`v.key` precedence).
+/// The letters of a computer, in either case, peer-switching arrows, and the four keys that pick a lens,
+/// whatever they type in the keyboard's layout. Never binds window-level Space or bare arrows (`v.key`
+/// precedence), and never binds ANY shortcut while a modal/popover/confirm/dock form is open or ANY text
+/// field / selectable text holds focus (`takes_keys(app.s) && !app.any_text_focused()`).
 priv fn bind_letters(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
-    if !app.workspace.has_text_focus() {
-        for letter in LETTERS {
-            let upper = letter.byte(0).to_u32()
-            for ch in [upper, upper + 32] { v.key(.Char { ch }, ui.Mods {}, .State(.Typed(ch))) }
-            v.key(.Char { ch: upper }, ui.Mods { shift: true }, .State(.Typed(upper)))
-        }
-        v.key(.Up, ui.Mods { opt: true }, .Workspace(.Shortcut(.PeerPrev)))
-        v.key(.Down, ui.Mods { opt: true }, .Workspace(.Shortcut(.PeerNext)))
+    if !ravine.state.takes_keys(app.s) || app.any_text_focused() { return }
+    for letter in LETTERS {
+        let upper = letter.byte(0).to_u32()
+        for ch in [upper, upper + 32] { v.key(.Char { ch }, ui.Mods {}, .State(.Typed(ch))) }
+        v.key(.Char { ch: upper }, ui.Mods { shift: true }, .State(.Typed(upper)))
     }
+    v.key(.Up, ui.Mods { opt: true }, .Workspace(.Shortcut(.PeerPrev)))
+    v.key(.Down, ui.Mods { opt: true }, .Workspace(.Shortcut(.PeerNext)))
     for i in 0..LENS_CODES.len() {
         if app.lens_keys[i] != 0 { v.key(.Char { ch: app.lens_keys[i] }, ui.Mods {}, .State(.Key(LENS_CODES[i]))) }
         let digit: u32 = 49 + i.to_u32()
@@ -236,7 +236,20 @@ priv fn sample_scroll(scene: ui.Scene<ravine.app.Msg>, id: ui.Id) -> ravine.exte
     ravine.extensions_panel.ScrollMetrics { offset, viewport_h: rect.h, content_h: rect.h }
 }
 
-/// Samples live focus, scroll metrics, and native-pane layout rects from `.Main`'s `Scene`.
+/// Whether `scene`'s currently focused node is ANY text input (`v.field`/`v.text_field`) or
+/// selectable text (`v.selectable_text`/`copyable`), queried directly from `Scene` authority routes.
+pub fn scene_focus_is_text<Msg>(scene: ui.Scene<Msg>) -> bool {
+    let focused = scene.focused()
+    if focused == ui.Id.none() { return false }
+    if scene.field_route(focused) is .Some(_) { return true }
+    if scene.control(focused) is .Some(p) {
+        let act = p.target.action
+        return act == ui.engine.Action.Field.to_u32() || act == ui.engine.Action.Selectable.to_u32()
+    }
+    false
+}
+
+/// Samples live focus, scroll metrics, and clipped native-pane layout rects from `.Main`'s `Scene`.
 priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>) -> ravine.app.SceneMetrics {
     let out = ravine.app.SceneMetrics {}
     let .Some(ix) = r.find_slot(.Main) else { return out }
@@ -245,6 +258,7 @@ priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>) -> ravine.
         defer r.restore_slot(ix, move lw)
         let scene = lw.session.scene
         out.focused = scene.focused()
+        out.focused_is_text = scene_focus_is_text(scene)
         let insp_id = ravine.workspace.inspector_facts_id(ravine.app.stage_id())
         let insp = sample_scroll(scene, insp_id)
         out.inspector_offset = insp.offset
@@ -254,8 +268,12 @@ priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>) -> ravine.
         out.boundary_scroll = sample_scroll(scene, bd_id)
         let ext_root = ravine.app.extensions_panel_root()
         out.ext_list_scroll = sample_scroll(scene, ravine.extensions_panel.list_scroll_id(ext_root))
-        out.ext_detail_scroll = sample_scroll(scene, ravine.extensions_panel.detail_scroll_id(ext_root))
-        out.ext_file_pane_rect = scene.rect_of(ravine.extensions_panel.file_pane_id(ext_root))
+        let ext_detail_id = ravine.extensions_panel.detail_scroll_id(ext_root)
+        out.ext_detail_scroll = sample_scroll(scene, ext_detail_id)
+        out.ext_file_pane_rect = ravine.extensions_panel.clip_file_pane_rect(
+            scene.rect_of(ravine.extensions_panel.file_pane_id(ext_root)),
+            scene.rect_of(ext_detail_id),
+        )
     }
     out
 }
@@ -279,7 +297,9 @@ pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool n
     ready(mut r, mut w)
     let now_ns = ui.WindowHost.now_ns()
     let metrics = read_scene_metrics(mut r)
-    ravine.app.sync_scene_metrics(mut w.app, metrics, now_ns)
+    if ravine.app.sync_scene_metrics(mut w.app, metrics, now_ns) {
+        r.invalidate(.Main)
+    }
     ravine.app.after_frame(mut w.app, w.is_deck_placed, now_ns)
     true
 }

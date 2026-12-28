@@ -196,6 +196,25 @@ pub fn file_pane_id(panel_root: ui.Id) -> ui.Id {
     detail_scroll_id(panel_root).child("files_pane")
 }
 
+/// Intersects `pane` (`file_pane_id`) with `viewport` (`detail_scroll_id`), insets by `1.0` pt for
+/// the pane border, and returns `.None` when scrolled out of view (`w < 20.0 || h < 20.0`) so the
+/// native `RavineTextPane` never floats over the modal header, footer, or underlying Workspace.
+pub fn clip_file_pane_rect(pane: Option<ui.Rect>, viewport: Option<ui.Rect>) -> Option<ui.Rect> {
+    let p = pane?
+    let c = viewport?
+    let x0 = std.num.max<f32>(p.x, c.x) + 1.0
+    let y0 = std.num.max<f32>(p.y, c.y) + 1.0
+    let x1 = std.num.min<f32>(p.x + p.w, c.x + c.w) - 1.0
+    let y1 = std.num.min<f32>(p.y + p.h, c.y + c.h) - 1.0
+    let w = x1 - x0
+    let h = y1 - y0
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0) || !std.f32.is_finite(w) || !std.f32.is_finite(h) {
+        return .None
+    }
+    if w < 20.0 || h < 20.0 { return .None }
+    .Some(ui.Rect.new(x0, y0, w, h))
+}
+
 /// Resolves a zero-alloc `TextPaneSlot` + measured `rect` (from `Scene.rect_of(file_pane_id(...))`)
 /// into `TextPaneContent` for `MacShellApi.text_pane_show`, verifying `inspect.id` matches the
 /// currently selected extension row.
@@ -364,10 +383,16 @@ pub fn Draft.apply(mut d: Draft, data: Data, move e: Event, sent: bool) {
         }
         .SelectComputer(idx) => if idx < data.computers.len() {
             let c = data.computers[idx]
+            let prev_host = if d.target_computer is .Some((ph, _)) { ph } else { data.host }
             d.target_computer = .Some((c.host, c.id))
             d.computer_picker_open = false
             d.granting_service = .None
             d.confirming_remove = .None
+            if c.host != prev_host {
+                d.selected_id = .None
+                d.selected_file = "manifest.json"
+                d.detail_scroll = 0.0
+            }
         }
         .ToggleComputerPicker => d.computer_picker_open = !d.computer_picker_open
         .Filter(text) => {

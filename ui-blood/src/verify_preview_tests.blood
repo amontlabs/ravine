@@ -1679,3 +1679,313 @@ test "Wave-B Suite 3B: App.due_ns() extreme i64/u64 clock arithmetic property ch
         .try_explore(.{ name: "due_ns_1ms_spin_mutant", deadlock: true }).verdict
     verify.breaks("old_1ms_spin", m_spin, op: .Some("due_ns"), kind: .Some(.Custom("idle_silence"))).assert_caught()
 }
+
+// ===========================================================================
+// Suite 1C: Exhaustive S1 `close_preview_by_user` 3-Guard Proof & Fail-First Mutants
+// ===========================================================================
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CloseGuardState {
+    has_open_preview: bool
+    host_live: bool
+    history_matches: bool
+    port_open_preview: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CloseGuardAct {
+    ToggleHasOpen
+    ToggleHostLive
+    ToggleHistoryMatch
+    TogglePortOpen
+    UserClose
+}
+
+@derive(Copy, Eq)
+priv enum CloseGuardFault { None, DropHistoryGuard, DropLiveGuard, DropOpenPortGuard }
+
+@derive(Copy)
+priv struct CloseGuardSpec {}
+
+impl verify.Named<CloseGuardAct> for CloseGuardSpec {
+    fn action_name(_m: Self, a: CloseGuardAct) -> str {
+        match a {
+            .ToggleHasOpen => "toggle_has_open"
+            .ToggleHostLive => "toggle_host_live"
+            .ToggleHistoryMatch => "toggle_history_match"
+            .TogglePortOpen => "toggle_port_open"
+            .UserClose => "user_close"
+        }
+    }
+}
+
+impl verify.Model<CloseGuardState, CloseGuardAct> for CloseGuardSpec {
+    fn init(_m: Self, mut out: Vec<CloseGuardState>) {
+        out.push(CloseGuardState {
+            has_open_preview: false, host_live: true, history_matches: true, port_open_preview: true
+        })
+    }
+
+    fn actions(_m: Self, _s: CloseGuardState, mut out: Vec<CloseGuardAct>) {
+        out.push(.ToggleHasOpen)
+        out.push(.ToggleHostLive)
+        out.push(.ToggleHistoryMatch)
+        out.push(.TogglePortOpen)
+        out.push(.UserClose)
+    }
+
+    fn step(_m: Self, s: CloseGuardState, a: CloseGuardAct) -> Option<CloseGuardState> {
+        match a {
+            .ToggleHasOpen => .Some(CloseGuardState { has_open_preview: !s.has_open_preview, ..s })
+            .ToggleHostLive => .Some(CloseGuardState { host_live: !s.host_live, ..s })
+            .ToggleHistoryMatch => .Some(CloseGuardState { history_matches: !s.history_matches, ..s })
+            .TogglePortOpen => .Some(CloseGuardState { port_open_preview: !s.port_open_preview, ..s })
+            .UserClose => .Some(CloseGuardState { has_open_preview: false, ..s })
+        }
+    }
+
+    fn check(_m: Self, _s: CloseGuardState, mut _broken: Vec<verify.FailureId>) {}
+}
+
+priv struct CloseGuardSut {
+    app: App
+    state: CloseGuardState
+    fault: CloseGuardFault
+    last_port_closes: Vec<PortCloseRecord>
+}
+
+priv fn configure_close_guard_app(s: CloseGuardState) -> (App, PreviewHarness) {
+    let cur_hist_gen: u8 = if s.history_matches { 0u8 } else { 1u8 }
+    let cur_hist = P_HIST[cur_hist_gen.to_u64()]
+    let h = PreviewHarness { host_hist: cur_hist_gen, proxy_id: if s.port_open_preview { 1u8 } else { 0u8 } }
+    let app = App.new()
+    app.has_swept = true
+    let phase: ravine.presenter.HostPhase = if s.host_live { .Live } else { .Disconnected }
+    app.fleet = ravine.presenter.Fleet {
+        hosts: [ravine.presenter.FleetHost {
+            index: 0, is_followed: true, phase, reason: .None, code: 0
+            history: .Some(cur_hist.clone())
+            computers: [ravine.presenter.FleetComputer { id: P_COMP, name: "atlas", state: .Running, network_mode: .Limited }]
+        }]
+    }
+    let ports: Vec<ravine.presenter.PortRow> = if s.port_open_preview {
+        [ravine.presenter.PortRow {
+            id: 9u64, computer: P_COMP, guest_port: 0u16, host_port: 49152u16
+            kind: .Preview, state: .Open, expires_awake_ns: 0, granted_by: .You
+        }]
+    } else {
+        [ravine.presenter.PortRow {
+            id: 9u64, computer: P_COMP, guest_port: 0u16, host_port: 49152u16
+            kind: .Preview, state: .Closing, expires_awake_ns: 0, granted_by: .You
+        }]
+    }
+    app.engines = [ravine.presenter.Engine {
+        host: 0
+        projection: ravine.presenter.Projection {
+            history: cur_hist.clone(), seq: 1
+            computers: [ravine.presenter.ComputerRow {
+                id: P_COMP, name: "atlas", state: .Running, network_mode: .Limited, hosts: [], read_hosts: [], ask_revision: 1
+            }]
+            secrets: [], attachments: [], links: [], ports, operations: [], ask_lines: []
+        }
+        actions: ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+        history: ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
+    }]
+    app.s.histories.insert(0, cur_hist)
+    if s.has_open_preview {
+        app.links.open_previews.push(OpenPreview {
+            id: 9u64, host: 0, history: P_HIST[0].clone(), computer: P_COMP, ports: []
+        })
+    }
+    (app, h)
+}
+
+/// Mutant replica of `close_preview_by_user` with one specified S1 guard omitted, proving that
+/// dropping ANY of the 3 S1 guards (`history`, `host.phase == .Live`, or open `.Preview` port)
+/// immediately fails `CloseGuardSpec` refinement!
+priv fn close_preview_mutant(mut app: App, id: u64, fault: CloseGuardFault) needs { Outside } {
+    let taken: Option<OpenPreview> = .None
+    let keep: Vec<OpenPreview> = []
+    for preview in move std.mem.take(mut app.links.open_previews) {
+        if taken is .None && preview.id == id { taken = .Some(move preview) }
+        else { keep.push(move preview) }
+    }
+    app.links.open_previews = move keep
+    let .Some(preview) = taken else { return }
+    let check_history = fault != .DropHistoryGuard
+    let check_live = fault != .DropLiveGuard
+    let check_port = fault != .DropOpenPortGuard
+    let host_ok = app.fleet.hosts.any { h =>
+        h.index == preview.host && h.is_followed
+            && (!check_live || h.phase == .Live)
+            && (!check_history || h.history == .Some(preview.history.clone()))
+    }
+    if !host_ok { return }
+    let .Some(engine) = ravine.presenter.engine_of(app.engines, preview.host) else { return }
+    if check_history && engine.projection.history != preview.history { return }
+    if check_port {
+        let port_open = engine.projection.ports.any { p =>
+            p.id == id && p.computer == preview.computer && p.kind == .Preview && p.state == .Open
+        }
+        if !port_open { return }
+    }
+    // Without the history guard, an unguarded caller uses the current engine history (or bypasses the pin)
+    // and would close port `id` in the new history!
+    let send_hist = if check_history { preview.history } else { engine.projection.history.clone() }
+    let action = ravine.presenter.Action {
+        host: preview.host
+        history: .Some(send_hist)
+        do: .Call(.Ports(.Close(ravine.presenter.PortRef { port: id })))
+    }
+    tell(mut app, .Act(action))
+}
+
+priv fn CloseGuardSut.fresh(fault: CloseGuardFault) -> CloseGuardSut {
+    let init_s = CloseGuardState {
+        has_open_preview: false, host_live: true, history_matches: true, port_open_preview: true
+    }
+    let (app, _) = configure_close_guard_app(init_s)
+    CloseGuardSut { app, state: init_s, fault, last_port_closes: [] }
+}
+
+impl verify.Sut<CloseGuardState, CloseGuardAct> for CloseGuardSut {
+    fn reset(mut sut: Self) {
+        sut.state = CloseGuardState {
+            has_open_preview: false, host_live: true, history_matches: true, port_open_preview: true
+        }
+        let (app, _) = configure_close_guard_app(sut.state)
+        sut.app = app
+        sut.last_port_closes = []
+    }
+
+    fn apply(mut sut: Self, a: CloseGuardAct) fails { verify.Refused } {
+        sut.last_port_closes = []
+        match a {
+            .ToggleHasOpen => {
+                sut.state.has_open_preview = !sut.state.has_open_preview
+                let (app, _) = configure_close_guard_app(sut.state)
+                sut.app = app
+            }
+            .ToggleHostLive => {
+                sut.state.host_live = !sut.state.host_live
+                let (app, _) = configure_close_guard_app(sut.state)
+                sut.app = app
+            }
+            .ToggleHistoryMatch => {
+                sut.state.history_matches = !sut.state.history_matches
+                let (app, _) = configure_close_guard_app(sut.state)
+                sut.app = app
+            }
+            .TogglePortOpen => {
+                sut.state.port_open_preview = !sut.state.port_open_preview
+                let (app, _) = configure_close_guard_app(sut.state)
+                sut.app = app
+            }
+            .UserClose => {
+                let (app, h) = configure_close_guard_app(sut.state)
+                sut.app = app
+                let snap = provide { PreviewMock(h), ui.desktop.Host.Memory, std.sys.MemFs } {
+                    if sut.fault == .None {
+                        close_preview_by_user(mut sut.app, 9u64)
+                    } else {
+                        close_preview_mutant(mut sut.app, 9u64, sut.fault)
+                    }
+                    PreviewMockCtl.snapshot()
+                }
+                sut.last_port_closes = [
+                    PortCloseRecord { host: c.host, history: c.history.clone(), port: c.port }
+                    for c in snap.port_closes
+                ]
+                sut.state.has_open_preview = !sut.app.links.open_previews.is_empty()
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> CloseGuardState { sut.state }
+}
+
+impl verify.Snapshot<CloseGuardState> for CloseGuardSut {
+    fn save(sut: Self) -> CloseGuardState { sut.state }
+    fn restore(mut sut: Self, move snap: CloseGuardState) {
+        sut.state = snap
+        let (app, _) = configure_close_guard_app(snap)
+        sut.app = app
+        sut.last_port_closes = []
+    }
+}
+
+priv fn close_guard_sound(pre: CloseGuardState, a: CloseGuardAct, code: CloseGuardSut) -> bool {
+    if a != .UserClose { return code.last_port_closes.is_empty() }
+    if !code.app.links.open_previews.is_empty() { return false }
+    let expect_close = pre.has_open_preview && pre.host_live && pre.history_matches && pre.port_open_preview
+    if expect_close {
+        code.last_port_closes.len() == 1u64
+            && code.last_port_closes[0].host == 0u32
+            && code.last_port_closes[0].history == P_HIST[0]
+            && code.last_port_closes[0].port == 9u64
+    } else {
+        code.last_port_closes.is_empty()
+    }
+}
+
+test "Wave-B Suite 1C: S1 close_preview_by_user exhaustive 3-guard proof and fail-first mutants (history, live phase, open preview port)" {
+    let sp = verify.spec<CloseGuardSpec, CloseGuardState, CloseGuardAct>(CloseGuardSpec {})
+    let found = sp.try_explore(.{ name: "s1_close_guards", deadlock: true })
+    found.verdict.assert_proved()
+    let states = match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states
+        _ => 0u64
+    }
+    assert states == 16u64
+
+    // Real production `close_preview_by_user` passes all 16 guard combinations!
+    let clean_sut = CloseGuardSut.fresh(.None)
+    let refined = sp.try_refine_out(
+        found.space,
+        mut clean_sut,
+        .{ name: "s1_close_guards_real_sut" },
+        |st: CloseGuardState| -> CloseGuardState { st },
+        |pre: CloseGuardState, a: CloseGuardAct, code: CloseGuardSut| -> bool {
+            close_guard_sound(pre, a, code)
+        },
+    )
+    refined.assert_proved()
+
+    // 3 explicit negative mutants: omitting ANY single guard is caught immediately on `user_close`!
+    let mut_hist = CloseGuardSut.fresh(.DropHistoryGuard)
+    let m_hist = sp.try_refine_out(
+        found.space,
+        mut mut_hist,
+        .{ name: "s1_drop_history_guard" },
+        |st: CloseGuardState| -> CloseGuardState { st },
+        |pre: CloseGuardState, a: CloseGuardAct, code: CloseGuardSut| -> bool {
+            close_guard_sound(pre, a, code)
+        },
+    )
+    let mut_live = CloseGuardSut.fresh(.DropLiveGuard)
+    let m_live = sp.try_refine_out(
+        found.space,
+        mut mut_live,
+        .{ name: "s1_drop_live_guard" },
+        |st: CloseGuardState| -> CloseGuardState { st },
+        |pre: CloseGuardState, a: CloseGuardAct, code: CloseGuardSut| -> bool {
+            close_guard_sound(pre, a, code)
+        },
+    )
+    let mut_port = CloseGuardSut.fresh(.DropOpenPortGuard)
+    let m_port = sp.try_refine_out(
+        found.space,
+        mut mut_port,
+        .{ name: "s1_drop_open_port_guard" },
+        |st: CloseGuardState| -> CloseGuardState { st },
+        |pre: CloseGuardState, a: CloseGuardAct, code: CloseGuardSut| -> bool {
+            close_guard_sound(pre, a, code)
+        },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("drop_history_guard", m_hist, op: .Some("user_close"), kind: .Some(.ConformOutput))
+        verify.breaks("drop_live_guard", m_live, op: .Some("user_close"), kind: .Some(.ConformOutput))
+        verify.breaks("drop_open_port_guard", m_port, op: .Some("user_close"), kind: .Some(.ConformOutput))
+    ])
+}

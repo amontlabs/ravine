@@ -336,6 +336,18 @@ pub fn Drafts.update_job_progress(mut d: Drafts, job: ravine.presenter.JobRow) {
 /// Applies the result of Step 2 (`server_check`) when `job_id` is still active.
 pub fn Drafts.finish_check(mut d: Drafts, job_id: u64, outcome: CheckOutcome) -> bool {
     if !d.accept_job_completion(job_id) { return false }
+    apply_check_outcome(mut d, outcome)
+    true
+}
+
+/// Records a synchronous dispatch failure before a `server_check` job id was issued, preventing
+/// Step 2 from spinning on `.Pending` forever.
+pub fn Drafts.finish_check_failed(mut d: Drafts, detail: str) {
+    d.active_job_id = .None
+    apply_check_outcome(mut d, .Unreachable { detail: detail.clone() })
+}
+
+priv fn apply_check_outcome(mut d: Drafts, outcome: CheckOutcome) {
     let host = d.effective_name()
     d.check_outcome = outcome.clone()
     match outcome {
@@ -375,7 +387,6 @@ pub fn Drafts.finish_check(mut d: Drafts, job_id: u64, outcome: CheckOutcome) ->
             d.plan_detail = detail.clone()
         }
     }
-    true
 }
 
 /// Applies Step 3 completion into Step 4 (`Ready`) when `job_id` is still active.
@@ -395,6 +406,18 @@ pub fn Drafts.finish_install_ready(mut d: Drafts, job_id: u64, host_index: u32, 
 /// Applies a Step 3 failure when `job_id` is still active.
 pub fn Drafts.finish_install_failed(mut d: Drafts, job_id: u64, failure: InstallFailure) -> bool {
     if !d.accept_job_completion(job_id) { return false }
+    apply_install_failure(mut d, failure)
+    true
+}
+
+/// Records a synchronous dispatch failure before a `server_install` / `hosts_change` job id was
+/// issued, preventing Step 3 from spinning forever.
+pub fn Drafts.finish_install_start_failed(mut d: Drafts, failure: InstallFailure) {
+    d.active_job_id = .None
+    apply_install_failure(mut d, failure)
+}
+
+priv fn apply_install_failure(mut d: Drafts, failure: InstallFailure) {
     let host = d.effective_name()
     d.install_failure = .Some(failure.clone())
     match failure {
@@ -416,7 +439,6 @@ pub fn Drafts.finish_install_failed(mut d: Drafts, job_id: u64, failure: Install
             d.failure_detail = detail.clone()
         }
     }
-    true
 }
 
 /// Settles uninstall completion or failure so `uninstalling_host` never wedges the panel.

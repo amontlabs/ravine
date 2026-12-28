@@ -1438,3 +1438,51 @@ test "interactive confirmation, warning, error, preset states, and 45-line scrol
         assert lint_all(dw, appearance) == ""
     }
 }
+
+test "Fix 4: clip_file_pane_rect clips Extensions RavineTextPane strictly to detail_scroll viewport and hides when out of view" {
+    let vp = ui.Rect.new(480.0, 160.0, 600.0, 360.0) // detail_scroll viewport: y in [160, 520], footer starts at y=520
+
+    // 1. Fully visible inside viewport -> inset by 1pt on all four sides.
+    let inside = ui.Rect.new(496.0, 220.0, 566.0, 240.0)
+    assert ravine.extensions_panel.clip_file_pane_rect(.Some(inside), .Some(vp))
+        == .Some(ui.Rect.new(497.0, 221.0, 564.0, 238.0))
+
+    // 2. Partially overflowing below detail_scroll over modal footer (y=440..680) -> clamped at y1 = 519.0!
+    let over_footer = ui.Rect.new(496.0, 440.0, 566.0, 240.0)
+    let .Some(clipped_bot) = ravine.extensions_panel.clip_file_pane_rect(.Some(over_footer), .Some(vp)) else {
+        assert false
+        return
+    }
+    assert clipped_bot.y == 441.0 && clipped_bot.bottom() == 519.0 && clipped_bot.bottom() < vp.bottom()
+
+    // 3. Partially overflowing above detail_scroll over modal header (y=60..300) -> clamped at y0 = 161.0!
+    let over_header = ui.Rect.new(496.0, 60.0, 566.0, 240.0)
+    let .Some(clipped_top) = ravine.extensions_panel.clip_file_pane_rect(.Some(over_header), .Some(vp)) else {
+        assert false
+        return
+    }
+    assert clipped_top.y == 161.0 && clipped_top.bottom() == 299.0 && clipped_top.y > vp.y
+
+    // 4. Scrolled out of view (remaining overlap < 20pt tall or < 20pt wide) -> .None (hides native pane)!
+    let sliver = ui.Rect.new(496.0, 505.0, 566.0, 240.0) // visible height after 1pt inset = 13pt < 20pt
+    assert ravine.extensions_panel.clip_file_pane_rect(.Some(sliver), .Some(vp)) is .None
+    let off_screen = ui.Rect.new(496.0, 600.0, 566.0, 240.0)
+    assert ravine.extensions_panel.clip_file_pane_rect(.Some(off_screen), .Some(vp)) is .None
+    let narrow = ui.Rect.new(1065.0, 220.0, 566.0, 240.0) // visible width after 1pt inset = 13pt < 20pt
+    assert ravine.extensions_panel.clip_file_pane_rect(.Some(narrow), .Some(vp)) is .None
+    assert ravine.extensions_panel.clip_file_pane_rect(.None, .Some(vp)) is .None
+    assert ravine.extensions_panel.clip_file_pane_rect(.Some(inside), .None) is .None
+
+    // 5. Real Extensions panel layout: `file_pane_id` clipped against `detail_scroll_id` stays strictly within `detail_scroll_id`!
+    let eh = build_ext_harness(.Dark, .Wide)
+    let ew = ui.Scene.open<HarnessMsg>(1024, 960.0, 640.0)
+    ew.prefer(.Instant)
+    let _ = ew.step_with(eh, mut ui.FakeShell {}, ui.OutlineText {}, draw_ext_modal_states)
+    let root = ui.key("host").child("extensions_inspector")
+    let raw_pane = ew.rect_of(ravine.extensions_panel.file_pane_id(root))
+    let raw_vp = ew.rect_of(ravine.extensions_panel.detail_scroll_id(root))
+    assert raw_pane is .Some(_) && raw_vp is .Some(_)
+    if ravine.extensions_panel.clip_file_pane_rect(raw_pane, raw_vp) is .Some(c) && raw_vp is .Some(vpr) {
+        assert c.x >= vpr.x && c.y >= vpr.y && c.right() <= vpr.right() && c.bottom() <= vpr.bottom()
+    }
+}

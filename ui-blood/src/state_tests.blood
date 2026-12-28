@@ -2473,9 +2473,22 @@ test "State.view scopes, guards, and prunes selected_extension and extension_com
     let _ = reduce(mut s, .SelectExtensionComputer(.Some((0, 8))))
     assert s.view().docks.contains(.Extension(ravine.presenter.ExtensionAsk { id: "ollama", computer: .Some(8) }))
 
-    // Cross-host computer selection is ignored for host 0's view (falls back to active workspace computer 7).
+    // Cross-host computer selection switches `view.host` to host 1, clears host 0's stale `selected_extension`,
+    // and polls host 1's `Ask.Extensions` + `Ask.Extension` once an extension on host 1 is selected.
     let _ = reduce(mut s, .SelectExtensionComputer(.Some((1, 3))))
-    assert s.view().docks.contains(.Extension(ravine.presenter.ExtensionAsk { id: "ollama", computer: .Some(7) }))
+    assert s.selected_extension is .None
+    let cross_view_initial = s.view()
+    assert cross_view_initial.host == 1 && cross_view_initial.computer is .None
+    assert cross_view_initial.docks.contains(.Extensions)
+    assert !(cross_view_initial.docks.any { d => d is .Extension(_) })
+    let _ = reduce(mut s, .SelectExtension(.Some("remote-ollama")))
+    let cross_view = s.view()
+    assert cross_view.host == 1 && cross_view.computer is .None
+    assert cross_view.docks.contains(.Extensions)
+    assert cross_view.docks.contains(.Extension(ravine.presenter.ExtensionAsk { id: "remote-ollama", computer: .Some(3) }))
+    let _ = reduce(mut s, .SelectExtensionComputer(.None))
+    assert s.selected_extension is .None
+    let _ = reduce(mut s, .SelectExtension(.Some("ollama")))
 
     // Extension id exceeding 64 bytes is suppressed in State.view (matching api.ExtensionId cap).
     let _ = reduce(mut s, .SelectExtension(.Some("a".repeat(65))))
@@ -2497,19 +2510,38 @@ test "State.view scopes, guards, and prunes selected_extension and extension_com
     let _ = reduce(mut s, .Open(ON_SERVER))
     assert s.selected_extension is .None && s.extension_computer is .None
 
-    // Dropping the selected computer from fleet prunes extension_computer and falls back in State.view.
+    // Dropping the selected computer from fleet prunes extension_computer and falls back to the first
+    // remaining followed computer (matching `extensions_panel.resolved_computer`), and to `.None` when empty.
     let _ = reduce(mut s, .Open(.Overview))
     let _ = reduce(mut s, .Toggle(.Extensions))
     let _ = reduce(mut s, .SelectExtension(.Some("anthropic")))
     let _ = reduce(mut s, .SelectExtensionComputer(.Some((0, 8))))
     assert s.view().docks.contains(.Extension(ravine.presenter.ExtensionAsk { id: "anthropic", computer: .Some(8) }))
-    let only_seven: Vec<HostSeen> = [HostSeen {
+    let _ = reduce(mut s, .Fleet([HostSeen {
         host: 0, history: .Some(MAC), is_local: true, is_live: true
         computers: [ComputerSeen { host: 0, id: 7, name: "api-refactor", state: .Running }]
-    }]
-    let _ = reduce(mut s, .Fleet(only_seven))
+    }]))
     assert s.extension_computer is .None
-    assert s.view().docks.contains(.Extension(ravine.presenter.ExtensionAsk { id: "anthropic", computer: .None }))
+    assert s.view().host == 0
+    assert s.view().docks.contains(.Extension(ravine.presenter.ExtensionAsk { id: "anthropic", computer: .Some(7) }))
+
+    // Opening Extensions in Overview when computers exist ONLY on remote server 1 polls host 1!
+    let only_remote: Vec<HostSeen> = [
+        HostSeen { host: 0, history: .Some(MAC), is_local: true, is_live: true, computers: [] }
+        HostSeen {
+            host: 1, history: .Some(SERVER), is_local: false, is_live: true
+            computers: [ComputerSeen { host: 1, id: 3, name: "remote-box", state: .Running }]
+        }
+    ]
+    let _ = reduce(mut s, .Fleet(only_remote))
+    let remote_overview_view = s.view()
+    assert remote_overview_view.host == 1
+    assert remote_overview_view.docks.contains(.Extensions)
+    assert remote_overview_view.docks.contains(.Extension(ravine.presenter.ExtensionAsk { id: "anthropic", computer: .Some(3) }))
+    let _ = reduce(mut s, .Fleet([HostSeen {
+        host: 0, history: .Some(MAC), is_local: true, is_live: true
+        computers: [ComputerSeen { host: 0, id: 7, name: "api-refactor", state: .Running }]
+    }]))
 
     // Host history rebuild (forget) clears both extension_computer and selected_extension for the rebuilt host.
     let _ = reduce(mut s, .SelectExtensionComputer(.Some((0, 7))))

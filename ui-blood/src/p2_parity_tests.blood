@@ -1571,8 +1571,8 @@ test "P2 C1 paged 2,008-line Record keeps all lines reachable without blank rows
 
     // Verify top_anchor + Window.entry_index_of arrival delta: 20 arriving file_change lines fold into 1 new entry -> delta == +1 (NEVER +20)!
     let before_top: u64 = 2 // currently anchored at the 40-host folded run (entry index 2)
-    let .Some((anc_comp, anc_seq)) = ravine.workspace.top_anchor(full_win.entries, before_top) else { assert false; return }
-    assert anc_comp == .Some(1) && anc_seq == 1955 // oldest member of the 40-host run
+    let .Some((anc_idx, anc_comp, anc_seq)) = ravine.workspace.top_anchor(full_win.entries, before_top) else { assert false; return }
+    assert anc_idx == before_top && anc_comp == .Some(1) && anc_seq == 1955 // oldest member of the 40-host run
 
     let arrived_lines: Vec<ravine.presenter.RecordLine> = [
         make_line(2020 - k, T_DAY1 + (2020 - k).to_i64() * 1_000_000, .Fact, .FileChange, raw_fc("src/arrived/a$k.zig"))
@@ -1582,7 +1582,7 @@ test "P2 C1 paged 2,008-line Record keeps all lines reachable without blank rows
     let after_win = ravine.workspace.Window.of(0, 2020, make_rows(move arrived_lines, false, 5), 0)
     assert !after_win.is_paged() && after_win.entries.len() == 6
     let .Some(new_idx) = after_win.entry_index_of(after_win.entries, anc_comp, anc_seq) else { assert false; return }
-    assert new_idx == before_top + 1
+    assert new_idx.saturating_sub(anc_idx) == 1
 
     // Also verify expanding the 5-report run persists across live arrivals and renders cleanly!
     let h = P2Harness.base(.Dark, full_win)
@@ -1753,4 +1753,64 @@ test "P2 H2/M1/M2/M4 O(N) 2,000-line Traffic with count_open marks, cross-comput
     let _ = ravine.state.reduce(mut fh.s, .Span(.Receipt { from: 1, to: 2 }))
     fh.screen.settle(fh.s)
     assert fh.screen.unfolded.is_empty() && fh.screen.expanded_entries.is_empty()
+}
+
+test "Fix 6: top_anchor skips Day headers without off-by-N jump and entry_index_of resolves Live computer=None lines" {
+    let t_day2: i64 = T_DAY1 + 86_400_000_000_000
+    // 1. Live record lines with `computer: .None` (as emitted by presenter_read.zig) spanning two days:
+    //    Day 2: seq 20..18 (3 file_changes -> FoldedRun), Day 1: seq 10..8 (3 reports -> FoldedRun) + seq 5 (gap).
+    let lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(20, t_day2 + 20_000_000, .Fact, .FileChange, raw_fc("src/a.zig"), .None)
+        make_line(19, t_day2 + 19_000_000, .Fact, .FileChange, raw_fc("src/b.zig"), .None)
+        make_line(18, t_day2 + 18_000_000, .Fact, .FileChange, raw_fc("src/c.zig"), .None)
+        make_line(10, T_DAY1 + 10_000_000, .Report, .Report, r#"{"kind":"report","is":"report","say":"r1"}"#, .None)
+        make_line(9, T_DAY1 + 9_000_000, .Report, .Report, r#"{"kind":"report","is":"report","say":"r2"}"#, .None)
+        make_line(8, T_DAY1 + 8_000_000, .Report, .Report, r#"{"kind":"report","is":"report","say":"r3"}"#, .None)
+        make_line(5, T_DAY1 + 5_000_000, .Gap, .Gap, r#"{"kind":"gap","is":"gap","reason":"missed"}"#, .None)
+    ]
+    let win = ravine.workspace.Window.of(0, 7, make_rows(lines.clone(), false, 3), 0)
+    assert !win.is_paged()
+    // Entries: [0: Folded(20..18), 1: Day(Day1), 2: Folded(10..8), 3: Line(5)]
+    assert win.entries.len() == 4
+    assert win.entries[1] is .Day { .. }
+    assert win.entries[2] is .Folded(_)
+
+    // 1a. Live `.None` lookup via `app.computer()` == `.Some(7)` finds BOTH folded members and standalone lines!
+    assert win.entry_index_of(win.entries, .Some(7), 19) == .Some(0)
+    assert win.entry_index_of(win.entries, .Some(7), 9) == .Some(2)
+    assert win.entry_index_of(win.entries, .Some(7), 5) == .Some(3)
+
+    // 1b. Cross-fork disambiguation still prefers exact computer match when `.Some(c)` is present!
+    let fork_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(50, t_day2 + 50_000_000, .Fact, .FileChange, raw_fc("child.zig"), .Some(7))
+        make_line(50, T_DAY1 + 50_000_000, .Fact, .FileChange, raw_fc("parent.zig"), .Some(3))
+    ]
+    let fork_win = ravine.workspace.Window.of(0, 2, make_rows(move fork_lines, false, 0), 0)
+    let child_idx = fork_win.entry_index_of(fork_win.entries, .Some(7), 50)
+    let parent_idx = fork_win.entry_index_of(fork_win.entries, .Some(3), 50)
+    assert child_idx is .Some(ci) && parent_idx is .Some(pi) && ci != pi
+
+    // 2. `top_anchor` sitting DIRECTLY on `.Day` divider header (top == 1):
+    //    skips `.Day` and returns `(anc_idx: 2, .None, 8)`.
+    let .Some((anc_idx, anc_comp, anc_seq)) = ravine.workspace.top_anchor(win.entries, 1) else {
+        assert false
+        return
+    }
+    assert anc_idx == 2 && anc_comp is .None && anc_seq == 8
+
+    // 3 new HostReached lines arrive on Day 2 -> fold into 1 new entry at index 0.
+    // The anchored run moves from index 2 -> index 3.
+    // Exact delta MUST be `new_idx.saturating_sub(anc_idx) == 3 - 2 == 1` (NEVER `3 - 1 == 2`!).
+    let next_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(23, t_day2 + 23_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"reached"}"#, .None)
+        make_line(22, t_day2 + 22_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"reached"}"#, .None)
+        make_line(21, t_day2 + 21_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"reached"}"#, .None)
+    ]
+    for l in lines { next_lines.push(l.clone()) }
+    let next_win = ravine.workspace.Window.of(0, 10, make_rows(move next_lines, false, 3), 0)
+    let .Some(new_idx) = next_win.entry_index_of(next_win.entries, anc_comp, anc_seq) else {
+        assert false
+        return
+    }
+    assert new_idx == 3 && new_idx.saturating_sub(anc_idx) == 1
 }

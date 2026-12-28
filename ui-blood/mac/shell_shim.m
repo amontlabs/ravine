@@ -616,6 +616,13 @@ static void dump(void) {
     close(fd);
 }
 
+// Ignore SIGUSR1 from process startup before main() runs so an early `kill -USR1` probe never
+// terminates the process before `ravine_mac_configure_main_window` installs the dispatch source.
+__attribute__((constructor))
+static void ravine_ignore_sigusr1_early(void) {
+    signal(SIGUSR1, SIG_IGN);
+}
+
 // The signal itself is ignored, so it does not end the app, and the source hears of it all the same. The line is
 // written on the main thread, between two events, where every call is allowed.
 static void answer_signal(void) {

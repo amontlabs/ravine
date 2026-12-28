@@ -823,7 +823,9 @@ pub fn Window.is_paged(w: Window) -> bool {
 }
 
 /// Returns the entry-space index representing `(computer, seq)` in `entries` (offset by `w.first` when paged),
-/// matching both standalone/expanded lines and collapsed `FoldedRun` members.
+/// matching both standalone/expanded lines and collapsed `FoldedRun` members. Prefers an exact `computer`
+/// match (keeping cross-fork receipts disambiguated), then falls back to `.None` computer lines emitted by
+/// live records (`presenter_read.zig`) when `computer` is `.Some(_)`.
 pub fn Window.entry_index_of(w: Window, entries: [RecordEntry], computer: Option<u64>, seq: u64) -> Option<u64> {
     for eidx in 0..entries.len() {
         match entries[eidx] {
@@ -838,17 +840,33 @@ pub fn Window.entry_index_of(w: Window, entries: [RecordEntry], computer: Option
             .Day { .. } | .Segment { .. } => {}
         }
     }
+    if computer is .Some(_) {
+        for eidx in 0..entries.len() {
+            match entries[eidx] {
+                .Line { computer: lc, seq: ls, .. } => {
+                    if lc is .None && ls == seq { return .Some(w.first + eidx) }
+                }
+                .Folded(run) => {
+                    if run.members.any({ m => m.computer is .None && m.seq == seq }) {
+                        return .Some(w.first + eidx)
+                    }
+                }
+                .Day { .. } | .Segment { .. } => {}
+            }
+        }
+    }
     .None
 }
 
-/// Stable `(computer, seq)` anchor for entry `top` (walking past divider headers), returning the oldest/anchor
-/// member for a `FoldedRun` so arrival deltas count entries (e.g. +1 for 20 newly folded lines, never +20).
-pub fn top_anchor(entries: [RecordEntry], top: u64) -> Option<(Option<u64>, u64)> {
+/// Stable `(anchor_idx, computer, seq)` anchor for entry `top` (walking past divider headers), returning
+/// the exact entry index `anchor_idx` alongside the oldest/anchor member for a `FoldedRun` so arrival
+/// deltas compute `new_idx.saturating_sub(anchor_idx)` without off-by-N header-skip jumps.
+pub fn top_anchor(entries: [RecordEntry], top: u64) -> Option<(u64, Option<u64>, u64)> {
     let i = top
     while i < entries.len() {
         match entries[i] {
-            .Line { computer, seq, .. } => return .Some((computer, seq))
-            .Folded(run) => return .Some((run.anchor.computer, run.anchor.seq))
+            .Line { computer, seq, .. } => return .Some((i, computer, seq))
+            .Folded(run) => return .Some((i, run.anchor.computer, run.anchor.seq))
             .Day { .. } | .Segment { .. } => { i += 1 }
         }
     }

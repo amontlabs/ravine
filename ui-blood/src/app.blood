@@ -29,6 +29,8 @@ pub enum Msg {
 /// Live scroll, focus, and native-pane geometry sampled from `Runner`'s `ui.Scene` after each frame.
 pub struct SceneMetrics {
     pub focused: ui.Id = ui.Id.none()
+    /// Whether `Scene` currently focuses ANY text field (`v.field` / `v.text_field`) or selectable text (`v.selectable_text`).
+    pub focused_is_text: bool = false
     pub inspector_offset: f32 = 0.0
     pub inspector_vp_h: f32 = 0.0
     pub inspector_content_h: f32 = 0.0
@@ -71,8 +73,13 @@ pub struct App {
     pub ext_cache: ExtensionsCache = ExtensionsCache {}
     pub ext_list_kept: ravine.presenter.Kept<ravine.presenter.ExtensionList>
     pub ext_inspect_kept: ravine.presenter.Kept<ravine.presenter.ExtensionInspect>
+    /// Host whose `ext_list_kept` & `ext_inspect_kept` were last read (prevents host 0 bleeding onto host 1).
+    pub ext_loaded_host: Option<u32> = .None
     pub ext_import_path: str = ""
     pub ext_import_manifest: str = ""
+    /// Live `Scene` text-input / selectable-text focus flag synced after every frame so root shortcuts
+    /// never hijack ANY text field (Filter, Boundary Dock, Secrets Dock, Spine, Panels, or `copyable`).
+    pub scene_text_focused: bool = false
     /// P3: Full-parity Secrets dock, Spine, Servers wizard, and New Computer overlay state & models.
     pub secrets_draft: ravine.secrets_dock.Drafts = ravine.secrets_dock.Drafts {}
     pub secrets_model: ravine.secrets_dock.SecretsModel = ravine.secrets_dock.SecretsModel {}
@@ -90,6 +97,7 @@ pub struct App {
     /// The secrets of the host shown and the extensions its engine holds.
     pub secrets: Vec<ravine.presenter.SecretSummary> = []
     pub extensions: ravine.presenter.ExtensionList = ravine.presenter.ExtensionList { extensions: [] }
+    pub extensions_host: Option<u32> = .None
     /// What Jump to / New Computer / Import panels list.
     pub jump: Vec<ravine.panels.JumpItem> = []
     pub recipes: Vec<ravine.panels.Recipe> = []
@@ -210,6 +218,11 @@ pub fn close(mut app: App) -> bool needs { Outside } {
 }
 
 // What the frames draw
+
+/// Whether ANY text field or selectable text control in the window currently owns keyboard focus.
+pub fn App.any_text_focused(app: App) -> bool {
+    app.scene_text_focused || app.workspace.has_text_focus()
+}
 
 /// The host whose secrets, extensions and actions are shown: that of the computer shown, and this Mac in Overview.
 pub fn App.host(app: App) -> u32 { match app.s.place { .Workspace { host, .. } => host, .Overview => 0 } }
@@ -553,9 +566,27 @@ pub fn App.due_ns(app: App) -> u64 {
     if app.s.place == .Overview && app.overview.preview_due_ns() is .Some(preview) {
         due = std.num.min(due, preview)
     }
+    if app.s.place == .Overview {
+        if app.overview.history_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(sc_due) {
+            due = std.num.min(due, sc_due)
+        }
+    }
     if app.s.place != .Overview {
         if app.workspace.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(ws_due) {
             due = std.num.min(due, ws_due)
+        }
+    }
+    if app.s.dock == .Some(.Boundary) {
+        if app.boundary_draft.scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(bd_due) {
+            due = std.num.min(due, bd_due)
+        }
+    }
+    if app.s.overlay == .Some(.Extensions) {
+        if app.ext_draft.list_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(el_due) {
+            due = std.num.min(due, el_due)
+        }
+        if app.ext_draft.detail_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(ed_due) {
+            due = std.num.min(due, ed_due)
         }
     }
     due
@@ -606,12 +637,13 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 .ShowLine { seq, .. } => .Some(seq)
                 _ => .None
             }
+            let old_limit = app.overview.history_limit
             let msgs = app.overview.apply(app.s, app.fleet, app.engines, move event)
             let moved = !msgs.is_empty()
             for told in move msgs { tell(mut app, move told) }
             if height_changed { app.overview.save_persisted_height() }
             if moved && jump_seq is .Some(seq) { app.scroll_to_line = .Some(ravine.state.LineSelection.at(seq)) }
-            if is_filter { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
+            if is_filter || app.overview.history_limit != old_limit { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
             if names && app.overview.naming is .Some(naming) { app.focus = ravine.overview.naming_field(stage(), app.fleet, app.engines, naming) }
             if stepped_history is .Some(row) && app.overview.picked == .Some(row) {
                 app.focus = ravine.overview.history_row_id(stage(), app.entries, app.engines, row)
@@ -683,16 +715,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             app.panel.apply(app.catalog, move event, sent)
             if cursor_to is .Some(at) { app.panel.scroll_jump_to(app.jump, at) }
         }
-        .Escape => {
-            if app.s.overlay == .Some(.Extensions) && app.ext_draft.handle_escape() { return }
-            if app.s.overlay is .None && app.s.popover is .None && app.s.dock == .Some(.Boundary) && app.boundary_draft.handle_escape() { return }
-            if app.s.overlay is .None && app.s.popover is .None && app.s.dock is .Some(.Secrets { .. }) && app.secrets_draft.attach_secret is .Some(_) {
-                app.secrets_draft.clear_attach()
-                return
-            }
-            // What Overview holds open goes before anything the window does.
-            if app.s.place != .Overview || app.s.popover is .Some(_) || app.s.overlay is .Some(_) || !app.overview.escape() { tell(mut app, .Escape) }
-        }
+        .Escape => handle_escape(mut app)
         .Woken => {
             if (try ravine.presenter.PresenterApi.poll_versions()).ok() is .Some(versions) { refresh(mut app, versions.dirty_mask) }
             while ravine.presenter.MacShellApi.poll_event() is .Some(event) { tell_mac(mut app, event) }
@@ -703,11 +726,17 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 app.toasts.clear()
                 app.toasts_until_ns = std.i64.MAX
             }
+            let scroller_active = (app.s.place == .Overview && app.overview.history_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_))
+                || (app.s.dock == .Some(.Boundary) && app.boundary_draft.scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_))
+                || (app.s.overlay == .Some(.Extensions) && (
+                    app.ext_draft.list_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_)
+                        || app.ext_draft.detail_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_)
+                ))
             if app.s.place == .Overview {
                 let ticked = app.overview.tick(app.host_ns)
                 let lanes_due = app.lanes.next_change_ns <= app.clock.now_ns
                     || (!app.lanes.lanes.is_empty() && has_active_computer(app.fleet) && app.clock.now_ns.saturating_sub(app.lanes.to_ns) >= MINUTE)
-                if lanes_due || (!ticked && !toast_went) { look_at_lanes(mut app) }
+                if lanes_due || (!ticked && !toast_went && !scroller_active) { look_at_lanes(mut app) }
                 if app.overview.preview_target() is .Some((host, computer)) {
                     app.overview_chamber = .Some(read_chamber(host, computer, .Live, app.clock.now_ns))
                     app.overview_chamber_for = .Some((host, computer))
@@ -716,11 +745,10 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 tell_workspace(mut app, .Tick(app.host_ns))
                 if move app.workspace.take_pending_window() is .Some(pending) {
                     app.shown.window = move pending
+                    app.shown.window_meta_sig = .None
                     app.shown.window.set_receipt_notice(app.s.span, app.shown.bench)
                 }
-                if !toast_went && app.shown.next_change_ns <= app.clock.now_ns {
-                    read_shown(mut app, READ_CHAMBER | READ_PAST)
-                } else if app.shown.next_change_ns <= app.clock.now_ns {
+                if app.shown.next_change_ns <= app.clock.now_ns {
                     read_shown(mut app, READ_CHAMBER | READ_PAST)
                 }
             }
@@ -731,6 +759,45 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             app.deck_had_focus = has_focus
         }
     }
+}
+
+/// Unified Escape priority across keyboard `.Escape`, scrim click, and native `.PaneKey(.Escape)` /
+/// `.SecretKey(.Escape)`: `popover -> overlay -> confirm -> dock_form -> dock`.
+priv fn handle_escape(mut app: App) needs { Outside } {
+    if app.s.popover is .Some(_) {
+        tell(mut app, .Escape)
+        return
+    }
+    if app.s.overlay is .Some(_) {
+        if app.s.overlay == .Some(.Extensions) && app.ext_draft.handle_escape() {
+            build_extensions_cache(mut app)
+            return
+        }
+        tell(mut app, .Escape)
+        return
+    }
+    if app.s.confirm is .Some(_) {
+        tell(mut app, .Escape)
+        return
+    }
+    if app.s.dock == .Some(.Boundary) && app.boundary_draft.handle_escape() {
+        build_boundary_cache(mut app)
+        return
+    }
+    if app.s.dock is .Some(.Secrets { .. }) && app.secrets_draft.attach_secret is .Some(_) {
+        app.secrets_draft.clear_attach()
+        tell(mut app, .Form(.None))
+        return
+    }
+    if app.s.dock_form is .Some(_) {
+        tell(mut app, .Escape)
+        return
+    }
+    // What Overview holds open goes before anything the window does.
+    if app.s.place == .Overview && app.overview.escape() {
+        return
+    }
+    tell(mut app, .Escape)
 }
 
 /// The field of Jump to has the keyboard as it opens.
@@ -780,6 +847,7 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
     for told in move app.workspace.apply(app.s, reads, move event) { tell(mut app, move told) }
     if move app.workspace.take_pending_window() is .Some(pending) {
         app.shown.window = move pending
+        app.shown.window_meta_sig = .None
         app.shown.window.set_receipt_notice(app.s.span, app.shown.bench)
     }
     if filters { app.focus = .Some(ravine.workspace.filter_field(stage())) }
@@ -791,7 +859,8 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
 
 /// What the Mac told: the keys of its own views first, then all of it to the state.
 priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside } {
-    if event == .SecretKey(.Escape) && app.s.place == .Overview && app.s.popover is .None && app.s.overlay is .None && app.overview.escape() {
+    if event is .PaneKey(.Escape) | .SecretKey(.Escape) {
+        handle_escape(mut app)
         return
     }
     match event {
@@ -926,6 +995,7 @@ priv fn say(mut app: App, words: str) {
 
 /// Starts `action`, which comes with no secret. Whether the presenter took it.
 priv fn ask(mut app: App, action: ravine.presenter.Action) -> bool needs { Outside } {
+    if action.do is .ReadAgain | .ReadOlder(_) { app.shown.window_meta_sig = .None }
     let none: [u8; 0] = []
     started(mut app, action, try ravine.presenter.act(action, mut none))
 }
@@ -939,7 +1009,15 @@ priv fn started(mut app: App, action: ravine.presenter.Action, sent: Result<u64,
         }
         .Err(error) => {
             let stops = action.do is .Call(.Computers(.Stop(_))) && app.s.quit_phase == .Stopping
-            if stops { tell(mut app, .StopFailed(error.code)) } else { say(mut app, refusal(error.code)) }
+            if stops {
+                tell(mut app, .StopFailed(error.code))
+            } else {
+                let msg = refusal(error.code)
+                if action.do is .ImportExtension(_) {
+                    app.ext_draft.import_status = .Failed { message: msg.clone() }
+                }
+                say(mut app, msg)
+            }
             false
         }
     }
@@ -1077,8 +1155,10 @@ priv fn tell_ends(mut app: App) needs { Outside } {
 }
 
 /// Reads the updated record window on `TOPIC_RECORD`, computes exact folded-entry arrival delta using
-/// `top_anchor` + `Window.entry_index_of` (so 20 arriving lines folding into 1 entry advance `top` by +1,
-/// never +20), and routes the window through `offer_window` so active live scrolling holds cleanly.
+/// `top_anchor` (`anchor_idx`) + `Window.entry_index_of` (so 20 arriving lines folding into 1 entry
+/// advance `top` by +1, never +20), skips redundant reads when `shown.window` already reflects
+/// `(meta.log_version, meta.last_seq, meta.lines, s.span, s.filter)`, keeps `pending_arrived` exact
+/// (non-quadratic) while `live_scroll_paused`, and arms 700 ms `row_standing` at Live top.
 priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
     let .Workspace { host, computer } = app.s.place else { return }
     let meta = (try ravine.presenter.PresenterApi.feed_meta(host, computer)).ok() ?? app.shown.meta
@@ -1088,9 +1168,45 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
     let scrolled_away = !(rows.top == 0 && rows.within == 0.0)
     let has_new = newest != 0 && meta.last_seq > newest
 
+    let cur_sig = WindowMetaSig {
+        place: app.s.place, span: app.s.span, filter: app.s.filter.clone()
+        log_version: meta.log_version, last_seq: meta.last_seq, lines: meta.lines
+    }
+    let window_fresh = !has_new
+        && app.s.span == .Live
+        && !app.workspace.live_scroll_paused
+        && app.shown.window.answer.is_read
+        && app.shown.window.answer.code == 0
+        && !meta.may_lack_lines
+        && !app.shown.window.answer.may_lack_lines
+        && !app.shown.window.answer.disk.has_older
+        && !app.shown.window.is_paged()
+        && !app.shown.window.answer.disk.is_reading
+        && app.shown.window.answer.receipt_status != .Some(.NeedsRecord)
+        && meta.log_version > 0
+        && app.shown.window_meta_sig is .Some(prev_sig) && prev_sig == cur_sig
+        && covers(app.s, app.shown.window)
+    if window_fresh {
+        if read_older(app.s, app.workspace, app.shown.window, host) {
+            app.shown.window_meta_sig = .None
+        }
+        return
+    }
+
     let was_paged = app.shown.window.is_paged()
-    let anchor: Option<(Option<u64>, u64)> = if scrolled_away && has_new && !was_paged {
-        ravine.workspace.top_anchor(app.workspace.active_entries(app.shown.window), rows.top)
+    let old_entries = app.workspace.active_entries(app.shown.window)
+    let old_top: Option<(u64, Option<u64>, u64)> = if !was_paged {
+        ravine.workspace.top_anchor(old_entries, 0)
+    } else {
+        .None
+    }
+    let old_first_seq: Option<u64> = if !app.shown.window.answer.rows.is_empty() {
+        .Some(app.shown.window.answer.rows[0].seq)
+    } else {
+        .None
+    }
+    let anchor: Option<(u64, Option<u64>, u64)> = if !was_paged && (has_new || app.workspace.live_scroll_paused) {
+        ravine.workspace.top_anchor(old_entries, rows.top)
     } else {
         .None
     }
@@ -1098,18 +1214,37 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
     let held_est = std.num.max(app.shown.meta.lines.to_u64(), app.shown.window.answer.held)
     let next_opt = read_window(app.s, app.clock.utc_offset_s, app.shown.window.count, held_est, mut app.scratch)
     let delta: u64 = 0
+    let replace_paused_delta = false
+    let top_shifted = false
     if move next_opt is .Some(next_window) {
-        if scrolled_away && has_new {
-            if !next_window.is_paged() && anchor is .Some((anc_comp, anc_seq)) {
+        if has_new || app.workspace.live_scroll_paused {
+            if !next_window.is_paged() {
                 let next_entries = if !app.workspace.unfolded.is_empty() {
                     ravine.workspace.build_record_entries(next_window.answer, next_window.words, app.workspace.unfolded, next_window.utc_offset_s, 0)
                 } else {
                     std.slice.to_vec(next_window.entries)
                 }
-                if next_window.entry_index_of(next_entries, anc_comp, anc_seq) is .Some(new_idx) && new_idx > rows.top {
-                    delta = new_idx - rows.top
+                let next_top = ravine.workspace.top_anchor(next_entries, 0)
+                top_shifted = match (old_top, next_top) {
+                    (.Some((_, oc, os)), .Some((_, nc, ns))) => oc != nc || os != ns
+                    (.None, .Some(_)) => true
+                    _ => false
                 }
-            } else {
+                if anchor is .Some((anc_idx, anc_comp, anc_seq))
+                    && next_window.entry_index_of(next_entries, anc_comp, anc_seq) is .Some(new_idx)
+                {
+                    delta = new_idx.saturating_sub(anc_idx)
+                    replace_paused_delta = true
+                } else if has_new {
+                    delta = arrived_since(app.s, newest, mut app.scratch)
+                }
+            } else if has_new {
+                let next_first_seq: Option<u64> = if !next_window.answer.rows.is_empty() {
+                    .Some(next_window.answer.rows[0].seq)
+                } else {
+                    .None
+                }
+                top_shifted = old_first_seq != next_first_seq
                 delta = arrived_since(app.s, newest, mut app.scratch)
             }
         }
@@ -1117,13 +1252,34 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
             app.shown.window = move accepted
             app.workspace.sync_window(app.shown.window)
             app.shown.window.set_receipt_notice(app.s.span, app.shown.bench)
+            app.shown.window_meta_sig = .Some(cur_sig)
+        } else {
+            app.shown.window_meta_sig = .None
         }
-        let _ = read_older(app.s, app.workspace, app.shown.window, host)
+        if read_older(app.s, app.workspace, app.shown.window, host) {
+            app.shown.window_meta_sig = .None
+        }
     } else if scrolled_away && has_new {
         delta = arrived_since(app.s, newest, mut app.scratch)
     }
-    if delta > 0 {
-        tell_workspace(mut app, .Arrived { place: app.s.place, lens: .Record, lines: delta })
+
+    if app.s.span == .Live {
+        if app.workspace.live_scroll_paused {
+            if replace_paused_delta {
+                app.workspace.pending_arrived = delta
+            } else if delta > 0 {
+                app.workspace.pending_arrived = app.workspace.pending_arrived.saturating_add(delta)
+            }
+        } else if scrolled_away && delta > 0 {
+            tell_workspace(mut app, .Arrived { place: app.s.place, lens: .Record, lines: delta })
+        } else if !scrolled_away && app.s.lens == .Record && top_shifted {
+            if app.host_ns > 0 {
+                if app.host_ns > app.workspace.now_ns { app.workspace.now_ns = app.host_ns }
+                app.workspace.row_standing.note_shift(app.host_ns)
+            } else {
+                app.workspace.row_standing.note_shift_unsettled()
+            }
+        }
     }
 }
 
@@ -1163,9 +1319,17 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
             if move app.workspace.offer_window(move window) is .Some(accepted) {
                 app.shown.window = move accepted
                 app.workspace.sync_window(app.shown.window)
+                app.shown.window_meta_sig = .Some(WindowMetaSig {
+                    place: app.s.place, span: app.s.span, filter: app.s.filter.clone()
+                    log_version: app.shown.meta.log_version, last_seq: app.shown.meta.last_seq, lines: app.shown.meta.lines
+                })
+            } else {
+                app.shown.window_meta_sig = .None
             }
         }
-        let _ = read_older(app.s, app.workspace, app.shown.window, host)
+        if read_older(app.s, app.workspace, app.shown.window, host) {
+            app.shown.window_meta_sig = .None
+        }
     }
     if parts & (READ_WINDOW | READ_PAST) != 0 {
         app.shown.window.set_receipt_notice(app.s.span, app.shown.bench)
@@ -1222,36 +1386,59 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
     }
 }
 
+/// Resolved `(host, optional computer)` targeted by the Extensions overlay (matching `State.extension_target`).
+priv fn App.extension_target(app: App) -> (u32, Option<u64>) {
+    if app.s.overlay == .Some(.Extensions) {
+        if app.ext_draft.target_computer is .Some((th, tc))
+            && app.fleet.hosts.any({ h => h.index == th && h.is_followed && h.computers.any({ c => c.id == tc }) })
+        {
+            return (th, .Some(tc))
+        }
+        return app.s.extension_target()
+    }
+    (app.host(), app.computer())
+}
+
 /// What the docks and the panels read of the host shown, and the command that reaches the computer.
 priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi } {
     let host = app.host()
     if app.s.dock is .Some(_) {
         if move kept<ravine.presenter.Secrets>(aux(host, .Secrets), mut app.scratch) is .Some(held) { app.secrets = held.rows }
-    }
-    let ext_host = if app.s.overlay == .Some(.Extensions) && app.ext_draft.target_computer is .Some((th, _)) { th } else { host }
-    let lists_extensions = app.s.dock is .Some(_) || app.s.overlay == .Some(.Extensions)
-    if lists_extensions {
-        app.ext_list_kept = ravine.boundary_reads.read_extension_list(ext_host, mut app.scratch)
-        if app.ext_list_kept.value is .Some(list) { app.extensions = list.clone() }
+        let dock_exts = ravine.boundary_reads.read_extension_list(host, mut app.scratch)
+        if dock_exts.value is .Some(list) {
+            app.extensions = list.clone()
+            app.extensions_host = .Some(host)
+        } else if app.extensions_host != .Some(host) {
+            app.extensions = ravine.presenter.ExtensionList { extensions: [] }
+            app.extensions_host = .None
+        }
     }
     if app.s.overlay == .Some(.Extensions) {
+        let (ext_host, ext_comp) = app.extension_target()
+        if app.ext_loaded_host != .Some(ext_host) {
+            app.ext_list_kept = ravine.presenter.Kept<ravine.presenter.ExtensionList> { is_shown: false }
+            app.ext_inspect_kept = ravine.presenter.Kept<ravine.presenter.ExtensionInspect> { is_shown: false }
+            app.ext_loaded_host = .Some(ext_host)
+        }
+        app.ext_list_kept = ravine.boundary_reads.read_extension_list(ext_host, mut app.scratch)
+        if ext_host == host && app.ext_list_kept.value is .Some(list) {
+            app.extensions = list.clone()
+            app.extensions_host = .Some(host)
+        }
         let sel_id: Option<str> = if app.s.selected_extension is .Some(id) {
             .Some(id.clone())
         } else if app.ext_draft.selected_id is .Some(id) {
             .Some(id.clone())
         } else { .None }
-        let target_comp: Option<u64> = if app.ext_draft.target_computer is .Some((th, tc)) && th == ext_host {
-            .Some(tc)
-        } else if app.s.extension_computer is .Some((eh, ec)) && eh == ext_host {
-            .Some(ec)
-        } else {
-            app.computer()
-        }
         if sel_id is .Some(id) && !id.is_empty() {
-            app.ext_inspect_kept = ravine.boundary_reads.read_extension_inspect(ext_host, id, target_comp, mut app.scratch)
+            app.ext_inspect_kept = ravine.boundary_reads.read_extension_inspect(ext_host, id, ext_comp, mut app.scratch)
         } else {
             app.ext_inspect_kept = ravine.presenter.Kept<ravine.presenter.ExtensionInspect> { is_shown: false }
         }
+    } else if app.ext_loaded_host is .Some(_) {
+        app.ext_list_kept = ravine.presenter.Kept<ravine.presenter.ExtensionList> { is_shown: false }
+        app.ext_inspect_kept = ravine.presenter.Kept<ravine.presenter.ExtensionInspect> { is_shown: false }
+        app.ext_loaded_host = .None
     }
     build_extensions_cache(mut app)
     build_secrets_cache(mut app)
@@ -1322,6 +1509,7 @@ priv fn view_of(app: App) -> ravine.presenter.View {
         if !(view.docks.any { asked => asked == .Extensions }) { view.docks.push(.Extensions) }
     }
     let .Some(computer) = app.computer() else { return view }
+    if view.host != app.host() { return view }
     if app.engine() is .Some(engine) {
         for ask in move asks_beside(app.s, engine.projection, app.shown, computer) { if !(view.docks.any { asked => asked == ask }) { view.docks.push(move ask) } }
     }
@@ -1347,13 +1535,26 @@ priv fn settle(mut app: App) needs { Outside } {
     let atts: [ravine.presenter.AttachmentRow] = if engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
     let rules: [ravine.presenter.RuleRow] = if engine is .Some(e) { e.projection.rules } else { app.no_rules }
     app.secrets_draft.settle(app.s, host, host_hist, app.secrets_model, comps, atts, rules)
-    if app.s.overlay == .Some(.Extensions) && app.s.selected_extension is .None && !app.ext_cache.rows.is_empty() {
-        tell(mut app, .SelectExtension(.Some(app.ext_cache.rows[0].id.clone())))
+    if app.s.overlay == .Some(.Extensions) { build_extensions_cache(mut app) }
+    if app.s.overlay == .Some(.Extensions) && app.ext_cache.list_loaded {
+        let cur_missing = match app.s.selected_extension {
+            .None => !app.ext_cache.rows.is_empty()
+            .Some(cur) => !(app.ext_cache.rows.any { r => r.id == cur })
+        }
+        if cur_missing {
+            let next_sel: Option<str> = if !app.ext_cache.rows.is_empty() {
+                .Some(app.ext_cache.rows[0].id.clone())
+            } else { .None }
+            tell(mut app, .SelectExtension(move next_sel))
+        }
     }
     let ext_target = app.ext_draft.target_computer
     let ext_data = ext_data_of(app.s, app.fleet, app.engines, app.ext_cache, ext_target, app.no_rules, app.no_actions, app.host_ns)
     app.ext_draft.settle(app.s, ext_data)
     if app.s.overlay == .Some(.Extensions) {
+        if app.ext_draft.target_computer is .Some(tc) && app.s.extension_computer != .Some(tc) {
+            tell(mut app, .SelectExtensionComputer(.Some(tc)))
+        }
         let ext_target2 = app.ext_draft.target_computer
         let ext_data2 = ext_data_of(app.s, app.fleet, app.engines, app.ext_cache, ext_target2, app.no_rules, app.no_actions, app.host_ns)
         if ravine.extensions_panel.stale_refresh_msg(mut app.ext_draft, ext_data2) is .Some(msg) {
@@ -1391,9 +1592,14 @@ priv fn settle(mut app: App) needs { Outside } {
     }
     let view = view_of(app)
     if view != app.view {
-        // A dock or a panel that opens shows what was last read of it at once, and the rest once it comes.
-        let opens = view.docks != app.view.docks
-        if (try ravine.presenter.show(view)).is_ok() { app.view = move view }
+        // A dock or a panel that opens (or switches target host) shows what was last read at once, and the rest once it comes.
+        let opens = view.host != app.view.host || view.docks != app.view.docks
+        let record_view_changed = view.host != app.view.host || view.computer != app.view.computer
+            || view.scope != app.view.scope || view.record != app.view.record
+        if (try ravine.presenter.show(view)).is_ok() {
+            app.view = move view
+            if record_view_changed { app.shown.window_meta_sig = .None }
+        }
         if opens { read_sides(mut app) }
     }
     if app.s.dock == .Some(.Boundary) { build_boundary_cache(mut app) }
@@ -1472,22 +1678,42 @@ priv fn look_again(mut app: App) needs { ravine.presenter.PresenterApi } {
 }
 
 /// Synchronizes live `Scene` focus, scroll offsets/extents, and the Extensions file-pane rect into `app`.
-pub fn sync_scene_metrics(mut app: App, metrics: SceneMetrics, at_ns: u64) {
-    app.workspace.sync_focus(metrics.focused, stage())
+/// Returns `true` when focus or scroll state changed so the caller invalidates `.Main` immediately
+/// before the next input turn (ensuring root shortcuts never hijack the first keystroke in any field).
+pub fn sync_scene_metrics(mut app: App, metrics: SceneMetrics, at_ns: u64) -> bool {
+    let changed = false
+    let prev_text_focused = app.any_text_focused()
+    app.scene_text_focused = metrics.focused_is_text
+    app.workspace.sync_focus(metrics.focused, stage(), metrics.focused_is_text)
+    if app.any_text_focused() != prev_text_focused { changed = true }
+
+    let prev_insp_off = app.workspace.inspector_scroll_y
+    let prev_insp_vp = app.workspace.inspector_viewport_h
+    let prev_insp_content = app.workspace.inspector_content_h
     app.workspace.sync_inspector_scroll(metrics.inspector_offset, metrics.inspector_vp_h, metrics.inspector_content_h, at_ns)
+    if app.workspace.inspector_scroll_y != prev_insp_off
+        || app.workspace.inspector_viewport_h != prev_insp_vp
+        || app.workspace.inspector_content_h != prev_insp_content
+    {
+        changed = true
+    }
+
     if metrics.boundary_scroll != app.boundary_cache.scroll_metrics {
         app.boundary_cache.scroll_metrics = metrics.boundary_scroll
         app.boundary_draft.sync_scroll(metrics.boundary_scroll.offset, at_ns)
+        changed = true
     }
     if metrics.ext_list_scroll != app.ext_cache.list_scroll_metrics || metrics.ext_detail_scroll != app.ext_cache.detail_scroll_metrics {
         app.ext_cache.list_scroll_metrics = metrics.ext_list_scroll
         app.ext_cache.detail_scroll_metrics = metrics.ext_detail_scroll
         app.ext_draft.sync_scroll(metrics.ext_list_scroll.offset, metrics.ext_detail_scroll.offset, at_ns)
+        changed = true
     }
     if metrics.ext_file_pane_rect != app.ext_cache.file_pane_rect {
         app.ext_cache.file_pane_rect = metrics.ext_file_pane_rect
         app.has_moved = true
     }
+    changed
 }
 
 /// After a frame: tells the state where the rows that wait for an answer stand, at `at_ns` on the window's clock, and

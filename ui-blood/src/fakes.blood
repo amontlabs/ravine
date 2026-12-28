@@ -140,7 +140,17 @@ priv struct FakePresenter {
     /// Optional raw JSON overrides for `Ask.Extensions`, `Ask.Extension`, and `Ask.Panel` (`Kept<T>`).
     priv extensions_override: Option<str> = .None
     priv extension_inspect_override: Option<str> = .None
+    priv host1_extensions_override: Option<str> = .None
+    priv host1_extension_inspect_override: Option<str> = .None
     priv panel_view_override: Option<str> = .None
+    /// Optional override for `hosts_read` local job result (for BecameActive server sync tests).
+    priv hosts_read_override: Option<str> = .None
+    /// When set, `act()` fails synchronously with this engine error code.
+    priv fail_act_code: Option<i32> = .None
+    /// When true, `HistoryRows` on host 0 reports `has_more: true` (for scroll-to-bottom paging tests).
+    priv history_has_more: bool = false
+    /// When true, host 0 reports zero computers in `Fleet` (for Overview remote-only Extensions tests).
+    priv mac_empty_computers: bool = false
     /// Preview test controls: custom ports JSON on host 0, whether those ports persist across rebuild,
     /// auto-opening a preview proxy port on `Do.Preview`, stopped sequence code, raw `PreviewKey` result override,
     /// and holding `PreviewKey` jobs in `UnderWay` until released.
@@ -372,7 +382,7 @@ priv fn fake_line(q: LineQuery, held: Held) -> str fails { Error } {
     fail Error { code: UNKNOWN_RECEIPT }
 }
 
-priv fn fake_history(q: HistoryQuery, rebuilds: u64) -> str fails { std.json.Bad } {
+priv fn fake_history(q: HistoryQuery, rebuilds: u64, force_has_more: bool) -> str fails { std.json.Bad } {
     let of_mac = q.host == 0 && rebuilds == 0
     let text = if of_mac { std.text.replace(HISTORY_MAC, "MAC_HISTORY", mac_history(0)) } else { "[]" }
     let listed = std.json.decode<Vec<HistoryRow>>(text)?
@@ -383,7 +393,7 @@ priv fn fake_history(q: HistoryQuery, rebuilds: u64) -> str fails { std.json.Bad
     }
     let first = std.num.min(q.first.to_u64(), listed.len())
     let end = std.num.min(first + q.count.to_u64(), listed.len())
-    let has_more = listed.len() > end
+    let has_more = listed.len() > end || (of_mac && force_has_more)
     let computer_names: Map<str, str> = Map.new()
     if of_mac {
         computer_names.insert("7", "api-refactor")
@@ -394,11 +404,15 @@ priv fn fake_history(q: HistoryQuery, rebuilds: u64) -> str fails { std.json.Bad
 
 priv fn fake_kept(
     host: u32, ask: Ask, rebuilds: u64, poll_fleet: bool,
-    extensions_override: Option<str>, extension_inspect_override: Option<str>, panel_view_override: Option<str>,
+    extensions_override: Option<str>, extension_inspect_override: Option<str>,
+    host1_extensions_override: Option<str>, host1_extension_inspect_override: Option<str>,
+    panel_view_override: Option<str>,
 ) -> str {
     if host == 1 {
         return match ask {
             .Checkpoints(of) if poll_fleet && of.computer == 3 => CHECKPOINTS_3
+            .Extensions => host1_extensions_override.clone() ?? NOT_SHOWN
+            .Extension(_) => host1_extension_inspect_override.clone() ?? NOT_SHOWN
             _ => NOT_SHOWN
         }
     }
@@ -436,15 +450,21 @@ priv fn with_ports(projection: str, ports_json: str) -> str {
 priv fn fake_answer(
     q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool,
     preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>, computer_busy: bool,
-    extensions_override: Option<str>, extension_inspect_override: Option<str>, panel_view_override: Option<str>,
+    extensions_override: Option<str>, extension_inspect_override: Option<str>,
+    host1_extensions_override: Option<str>, host1_extension_inspect_override: Option<str>,
+    panel_view_override: Option<str>, history_has_more: bool, mac_empty_computers: bool,
 ) -> str fails { Error } {
     let history = mac_history(rebuilds)
     match q {
         .Fleet => {
-            let mac = std.text.replace(if rebuilds == 0 { HOST_MAC } else { HOST_MAC_REBUILT }, "MAC_HISTORY", history)
-            let mac = if rebuilds > 0 && preview_ports is .Some(_) && keep_ports_on_rebuild {
-                std.text.replace(mac, "\"state\":\"stopped\"", "\"state\":\"running\"")
-            } else { mac }
+            let mac = if mac_empty_computers {
+                "{\"index\":0,\"is_followed\":true,\"phase\":\"live\",\"reason\":\"none\",\"code\":0,\"history\":\"$history\",\"computers\":[],\"held_asks\":[]}"
+            } else {
+                let base_mac = std.text.replace(if rebuilds == 0 { HOST_MAC } else { HOST_MAC_REBUILT }, "MAC_HISTORY", history)
+                if rebuilds > 0 && preview_ports is .Some(_) && keep_ports_on_rebuild {
+                    std.text.replace(base_mac, "\"state\":\"stopped\"", "\"state\":\"running\"")
+                } else { base_mac }
+            }
             "{\"v\":10,\"hosts\":[$mac,$HOST_SERVER]}"
         }
         .Projection(of) => match of.host {
@@ -491,12 +511,12 @@ priv fn fake_answer(
         .GrainGaps(of) => fake_grain_gaps(of, rebuilds)?
         .HistoryRows(rows) => {
             if rows.host > 1 { fail Error { code: INVALID_ARGUMENT } }
-            fake_history(rows, rebuilds) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
+            fake_history(rows, rebuilds, history_has_more) catch { std.json.Bad { .. } => fail Error { code: PROTOCOL_VIOLATION } }
         }
-        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds, poll_fleet, .None, .None, .None)
-        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds, poll_fleet, .None, .None, .None)
+        .Diff(of) => fake_kept(of.host, .Diff(Between { computer: of.computer, from: of.from, to: of.to }), rebuilds, poll_fleet, .None, .None, .None, .None, .None)
+        .Network(of) => fake_kept(of.host, .Hosts(OfComputer { computer: of.computer }), rebuilds, poll_fleet, .None, .None, .None, .None, .None)
         .Traffic(_) => NOT_SHOWN
-        .Aux(of) => fake_kept(of.host, of.ask, rebuilds, poll_fleet, extensions_override, extension_inspect_override, panel_view_override)
+        .Aux(of) => fake_kept(of.host, of.ask, rebuilds, poll_fleet, extensions_override, extension_inspect_override, host1_extensions_override, host1_extension_inspect_override, panel_view_override)
         .JobResult(_) => fail Error { code: INVALID_ARGUMENT }
     }
 }
@@ -535,8 +555,24 @@ pub service PresenterApi.FakeControl {
     fn set_extensions_result(raw: Option<str>)
     /// Overrides the `Kept<ExtensionInspect>` JSON returned for `Ask.Extension` on host 0.
     fn set_extension_inspect_result(raw: Option<str>)
+    /// Overrides the `Kept<ExtensionList>` JSON returned for `Ask.Extensions` on host 1.
+    fn set_host1_extensions_result(raw: Option<str>)
+    /// Overrides the `Kept<ExtensionInspect>` JSON returned for `Ask.Extension` on host 1.
+    fn set_host1_extension_inspect_result(raw: Option<str>)
     /// Overrides the `Kept<PanelView>` JSON returned for `Ask.Panel` on host 0.
     fn set_panel_view_result(raw: Option<str>)
+    /// Overrides the JSON result returned for a `hosts_read` local job.
+    fn set_hosts_read_result(raw: Option<str>)
+    /// Forces `act()` to fail synchronously with `code` until cleared.
+    fn set_fail_act_code(code: Option<i32>)
+    /// Forces host 0 `HistoryRows` to report `has_more: true` and raises `TOPIC_HISTORY`.
+    fn set_history_has_more(on: bool)
+    /// Reports zero computers on host 0 in `Fleet` and raises `TOPIC_FLEET`.
+    fn set_mac_empty_computers(on: bool)
+    /// Raises `TOPIC_RECORD` without adding any new lines (for redundant-read skip tests).
+    fn bump_record()
+    /// Clears recorded `acts` for clean assertions.
+    fn clear_acts()
     /// When enabled, `Do.Preview` automatically opens a preview proxy port (id=9, host_port=49152) on host 0.
     fn set_preview_auto(on: bool)
     /// Overrides the `ports` array returned for host 0, optionally keeping it after `rebuild*`.
@@ -603,8 +639,32 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn set_extension_inspect_result(raw: Option<str>) {
         state.with_mutex { s => s.extension_inspect_override = raw.clone(); s.moved(TOPIC_AUX) }
     }
+    fn set_host1_extensions_result(raw: Option<str>) {
+        state.with_mutex { s => s.host1_extensions_override = raw.clone(); s.moved(TOPIC_AUX) }
+    }
+    fn set_host1_extension_inspect_result(raw: Option<str>) {
+        state.with_mutex { s => s.host1_extension_inspect_override = raw.clone(); s.moved(TOPIC_AUX) }
+    }
     fn set_panel_view_result(raw: Option<str>) {
         state.with_mutex { s => s.panel_view_override = raw.clone(); s.moved(TOPIC_AUX) }
+    }
+    fn set_hosts_read_result(raw: Option<str>) {
+        state.with_mutex { s => s.hosts_read_override = raw.clone() }
+    }
+    fn set_fail_act_code(code: Option<i32>) {
+        state.with_mutex { s => s.fail_act_code = code }
+    }
+    fn set_history_has_more(on: bool) {
+        state.with_mutex { s => s.history_has_more = on; s.moved(TOPIC_HISTORY) }
+    }
+    fn set_mac_empty_computers(on: bool) {
+        state.with_mutex { s => s.mac_empty_computers = on; s.moved(TOPIC_FLEET) }
+    }
+    fn bump_record() {
+        state.with_mutex { s => s.moved(TOPIC_RECORD) }
+    }
+    fn clear_acts() {
+        state.with_mutex { s => s.acts.clear() }
     }
     fn set_preview_auto(on: bool) { state.with_mutex { s => s.auto_open_preview = on } }
     fn set_preview_ports(ports_json: Option<str>, keep_on_rebuild: bool) {
@@ -683,9 +743,12 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         let has_secret = secret.len() > 0
         std.mem.volatile_zero(mut secret)
         opened(state)?
+        if (state.with_mutex { s => s.fail_act_code }) is .Some(fail_code) {
+            fail Error { code: fail_code }
+        }
         let asked = taken<Action>(action)?
         let adds_secret = asked.do is .Call(.Secrets(.Add(_)))
-        let of_no_host = asked.do is .Local(_) | .FollowHost(_)
+        let of_no_host = asked.do is .Local(_) | .FollowHost(_) | .UnfollowHost
         if (has_secret && !adds_secret) || (asked.host > 1 && !of_no_host) { fail Error { code: INVALID_ARGUMENT } }
         let history = if asked.host == 0 { mac_history(state.with_mutex { s => s.rebuilds }) } else { SERVER_HISTORY }
         if asked.do.changes_state() && asked.history is .Some(seen) && seen != history {
@@ -702,6 +765,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         let answer = match asked.do {
             .Local(local) => if local.op == "recipes_list" {
                 let over = state.with_mutex { s => s.recipes_override.clone() }
+                over ?? fake_local(local.op)
+            } else if local.op == "hosts_read" {
+                let over = state.with_mutex { s => s.hosts_read_override.clone() }
                 over ?? fake_local(local.op)
             } else { fake_local(local.op) }
             .ExportReceipt(export) => if export.dest_path is .Some(path) {
@@ -767,17 +833,19 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
-        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, panel_view) = state.with_mutex { s =>
+        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty) = state.with_mutex { s =>
             (
                 Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds,
                 [FakeJob { id: job.id, what: job.what, state: job.state, host: job.host } for job in s.jobs],
                 s.shown.contains("\"poll_fleet\":true"),
                 s.preview_ports.clone(), s.keep_ports_on_rebuild,
                 [seq for seq in s.preview_sequences], s.computer_busy,
-                s.extensions_override.clone(), s.extension_inspect_override.clone(), s.panel_view_override.clone(),
+                s.extensions_override.clone(), s.extension_inspect_override.clone(),
+                s.host1_extensions_override.clone(), s.host1_extension_inspect_override.clone(),
+                s.panel_view_override.clone(), s.history_has_more, s.mac_empty_computers,
             )
         }
-        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, panel_view)?)
+        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
         opened(state)?
