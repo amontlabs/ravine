@@ -450,6 +450,9 @@ priv fn run_full_probe(opts: Opts) needs { ProbeEnv } fails { ProbeFail } {
     let cp1 = if proj_cp1.computer(c1) is .Some(row) { row.last_checkpoint ?? 0 } else { 0 }
     check(cp1 > 0, "cp1 id is 0")?
 
+    let of_c1 = ravine.presenter.OfComputerHost { computer: c1 }
+    let gaps_before = read_req<ravine.presenter.GrainGaps>(.GrainGaps(of_c1), "GrainGaps before injection")?.gap_times.len()
+
     // Inject real outside facts (model_call, tool_call, file_change, host_reached, gap) + inside report.
     if !opts.cmd_helper.is_empty() {
         engine_cmd(opts.cmd_helper, "record $c1 fact model_call {\"model\":\"e2e-model\",\"tokens_in\":12,\"tokens_out\":34,\"request\":\"r1\",\"conversation\":\"c1\"}")?
@@ -471,14 +474,19 @@ priv fn run_full_probe(opts: Opts) needs { ProbeEnv } fails { ProbeFail } {
     check(cp2 > cp1, "cp2 <= cp1")?
 
     // Verify record feed_meta, RecordRows, RecordInspector, SinceCheckpoint, GrainGaps, grain_project, stratum_counts, receipt_aperture, ReadOlder.
-    check(until { =>
-        (try ravine.presenter.PresenterApi.feed_meta(0, c1)).ok() is .Some(m) && m.lines >= 6
-    }, "feed_meta for c1 did not observe injected record lines")?
+    // The checkpoint projection can advance before the presenter reads the new record page.
+    // Setup alone produces more than six lines, so wait for the injected gap itself.
+    if !opts.cmd_helper.is_empty() {
+        check(until { =>
+            read_opt<ravine.presenter.GrainGaps>(.GrainGaps(of_c1)) is .Some(gaps)
+                && gaps.gap_times.len() > gaps_before
+        }, "timed out waiting for GrainGaps to include the injected gap for computer $c1")?
+    }
     let meta = match try ravine.presenter.PresenterApi.feed_meta(0, c1) {
         .Ok(m) => m
         .Err(err) => fail fail_code("feed_meta(0, c1)", err)
     }
-    check(meta.last_seq > 0 && meta.first_ns != std.i64.MIN && !meta.is_bad, "feed_meta invalid")?
+    check(meta.lines >= 6 && meta.last_seq > 0 && meta.first_ns != std.i64.MIN && !meta.is_bad, "feed_meta invalid")?
 
     let rec_rows = read_req<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { computer: c1, count: 50 }), "RecordRows")?
     check(rec_rows.is_read && !rec_rows.rows.is_empty(), "RecordRows empty")?
@@ -486,11 +494,7 @@ priv fn run_full_probe(opts: Opts) needs { ProbeEnv } fails { ProbeFail } {
     let inspected = read_req<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { computer: c1, seq: first_row_seq }), "RecordInspector")?
     check(inspected.seq == first_row_seq && !inspected.raw.is_empty(), "RecordInspector mismatch")?
 
-    let _ = read_req<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { computer: c1 }), "SinceCheckpoint")?
-    let grain_gaps = read_req<ravine.presenter.GrainGaps>(.GrainGaps(ravine.presenter.OfComputerHost { computer: c1 }), "GrainGaps")?
-    if !opts.cmd_helper.is_empty() {
-        check(!grain_gaps.gap_times.is_empty(), "GrainGaps missing injected gap line")?
-    }
+    let _ = read_req<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(of_c1), "SinceCheckpoint")?
 
     let now_ns = std.sys.Clock.wall().ns
     let cols: Vec<ravine.presenter.GrainColumn> = Vec.filled(16, ravine.presenter.GrainColumn {})

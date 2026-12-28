@@ -262,26 +262,39 @@ function pidAlive(pid) {
 
 function acquireSessionLock() {
   fs.mkdirSync(DEV_ROOT, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const candidate = `${SESSION_LOCK}.${process.pid}.${crypto.randomUUID()}`;
+  try {
+    // Publish the PID and the lock in one operation. Readers never see a partial write.
+    fs.writeFileSync(candidate, `${process.pid}\n`, { flag: 'wx', mode: 0o600 });
     try {
-      const fd = fs.openSync(SESSION_LOCK, 'wx', 0o600);
-      fs.writeSync(fd, `${process.pid}\n`);
-      fs.closeSync(fd);
-      return true;
+      fs.linkSync(candidate, SESSION_LOCK);
+      return;
     } catch (err) {
-      if (err?.code !== 'EEXIST') fail(`cannot create ${SESSION_LOCK}: ${err.message}`);
-      let ownerPid = 0;
-      try {
-        ownerPid = Number.parseInt(fs.readFileSync(SESSION_LOCK, 'utf8').trim(), 10);
-      } catch {}
+      if (err.code !== 'EEXIST') throw err;
+    }
+
+    // Only one contender may retire a dead owner's lock. Check the owner under the
+    // guard so a second contender cannot unlink the first one's newly published PID.
+    const guard = `${SESSION_LOCK}.reclaim`;
+    fs.linkSync(candidate, guard);
+    try {
+      const owner = fs.readFileSync(SESSION_LOCK, 'utf8').trim();
+      // Older launchers write the PID after creating the file.
+      if (!owner && Date.now() - fs.statSync(SESSION_LOCK).mtimeMs < 5000) {
+        fail(`another dev-hot session is publishing its PID in ${SESSION_LOCK}`);
+      }
+      const ownerPid = Number(owner);
       if (pidAlive(ownerPid)) {
         fail(`another dev-hot session is already running in ${UI_BLOOD} (pid ${ownerPid}, lock ${SESSION_LOCK})`);
       }
-      // Stale lock from a dead process; remove and retry once.
-      try { fs.unlinkSync(SESSION_LOCK); } catch {}
+      fs.unlinkSync(SESSION_LOCK);
+      fs.linkSync(candidate, SESSION_LOCK);
+    } finally {
+      fs.unlinkSync(guard);
     }
+  } finally {
+    fs.rmSync(candidate, { force: true });
   }
-  fail(`could not acquire session lock ${SESSION_LOCK}`);
 }
 
 function releaseSessionLock() {
@@ -457,20 +470,11 @@ function resolveBlood(pinnedVersion) {
 }
 
 function resolveForkCheckout(pin) {
-  const cacheRoot = process.env.RUNNER_TOOL_CACHE || path.join(os.homedir(), '.cache', 'ravine-tools');
-  const mainRoot = gitCommonParent();
-  const candidates = [
-    process.env.BLOOD_FORK_SRC || '',
-    path.join(cacheRoot, `blood-fork-${pin.commit}`),
-    mainRoot ? path.join(mainRoot, '.worktrees', 'blood-fork') : '',
-  ].filter(Boolean);
-
-  for (const dir of candidates) {
-    if (!fs.existsSync(path.join(dir, 'std', 'package.blood'))) continue;
-    const check = spawnSync('git', ['-C', dir, 'rev-parse', '--verify', '--quiet', `${pin.commit}^{commit}`], { stdio: 'ignore' });
-    if (check.status === 0) return dir;
-  }
-  return '';
+  const installer = path.join(REPO, 'tools', 'ci', 'install-blood.sh');
+  const result = spawnSync(installer, ['--fork-only', '--print-fork'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  const dir = result.stdout?.trim();
+  if (result.status !== 0 || !dir) fail(`could not resolve pinned Blood fork ${pin.tag} (${pin.commit})`);
+  return dir;
 }
 
 function resolveZig() {
@@ -540,7 +544,7 @@ function makeDaemonEnv(stdStorePath, useDaemon, allowLocalFileUrls = false) {
   return env;
 }
 
-function ensureStdStore(bloodBin, pin, forkSrc) {
+async function ensureStdStore(bloodBin, pin, forkSrc) {
   const sysroot = path.join(STD_STORE_DIR, 'sysroot.k2');
   if (fs.existsSync(sysroot) && fs.existsSync(STD_STAMP_FILE)) {
     const stamp = fs.readFileSync(STD_STAMP_FILE, 'utf8').trim();
@@ -548,15 +552,6 @@ function ensureStdStore(bloodBin, pin, forkSrc) {
       return path.resolve(STD_STORE_DIR);
     }
   }
-  if (!forkSrc) {
-    const envStore = process.env.BLOOD_STD_STORE || '';
-    if (envStore && path.isAbsolute(envStore) && fs.existsSync(path.join(envStore, 'sysroot.k2'))) {
-      return envStore;
-    }
-    log('std', `fork checkout for ${pin.commit.slice(0, 8)} not found locally; using compiler default stdlib`, ANSI.yellow);
-    return '';
-  }
-
   log('std', `sealing pinned fork std/ (${pin.commit.slice(0, 8)}) into .blood-dev/std-store...`);
   const tmpDir = fs.mkdtempSync(path.join(DEV_ROOT, 'std-build-'));
   try {
@@ -564,15 +559,17 @@ function ensureStdStore(bloodBin, pin, forkSrc) {
     const stdDb = path.join(tmpDir, 'db');
     const stdOut = path.join(tmpDir, 'store');
     fs.mkdirSync(stdSrc, { recursive: true });
-    const archive = spawnSync('git', ['-C', forkSrc, 'archive', pin.commit, 'std', 'package.blood'], { maxBuffer: 64 * 1024 * 1024 });
-    if (archive.status !== 0) fail(`git archive failed for ${pin.commit} in ${forkSrc}`);
-    const untar = spawnSync('tar', ['-x', '-C', stdSrc], { input: archive.stdout });
-    if (untar.status !== 0) fail('tar extract of fork std/ failed');
+    const tarball = path.join(tmpDir, 'std.tar');
+    const archive = await runAsync('git', ['-C', forkSrc, 'archive', '-o', tarball, pin.commit, 'std', 'package.blood']);
+    if (archive.code !== 0) fail(`git archive failed for ${pin.commit} in ${forkSrc}: ${archive.stderr}`);
+    const untar = await runAsync('tar', ['-xf', tarball, '-C', stdSrc]);
+    if (untar.code !== 0) fail(`tar extract of fork std/ failed: ${untar.stderr}`);
     fs.writeFileSync(path.join(stdSrc, 'workspace.blood'), 'Workspace { members: ["std"] }\n');
 
     const env = makeDaemonEnv('', false, false);
     env.BLOOD_STD_STORE = '0';
-    runSyncOrFail(bloodBin, ['--db', stdDb, 'build', '--std-store', stdOut], { cwd: stdSrc, env });
+    const build = await runAsync(bloodBin, ['--db', stdDb, 'build', '--std-store', stdOut], { cwd: stdSrc, env });
+    if (build.code !== 0) fail(`failed to seal pinned std-store: ${build.stderr || build.stdout || build.code}`);
     if (!fs.existsSync(path.join(stdOut, 'sysroot.k2'))) {
       fail('failed to seal std-store: missing sysroot.k2');
     }
@@ -1474,10 +1471,11 @@ function firstErrorSummary(output, fallback) {
 }
 
 async function main() {
-  // Shared cleanup state populated incrementally so SIGINT/SIGTERM/fatal errors ALWAYS clean up.
+  // Shutdown can interrupt startup before the daemon or app exists.
   const state = {
     shuttingDown: false,
     lockAcquired: false,
+    sealing: null,
     rawModeActive: false,
     debounceTimer: null,
     watchers: [],
@@ -1574,6 +1572,8 @@ async function main() {
 
     await stopAppGracefully(false);
     await stopActiveBuildChildren();
+    // Child exit can precede pipe closure and ensureStdStore's finally block.
+    if (state.sealing) await state.sealing.catch(() => {});
 
     if (state.daemonActive && state.bloodBin) {
       state.daemonActive = false;
@@ -1634,28 +1634,27 @@ async function main() {
   }
 
   // Install signal handlers immediately before creating any resources or spawning children.
-  process.on('SIGINT', () => void shutdown(0, true));
-  process.on('SIGTERM', () => void shutdown(0, true));
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+    process.on(signal, () => void shutdown(0, true));
+  }
 
   try {
     const opts = parseArgs(process.argv.slice(2));
     state.keepLogs = opts.keepLogs;
 
-    if (opts.clean) {
-      // Acquire lock first if .blood-dev exists so `--clean` never deletes a live sibling session.
-      if (fs.existsSync(SESSION_LOCK)) {
-        acquireSessionLock();
-        releaseSessionLock();
-      }
-      log('clean', 'removing .blood-dev and RavineBloodDev.app...');
-      fs.rmSync(DEV_ROOT, { recursive: true, force: true });
-      fs.rmSync(DEV_BUNDLE, { recursive: true, force: true });
-    }
-
+    if (opts.clean && isSymlink(DEV_ROOT)) fail(`cannot clean a symbolic link: ${DEV_ROOT}`);
     acquireSessionLock();
     state.lockAcquired = true;
 
-    fs.mkdirSync(DEV_ROOT, { recursive: true });
+    if (opts.clean) {
+      log('clean', 'clearing .blood-dev and removing RavineBloodDev.app...');
+      for (const name of fs.readdirSync(DEV_ROOT)) {
+        if (name === 'session.lock' || name.startsWith('session.lock.')) continue;
+        fs.rmSync(path.join(DEV_ROOT, name), { recursive: true, force: true });
+      }
+      fs.rmSync(DEV_BUNDLE, { recursive: true, force: true });
+    }
+
     fs.mkdirSync(GEN_DIR, { recursive: true });
     fs.mkdirSync(MAT_DIR, { recursive: true });
 
@@ -1763,7 +1762,10 @@ async function main() {
         scheduleWork('host');
       }
     });
-    const stdStorePath = ensureStdStore(bloodBin, pin, forkSrc);
+    state.sealing = ensureStdStore(bloodBin, pin, forkSrc);
+    const stdStorePath = await state.sealing;
+    state.sealing = null;
+    if (state.shuttingDown) return;
     syncDylibPackage(bloodBin, pin, forkSrc);
 
     const localFileUrls = lockUsesLocalFileUrls(DYLIB_PKG_DIR);
@@ -1777,6 +1779,7 @@ async function main() {
       state.daemonEnv = daemonEnv;
       state.daemonActive = true;
       const startRes = await runAsync(bloodBin, ['--db', DB_DIR, 'daemon', 'start'], { cwd: DYLIB_PKG_DIR, env: daemonEnv });
+      if (state.shuttingDown) return;
       if (startRes.code === 0) {
         log('daemon', `blood daemon warm (${DB_DIR})`, ANSI.green);
       } else {
@@ -2166,6 +2169,7 @@ async function main() {
       } catch {}
     }
   } catch (err) {
+    if (state.shuttingDown) return;
     const code = err instanceof FatalError ? err.exitCode : 1;
     logErr('dev-hot', err instanceof FatalError ? err.message : (err?.stack || String(err)));
     await shutdown(code, false);

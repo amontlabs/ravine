@@ -425,13 +425,15 @@ if [[ $nocache -eq 1 ]]; then
   app_env+=("BLOOD_RT_NOCACHE=1")
 fi
 
-if [[ $wait_app -eq 1 ]]; then
-  env "${app_env[@]}" "$app_exe" </dev/null >"$app_log" 2>&1 &
-else
-  env "${app_env[@]}" \
-    /usr/bin/perl -MPOSIX=setsid -e 'POSIX::setsid(); $SIG{HUP} = "IGNORE"; exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n"' -- \
-    "$app_exe" </dev/null >"$app_log" 2>&1 &
-fi
+# Ignored signals survive exec. Protect startup until the shim installs its dump source.
+env "${app_env[@]}" /usr/bin/perl -MPOSIX=setsid -e '
+  $SIG{USR1} = "IGNORE";
+  if (!shift) {
+    POSIX::setsid();
+    $SIG{HUP} = "IGNORE";
+  }
+  exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n";
+' -- "$wait_app" "$app_exe" </dev/null >"$app_log" 2>&1 &
 app_pid=$!
 
 sleep 0.5

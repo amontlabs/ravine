@@ -74,14 +74,46 @@ Set `CC` to choose another C compiler.
 the signed app's trace against a second engine. It checks both processes for leaks. Pass
 `--skip-app` to run only the probe or `--rebuild` to rebuild the engine and app first.
 
-The visual check renders 11 screens in light and dark mode without opening a window. It checks
-layout, contrast and decoded pixels, then writes the PNGs and `manifest.json` to the output folder.
-Pass the fork path explicitly if it lives under `.worktrees/`.
+The visual check renders 18 screens in light and dark mode without opening a window. It writes
+36 Retina PNGs and `manifest.json` to the output folder. The installer finds the compiler and
+fork under the main checkout's `.worktrees/` automatically. You need no environment variables.
 
 ```sh
-fork="$(tools/ci/install-blood.sh --fork-only --print-fork)" &&
-  BLOOD_FORK_SRC="$fork" ui-blood/Scripts/visual-regression.sh --out-dir "$HOME/Pictures/Ravine"
+ui-blood/Scripts/visual-regression.sh --out-dir "$HOME/Pictures/Ravine"
 ```
+
+The check tests layout and contrast, then compares the decoded pixels with
+[`e2e/visual_baseline.json`](e2e/visual_baseline.json). After reviewing an intentional visual
+change, run the command again with `--update-baseline` and commit the updated file.
+
+<details>
+<summary>Verify that an empty grid and histogram fail the check</summary>
+
+This test corrupts a temporary copy of the baseline. It also checks that the renderer leaves
+an unrelated PNG in the output folder untouched.
+
+```sh
+(
+  set -eu
+  out="$(mktemp -d)"
+  trap 'rm -rf "$out"' EXIT
+  echo sentinel > "$out/42-unrelated.png"
+  node -e '
+    const baseline = require("./ui-blood/e2e/visual_baseline.json");
+    baseline.frames[0].grid_r = [];
+    baseline.frames[0].lum_hist = [];
+    console.log(JSON.stringify(baseline));
+  ' > "$out/invalid.json"
+  if ui-blood/Scripts/visual-regression.sh --out-dir "$out" --baseline "$out/invalid.json" 2>"$out/errors"; then
+    exit 1
+  fi
+  grep -F 'grid_r must contain 160 finite numbers' "$out/errors"
+  grep -F 'lum_hist must contain 16 finite numbers' "$out/errors"
+  test "$(cat "$out/42-unrelated.png")" = sentinel
+)
+```
+
+</details>
 
 Each `src/*_tests.blood` file is a test suite, and several can run at once. `src/live_tests.blood`
 starts `ravine-engine` from `app/.zig-out` against an isolated folder under `/tmp` with in-memory
@@ -185,7 +217,7 @@ commit and its upstream status in `RAVINE.md`, push an annotated tag named
 `ravine-v<version>-r<N>`, and pin it in this repository:
 
 ```sh
-ui-blood/bump.sh ravine-v0.0.22-r4
+ui-blood/bump.sh ravine-v0.0.22-r5
 ```
 
 `bump.sh` checks that the tag exists on the remote via `git ls-remote --tags`, resolves its target

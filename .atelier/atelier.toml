@@ -17,9 +17,8 @@ name = "zig"
 run = ["zig", "version"]
 expect = "0.17.1"
 
-# Four granular gate steps matching GitHub CI, each backed by content-addressed caching.
-# `fast-gate` prepares website deps only when needed and runs the fast cross-OS checks in
-# parallel before the heavier `app`, `engine-tests`, and `engine-sims` domains.
+# fast-gate includes blood-pin. Run the Blood build steps after app because both stage
+# engine artifacts in app/.zig-out. Each Blood step requires its toolchain.
 [[check.steps]]
 name = "fast-gate"
 run = ["tools/ci/check.sh", "fast-gate"]
@@ -35,6 +34,30 @@ run = ["tools/ci/check.sh", "engine-tests"]
 [[check.steps]]
 name = "engine-sims"
 run = ["tools/ci/check.sh", "engine-sims"]
+
+[[check.steps]]
+name = "blood-check"
+run = ["tools/ci/check.sh", "blood-check"]
+
+[[check.steps]]
+name = "blood-refusals"
+run = ["tools/ci/check.sh", "blood-refusals"]
+
+[[check.steps]]
+name = "blood-shim-tests"
+run = ["tools/ci/check.sh", "blood-shim-tests"]
+
+[[check.steps]]
+name = "blood-tests"
+run = ["tools/ci/check.sh", "blood-tests"]
+
+[[check.steps]]
+name = "blood-app-bundle"
+run = ["tools/ci/check.sh", "blood-app-bundle"]
+
+[[check.steps]]
+name = "blood-linux-shim-tests"
+run = ["tools/ci/check.sh", "blood-linux-shim-tests"]
 
 [platforms.macos-aarch64]
 run = "check"

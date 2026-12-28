@@ -220,20 +220,19 @@ export function matchesBloodLinux(path) {
 
 /**
  * Returns the conservative fail-closed job selection when diffing cannot proceed safely.
- * On `push` without `forceAll`, macOS jobs stay skipped (local merge gate already ran macOS);
+ * On `push` without `forceAll`, only app-macos stays skipped (the local merge gate ran it);
  * on `pull_request`, `schedule`, `workflow_dispatch`, or any unknown event, all 6 jobs run.
  * @param {string} event
  * @param {boolean} [forceAll]
  * @returns {JobSelection}
  */
 export function failClosedSelection(event, forceAll = false) {
-  const runMacos = Boolean(forceAll) || event !== 'push';
   return {
     run_fast: true,
     run_engine_tests: true,
     run_engine_sims: true,
-    run_app_macos: runMacos,
-    run_blood_macos: runMacos,
+    run_app_macos: Boolean(forceAll) || event !== 'push',
+    run_blood_macos: true,
     run_blood_linux: true,
   };
 }
@@ -265,14 +264,13 @@ export function classifyChangedFiles(files, event, opts = {}) {
   }
 
   const normalizedFiles = files.map(normalizeRepoPath).filter(Boolean);
-  const allowMacos = APP_MACOS_EVENTS.includes(normalizedEvent);
 
   return {
     run_fast: true,
     run_engine_tests: normalizedFiles.some(matchesEngineTests),
     run_engine_sims: normalizedFiles.some(matchesEngineSims),
-    run_app_macos: allowMacos && normalizedFiles.some(matchesAppMacos),
-    run_blood_macos: allowMacos && normalizedFiles.some(matchesBloodMacos),
+    run_app_macos: APP_MACOS_EVENTS.includes(normalizedEvent) && normalizedFiles.some(matchesAppMacos),
+    run_blood_macos: normalizedFiles.some(matchesBloodMacos),
     run_blood_linux: normalizedFiles.some(matchesBloodLinux),
   };
 }

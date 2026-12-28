@@ -67,33 +67,29 @@ if [ -z "$out_dir" ]; then
   out_dir="$(mktemp -d "${TMPDIR:-/tmp}/ravine-visual-regression.XXXXXX")"
 fi
 
-common_git="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-main_root=""
-if [ -n "$common_git" ]; then
-  main_root="$(dirname "$common_git")"
-fi
+mkdir -p "$out_dir"
+out_dir="$(cd "$out_dir" && pwd -P)"
+echo "out_dir=$out_dir"
 
-# Verify pinned Blood manifest and resolve the pinned Blood compiler.
+# A caller's output directory may contain other numbered images.
+screens=(
+  01-overview 02-workspace-record 03-workspace-diff 04-workspace-network
+  05-workspace-traffic 06-jumpto 07-boundary-dock 08-secrets-dock 09-new-computer
+  10-deck 11-extensions-inspector 12-servers-wizard 13-settings 14-quit-confirm
+  15-switcher 16-import-panel 17-disconnected-empty 18-error-waiting-ask
+)
+rm -f "$out_dir/manifest.json"
+for screen in "${screens[@]}"; do
+  rm -f "$out_dir/$screen-dark.png" "$out_dir/$screen-light.png"
+done
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-visual-regression.XXXXXX")"
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 "$ui_blood/bump.sh" --check >/dev/null
-pinned_ver="$(sed -n 's/^BLOOD_TOOLCHAIN_VERSION=//p' "$ui_blood/PIN")"
-[ -n "$pinned_ver" ] || die "could not read BLOOD_TOOLCHAIN_VERSION from $ui_blood/PIN"
-
-if [ -n "$blood_opt" ]; then
-  blood="$("$root/tools/ci/install-blood.sh" --verify --compiler-only --blood "$blood_opt" --print-blood)"
-elif blood_found="$("$root/tools/ci/install-blood.sh" --verify --compiler-only --print-blood 2>/dev/null)"; then
-  blood="$blood_found"
-else
-  # Fallback to worktree-local pinned toolchain cache beside linked worktrees if present.
-  wt_blood=""
-  if [ -n "$main_root" ]; then
-    wt_blood="$main_root/.worktrees/toolchain/blood-${pinned_ver}/blood"
-  fi
-  if [ -n "$wt_blood" ] && [ -x "$wt_blood" ]; then
-    blood="$("$root/tools/ci/install-blood.sh" --verify --compiler-only --blood "$wt_blood" --print-blood)"
-  else
-    die "Blood ${pinned_ver} compiler not found; pass --blood <path> or set BLOOD"
-  fi
-fi
+blood="$(BLOOD="$blood_opt" "$root/tools/ci/install-blood.sh" --prepare "$work" --print-blood)"
 
 # Ensure BOTH ui-blood/lib/libravine_client.a and ui-blood/lib/ravine_client.h are staged and
 # up to date relative to engine/ sources before building the ephemeral package.
@@ -122,25 +118,6 @@ if [ "$need_stage" -eq 1 ]; then
 fi
 [ -f "$ui_blood/lib/libravine_client.a" ] || die "missing staged $ui_blood/lib/libravine_client.a"
 [ -f "$ui_blood/lib/ravine_client.h" ] || die "missing staged $ui_blood/lib/ravine_client.h"
-
-mkdir -p "$out_dir"
-out_dir="$(cd "$out_dir" && pwd -P)"
-echo "out_dir=$out_dir"
-
-# Clear any stale manifest or numbered screen PNGs from a previous run so a failed build or
-# partial render never leaves a stale `"verdict": "pass"` behind.
-rm -f "$out_dir/manifest.json"
-for stale_png in "$out_dir"/[0-9][0-9]-*.png; do
-  if [ -e "$stale_png" ]; then
-    rm -f "$stale_png"
-  fi
-done
-
-work="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-visual-regression.XXXXXX")"
-work_q="$(printf '%q' "$work")"
-trap "rm -rf $work_q" EXIT
-trap "rm -rf $work_q; exit 130" INT
-trap "rm -rf $work_q; exit 143" TERM
 
 # Stage all 4 bundled fonts exclusively from ui-blood/resources/Fonts/ identically to build-blood-app.sh.
 fonts_dir="$work/fonts"
@@ -206,47 +183,11 @@ perl -0777 -e '
 
 echo "visual-regression: building headless Metal golden renderer..."
 bin="$work/visual_golden"
-build_env=()
-fork_commit="$(sed -n 's/^BLOOD_FORK_COMMIT=//p' "$ui_blood/PIN")"
-fork_repo="$(sed -n 's/^BLOOD_FORK_REPO=//p' "$ui_blood/PIN")"
-fork_src=""
-if [ -n "${BLOOD_FORK_SRC:-}" ]; then
-  fork_src="$BLOOD_FORK_SRC"
-else
-  cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
-  wt_fork=""
-  if [ -n "$main_root" ]; then
-    wt_fork="$main_root/.worktrees/blood-fork"
-  fi
-  if [ -d "$cached_fork" ]; then
-    fork_src="$cached_fork"
-  elif [ -n "$wt_fork" ] && [ -d "$wt_fork" ]; then
-    fork_src="$wt_fork"
-  fi
-fi
-if [ -n "$fork_src" ]; then
-  [ -d "$fork_src" ] || die "BLOOD_FORK_SRC directory does not exist: $fork_src"
-  [ -f "$fork_src/std/package.blood" ] || die "Blood fork checkout $fork_src is missing std/package.blood"
-  git -C "$fork_src" rev-parse --verify --quiet "${fork_commit}^{commit}" >/dev/null ||
-    die "Blood fork checkout $fork_src does not contain pinned commit $fork_commit"
-  if [ -z "${BLOOD_STD_STORE:-}" ] || [ "${BLOOD_STD_STORE:-}" = "0" ]; then
-    mkdir -p "$work/std-src"
-    git -C "$fork_src" archive "$fork_commit" std package.blood | tar -x -C "$work/std-src"
-    printf 'Workspace { members: ["std"] }\n' > "$work/std-src/workspace.blood"
-    (cd "$work/std-src" && BLOOD_DAEMON=0 BLOOD_STD_STORE=0 "$blood" --db "$work/std-db" build --std-store "$work/std-store")
-    [ -s "$work/std-store/sysroot.k2" ] || die "failed to seal std-store from $fork_src ($fork_commit)"
-    build_env+=("BLOOD_STD_STORE=$work/std-store")
-  fi
-  if [ -z "${BLOOD_PKG_CACHE:-}" ] && [ "$fork_repo" = "amontlabs/blood" ]; then
-    mirror="$work/pkg-cache/git/eaaefa0061e05090a4a10290019013a1621ffbc69f98b12605c83dfe35514186.git"
-    mkdir -p "$work/pkg-cache/git"
-    git clone --bare --quiet "$fork_src" "$mirror"
-    git -C "$mirror" remote set-url origin "https://github.com/$fork_repo.git"
-    (cd "$pkg" && BLOOD_DAEMON=0 BLOOD_PKG_CACHE="$work/pkg-cache" "$blood" --color never pkg fetch --offline >/dev/null)
-    build_env+=("BLOOD_PKG_CACHE=$work/pkg-cache")
-  fi
-fi
-(cd "$pkg" && env BLOOD_DAEMON=0 ${build_env[@]+"${build_env[@]}"} "$blood" --db "$work/db" --color never build ravine.visual_golden_entry --release -o "$bin")
+(
+  cd "$pkg"
+  export BLOOD_DAEMON=0 BLOOD_STD_STORE="$work/std-store" BLOOD_PKG_CACHE="$work/pkg-cache"
+  "$blood" --db "$work/db" --color never build ravine.visual_golden_entry --release -o "$bin"
+)
 
 report_jsonl="$work/blood-frames.jsonl"
 echo "visual-regression: rendering 36 2x Retina frames (18 screens x Dark/Light) -> $out_dir"
@@ -262,15 +203,15 @@ fi
 [ -n "$node_bin" ] || die "node not found on PATH or $HOME/.local/bin/node"
 
 echo "visual-regression: verifying decoded PNG invariants, golden baseline & writing manifest.json..."
-"$node_bin" - "$out_dir" "$report_jsonl" "$baseline_path" "$update_baseline" <<'EOF'
+"$node_bin" - "$out_dir" "$report_jsonl" "$baseline_path" "$update_baseline" "${screens[@]}" <<'EOF'
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 
-const [outDir, reportPath, baselinePath, updateBaselineArg] = process.argv.slice(2);
+const [outDir, reportPath, baselinePath, updateBaselineArg, ...screens] = process.argv.slice(2);
 const updateBaseline = updateBaselineArg === '1';
-const EXPECTED_SCREENS = 18;
+const EXPECTED_SCREENS = screens.length;
 const EXPECTED_FRAMES = EXPECTED_SCREENS * 2;
 const GRID_COLS = 16;
 const GRID_ROWS = 10;
@@ -476,6 +417,17 @@ function decodePngSignature(buf) {
 
 function compareAgainstBaseline(frame, sig, base) {
   const diffs = [];
+  for (const key of ['mean_luminance', 'std_luminance']) {
+    if (!Number.isFinite(base[key])) diffs.push(`${key} must be a finite number`);
+  }
+  for (const key of ['grid_r', 'grid_g', 'grid_b', 'grid_edge', 'lum_hist']) {
+    const size = key === 'lum_hist' ? HIST_BINS : GRID_CELLS;
+    const values = base[key];
+    if (!Array.isArray(values) || values.length !== size || !values.every(Number.isFinite)) {
+      diffs.push(`${key} must contain ${size} finite numbers`);
+    }
+  }
+  if (diffs.length) return { diffs };
   if (frame.pixel_width !== base.pixel_width || frame.pixel_height !== base.pixel_height) {
     diffs.push(`dims ${frame.pixel_width}x${frame.pixel_height} != baseline ${base.pixel_width}x${base.pixel_height}`);
   }
@@ -544,17 +496,19 @@ function compareAgainstBaseline(frame, sig, base) {
     diffs.push(`lum_hist_l1=${histL1} > ${TOL.histL1}`);
   }
 
-  return {
-    diffs,
-    metrics: {
-      mean_rgb_delta: Number(meanRgb.toFixed(2)),
-      max_rgb_delta: maxRgb,
-      bad_cells: badCells,
-      mean_edge_delta: Number(meanEdge.toFixed(2)),
-      max_edge_delta: maxEdge,
-      hist_l1: histL1,
-    },
+  const metrics = {
+    mean_rgb_delta: Number(meanRgb.toFixed(2)),
+    max_rgb_delta: maxRgb,
+    bad_cells: badCells,
+    mean_edge_delta: Number(meanEdge.toFixed(2)),
+    max_edge_delta: maxEdge,
+    hist_l1: histL1,
   };
+  if (!Object.values(metrics).every(Number.isFinite)) {
+    diffs.push('non-finite comparison metrics');
+    return { diffs };
+  }
+  return { diffs, metrics };
 }
 
 function formatBaselineJson(obj) {
@@ -571,6 +525,10 @@ const errors = [];
 
 for (const line of lines) {
   const rec = JSON.parse(line);
+  if (!screens.includes(rec.screen) || !['dark', 'light'].includes(rec.theme)
+      || rec.id !== `${rec.screen}-${rec.theme}` || rec.file !== `${rec.id}.png`) {
+    throw new Error(`unexpected frame in renderer report: ${rec.id} (${rec.file})`);
+  }
   const fullPath = join(outDir, rec.file);
   const rawBytes = readFileSync(fullPath);
   const sha256 = createHash('sha256').update(rawBytes).digest('hex');
@@ -701,10 +659,12 @@ if (updateBaseline) {
     errors.push(`missing golden baseline ${baselinePath} (run with --update-baseline to generate)`);
   } else {
     const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
-    if (baseline.schema_version !== 2 || baseline.grid_cols !== GRID_COLS || baseline.grid_rows !== GRID_ROWS) {
+    if (baseline.schema_version !== 2 || baseline.grid_cols !== GRID_COLS || baseline.grid_rows !== GRID_ROWS
+        || baseline.hist_bins !== HIST_BINS || baseline.edge_threshold !== EDGE_GRADIENT_THRESHOLD
+        || !Array.isArray(baseline.frames) || baseline.frames.length !== EXPECTED_FRAMES) {
       errors.push(`incompatible baseline schema in ${baselinePath}`);
     } else {
-      const baseById = new Map((baseline.frames || []).map((b) => [b.id, b]));
+      const baseById = new Map(baseline.frames.map((b) => [b.id, b]));
       for (const f of frames) {
         const base = baseById.get(f.id);
         if (!base) {

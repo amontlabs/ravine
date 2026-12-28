@@ -503,7 +503,7 @@ test('app/ runs app-macos on PR/dispatch/schedule and skip on push', () => {
   }
 });
 
-test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swift app-macos or engine jobs', () => {
+test('ui-blood/ runs blood-macos on all events without triggering Swift app-macos or engine jobs', () => {
   const bloodOnlyFiles = [
     'ui-blood/PIN',
     'ui-blood/resources/Fonts/ibm-plex-sans-400-normal.woff2',
@@ -519,7 +519,7 @@ test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swif
   for (const file of bloodOnlyFiles) {
     assert.equal(matchesBloodMacos(file), true, file);
     assert.equal(matchesBloodLinux(file), false, file);
-    for (const event of ['pull_request', 'workflow_dispatch', 'schedule']) {
+    for (const event of ['push', 'pull_request', 'workflow_dispatch', 'schedule']) {
       assert.deepEqual(
         classifyChangedFiles([file], event),
         {
@@ -534,18 +534,6 @@ test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swif
       );
     }
     assert.deepEqual(
-      classifyChangedFiles([file], 'push'),
-      {
-        run_fast: true,
-        run_engine_tests: false,
-        run_engine_sims: false,
-        run_app_macos: false,
-        run_blood_macos: false,
-        run_blood_linux: false,
-      },
-      `${file} on push skips blood-macos`,
-    );
-    assert.deepEqual(
       classifyChangedFiles([file], 'push', { forceAll: true }),
       {
         run_fast: true,
@@ -559,7 +547,7 @@ test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swif
     );
   }
 
-  // ui-blood/linux/ triggers BOTH blood-macos (on PR/dispatch/schedule) AND blood-linux (on all events including push).
+  // ui-blood/linux/ triggers BOTH blood-macos AND blood-linux on all events.
   const bloodLinuxFiles = [
     'ui-blood/linux/ravine_linux.h',
     'ui-blood/linux/shell_shim_linux.c',
@@ -574,7 +562,7 @@ test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swif
   for (const file of bloodLinuxFiles) {
     assert.equal(matchesBloodMacos(file), true, `expected blood-macos match for ${file}`);
     assert.equal(matchesBloodLinux(file), true, `expected blood-linux match for ${file}`);
-    for (const event of ['pull_request', 'workflow_dispatch', 'schedule']) {
+    for (const event of ['push', 'pull_request', 'workflow_dispatch', 'schedule']) {
       assert.deepEqual(
         classifyChangedFiles([file], event),
         {
@@ -588,18 +576,6 @@ test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swif
         `${file} on ${event}`,
       );
     }
-    assert.deepEqual(
-      classifyChangedFiles([file], 'push'),
-      {
-        run_fast: true,
-        run_engine_tests: false,
-        run_engine_sims: false,
-        run_app_macos: false,
-        run_blood_macos: false,
-        run_blood_linux: true,
-      },
-      `${file} on push runs blood-linux`,
-    );
   }
 
   // Shared app/ bundle scripts and resources trigger BOTH app-macos and blood-macos.
@@ -632,6 +608,7 @@ test('engine files outside simulator closure run engine-tests + blood-macos and 
     { file: 'engine/test/support.zig', appOnPr: true, bloodLinux: false },
     { file: 'engine/check/source_check.zig', appOnPr: false, bloodLinux: false },
     { file: 'engine/src/command/parse.zig', appOnPr: true, bloodLinux: false },
+    { file: 'engine/src/appcore/presenter_read.zig', appOnPr: true, bloodLinux: false },
     { file: 'engine/src/client/client.zig', appOnPr: true, bloodLinux: false },
     { file: 'engine/src/drivers/helper.zig', appOnPr: true, bloodLinux: false },
     { file: 'engine/src/recipes/toml.zig', appOnPr: true, bloodLinux: false },
@@ -672,7 +649,7 @@ test('engine files outside simulator closure run engine-tests + blood-macos and 
         run_engine_tests: true,
         run_engine_sims: false,
         run_app_macos: false,
-        run_blood_macos: false,
+        run_blood_macos: true,
         run_blood_linux: bloodLinux,
       },
       `${file} on push`,
@@ -724,7 +701,7 @@ test('every simulator closure path triggers both engine-tests and engine-sims', 
         run_engine_tests: true,
         run_engine_sims: true,
         run_app_macos: false,
-        run_blood_macos: false,
+        run_blood_macos: true,
         run_blood_linux: bloodLinux,
       },
       `${file} on push`,
@@ -916,7 +893,7 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
     assert.equal(zeroBasePr.run_blood_macos, true);
     assert.equal(zeroBasePr.run_blood_linux, true);
 
-    // Zero base on push -> all push-applicable jobs true, macOS jobs still false
+    // Zero base on push -> all push-applicable jobs true, only app-macos stays off
     const zeroBasePush = decideCiJobs({ event: 'push', base: ZERO_SHA, head: c1, root: dir });
     assert.equal(zeroBasePush.fallback, true);
     assert.equal(zeroBasePush.reason, 'missing-or-zero-base');
@@ -929,7 +906,7 @@ test('decideCiJobs fails closed on missing/zero/unreachable/invalid refs and unk
         run_blood_macos: zeroBasePush.run_blood_macos,
         run_blood_linux: zeroBasePush.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false, run_blood_macos: false, run_blood_linux: true },
+      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false, run_blood_macos: true, run_blood_linux: true },
     );
 
     // Zero base on push WITH forceAll -> all 6 true
@@ -1089,7 +1066,7 @@ test('decideCiJobs routes real git diffs accurately including renames, spaces, a
         run_blood_macos: bloodLinuxPush.run_blood_macos,
         run_blood_linux: bloodLinuxPush.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false, run_blood_macos: false, run_blood_linux: true },
+      { run_fast: true, run_engine_tests: false, run_engine_sims: false, run_app_macos: false, run_blood_macos: true, run_blood_linux: true },
     );
 
     const cTest = commit('test(engine): add auth test', {
@@ -1127,10 +1104,10 @@ test('decideCiJobs routes real git diffs accurately including renames, spaces, a
         run_blood_macos: renameDec.run_blood_macos,
         run_blood_linux: renameDec.run_blood_linux,
       },
-      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false, run_blood_macos: false, run_blood_linux: false },
+      { run_fast: true, run_engine_tests: true, run_engine_sims: true, run_app_macos: false, run_blood_macos: true, run_blood_linux: false },
     );
 
-    // Same rename on pull_request also runs app-macos and blood-macos.
+    // Same rename on pull_request also runs app-macos.
     const renamePr = decideCiJobs({ event: 'pull_request', base: cTest, head: cRename, root: dir });
     assert.equal(renamePr.run_app_macos, true);
     assert.equal(renamePr.run_blood_macos, true);
@@ -1264,10 +1241,20 @@ test('Check enforces both Blood jobs selected by a workflow change', () => {
     assert.ok(check.includes(`${result}: \${{ needs.${job}.result }}`));
     assert.ok(check.includes(`${output.toUpperCase()}: \${{ needs.detect.outputs.${output} }}`));
     for (const status of ['skipped', 'failure', 'cancelled']) {
-      assert.equal(run('pull_request', { [result]: status }), 1, `${job} ${status}`);
+      for (const event of ['pull_request', 'push']) {
+        assert.equal(run(event, { [result]: status }), 1, `${event} ${job} ${status}`);
+      }
     }
   }
   assert.equal(run('pull_request'), 0);
   assert.equal(run('push'), 0);
-  assert.equal(run('push', { BLOOD_LINUX_RESULT: 'skipped' }), 1);
+});
+
+test('the local merge gate runs the Blood checks required by both CI jobs', () => {
+  const config = readFileSync(join(REPO_ROOT, '.atelier/atelier.toml'), 'utf8');
+  const steps = Array.from(config.matchAll(/^run = \["tools\/ci\/check\.sh", "([^"]+)"\]$/gm), m => m[1]);
+  const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const parts = new Set(Array.from(workflow.matchAll(/tools\/ci\/check\.sh (blood-[a-z-]+)/g), m => m[1]));
+  assert.ok(parts.size > 0);
+  for (const part of parts) assert.ok(steps.includes(part), `missing merge gate for ${part}`);
 });
