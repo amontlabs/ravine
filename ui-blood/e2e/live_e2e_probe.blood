@@ -245,8 +245,8 @@ priv fn run_app_live_phase(data: str, computer_id: u64) needs { ProbeEnv } fails
     // Open Secrets dock and add a real secret through linear SecretBytes -> real engine -> live follower update.
     app_send(mut r, mut w, .State(.ToggleSecrets))?
     app_send(mut r, mut w, .State(.Form(.Some(.AddSecret))))?
-    app_send(mut r, mut w, .Dock(.Text { field: .SecretName, text: "APP_LIVE_SECRET" }))?
-    app_send(mut r, mut w, .Dock(.Text { field: .SecretHosts, text: "api.example.com" }))?
+    app_send(mut r, mut w, .SecretsDock(.SecretName("APP_LIVE_SECRET")))?
+    app_send(mut r, mut w, .SecretsDock(.HostInput("api.example.com")))?
     ravine.presenter.MacShellApi.FakeControl.type_secret("app_secret_live_value_0123")
     ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Return))
     app_send(mut r, mut w, .Woken)?

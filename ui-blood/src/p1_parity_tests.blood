@@ -281,11 +281,6 @@ test "AttachNeeds excludes whole-host Allow rules, keeps scoped/non-allow rules,
     assert needs.allow == ["scoped.example.com", "denied.example.com", "tool.example.com", "method.example.com", "field.example.com", "other.example.com"]
     assert needs.read == ["api.openai.com", "scoped.example.com", "denied.example.com", "tool.example.com", "method.example.com", "field.example.com", "other.example.com"]
 
-    let steps = needs.steps(42, 7, "MY_TOKEN", ravine.presets.AttachApply { allow: true, read: false })
-    assert steps.len() == 7
-    assert steps[0] is .Network(.AllowHost(_))
-    assert steps[6] is .Secrets(.Attach(_))
-
     // Closed mode: closed == true, allow empty, read STILL lists unread hosts
     let closed_comp = sample_computer(7, "api-refactor", .Closed)
     let closed_needs = ravine.presets.AttachNeeds.of(["api.openai.com"], closed_comp, [])

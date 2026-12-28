@@ -226,12 +226,13 @@ priv fn sum(column: ravine.presenter.GrainColumn) -> u64 {
 priv const BENCH_COLUMNS: u64 = 240
 /// The particles an aperture has at most (`RAVINE_APERTURE_SLOTS`).
 priv const SLOTS: u64 = 12
-/// How many lines of the record are read at once, and how many of them before the first in view: the wheel
-/// moves among them with nothing read.
+/// How many lines of the record are read at once in deep paged fallback, and how many before the top.
 priv const LINES_READ: u32 = 256
 priv const LINES_BEFORE: u64 = 96
-/// How many lines Network and Traffic are made of.
-priv const LENS_LINES: u32 = 2000
+/// Minimum and maximum full-window read counts (matching Swift RecordLens so `>= 3` folding runs
+/// across the whole held record without 256-line page-flip jumps).
+priv const FULL_WINDOW_MIN: u32 = 2000
+priv const FULL_WINDOW_CAP: u32 = 100_000
 /// How far a list goes on whose end is not read, and how many older lines are read from the disk at its end.
 priv const LINES_BEYOND: u64 = 128
 priv const LINES_OLDER: u32 = 500
@@ -256,13 +257,19 @@ pub struct Shown {
     pub inspected: Option<ravine.workspace.Inspected> = .None
     pub diff: ravine.presenter.Kept<ravine.presenter.Diff>
     pub diff_gaps: Vec<ravine.workspace.DiffGap> = []
+    pub diff_lines: Vec<ravine.workspace.DiffFileLine> = []
+    pub diff_has_gap: bool = false
     pub since: Option<ravine.workspace.Since> = .None
     pub totals: Vec<ravine.workspace.HostTotal> = []
     pub exchanges: Vec<ravine.workspace.Exchange> = []
+    pub conversations: Vec<ravine.workspace.TrafficConversation> = []
+    pub panel_cards: Vec<ravine.workspace.PanelCard> = []
     pub panels: Vec<ravine.workspace.Panel> = []
     /// The panels of the Traffic lens, which the view asks for.
     pub panel_refs: Vec<ravine.presenter.PanelRef> = []
     pub hosts: Option<ravine.presenter.HostLists> = .None
+    pub hosts_kept: ravine.presenter.Kept<ravine.presenter.HostLists>
+    pub seen: ravine.boundary_reads.SeenState = ravine.boundary_reads.SeenState {}
     pub ssh: Option<ravine.presenter.SshInfo> = .None
     /// The command `ssh` gives, or nothing.
     pub ssh_command: str = ""
@@ -270,6 +277,7 @@ pub struct Shown {
     /// The highest line the record had when it was last read.
     priv newest: u64 = 0
     priv looked: Looked = Looked {}
+    priv window_filter: ravine.presenter.Filter = ravine.presenter.Filter {}
 }
 
 /// Nothing read of any computer.
@@ -279,6 +287,7 @@ priv fn nothing_shown() -> Shown {
         bench: ravine.workspace.Bench.of([ravine.workspace.Stretch { computer: 0, name: "", from_ns: 0, to_ns: 1 }], .None)
         window: ravine.workspace.Window.of(0, 0, no_rows(), 0)
         diff: ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false }
+        hosts_kept: ravine.presenter.Kept<ravine.presenter.HostLists> { is_shown: false }
     }
 }
 
@@ -312,7 +321,7 @@ priv fn asks_beside(s: ravine.state.State, projection: ravine.presenter.Projecti
     let asks: Vec<ravine.presenter.Ask> = [.SshInfo(ravine.presenter.OfComputer { computer })]
     for parent in above(projection, computer) { asks.push(.Checkpoints(ravine.presenter.OfComputer { computer: parent })) }
     if s.lens == .Traffic { asks.push(.Panels) }
-    if s.dock == .Some(.Boundary) && s.overlay != .Some(.Extensions) { asks.push(.Extensions) }
+    if (s.dock == .Some(.Boundary) || s.dock is .Some(.Secrets { .. })) && s.overlay != .Some(.Extensions) { asks.push(.Extensions) }
     if s.lens == .Diff && diff_span(s, projection, shown, computer) is .Some(span) {
         if s.span == .Live || ends(s.span).0 == 0 { asks.push(.Diff(ravine.presenter.Between { computer, from: span.from, to: span.to })) }
     }
@@ -427,16 +436,28 @@ priv fn count_of(s: ravine.state.State, first: u64, answer: ravine.presenter.Rec
 
 /// Whether `window` holds every line that the list draws where it is scrolled to.
 priv fn covers(s: ravine.state.State, window: ravine.workspace.Window) -> bool {
+    if !window.is_paged() && window.answer.is_read { return true }
     let at = s.list_at(s.rows[0], window.count)
     let end = window.first + window.answer.rows.len()
     at.first >= window.first && (at.end <= end || end >= window.count)
 }
 
-/// The lines around those in view of the record's list.
-priv fn read_window(s: ravine.state.State, offset: i64, count: u64, mut scratch: std.bytes.Bytes) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi } {
+/// The lines of the record's list: reads the full held window (`first: 0, count: max(2000, held)`)
+/// whenever the scroll position fits so `!window.is_paged()` enables seamless `>= 3` folding without
+/// 256-line page-flip jumps, falling back to a paged window only past `FULL_WINDOW_CAP`.
+priv fn read_window(s: ravine.state.State, offset: i64, count: u64, meta_held: u64, mut scratch: std.bytes.Bytes) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi } {
     // The end of the list may not be known yet: it is asked for as if it went on past what is in view.
     let query = s.rows_query(std.num.max(count, s.rows[0].top + LINES_BEYOND))?
     let .RecordRows(asked) = query else { return .None }
+    let held_u32: u32 = if meta_held > FULL_WINDOW_CAP.to_u64() { FULL_WINDOW_CAP } else { meta_held.to_u32() }
+    let full_count: u32 = std.num.max(FULL_WINDOW_MIN, held_u32)
+    if s.rows[0].top < full_count.to_u64() {
+        let answer = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
+            host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: 0, count: full_count, filter: asked.filter.clone()
+        }), mut scratch)?
+        let whole = count_of(s, 0, answer)
+        return .Some(ravine.workspace.Window.of(0, whole, answer, offset))
+    }
     let before = std.num.min(LINES_BEFORE, std.u64.saturating_sub(LINES_READ.to_u64(), ravine.state.list_realized(s.viewport_h)))
     let top = std.num.min(s.rows[0].top, asked.first.to_u64() + before)
     let first = top.saturating_sub(before)
@@ -445,43 +466,6 @@ priv fn read_window(s: ravine.state.State, offset: i64, count: u64, mut scratch:
     }), mut scratch)?
     let whole = count_of(s, first, answer)
     .Some(ravine.workspace.Window.of(first, whole, answer, offset))
-}
-
-/// The newest lines of the kinds `kinds` for a specific checkpoint span `(from, to)` (or live when `to == 0`).
-priv fn read_kinds_in(host: u32, computer: u64, from: u64, to: u64, kinds: u64, mut scratch: std.bytes.Bytes) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi } {
-    let filter = ravine.presenter.Filter { kinds: .Some(kinds) }
-    got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { host, computer, from, to, count: LENS_LINES, filter }), mut scratch) ?? no_rows()
-}
-
-/// The newest lines of the kinds `kinds`, for the lens made of them. What is searched for is found in what the
-/// lens makes of them: a line that does not hold it still counts for the host or the call that does.
-priv fn read_kinds(s: ravine.state.State, host: u32, computer: u64, kinds: u64, mut scratch: std.bytes.Bytes) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi } {
-    let (from, to) = ends(s.span)
-    read_kinds_in(host, computer, from, to, kinds, mut scratch)
-}
-
-/// The bits of `ravine.presenter.Filter.kinds` that Network, Traffic and Diff gaps are made of.
-priv const HOST_LINES: u64 = 8
-priv const CALL_LINES: u64 = 3
-priv const GAP_LINES: u64 = 32
-
-/// The first figures of each panel of Traffic that counted something.
-priv fn read_panels(host: u32, computer: u64, refs: [ravine.presenter.PanelRef], mut scratch: std.bytes.Bytes) -> Vec<ravine.workspace.Panel> needs { ravine.presenter.PresenterApi } {
-    let panels: Vec<ravine.workspace.Panel> = []
-    for of in refs {
-        let ask = ravine.presenter.PanelAsk { computer, extension: of.extension.clone(), panel: of.panel.clone() }
-        let .Some(view) = kept<ravine.presenter.PanelView>(aux(host, .Panel(ask)), mut scratch) else { continue }
-        if view.counted == 0 { continue }
-        for widget in view.widgets {
-            if widget.items.is_empty() { continue }
-            for item in widget.items {
-                let value = match item.value { .Str(text) => text.clone(), .Null => "—", _ => std.json.encode(item.value) }
-                panels.push(ravine.workspace.Panel { title: item.label.clone(), value })
-            }
-            break
-        }
-    }
-    panels
 }
 
 /// How many lines came to the list shown since `newest`, of those it lists.
@@ -507,65 +491,437 @@ priv fn image_of(fleet: ravine.presenter.Fleet) -> Option<ravine.panels.Progress
     .None
 }
 
-// What the docks and the panels read
+// Pre-formatted read caches for P1 (Boundary dock & Extensions inspector) and P3 (Spine, Secrets, Servers)
 
-/// The extensions as the panel of them lists them, for `computer`.
-priv fn catalog_of(list: ravine.presenter.ExtensionList, projection: Option<view ravine.presenter.Projection>, computer: Option<u64>) -> Vec<ravine.panels.Entry> {
-    [
-        ravine.panels.Entry {
-            id: of.id.clone(), name: if of.name is .Some(name) { name.clone() } else { of.id.clone() }
-            digest: if of.digest is .Some(digest) { digest.clone() } else { "" }
-            is_imported: of.origin == .Imported, on: installed(projection, computer, of.id)
+/// Cached pre-formatted strings and display slices for `ravine.boundary_dock.draw` (zero warm allocations).
+pub struct BoundaryCache {
+    pub offline_text: str = ""
+    pub held_text: str = ""
+    pub host_rows: Vec<ravine.boundary_reads.BoundaryHostRow> = []
+    pub rule_rows: Vec<ravine.boundary_reads.BoundaryRuleRow> = []
+    pub pending_host_ghosts: Vec<ravine.boundary_dock.GhostItem> = []
+    pub host_presets: Vec<ravine.presets.ExtensionPresetOption> = []
+    pub hosts_problem: str = ""
+    pub ports: Vec<ravine.boundary_reads.PortDisplay> = []
+    pub port_grants: Vec<ravine.boundary_reads.PortGrantDisplay> = []
+    pub listeners: Vec<ravine.boundary_reads.ListenerDisplay> = []
+    pub listeners_more_label: str = ""
+    pub opening_port_ghosts: Vec<ravine.boundary_dock.GhostItem> = []
+    pub ports_problem: str = ""
+    pub services_title: str = ""
+    pub services_none: str = ""
+    pub services: Vec<ravine.boundary_reads.ServiceItem> = []
+    pub service_ghosts: Vec<ravine.boundary_dock.GhostItem> = []
+    pub services_problem: str = ""
+    pub attachments: Vec<ravine.boundary_dock.AttachmentItem> = []
+    pub attachment_ghosts: Vec<ravine.boundary_dock.GhostItem> = []
+    pub attach_needs: Option<ravine.presets.AttachNeeds> = .None
+    pub attach_allow_label: str = ""
+    pub attach_read_label: str = ""
+    pub secrets_problem: str = ""
+    pub installed_extensions: Vec<ravine.boundary_dock.InstalledExtensionItem> = []
+    pub preset_grant_kept_text: str = ""
+    pub preset_grant_kept_all_calls: bool = false
+    pub extensions_problem: str = ""
+    pub preview_key_busy: bool = false
+    pub scroll_metrics: ravine.extensions_panel.ScrollMetrics = ravine.extensions_panel.ScrollMetrics {}
+}
+
+/// Cached pre-formatted strings and display slices for `ravine.extensions_panel.draw` (zero warm allocations).
+pub struct ExtensionsCache {
+    pub host: u32 = 0
+    pub computers: Vec<ravine.extensions_panel.ComputerChoice> = []
+    pub list_loaded: bool = false
+    pub list_error: str = ""
+    pub store_loaded: bool = true
+    pub store_refused: str = ""
+    pub counts_text: str = ""
+    pub rows: Vec<ravine.boundary_reads.ExtensionCatalogItem> = []
+    pub inspect: Option<ravine.boundary_reads.InspectDisplay> = .None
+    pub inspect_loading: bool = false
+    pub inspect_error: str = ""
+    pub target_status_line: str = ""
+    pub action_problem: str = ""
+    pub service_grant_problem: str = ""
+    pub changed_since_shown: bool = false
+    pub granting_kept_text: str = ""
+    pub granting_kept_all_calls: bool = false
+    pub list_scroll_metrics: ravine.extensions_panel.ScrollMetrics = ravine.extensions_panel.ScrollMetrics {}
+    pub detail_scroll_metrics: ravine.extensions_panel.ScrollMetrics = ravine.extensions_panel.ScrollMetrics {}
+    pub file_pane_rect: Option<ui.Rect> = .None
+}
+
+priv fn latest_action_problem(actions: ravine.presenter.Actions, computer: u64, what: ravine.presenter.KeyWhat) -> str {
+    let i = actions.ended.len()
+    while i > 0 {
+        i -= 1
+        let a = actions.ended[i]
+        if a.key.what != what || (computer != 0 && a.key.computer != computer) { continue }
+        if a.is_past { return "" }
+        if a.end is .Some(.Refused) | .Some(.Failed) {
+            return ravine.boundary_reads.read_error_message(a.code)
         }
-        for of in list.extensions
-    ]
+        return ""
+    }
+    ""
 }
 
-/// How `computer` has the extension `id`: not at all, on or off.
-priv fn installed(projection: Option<view ravine.presenter.Projection>, computer: Option<u64>, id: str) -> Option<bool> {
-    let (.Some(state), .Some(of)) = (projection, computer) else { return .None }
-    for row in state.extensions { if row.computer == of && row.id == id { return .Some(row.enabled) } }
-    .None
+priv fn secret_name_by_id(secrets: [ravine.presenter.SecretSummary], id: u64) -> str {
+    for s in secrets { if s.id == id { return s.name.clone() } }
+    "secret #$id"
 }
 
-/// What installing the extension whose exact id is `id` would change.
-priv fn detail_of(list: ravine.presenter.ExtensionList, id: Option<view str>) -> Option<ravine.panels.Detail> {
-    let key = id?
-    for of in list.extensions {
-        if of.id != key { continue }
-        let .Some(grants) = of.grants else { return .None }
-        return .Some(ravine.panels.Detail {
-            allows: grants.hosts_to_allow.clone(), reads: grants.hosts_to_read.clone()
-            rules: grants.rules.allow + grants.rules.hold + grants.rules.deny
+priv fn build_boundary_cache(mut app: App) {
+    let cache = BoundaryCache { scroll_metrics: app.boundary_cache.scroll_metrics }
+    let host = app.host()
+    let remote = remote_host_of(app.fleet, host)
+    let is_live = app.fleet.hosts.any { h => h.index == host && h.is_followed && h.phase == .Live }
+    if !is_live {
+        cache.offline_text = match remote {
+            .Some(name) => "Not connected to $name. Changes cannot be sent until it reconnects."
+            .None => "Ravine's engine is not running. Changes cannot be sent until it reconnects."
+        }
+    }
+    cache.services_title = ravine.presets.service_copy_on_host(remote, ravine.copy.HOSTS_SERVICE_TITLE)
+    cache.services_none = ravine.presets.service_copy_on_host(remote, ravine.copy.HOSTS_SERVICE_NONE)
+    let .Some(id) = app.computer() else {
+        app.boundary_cache = move cache
+        return
+    }
+    let .Some(engine) = app.engine() else {
+        app.boundary_cache = move cache
+        return
+    }
+    let .Some(row) = engine.projection.computer(id) else {
+        app.boundary_cache = move cache
+        return
+    }
+    let held_count: u64 = 0
+    for line in engine.projection.ask_lines {
+        if line.computer == id && line.status == .Held { held_count += 1 }
+    }
+    if held_count > 0 {
+        cache.held_text = if held_count == 1 { "1 request waiting for your answer." } else { "$held_count requests waiting for your answer." }
+    }
+    cache.host_rows = ravine.boundary_reads.boundary_host_rows(row, engine.projection.rules)
+    cache.rule_rows = ravine.boundary_reads.boundary_rule_rows(id, engine.projection.rules)
+    cache.host_presets = ravine.presets.host_preset_options(.Some(app.extensions))
+    for u in engine.actions.under_way {
+        if u.key.computer != id { continue }
+        match u.key.what {
+            .Host => if !(cache.host_rows.any { r => r.host == u.key.name }) {
+                cache.pending_host_ghosts.push(ravine.boundary_dock.GhostItem { progress: "Allowing…", subject: u.key.name.clone() })
+            }
+            .NewPort => cache.opening_port_ghosts.push(ravine.boundary_dock.GhostItem {
+                progress: "Opening port…", subject: if u.key.id > 0 { "${u.key.id}" } else { "" }
+            })
+            .Service => if !(row.services.any { sv => sv.port.to_u64() == u.key.id }) {
+                cache.service_ghosts.push(ravine.boundary_dock.GhostItem {
+                    progress: "Granting service…", subject: if u.key.id > 0 { "port ${u.key.id}" } else { u.key.name.clone() }
+                })
+            }
+            .Attachment => if !(engine.projection.attachments.any { a => a.computer == id && a.secret == u.key.id }) {
+                cache.attachment_ghosts.push(ravine.boundary_dock.GhostItem {
+                    progress: "Attaching…", subject: secret_name_by_id(app.secrets, u.key.id)
+                })
+            }
+            _ => {}
+        }
+    }
+    cache.hosts_problem = latest_action_problem(engine.actions, id, .Host)
+    if cache.hosts_problem.is_empty() { cache.hosts_problem = latest_action_problem(engine.actions, id, .NetworkMode) }
+
+    cache.ports = ravine.boundary_reads.port_displays(engine.projection.ports, engine.projection.listeners, id, remote)
+    cache.port_grants = ravine.boundary_reads.port_grant_displays(engine.projection.port_grants, id)
+    cache.listeners = ravine.boundary_reads.listener_displays(engine.projection.listeners, engine.projection.ports, id)
+    if cache.listeners.len() > ravine.boundary_reads.LISTENERS_DEFAULT_SHOWN {
+        let extra = cache.listeners.len() - ravine.boundary_reads.LISTENERS_DEFAULT_SHOWN
+        cache.listeners_more_label = "$extra ${ravine.copy.PORTS_MORE}"
+    }
+    cache.ports_problem = latest_action_problem(engine.actions, id, .Port)
+    if cache.ports_problem.is_empty() { cache.ports_problem = latest_action_problem(engine.actions, id, .NewPort) }
+    if cache.ports_problem.is_empty() { cache.ports_problem = latest_action_problem(engine.actions, id, .PortGrant) }
+
+    cache.services = ravine.boundary_reads.service_items_of(row, engine.projection.rules)
+    cache.services_problem = latest_action_problem(engine.actions, id, .Service)
+    if cache.services_problem.is_empty() { cache.services_problem = latest_action_problem(engine.actions, id, .Rule) }
+
+    for a in engine.projection.attachments {
+        if a.computer != id { continue }
+        cache.attachments.push(ravine.boundary_dock.AttachmentItem {
+            secret: a.secret
+            secret_name: secret_name_by_id(app.secrets, a.secret)
+            env_var: a.env_var.clone()
+            is_detaching: engine.actions.is_under_way(.Attachment, id, a.secret)
         })
     }
-    .None
-}
-
-/// Standing non-service network rules of `computer`, pre-formatted so warm frames allocate nothing.
-pub fn rules_of(projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.StandingRule> {
-    let out: Vec<ravine.dock.StandingRule> = []
-    for row in projection.rules {
-        if row.computer != computer || row.rule.service != 0 { continue }
-        let r = row.rule
-        let detail: str = match r.tool {
-            .Equals { data } => "tool: $data"
-            .VersionedPrefix { data } => "tool: $data…"
-            .Any => "every tool"
-            .None => if !r.method.is_empty() && !r.path.is_empty() { "${r.method} ${r.path}" }
-                else if !r.method.is_empty() { r.method.clone() }
-                else if !r.path.is_empty() { r.path.clone() }
-                else { "" }
+    if app.boundary_draft.attach_secret is .Some(sid) {
+        for sec in app.secrets {
+            if sec.id != sid { continue }
+            let needs = ravine.presets.AttachNeeds.of(sec.allowed_hosts, row, engine.projection.rules)
+            if !needs.allow.is_empty() {
+                cache.attach_allow_label = "Also allow ${std.text.join(needs.allow, ", ")}"
+            }
+            if !needs.read.is_empty() {
+                cache.attach_read_label = "Also read ${std.text.join(needs.read, ", ")}"
+            }
+            cache.attach_needs = .Some(move needs)
+            break
         }
-        let is_whole_host = r.method.is_empty() && r.path.is_empty() && r.tool == .None && !r.host.is_empty()
-        let summary = if detail.is_empty() { r.host.clone() }
-            else if r.host.is_empty() { detail.clone() }
-            else { "${r.host} · $detail" }
-        out.push(ravine.dock.StandingRule {
-            id: r.id.clone(), host: r.host.clone(), action: r.action, detail, summary, is_whole_host, extension: r.extension.clone()
+    }
+    cache.secrets_problem = latest_action_problem(engine.actions, id, .Attachment)
+
+    let svc_tpl = ravine.presets.service_copy_on_host(remote, ravine.copy.EXTENSIONS_SERVICE_PRESET)
+    let step_tpl = ravine.presets.service_copy_on_host(remote, ravine.copy.EXTENSIONS_SERVICE_GRANT_STEP)
+    for erow in engine.projection.extensions {
+        if erow.computer != id { continue }
+        let (name, digest, origin) = (erow.id.clone(), "", ravine.presenter.ExtensionOrigin.Shipped)
+        let presets: Vec<ravine.boundary_reads.ServicePresetDisplay> = []
+        for ext in app.extensions.extensions {
+            if ext.id != erow.id { continue }
+            if ext.name is .Some(n) { name = n.clone() }
+            if ext.digest is .Some(d) { digest = d.clone() }
+            origin = ext.origin
+            if ext.grants is .Some(grants) {
+                for sv in grants.services {
+                    let asks_text = std.text.replace(std.text.replace(svc_tpl, "{port}", "${sv.port}"), "{name}", sv.name)
+                    let step_text = std.text.replace(std.text.replace(step_tpl, "{computer}", row.name), "{port}", "${sv.port}")
+                    presets.push(ravine.boundary_reads.ServicePresetDisplay {
+                        id: sv.id.clone(), name: sv.name.clone()
+                        grant_name: ravine.presets.service_preset_grant_name(sv.id, sv.name, sv.port)
+                        port: sv.port, asks_text, step_text
+                    })
+                }
+            }
+            break
+        }
+        cache.installed_extensions.push(ravine.boundary_dock.InstalledExtensionItem {
+            id: erow.id.clone(), name, digest, origin, is_enabled: erow.enabled, presets
         })
     }
-    out
+    if app.boundary_draft.preset_grant_port is .Some((cid, _, pport)) && cid == id {
+        if ravine.presets.service_rules_kept(engine.projection.rules, id, pport) is .Some(info) {
+            cache.preset_grant_kept_text = info.text
+            cache.preset_grant_kept_all_calls = info.all_calls
+        }
+    }
+    cache.extensions_problem = latest_action_problem(engine.actions, id, .ExtensionOn)
+    cache.preview_key_busy = engine.actions.jobs.any { j =>
+        j.what == .PreviewKey && j.state != .Ended
+            && !app.links.waited.any { w => w.id == j.id && w.what is .PreviewKey { of } && !is_preview_current(app, of) }
+    }
+    app.boundary_cache = move cache
+}
+
+priv fn build_extensions_cache(mut app: App) {
+    let cache = ExtensionsCache {
+        list_scroll_metrics: app.ext_cache.list_scroll_metrics
+        detail_scroll_metrics: app.ext_cache.detail_scroll_metrics
+        file_pane_rect: app.ext_cache.file_pane_rect
+    }
+    let computers: Vec<ravine.extensions_panel.ComputerChoice> = []
+    for h in app.fleet.hosts {
+        if !h.is_followed { continue }
+        for c in h.computers {
+            computers.push(ravine.extensions_panel.ComputerChoice {
+                host: h.index, id: c.id, name: c.name.clone(), mode_word: mode_word(c.network_mode)
+            })
+        }
+    }
+    let active_computer: Option<(u32, u64)> = match app.s.place {
+        .Workspace { host, computer } => .Some((host, computer))
+        .Overview => .None
+    }
+    let target: Option<(u32, u64)> = if app.ext_draft.target_computer is .Some((th, tc)) && computers.any({ ch => ch.host == th && ch.id == tc }) {
+        .Some((th, tc))
+    } else if active_computer is .Some((ah, ac)) && computers.any({ ch => ch.host == ah && ch.id == ac }) {
+        .Some((ah, ac))
+    } else if !computers.is_empty() {
+        .Some((computers[0].host, computers[0].id))
+    } else {
+        .None
+    }
+    let target_host = if target is .Some((h, _)) { h } else { app.host() }
+    let target_comp: Option<u64> = if target is .Some((_, c)) { .Some(c) } else { .None }
+    cache.host = target_host
+    cache.computers = move computers
+
+    let engine = ravine.presenter.engine_of(app.engines, target_host)
+    let proj_view: Option<view ravine.presenter.Projection> = if engine is .Some(e) { .Some(e.projection) } else { .None }
+    if app.ext_list_kept.value is .Some(list) {
+        cache.list_loaded = true
+        cache.store_loaded = list.store.loaded
+        cache.store_refused = if list.store.refused is .Some(r) { r.clone() } else { "" }
+        cache.rows = ravine.boundary_reads.extension_catalog_rows(.Some(list), proj_view, target_comp)
+    } else {
+        cache.list_loaded = false
+        cache.list_error = if app.ext_list_kept.code != 0 { ravine.boundary_reads.read_error_message(app.ext_list_kept.code) } else { "" }
+        if !app.extensions.extensions.is_empty() {
+            cache.list_loaded = true
+            cache.rows = ravine.boundary_reads.extension_catalog_rows(.Some(app.extensions), proj_view, target_comp)
+        } else {
+            cache.rows = ravine.boundary_reads.extension_catalog_rows(.None, proj_view, target_comp)
+        }
+    }
+    cache.counts_text = ravine.boundary_reads.extension_counts_text(cache.rows)
+
+    let target_name = if target is .Some((th, tc)) { app.s.computer_name(th, tc).to_owned() } else { "" }
+    let remote = remote_host_of(app.fleet, target_host)
+    if app.ext_inspect_kept.value is .Some(insp) {
+        cache.inspect = .Some(ravine.boundary_reads.format_extension_inspect(insp, target_name, remote))
+        cache.inspect_loading = false
+        cache.inspect_error = ""
+    } else if app.ext_inspect_kept.code != 0 {
+        cache.inspect_loading = false
+        cache.inspect_error = ravine.boundary_reads.read_error_message(app.ext_inspect_kept.code)
+    } else {
+        cache.inspect_loading = app.s.selected_extension is .Some(_)
+    }
+
+    let sel_id: Option<str> = if app.ext_draft.selected_id is .Some(id) {
+        .Some(id.clone())
+    } else if app.s.selected_extension is .Some(id) {
+        .Some(id.clone())
+    } else if !cache.rows.is_empty() {
+        .Some(cache.rows[0].id.clone())
+    } else {
+        .None
+    }
+    if sel_id is .Some(sid) {
+        if target is .Some((_, tc)) {
+            for r in cache.rows {
+                if r.id != sid { continue }
+                if !r.status_word.is_empty() && !target_name.is_empty() {
+                    cache.target_status_line = "${r.status_word} on $target_name"
+                }
+                break
+            }
+        }
+        if engine is .Some(e) {
+            let shown_digest: Option<view str> = if cache.inspect is .Some(insp) && insp.id == sid { .Some(insp.digest) } else { .None }
+            if ravine.boundary_reads.extension_action_problem(e.actions, target_comp, sid, shown_digest) is .Some((prob, is_stale)) {
+                cache.action_problem = prob
+                cache.changed_since_shown = is_stale
+            } else {
+                cache.changed_since_shown = ravine.boundary_reads.has_changed_since_shown(e.actions, target_comp, sid, shown_digest)
+            }
+            if target_comp is .Some(tc) {
+                cache.service_grant_problem = latest_action_problem(e.actions, tc, .Service)
+            }
+        }
+    }
+    if app.ext_draft.granting_service is .Some(pg) && engine is .Some(e) && pg.host == target_host {
+        if ravine.presets.service_rules_kept(e.projection.rules, pg.computer, pg.port) is .Some(info) {
+            cache.granting_kept_text = info.text
+            cache.granting_kept_all_calls = info.all_calls
+        }
+    }
+    app.ext_cache = move cache
+}
+
+priv fn build_secrets_cache(mut app: App) {
+    let host = app.host()
+    let host_name: Option<str> = match remote_host_of(app.fleet, host) {
+        .Some(n) => .Some(n.to_owned())
+        .None => .None
+    }
+    let active_name: str = if app.engine() is .Some(e) && app.computer() is .Some(cid) && e.projection.computer(cid) is .Some(r) {
+        r.name.clone()
+    } else { "" }
+    let computers: [ravine.presenter.ComputerRow] = if app.engine() is .Some(e) { e.projection.computers } else { app.no_computers }
+    let attachments: [ravine.presenter.AttachmentRow] = if app.engine() is .Some(e) { e.projection.attachments } else { app.no_attachments }
+    app.secrets_model = ravine.secrets_dock.build_model(
+        app.secrets, attachments, computers, app.extensions.extensions, host_name, active_name,
+    )
+}
+
+priv fn to_spine_ssh_link(link: ravine.panels.Link) -> ravine.spine.SshLinkState {
+    match link { .On => .On, .Off => .Off, .Blocked => .Blocked }
+}
+
+priv fn to_servers_mac_link(link: ravine.panels.Link) -> ravine.servers_panel.MacLink {
+    match link { .On => .On, .Off => .Off, .Blocked => .Blocked }
+}
+
+priv fn build_spine_cache(mut app: App) {
+    let .Workspace { host, computer } = app.s.place else { return }
+    let .Some(engine) = ravine.presenter.engine_of(app.engines, host) else { return }
+    let .Some(row) = engine.projection.computer(computer) else { return }
+    let host_opt: Option<view ravine.presenter.FleetHost> = for h in app.fleet.hosts {
+        if h.index == host { break .Some(h) }
+    } else { .None }
+    let .Some(fhost) = host_opt else { return }
+    let cp_rows: Vec<ravine.presenter.CheckpointRow> = []
+    for stretch in app.shown.bench.stretches {
+        for cp in stretch.checkpoints { cp_rows.push(cp.clone()) }
+    }
+    let parent_name = if row.parent_computer is .Some(pid) && engine.projection.computer(pid) is .Some(prow) {
+        prow.name.clone()
+    } else { "" }
+    let ssh_view: Option<view ravine.presenter.SshInfo> = if app.shown.ssh is .Some(info) { .Some(info) } else { .None }
+    app.spine_model = ravine.spine.build_model(
+        app.s, fhost, row, app.shown.bench.checkpoints, cp_rows, parent_name,
+        engine.actions.imports, ssh_view, to_spine_ssh_link(app.links.ssh),
+        app.links.ssh_conf_path, app.data, app.spine_draft,
+    )
+    app.spine_model.live_detail = if row.state == .Running && app.shown.meta.lines > 0 {
+        "${ravine.parts.grouped(app.shown.meta.lines.to_u64())} lines"
+    } else if row.state == .Paused {
+        ravine.copy.STATE_WORDS_PAUSED.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn build_servers_cache(mut app: App) needs { ravine.presenter.MacShellApi } {
+    let local_ver = ravine.servers_panel.local_app_version()
+    let ver_json = ravine.presenter.MacShellApi.version_info()
+    let local_proto: u16 = match try std.json.Cursor.new(ver_json).opt_u64("v") {
+        .Ok(.Some(v)) => v.to_u16()
+        _ => 0
+    }
+    let summaries: Vec<ravine.servers_panel.ServerSummary> = []
+    for h in app.fleet.hosts {
+        if !h.is_followed { continue }
+        let is_remote = h.name is .Some(_)
+        let hname = if h.name is .Some(n) { n.clone() } else { ravine.copy.ONBOARDING_THIS_MAC }
+        let entry = server_of(app.links, h.index)
+        let ssh_target = if entry is .Some(e) { e.ssh_target.clone() } else { "" }
+        let remote_data_dir: Option<str> = if entry is .Some(e) { e.remote_data_dir.clone() } else { .None }
+        let remote_ravine_path: Option<str> = if entry is .Some(e) { e.remote_ravine_path.clone() } else { .None }
+        let is_updating = app.links.waited.any { w => w.what is .Update { name } && name == hname }
+        let ravine_version = if h.engine_version is .Some(v) { "v$v" } else if !is_remote { local_ver.clone() } else { "" }
+        let is_newer = h.code == 2 || (h.engine_version is .Some(v) && local_proto > 0 && v > local_proto)
+        summaries.push(ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+            host: h.index, name: hname, ssh_target, remote_data_dir, remote_ravine_path
+            is_live: h.phase == .Live, is_linux: is_remote, ravine_version
+            computers_count: h.computers.len(), is_updating, is_newer_than_mac: is_newer
+        }))
+    }
+    let inc = if app.links.ssh_conf_path.is_empty() {
+        "Include ${app.data}/ssh/ravine.conf"
+    } else {
+        "Include ${app.links.ssh_conf_path}"
+    }
+    app.servers_model = ravine.servers_panel.ServersModel {
+        servers: summaries
+        ssh_link: to_servers_mac_link(app.links.ssh)
+        cli_link: to_servers_mac_link(app.links.cli)
+        ssh_include_line: inc
+        local_version: local_ver
+    }
+}
+
+priv fn build_link_plain_checks(mut app: App) needs { ravine.presenter.MacShellApi } {
+    let checks: Vec<ravine.chrome.LinkPlainCheck> = []
+    for e in app.engines {
+        for link in e.projection.links {
+            checks.push(ravine.chrome.LinkPlainCheck {
+                host: e.host, link: link.id, plain_host: ravine.chrome.check_link_plain(link.url)
+            })
+        }
+    }
+    app.link_plain_checks = move checks
 }
 
 /// Whether `s` is a valid SSH host/computer alias (`engine/src/ssh/names.zig:validAlias`): 1..=32 bytes of
@@ -618,53 +974,6 @@ pub fn safe_ssh_command(host: ravine.presenter.FleetHost, ssh: ravine.presenter.
     if ssh_link == .On && ssh.config_installed { return "ssh $alias" }
     if !valid_conf_path(fallback_conf) { return "" }
     "ssh -F \"$fallback_conf\" $alias"
-}
-
-/// The programs of this Mac that `computer` may reach, and how many rules decide the calls of each.
-priv fn services_of(projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.Service> {
-    let .Some(row) = projection.computer(computer) else { return [] }
-    let services: Vec<ravine.dock.Service> = []
-    for of in row.services {
-        let (rules, passes_all): (u32, bool) = (0, false)
-        for rule in projection.rules {
-            if rule.computer != computer || rule.rule.service != of.port { continue }
-            rules += 1
-            if rule.rule.method.is_empty() && rule.rule.path.is_empty() { passes_all = true }
-        }
-        services.push(ravine.dock.Service { port: of.port, name: of.name.clone(), rules, all_calls: passes_all })
-    }
-    services
-}
-
-/// The services that the extensions installed on `computer` ask for.
-priv fn presets_of(list: ravine.presenter.ExtensionList, projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.Preset> {
-    let presets: Vec<ravine.dock.Preset> = []
-    for of in list.extensions {
-        if installed(.Some(projection), .Some(computer), of.id) is .None { continue }
-        if of.grants is .Some(grants) {
-            for service in grants.services {
-                let id = ravine.dock.service_grant_name(service.id, service.name, service.port)
-                presets.push(ravine.dock.Preset { id, port: service.port, name: service.name.clone() })
-            }
-        }
-    }
-    presets
-}
-
-/// The extensions of `computer` as its boundary shows them.
-priv fn extensions_of(list: ravine.presenter.ExtensionList, projection: ravine.presenter.Projection, computer: u64) -> Vec<ravine.dock.Extension> {
-    let extensions: Vec<ravine.dock.Extension> = []
-    for row in projection.extensions {
-        if row.computer != computer { continue }
-        let (name, digest) = (row.id.clone(), "")
-        for of in list.extensions {
-            if of.id != row.id { continue }
-            if of.name is .Some(found) { name = found.clone() }
-            if of.digest is .Some(found) { digest = found.clone() }
-        }
-        extensions.push(ravine.dock.Extension { id: row.id.clone(), name, digest, is_enabled: row.enabled })
-    }
-    extensions
 }
 
 /// One checkpoint loaded for Jump to, with the host and computer it belongs to.

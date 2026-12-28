@@ -134,6 +134,7 @@ pub struct Data {
     pub extensions_problem: view str
     // Engine actions, scroll metrics & clock
     pub actions: view ravine.presenter.Actions
+    pub preview_key_busy: Option<bool> = .None
     pub scroll_metrics: ravine.extensions_panel.ScrollMetrics = ravine.extensions_panel.ScrollMetrics {}
     pub now_ns: u64 = 0
 }
@@ -236,7 +237,11 @@ priv fn preview_is_busy(data: Data, computer: u64, guest_port: u16) -> bool {
         || data.actions.is_under_way(.NewPort, computer, 0) {
         return true
     }
-    if (data.actions.jobs.any { j => j.what == .PreviewKey && j.state != .Ended }) {
+    let key_busy = match data.preview_key_busy {
+        .Some(v) => v
+        .None => data.actions.jobs.any { j => j.what == .PreviewKey && j.state != .Ended }
+    }
+    if key_busy {
         return true
     }
     for pd in data.ports {

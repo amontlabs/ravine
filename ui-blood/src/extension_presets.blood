@@ -740,33 +740,3 @@ pub fn AttachNeeds.of(
     }
     AttachNeeds { read, allow, closed: computer.network_mode == .Closed }
 }
-
-/// Which host boundary updates the user explicitly ticked to apply while attaching a secret.
-@derive(Copy, Eq, Show)
-pub struct AttachApply {
-    pub allow: bool = false
-    pub read: bool = false
-}
-
-/// Ordered calls to allow ticked hosts, read ticked hosts, and attach `secret` under `env_var`.
-pub fn AttachNeeds.steps(
-    n: AttachNeeds,
-    secret: u64,
-    computer: u64,
-    env_var: str,
-    apply: AttachApply,
-) -> Vec<ravine.presenter.Call> {
-    let out: Vec<ravine.presenter.Call> = []
-    if apply.allow {
-        for h in n.allow {
-            out.push(.Network(.AllowHost(ravine.presenter.HostChange { computer, host: h.clone() })))
-        }
-    }
-    if apply.read {
-        for h in n.read {
-            out.push(.Network(.ReadHost(ravine.presenter.HostChange { computer, host: h.clone() })))
-        }
-    }
-    out.push(.Secrets(.Attach(ravine.presenter.Attachment { secret, computer, env_var: env_var.clone() })))
-    out
-}

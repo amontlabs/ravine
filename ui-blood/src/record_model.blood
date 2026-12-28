@@ -957,9 +957,9 @@ pub struct Inspected {
     pub jump_traffic: bool = false
 }
 
-/// Returns the decoded matcher opinion attached to `inspected`, if any.
-pub fn Inspected.opinion(inspected: Inspected) -> Option<MatcherOpinion> {
-    if inspected.opinions.is_empty() { .None } else { .Some(inspected.opinions[0].clone()) }
+/// Returns the decoded matcher opinion attached to `inspected`, if any (zero-alloc view borrow).
+pub fn Inspected.opinion(inspected: Inspected) -> Option<view MatcherOpinion> {
+    if inspected.opinions.is_empty() { .None } else { .Some(inspected.opinions[0]) }
 }
 
 pub fn Inspected.of(move answer: ravine.presenter.InspectedLine, utc_offset_s: i64) -> Inspected {
@@ -1245,9 +1245,6 @@ pub fn host_totals_at(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -
     }
     totals
 }
-
-/// The hosts of `lines`, sorted most-reached first (tie-broken alphabetically) at UTC.
-pub fn host_totals(lines: [ravine.presenter.RecordLine]) -> Vec<HostTotal> { host_totals_at(lines, 0) }
 
 /// Whether a search for `query` finds the host.
 pub fn host_matches(total: HostTotal, query: str) -> bool { contains_ci(total.host, query) }
@@ -1889,9 +1886,6 @@ pub fn exchanges_at(lines: [ravine.presenter.RecordLine], words: [Words], utc_of
     }
     ordered
 }
-
-/// The model calls of `lines`, the latest first (at UTC).
-pub fn exchanges(lines: [ravine.presenter.RecordLine], words: [Words]) -> Vec<Exchange> { exchanges_at(lines, words, 0) }
 
 /// Returns the single non-empty value if all non-empty items agree, or `""` when none exist or values disagree.
 priv fn shared_non_empty(vals: [str]) -> str {

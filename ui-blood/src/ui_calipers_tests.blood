@@ -23,7 +23,12 @@ priv enum Msg {
     Chrome(ravine.chrome.Event)
     Overview(ravine.overview.Event)
     Workspace(ravine.workspace.Event)
-    Dock(ravine.dock.Event)
+    Spine(ravine.spine.Event)
+    BoundaryDock(ravine.boundary_dock.Event)
+    SecretsDock(ravine.secrets_dock.Event)
+    ExtensionsPanel(ravine.extensions_panel.Event)
+    ServersPanel(ravine.servers_panel.Event)
+    NewComputerPanel(ravine.new_computer_panel.Event)
     Panels(ravine.panels.Event)
 }
 
@@ -41,7 +46,18 @@ priv struct CaliperApp {
     history: Vec<ravine.overview.Entry>
     overview: ravine.overview.Screen
     workspace: ravine.workspace.Screen
-    drafts: ravine.dock.Drafts
+    spine_model: ravine.spine.SpineModel
+    spine_draft: ravine.spine.Drafts
+    boundary_draft: ravine.boundary_dock.Draft
+    secrets_model: ravine.secrets_dock.SecretsModel
+    secrets_draft: ravine.secrets_dock.Drafts
+    ext_draft: ravine.extensions_panel.Draft
+    ext_rows: Vec<ravine.boundary_reads.ExtensionCatalogItem>
+    ext_computers: Vec<ravine.extensions_panel.ComputerChoice>
+    servers_model: ravine.servers_panel.ServersModel
+    servers_draft: ravine.servers_panel.Drafts
+    new_comp: ravine.new_computer_panel.Drafts
+    recipe_items: Vec<ravine.new_computer_panel.RecipeItem>
     panel: ravine.panels.Drafts
     chamber: ravine.workspace.Chamber
     bench: ravine.workspace.Bench
@@ -53,12 +69,23 @@ priv struct CaliperApp {
     totals: Vec<ravine.workspace.HostTotal>
     exchanges: Vec<ravine.workspace.Exchange>
     panels: Vec<ravine.workspace.Panel>
-    lists: Option<ravine.presenter.HostLists>
-    rules: Vec<ravine.dock.StandingRule>
-    services: Vec<ravine.dock.Service>
-    presets: Vec<ravine.dock.Preset>
+    host_rows: Vec<ravine.boundary_reads.BoundaryHostRow>
+    rule_rows: Vec<ravine.boundary_reads.BoundaryRuleRow>
+    seen: ravine.boundary_reads.SeenState
+    ports: Vec<ravine.boundary_reads.PortDisplay>
+    services: Vec<ravine.boundary_reads.ServiceItem>
     secrets: Vec<ravine.presenter.SecretSummary>
-    extensions: Vec<ravine.dock.Extension>
+    attachments: Vec<ravine.boundary_dock.AttachmentItem>
+    installed_extensions: Vec<ravine.boundary_dock.InstalledExtensionItem>
+    no_ghosts: Vec<ravine.boundary_dock.GhostItem> = []
+    no_presets: Vec<ravine.presets.ExtensionPresetOption> = []
+    no_port_grants: Vec<ravine.boundary_reads.PortGrantDisplay> = []
+    no_listeners: Vec<ravine.boundary_reads.ListenerDisplay> = []
+    empty_str: str = ""
+    services_title: str = ravine.copy.HOSTS_SERVICE_TITLE
+    services_none: str = ravine.copy.HOSTS_SERVICE_NONE
+    ext_counts: str = "1 shipped"
+    ext_status: str = "Enabled on api-refactor"
     catalog: Vec<ravine.panels.Entry>
     jump: Vec<ravine.panels.JumpItem>
     recipes: Vec<ravine.panels.Recipe>
@@ -137,9 +164,9 @@ priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
     let _ = ravine.state.reduce(mut s, .Fleet(ravine.state.seen(fleet)))
     let _ = ravine.state.reduce(mut s, .Resized(ui.WindowInfo { w: 1280.0, h: 720.0, scale: 2.0, focused: true }))
     let (rows, inspected) = build_sample_records()
-    let totals = ravine.workspace.host_totals(rows.rows)
+    let totals = ravine.workspace.host_totals_at(rows.rows, 0)
     let window = ravine.workspace.Window.of(0, 5, rows, 0)
-    let exchanges = ravine.workspace.exchanges(window.answer.rows, window.words)
+    let exchanges = ravine.workspace.exchanges_at(window.answer.rows, window.words, 0)
     let stretch = ravine.workspace.Stretch {
         computer: 7, name: "api-refactor", from_ns: T0, to_ns: T0 + 30 * MINUTE
         checkpoints: [
@@ -179,25 +206,70 @@ priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
         ravine.panels.JumpItem { title: "api-refactor", detail: "Running", go: .Place(.Workspace { host: 0, computer: 7 }) }
         ravine.panels.JumpItem { title: "Overview", detail: "Every computer", go: .Place(.Overview) }
     ]
-    let rules: Vec<ravine.dock.StandingRule> = [
-        ravine.dock.StandingRule { id: "r1", host: "api.anthropic.com", action: .Allow, detail: "POST /v1/messages", summary: "api.anthropic.com · POST /v1/messages", is_whole_host: false }
+    let host_rows = ravine.boundary_reads.boundary_host_rows(engines[0].projection.computers[0], engines[0].projection.rules)
+    let rule_rows = ravine.boundary_reads.boundary_rule_rows(7, engines[0].projection.rules)
+    let lists_view: Option<view ravine.presenter.HostLists> = if lists is .Some(l) { .Some(l) } else { .None }
+    let seen = ravine.boundary_reads.build_seen(lists_view, [], engines[0].projection.computers[0].hosts, 0, 0)
+    let ports = ravine.boundary_reads.port_displays(engines[0].projection.ports, engines[0].projection.listeners, 7, .None)
+    let services: Vec<ravine.boundary_reads.ServiceItem> = [
+        ravine.boundary_reads.ServiceItem { port: 8080u16, name: "local-dev", address: "127.0.0.1:8080", rules_count_text: "1 rule", all_calls: false, refuses_every_call: false, all_calls_rule_ids: [], limiting_rules: [] }
     ]
-    let services: Vec<ravine.dock.Service> = [ravine.dock.Service { port: 8080u16, name: "local-dev", rules: 1u32, all_calls: false }]
-    let presets: Vec<ravine.dock.Preset> = [ravine.dock.Preset { id: "postgres", port: 5432u16, name: "Postgres" }]
-    let extensions: Vec<ravine.dock.Extension> = [
-        ravine.dock.Extension { id: "ext-git", name: "Git helper", digest: "0000000000000000000000000000000000000000000000000000000000000001", is_enabled: true }
+    let attachments: Vec<ravine.boundary_dock.AttachmentItem> = [
+        ravine.boundary_dock.AttachmentItem { secret: 1, secret_name: "GITHUB_TOKEN", env_var: "GITHUB_TOKEN", is_detaching: false }
+    ]
+    let installed_extensions: Vec<ravine.boundary_dock.InstalledExtensionItem> = [
+        ravine.boundary_dock.InstalledExtensionItem {
+            id: "ext-git", name: "Git helper", digest: "0000000000000000000000000000000000000000000000000000000000000001"
+            origin: .Shipped, is_enabled: true
+        }
+    ]
+    let spine_draft = ravine.spine.Drafts {}
+    let spine_model = ravine.spine.build_model(
+        s, fleet.hosts[0], engines[0].projection.computers[0], bench.checkpoints, [], "",
+        engines[0].actions.imports, .None, .On, "", "", spine_draft,
+    )
+    let secrets_model = ravine.secrets_dock.build_model(
+        secrets, engines[0].projection.attachments, engines[0].projection.computers, [], .None, "api-refactor",
+    )
+    let ext_rows: Vec<ravine.boundary_reads.ExtensionCatalogItem> = [
+        ravine.boundary_reads.ExtensionCatalogItem {
+            id: "ext-git", name: "Git helper", origin: .Shipped, about: "Git helper extension"
+            digest: "0000000000000000000000000000000000000000000000000000000000000001"
+            status_word: "Enabled", can_disable: true
+        }
+    ]
+    let ext_computers: Vec<ravine.extensions_panel.ComputerChoice> = [
+        ravine.extensions_panel.ComputerChoice { host: 0, id: 7, name: "api-refactor", mode_word: "Limited" }
+    ]
+    let servers_model = ravine.servers_panel.ServersModel {
+        servers: [
+            ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+                host: 0, name: ravine.copy.ONBOARDING_THIS_MAC, ssh_target: "", is_live: true, is_linux: false
+                ravine_version: "0.1.0", computers_count: 2
+            })
+        ]
+        ssh_link: .On, cli_link: .On, ssh_include_line: "Include ~/.ravine/ssh/ravine.conf", local_version: "0.1.0"
+    }
+    let recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = [
+        ravine.new_computer_panel.RecipeItem { name: "claude-code", system: "ubuntu-26.04", summary: "ubuntu-26.04 · 2 packages" }
     ]
     let recipes: Vec<ravine.panels.Recipe> = [ravine.panels.Recipe { name: "claude-code", system: "ubuntu-26.04", says: "ubuntu-26.04 · 2 packages" }]
     CaliperApp {
         surface: .Window, size: ui.Size { w: 1280.0, h: 720.0 }
         s, fleet, engines, lanes, counts, history: []
         overview: ravine.overview.Screen {}, workspace: ravine.workspace.Screen.new()
-        drafts: ravine.dock.Drafts.new(), panel: ravine.panels.Drafts.new()
+        spine_model, spine_draft
+        boundary_draft: ravine.boundary_dock.Draft.new()
+        secrets_model, secrets_draft: ravine.secrets_dock.Drafts {}
+        ext_draft: ravine.extensions_panel.Draft.new(), ext_rows, ext_computers
+        servers_model, servers_draft: ravine.servers_panel.Drafts {}
+        new_comp: ravine.new_computer_panel.Drafts {}, recipe_items
+        panel: ravine.panels.Drafts.new()
         chamber: ravine.workspace.Chamber { counts: lane_counts }
         bench, columns: Vec.filled(32u64, ravine.presenter.GrainColumn {})
         window, inspected, diff, diff_gaps: [], totals, exchanges
         panels: [ravine.workspace.Panel { title: "Tokens", value: "4,200" }]
-        lists, rules, services, presets, secrets, extensions
+        host_rows, rule_rows, seen, ports, services, secrets, attachments, installed_extensions
         catalog, jump, recipes, ssh: "ssh api-refactor", toasts: ["Copied"]
     }
 }
@@ -230,19 +302,60 @@ priv fn CaliperApp.workspace_data(app: CaliperApp) -> ravine.workspace.Workspace
     }
 }
 
-priv fn CaliperApp.dock_data(app: CaliperApp) -> ravine.dock.DockData {
+priv fn CaliperApp.spine_data(app: CaliperApp) -> ravine.spine.SpineData {
+    let frame_top = app.frame().stage.y - ravine.theme.LAYOUT_SPINE_HEIGHT
+    ravine.spine.SpineData {
+        frame: ui.Rect.new(0.0, ui.nonneg_f32(frame_top), app.size.w, ravine.theme.LAYOUT_SPINE_HEIGHT)
+        host: 0, host_phase: app.fleet.hosts[0].phase, recorder_state: app.fleet.hosts[0].recorder_state
+        computer: app.engines[0].projection.computers[0]
+        aperture: ravine.parts.aperture_of(app.fleet.hosts[0], app.fleet.hosts[0].computers[0], app.chamber.counts)
+        columns: app.columns, checkpoints: app.bench.checkpoints, damage: app.bench.damage
+        model: app.spine_model, drafts: app.spine_draft
+    }
+}
+
+priv fn CaliperApp.boundary_data(app: CaliperApp) -> ravine.boundary_dock.Data {
     let comp: Option<view ravine.presenter.ComputerRow> = if app.s.place is .Workspace { .. } {
         .Some(app.engines[0].projection.computers[0])
-    } else {
-        .None
+    } else { .None }
+    ravine.boundary_dock.Data {
+        host: 0, is_live: true, remote_host: .None, offline_text: app.empty_str, held_text: app.empty_str
+        computer: comp, highlighted_host: .None
+        host_rows: app.host_rows, rule_rows: app.rule_rows, pending_host_ghosts: app.no_ghosts
+        host_presets: app.no_presets, hosts_problem: app.empty_str, seen: app.seen
+        ports: app.ports, port_grants: app.no_port_grants, listeners: app.no_listeners, listeners_more_label: app.empty_str
+        opening_port_ghosts: app.no_ghosts, ports_problem: app.empty_str
+        services_title: app.services_title, services_none: app.services_none
+        services: app.services, service_ghosts: app.no_ghosts, services_problem: app.empty_str
+        rules: app.engines[0].projection.rules
+        secrets: app.secrets, attachments: app.attachments, attachment_ghosts: app.no_ghosts
+        attach_needs: .None, attach_allow_label: app.empty_str, attach_read_label: app.empty_str
+        all_attachments: app.engines[0].projection.attachments, extension_list: .None, secrets_problem: app.empty_str
+        installed_extensions: app.installed_extensions
+        preset_grant_kept_text: app.empty_str, extensions_problem: app.empty_str
+        actions: app.engines[0].actions
     }
-    let hosts: Option<view ravine.presenter.HostLists> = if app.lists is .Some(l) { .Some(l) } else { .None }
-    ravine.dock.DockData {
-        host: 0, computer: comp, hosts, rules: app.rules
-        ports: app.engines[0].projection.ports, port_grants: app.engines[0].projection.port_grants
-        listeners: app.engines[0].projection.listeners, services: app.services, presets: app.presets, secrets: app.secrets
-        attachments: app.engines[0].projection.attachments, extensions: app.extensions, actions: app.engines[0].actions
-        remote_host: .None, stored: "", drafts: app.drafts
+}
+
+priv fn CaliperApp.secrets_data(app: CaliperApp) -> ravine.secrets_dock.SecretsData {
+    ravine.secrets_dock.SecretsData {
+        host: 0, is_host_live: true, model: app.secrets_model
+        computers: app.engines[0].projection.computers
+        attachments: app.engines[0].projection.attachments
+        rules: app.engines[0].projection.rules, actions: app.engines[0].actions
+        drafts: app.secrets_draft, viewport_height: app.frame().dock.h
+    }
+}
+
+priv fn CaliperApp.ext_data(app: CaliperApp) -> ravine.extensions_panel.Data {
+    ravine.extensions_panel.Data {
+        host: 0, is_live: true, remote_host: .None, computers: app.ext_computers
+        active_computer: .Some((0, 7)), list_loaded: true, list_error: app.empty_str
+        store_loaded: true, store_refused: app.empty_str, counts_text: app.ext_counts, rows: app.ext_rows
+        inspect: .None, inspect_loading: false, inspect_error: app.empty_str
+        target_row: .Some(app.engines[0].projection.computers[0]), target_status_line: app.ext_status
+        rules: app.engines[0].projection.rules, actions: app.engines[0].actions
+        action_problem: app.empty_str, service_grant_problem: app.empty_str, granting_kept_text: app.empty_str
     }
 }
 
@@ -253,6 +366,18 @@ priv fn CaliperApp.panels_data(app: CaliperApp) -> ravine.panels.PanelsData {
         computer: if app.s.place is .Workspace { computer, .. } { .Some(computer) } else { .None }
         ssh: .On, cli: .On, adding: .Idle, add_says: "", uninstalling: .None
         catalog: app.catalog, detail: .None, drafts: app.panel
+    }
+}
+
+priv fn draw_caliper_extensions(app: CaliperApp, look: ravine.parts.Look, mut v: ui.View<Msg>) {
+    let veil = ui.Color.from_rgb(0x000000, if look.appearance.is_dark() { 0.45 } else { 0.25 })
+    v.stack("extensions_overlay", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(veil) }) }) { mut v =>
+        v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.ExtensionsPanel(.State(.Escape)))
+        v.decorative()
+        v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            let _ = ravine.extensions_panel.draw(mut v, app.s, app.ext_data(), app.ext_draft, look) { move e => .ExtensionsPanel(e) }
+        }
     }
 }
 
@@ -267,7 +392,7 @@ priv fn draw_app(app: CaliperApp, mut v: ui.View<Msg>) {
         mut v, app.s, app.chrome(), app.frame(), look, { move e => .Chrome(e) },
         { mut v =>
             if !is_overview {
-                ravine.workspace.draw_spine(mut v, app.s, app.workspace_data(), look) { move e => .Workspace(e) }
+                ravine.spine.draw_spine(mut v, app.s, app.spine_data(), look) { move e => .Spine(e) }
             }
         },
         { mut v =>
@@ -278,9 +403,9 @@ priv fn draw_app(app: CaliperApp, mut v: ui.View<Msg>) {
             }
         },
         { mut v => match app.s.dock {
-            .Some(.Boundary) => ravine.dock.draw_boundary_dock(mut v, app.s, app.dock_data(), look) { move e => .Dock(e) }
+            .Some(.Boundary) => ravine.boundary_dock.draw(mut v, app.s, app.boundary_data(), app.boundary_draft, look) { move e => .BoundaryDock(e) }
             .Some(.Secrets { .. }) => {
-                let _ = ravine.dock.draw_secrets_dock(mut v, app.s, app.dock_data(), look) { move e => .Dock(e) }
+                let _ = ravine.secrets_dock.draw_secrets_dock(mut v, app.s, app.secrets_data(), look) { move e => .SecretsDock(e) }
             }
             .None => {}
         } },
@@ -289,8 +414,14 @@ priv fn draw_app(app: CaliperApp, mut v: ui.View<Msg>) {
                 ravine.overview.draw_overview_menus(mut v, app.s, app.overview_data(), look) { move e => .Overview(e) }
             } else {
                 ravine.workspace.draw_workspace_menus(mut v, app.s, app.workspace_data(), look) { move e => .Workspace(e) }
+                ravine.spine.draw_spine_popovers(mut v, app.s, app.spine_data(), look) { move e => .Spine(e) }
             }
-            ravine.panels.draw_overlay(mut v, app.s, app.panels_data(), look) { move e => .Panels(e) }
+            match app.s.overlay {
+                .Some(.Extensions) => draw_caliper_extensions(app, look, mut v)
+                .Some(.Servers) => ravine.servers_panel.draw_servers_panel(mut v, app.s, ravine.servers_panel.ServersData { model: app.servers_model, drafts: app.servers_draft }, look) { move e => .ServersPanel(e) }
+                .Some(.NewComputer) => ravine.new_computer_panel.draw_new_computer_panel(mut v, app.s, ravine.new_computer_panel.NewComputerData { fleet: app.fleet, recipes: app.recipe_items, recipes_error: "", earlier_recipes_notice: "", recipe_failure: "", recipe_busy: false, image_label: "", image_fraction: 0.0, drafts: app.new_comp }, look) { move e => .NewComputerPanel(e) }
+                _ => ravine.panels.draw_overlay(mut v, app.s, app.panels_data(), look) { move e => .Panels(e) }
+            }
         },
     )
 }
@@ -338,6 +469,7 @@ priv fn audit_screen<T: ui.engine.TextSystem>(app: CaliperApp, text_sys: T, chec
 
     if check_extended {
         let fb = ui.engine.FrameBuffers.new()
+        fb.ensure_for(w.slab.v.decl, w.slab.shown)
         ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, theme, mut fb)
         // Populate `fb.text` when encode_gpu took the zero-copy path so `audit_frame_panes` audits EVERY run!
         if fb.text.is_empty() && !w.slab.v.decl.bytes.is_empty() {
@@ -464,7 +596,7 @@ test "Exp 8b-1: HoverLayoutShift (tol_pt: 0.0) across Overview, Workspace lenses
         assert shifts == ""
         total_controls += n
     }
-    assert total_controls == 239u64
+    assert total_controls == 260u64
 }
 
 test "Exp 8b-2: TestText.default_fractional() (7.375pt / 16.25pt) passes strict lint_layout + lint_contrast across all screens" {

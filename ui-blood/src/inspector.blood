@@ -539,7 +539,11 @@ priv fn draw_opinion_section<Msg>(
     look: ravine.parts.Look,
     send: |move ravine.workspace.Event| -> Msg,
 ) {
-    let has_mismatch = inspected.opinion_fields.any { f => f.is_mismatch }
+    let has_mismatch = if inspected.opinion() is .Some(op) {
+        op.verdict == .ReportMismatch
+    } else {
+        inspected.opinion_fields.any { f => f.is_mismatch }
+    }
     let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
     let card_bg = if has_mismatch { look.palette.carmine_wash } else { look.palette.amber_wash }
     let card_border = if has_mismatch { look.palette.bad } else { look.palette.amber }

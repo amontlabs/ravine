@@ -3,6 +3,7 @@
 /// cold-start recovery, fault tolerance, material shader reload, EOF safety, and `first_click`).
 namespace ravine.hot_tests
 
+@derive(Copy)
 priv struct HotPresenterState {
     opens: u64 = 0
     closes: u64 = 0
@@ -108,6 +109,7 @@ priv layer FailingOpenPresenter: ravine.presenter.PresenterApi needs { ravine.pr
     }
 }
 
+@derive(Copy)
 priv struct LateFleetState {
     connected: bool = false
     dirty: u64 = 0
@@ -175,6 +177,7 @@ priv layer LateFleetPresenter: ravine.presenter.PresenterApi, LateFleetControl n
     }
 }
 
+@derive(Copy)
 priv struct FaultHotState {
     fail_put_handoff: bool = false
     reject_nonempty_morph: bool = false
@@ -1059,5 +1062,36 @@ test "reload defers during active server uninstall and cold start clears stale u
         let sess = ravine.hot.start_session(mut r)?
         assert !sess.w.app.s.uninstalling
         assert sess.w.app.links.uninstalling is .None
+    }
+}
+
+test "open_previews_meta survives live hot reload for S1 proxy close and clears on cold start" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let seed = ravine.app.App.new()
+        let meta = [
+            ravine.hot.OpenPreviewMeta {
+                id: 9u64, host: 0u32, history: "000000000000000000000000000000a1", computer: 7u64
+            }
+        ]
+        ravine.app.restore_open_previews_meta(mut seed, meta)
+        let buf = ravine.hot.encode_handoff(seed)
+
+        // Direct decode preserves open preview metadata for S1 proxy close across reload.
+        let decoded = ravine.app.App.new()
+        assert ravine.hot.decode_handoff(make_buf(buf.bytes.view_of()), mut decoded)
+        let round = ravine.app.open_previews_meta(decoded)
+        assert round.len() == 1 && round[0].id == 9u64 && round[0].host == 0u32
+        assert round[0].history == "000000000000000000000000000000a1" && round[0].computer == 7u64
+
+        // Cold start (no detached windows) clears stale open preview metadata so no orphan S1 close fires.
+        ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let sess = ravine.hot.start_session(mut r)?
+        assert ravine.app.open_previews_meta(sess.w.app).is_empty()
     }
 }

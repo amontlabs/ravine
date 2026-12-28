@@ -13,7 +13,7 @@ priv const APPEARANCES: [ravine.theme.Appearance; 4] = [.Dark, .Light, .DarkHigh
 /// The face of what nobody checked, which no other words are drawn in.
 priv const LEANING: u8 = ui.FACE_USER + 3
 
-priv enum Msg { Overview(ravine.overview.Event), Workspace(ravine.workspace.Event), Chrome(ravine.chrome.Event) }
+priv enum Msg { Overview(ravine.overview.Event), Workspace(ravine.workspace.Event), Spine(ravine.spine.Event), Chrome(ravine.chrome.Event) }
 
 priv struct App {
     look: ravine.parts.Look
@@ -26,6 +26,8 @@ priv struct App {
     entries: Vec<ravine.overview.Entry> = []
     overview: ravine.overview.Screen = ravine.overview.Screen {}
     workspace: ravine.workspace.Screen = ravine.workspace.Screen.new()
+    spine_model: ravine.spine.SpineModel = ravine.spine.SpineModel {}
+    spine_draft: ravine.spine.Drafts = ravine.spine.Drafts {}
     meta: ravine.presenter.FeedMeta = ravine.presenter.FeedMeta { lines: 1204, last_seq: 1204 }
     chamber: ravine.workspace.Chamber
     bench: ravine.workspace.Bench
@@ -221,8 +223,8 @@ priv fn App.new(appearance: ravine.theme.Appearance) -> App {
     app.counts = Vec.filled(5, ravine.presenter.StratumCounts { of_kind: [9, 4, 1, 0, 0, 0, 0, 0] })
     app.entries = ravine.overview.latest_first(app.hosts)
     app.columns = [ravine.presenter.GrainColumn { counts: [i % 5, i % 3, i % 2, i % 4, i % 6], flags: if i == 40 { 9 } else { 0 } } for i in 0..120u64]
-    app.totals = ravine.workspace.host_totals(app.window.answer.rows)
-    app.exchanges = ravine.workspace.exchanges(app.window.answer.rows, app.window.words)
+    app.totals = ravine.workspace.host_totals_at(app.window.answer.rows, 0)
+    app.exchanges = ravine.workspace.exchanges_at(app.window.answer.rows, app.window.words, 0)
     app.panels = [ravine.workspace.Panel { title: "Spend today", value: "$$1.84" }]
     app.told(.Fleet(ravine.state.seen(app.fleet)))
     app
@@ -242,11 +244,25 @@ priv fn App.at(appearance: ravine.theme.Appearance, lens: ravine.presenter.Lens)
     app
 }
 
+priv fn App.sync_spine(mut app: App) {
+    let hi: u64 = if app.state.place is .Workspace { host, .. } && host.to_u64() < app.fleet.hosts.len() { host.to_u64() } else { 0 }
+    let cp_rows: Vec<ravine.presenter.CheckpointRow> = []
+    for st in app.bench.stretches { for cp in st.checkpoints { cp_rows.push(cp.clone()) } }
+    app.spine_model = ravine.spine.build_model(
+        app.state, app.fleet.hosts[hi], app.hosts[hi].projection.computers[0], app.bench.checkpoints,
+        cp_rows, "", app.hosts[hi].actions.imports, .None, .On, "", "", app.spine_draft,
+    )
+    app.spine_model.live_detail = if app.hosts[hi].projection.computers[0].state == .Running && app.meta.lines > 0 {
+        "${ravine.parts.grouped(app.meta.lines.to_u64())} lines"
+    } else { "" }
+}
+
 /// Sends `msg` to the state, keeps what it leaves to do, and settles both screens, as the app does after each.
 priv fn App.told(mut app: App, move msg: ravine.state.Msg) {
     let effects = ravine.state.reduce(mut app.state, move msg)
     app.workspace.settle(app.state)
-    app.overview.settle(app.state, app.fleet, app.hosts)
+    app.overview.settle_at(app.state, app.fleet, app.hosts, 0)
+    app.sync_spine()
     for effect in move effects { app.effects.push(move effect) }
 }
 
@@ -277,13 +293,48 @@ priv fn workspace_data(app: App) -> ravine.workspace.WorkspaceData {
     }
 }
 
+priv fn spine_data(app: App) -> ravine.spine.SpineData {
+    let hi: u64 = if app.state.place is .Workspace { host, .. } && host.to_u64() < app.fleet.hosts.len() { host.to_u64() } else { 0 }
+    let is_live = app.state.span == .Live
+    let aperture = ravine.parts.Aperture {
+        is_receipt: !is_live
+        ..ravine.parts.aperture_of(app.fleet.hosts[hi], app.fleet.hosts[hi].computers[0], app.chamber.counts)
+    }
+    let scale: Option<(i64, i64, i64)> = if !app.bench.stretches.is_empty() {
+        let own = app.bench.stretches.len() - 1
+        .Some((app.bench.stretches[0].from_ns, app.bench.stretches[own].to_ns, 0))
+    } else { .None }
+    let frame_top = app.frame().stage.y - ravine.theme.LAYOUT_SPINE_HEIGHT
+    let receipt_valid = match app.state.span {
+        .Live => true
+        .Receipt { from, to } => if app.window.answer.receipt_status == .Some(.NotOnTheWay) {
+            false
+        } else {
+            let resolved = if from == 0 { app.bench.before(to) ?? 0 } else { from }
+            resolved == 0 || app.bench.checkpoints.is_empty() || app.bench.is_on_way(resolved, to)
+        }
+    }
+    ravine.spine.SpineData {
+        frame: ui.Rect.new(0.0, ui.nonneg_f32(frame_top), app.size.w, ravine.theme.LAYOUT_SPINE_HEIGHT)
+        host: hi.to_u32(), host_phase: app.fleet.hosts[hi].phase, recorder_state: app.fleet.hosts[hi].recorder_state
+        computer: app.hosts[hi].projection.computers[0], aperture
+        columns: app.columns, checkpoints: app.bench.checkpoints, damage: app.bench.damage, scale
+        receipt_valid
+        model: app.spine_model, drafts: app.spine_draft
+    }
+}
+
 /// The main window as the app lays it out: the screen of the place shown in its stage, its spine across the
 /// window, what hangs from it over all of it, and no dock of its own.
 priv fn draw(app: App, mut v: ui.View<Msg>) {
     let is_overview = app.state.place == .Overview
     ravine.chrome.draw_window(
         mut v, app.state, app.chrome(), app.frame(), app.look, { move e => .Chrome(e) },
-        { mut v => ravine.workspace.draw_spine(mut v, app.state, workspace_data(app), app.look) { move event => .Workspace(event) } },
+        { mut v =>
+            if !is_overview {
+                ravine.spine.draw_spine(mut v, app.state, spine_data(app), app.look) { move event => .Spine(event) }
+            }
+        },
         { mut v =>
             if is_overview {
                 ravine.overview.draw_overview(mut v, app.state, overview_data(app), app.look) { move event => .Overview(event) }
@@ -297,6 +348,7 @@ priv fn draw(app: App, mut v: ui.View<Msg>) {
                 ravine.overview.draw_overview_menus(mut v, app.state, overview_data(app), app.look) { move event => .Overview(event) }
             } else {
                 ravine.workspace.draw_workspace_menus(mut v, app.state, workspace_data(app), app.look) { move event => .Workspace(event) }
+                ravine.spine.draw_spine_popovers(mut v, app.state, spine_data(app), app.look) { move event => .Spine(event) }
             }
         },
     )
@@ -307,6 +359,19 @@ priv fn draw(app: App, mut v: ui.View<Msg>) {
 priv fn App.take(mut app: App, move msg: Msg) {
     let left: Vec<ravine.state.Msg> = match move msg {
         .Overview(event) => app.overview.apply(app.state, app.fleet, app.hosts, move event)
+        .Spine(event) => {
+            let hi: u64 = if app.state.place is .Workspace { host, .. } && host.to_u64() < app.fleet.hosts.len() { host.to_u64() } else { 0 }
+            let hist: Option<str> = if app.state.histories.get_view(hi.to_u32()) is .Some(h) { .Some(h.to_owned()) } else { .None }
+            let applied = app.spine_draft.apply(
+                app.state, hi.to_u32(), hist, app.hosts[hi].projection.computers[0], app.fleet.hosts[hi].computers,
+                app.hosts[hi].actions.failed, app.bench.checkpoints, .None, .On, app.spine_model, move event,
+            )
+            if applied.open_naming is .Some(naming) {
+                app.workspace.naming = .Some(naming)
+                applied.msgs.push(.Popover(.Some(.Menu(ravine.workspace.MENU_NAMING))))
+            }
+            applied.msgs
+        }
         .Workspace(event) => {
             // What the workspace reads of atlas to take an event.
             let last = ravine.workspace.last_receipt(app.hosts[0].projection.computers[0], app.bench)
@@ -1085,7 +1150,7 @@ priv fn calling(appearance: ravine.theme.Appearance, lens: ravine.presenter.Lens
     answer.rows[1].raw = answer.rows[1].raw.replace("\"bash\"", "\"browser\"").replace("pytest -q tests/test_api.py --maxfail=1", "open")
     answer.rows[2].raw = answer.rows[2].raw.replace("claude-opus-5-6", "gemini-4")
     app.window = ravine.workspace.Window.of(0, COUNT, answer, 0)
-    app.exchanges = ravine.workspace.exchanges(app.window.answer.rows, app.window.words)
+    app.exchanges = ravine.workspace.exchanges_at(app.window.answer.rows, app.window.words, 0)
     app
 }
 
@@ -1145,9 +1210,9 @@ priv fn first_taken(appearance: ravine.theme.Appearance) -> App {
 test "a computer with one checkpoint has a receipt up to it, from its button, its letter and the bench" {
     let app = first_taken(.Dark)
     let w = open(app)
-    let bench = node(["spine", "bench"])
+    let bench = ui.key("window").child("page").child("spine").child("spine_bar").child("bench_wrap").child("bench")
     press(mut w, mut app, "Live")
-    assert app.state.span == .Receipt { from: 0, to: 12 } && draws(w, "RECEIPT") && draws(w, "Up to #12")
+    assert app.state.span == .Receipt { from: 0, to: 12 } && draws(w, "Up to #12")
     assert value_of(w, "Record over time") == "Up to #12"
     let .Some(ix) = w.slab.v.decl.find(bench) else { assert false; return }
     assert [p for p in w.slab.v.decl.paints if p.node == ix && p.mark.fill == app.look.palette.clay_wash_on_e2].len() == 1
@@ -1158,10 +1223,10 @@ test "a computer with one checkpoint has a receipt up to it, from its button, it
     app.typed('r')
     assert app.state.span == .Live
     show(mut w, app)
-    let b = rect(w, ["spine", "bench"])
+    let b = w.rect_of(bench) ?? ui.Rect.zero()
     let (from, to, y) = (b.x + 20.0, b.x + b.w * 40.0 / 60.0, b.y + 30.0)
     play(mut w, mut app, [.Move { x: from, y }, .Down { x: from, y }, .Move { x: to - 20.0, y }, .Move { x: to, y }, .Up { x: to, y }])
-    assert app.state.span == .Receipt { from: 0, to: 12 } && app.workspace.preview is .None
+    assert app.state.span == .Receipt { from: 0, to: 12 } && app.spine_draft.preview_span is .None
 }
 
 priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
@@ -1175,13 +1240,13 @@ test "the words on the spine can be read on its well, which the lint does not se
         let well = luminance(app.look.palette.e2)
         let seen: u64 = 0
         for ix in 0..d.len() {
-            if !["RECEIPT", "#9 → #12"].any({ words => words == spoken(w, ix) }) || !(d.kind[ix] is .Text) { continue }
+            if !["atlas", "#9 → #12"].any({ words => words == spoken(w, ix) }) || !(d.kind[ix] is .Text) { continue }
             let ink = luminance(d.styles[d.style[ix].to_u64()].color ?? app.look.palette.e2)
             let ratio = (std.num.max<f32>(ink, well) + 0.05) / (std.num.min<f32>(ink, well) + 0.05)
             seen += 1
             assert ratio >= 4.5 || "$appearance ${spoken(w, ix)} $ratio" == ""
         }
-        assert seen >= 2
+        assert seen >= 1
     }
 }
 
@@ -1402,7 +1467,7 @@ test "the dock leaves the spine whole and the lenses beside it" {
     let wide = body(w, []).w
     press(mut w, mut app, "Boundary · Limited")
     assert app.state.dock == .Some(.Boundary) && body(w, []).w == wide - ravine.theme.LAYOUT_DOCK_WIDTH
-    assert rect(w, ["spine"]).w == 1600.0
+    assert (w.rect_of(ui.key("window").child("page").child("spine").child("spine_bar")) ?? ui.Rect.zero()).w == 1600.0
     assert rect(w, ["workspace", "lensbar"]).right() == 1600.0 - ravine.theme.LAYOUT_DOCK_WIDTH
 }
 
@@ -1413,25 +1478,27 @@ test "at the narrowest window everything on the spine and the bar is inside it" 
         app.told(.Resized(ui.WindowInfo { w: 960.0, h: 600.0, scale: 2.0, focused: true }))
         app.told(.Span(.Receipt { from: 9, to: 12 }))
         let w = open(app)
-        for label in ["Copy receipt", "Export", "Fork #12", "Restore #12…", "…", "Live", "Inspector", "Filter"] {
+        for label in ["Export", "Fork…", "Boundary · Limited", "SSH", "More actions", "Live", "Inspector", "Filter"] {
             assert at(w, label) is .Some(rect) && rect.x >= 0.0 && rect.right() <= 960.0 && rect.w >= 26.0
         }
-        assert rect(w, ["spine", "bench"]).w >= 200.0
+        let bench = ui.key("window").child("page").child("spine").child("spine_bar").child("bench_wrap").child("bench")
+        assert (w.rect_of(bench) ?? ui.Rect.zero()).w >= 200.0
     }
 }
 
 test "a sweep of the bench holds the lenses to a receipt, and Live lets go of it" {
     let app = App.at(.Dark, .Record)
     let w = open(app)
-    let b = rect(w, ["spine", "bench"])
+    let bench = ui.key("window").child("page").child("spine").child("spine_bar").child("bench_wrap").child("bench")
+    let b = w.rect_of(bench) ?? ui.Rect.zero()
     let (from, to, y) = (b.x + b.w * 35.0 / 60.0, b.x + b.w * 55.0 / 60.0, b.y + 30.0)
     play(mut w, mut app, [.Move { x: from, y }, .Down { x: from, y }, .Move { x: to - 20.0, y }, .Move { x: to, y }])
-    assert app.workspace.preview == .Some(ravine.parts.Span { from: 9, to: 12 }) && app.state.span == .Live
+    assert app.spine_draft.preview_span == .Some(ravine.parts.Span { from: 9, to: 12 }) && app.state.span == .Live
     play(mut w, mut app, [.Up { x: to, y }])
-    assert app.state.span == .Receipt { from: 9, to: 12 } && app.workspace.preview is .None && draws(w, "RECEIPT")
-    press(mut w, mut app, "Restore #12…")
-    assert asked(app).is_empty() && app.state.confirm is .Some(confirm) && confirm.title == "Restore atlas to #12?"
-    press(mut w, mut app, "Copy receipt")
+    assert app.state.span == .Receipt { from: 9, to: 12 } && app.spine_draft.preview_span is .None && draws(w, "#9 → #12")
+    press(mut w, mut app, "Export")
+    assert app.state.popover == .Some(.Menu(ravine.workspace.MENU_EXPORT))
+    press(mut w, mut app, "Copy as Markdown")
     assert asked(app).len() == 1 && asked(app)[0].1 is .ExportReceipt(export) && export.format == .Markdown
     press(mut w, mut app, "Live")
     assert app.state.span == .Live
@@ -1441,7 +1508,8 @@ test "a checkpoint is taken under a name or without one, and once" {
     for name in ["", "before the refactor"] {
         let app = App.at(.Dark, .Record)
         let w = open(app)
-        press(mut w, mut app, "Checkpoint")
+        app.typed('t')
+        show(mut w, app)
         assert app.state.popover == .Some(.Menu(ravine.workspace.MENU_NAMING)) && w.rect_of(ravine.workspace.naming_field(ui.key("window"))) is .Some(_)
         press(mut w, mut app, "Name, if it needs one")
         if !name.is_empty() { play(mut w, mut app, [.Commit { text: name.clone() }]) }
@@ -1456,7 +1524,7 @@ test "what the engine would refuse now cannot be pressed" {
     let app = App.at(.Dark, .Record)
     app.hosts[0].projection.computers[0].op = .Some(9)
     let w = open(app)
-    press(mut w, mut app, "Pause")
+    press(mut w, mut app, "Checkpoint")
     press(mut w, mut app, "More actions")
     assert app.state.popover == .Some(.Menu(ravine.workspace.MENU_MORE))
     press(mut w, mut app, "Drop…")
@@ -1509,7 +1577,7 @@ test "a line is put in words once, and says nothing the record does not hold" {
     assert words[6].summary == "telemetry.example.com refused" && words[7].summary == "3 lines missing" && words[8].kind == "—"
     assert words[0].call == words[1].call && words[0].call == words[2].call && words[3].call == ""
     assert ravine.workspace.size_words(999) == "999 B" && ravine.workspace.size_words(999_950) == "1.0 MB" && ravine.workspace.size_words(4_200) == "4.2 KB"
-    let calls = ravine.workspace.exchanges(lines(9), words)
+    let calls = ravine.workspace.exchanges_at(lines(9), words, 0)
     assert calls.len() == 1 && calls[0].model == "claude-opus-5-6" && calls[0].status == "200" && calls[0].tools == 1
 }
 
@@ -1612,8 +1680,8 @@ test "VoiceOver hears what Ravine vouches for with each line: a report, a gap, a
     assert value_of(w, REPORT) == "${ravine.copy.EPISTEMIC_BADGES_REPORT}, Report, line 1,199, 10:19:59, ${ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED}"
     assert value_of(w, "reply 200").ends_with(", record damaged") && !value_of(w, "3 lines missing").contains("damaged")
     // The words beside the aperture are read as they stand.
-    let cap = ui.key("window").child("page").child("spine").child("spine").child("left").child("cap").child("words")
-    assert w.a11y.node(cap.child("caption")) is .Some(_) && draws(w, "LIVE")
+    let cap = ui.key("window").child("page").child("spine").child("spine_bar").child("left").child("meta")
+    assert w.a11y.node(cap.child("name")) is .Some(_) && draws(w, "1,204 lines")
     // A key that holds a menu or a panel open says so, and the lens shown is the one picked.
     assert (flags_of(w, "Inspector") & ui.EXPANDED) == 0 && (flags_of(w, "Record") & ui.SELECTED) != 0 && (flags_of(w, "Diff") & ui.SELECTED) == 0
     press(mut w, mut app, "Inspector")
@@ -2000,8 +2068,10 @@ test "a window that is resized lays the screen out again as it is: with the insp
 priv fn hover_center(at: ui.Rect) -> Vec<ui.Input> { [.Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 }] }
 
 priv fn tip_text(w: ui.Scene<Msg>) -> str {
-    let tip = node(["work_tip", "tip", "text"])
-    if w.slab.v.decl.find(tip) is .Some(ix) { spoken(w, ix.to_u64()) } else { "" }
+    let work = node(["work_tip", "tip", "text"])
+    if w.slab.v.decl.find(work) is .Some(ix) { return spoken(w, ix.to_u64()) }
+    let spine = node(["spine_tip", "tip", "text"])
+    if w.slab.v.decl.find(spine) is .Some(ix) { spoken(w, ix.to_u64()) } else { "" }
 }
 
 priv fn words_in(text: str) -> u64 {
@@ -2018,18 +2088,18 @@ priv fn words_in(text: str) -> u64 {
 test "the controls of the spine and lens bar show short tooltips while pointed at, with no layout findings or warm allocations" {
     let app = scrolled()
     let w = open(app)
-    assert w.rect_of(node(["work_tip"])) is .None
-    let spine = node(["spine"])
+    assert w.rect_of(node(["work_tip"])) is .None && w.rect_of(node(["spine_tip"])) is .None
+    let spine = ui.key("window").child("page").child("spine").child("spine_bar")
     let bar = node(["workspace", "lensbar"])
     let lenses = bar.child("lenses").child("names")
     let live_targets: [(ui.Id, str); 16] = [
         (spine.child("left"), "Inspect recent activity"),
-        (spine.child("bench"), "Drag calipers to inspect receipt"),
-        (spine.child("now"), "Right edge is now"),
-        (spine.child("cap").child("1"), "Take checkpoint (T)"),
-        (spine.child("cap").child("2"), "Pause computer"),
-        (spine.child("cap").child("4"), "Boundary (B)"),
-        (spine.child("cap").child("9"), "More actions"),
+        (spine.child("bench_wrap"), "Drag calipers to inspect receipt"),
+        (spine.child("now_cap"), "Right edge is now"),
+        (spine.child("right").child("checkpoint"), "Take checkpoint (T)"),
+        (spine.child("right").child("fork"), "Fork from checkpoint"),
+        (spine.child("right").child("boundary"), "Boundary (B)"),
+        (spine.child("right").child("more"), "More actions"),
         (lenses.index(0), "Record (1)"),
         (lenses.index(1), "Diff (2)"),
         (lenses.index(2), "Network (3)"),
@@ -2055,38 +2125,25 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
     // Popover or overlay suppresses workspace tooltips.
     app.told(.Popover(.Some(.Menu(ravine.workspace.MENU_KINDS))))
     show(mut w, app)
-    assert w.rect_of(node(["work_tip"])) is .None
+    assert w.rect_of(node(["work_tip"])) is .None && w.rect_of(node(["spine_tip"])) is .None
     app.told(.Popover(.None))
     app.told(.Toggle(.JumpTo))
     show(mut w, app)
-    assert w.rect_of(node(["work_tip"])) is .None
+    assert w.rect_of(node(["work_tip"])) is .None && w.rect_of(node(["spine_tip"])) is .None
     app.told(.Escape)
 
     // Receipt mode spine and span tooltips.
     app.told(.Span(.Receipt { from: 9, to: 12 }))
     show(mut w, app)
     for (id, expected) in [
-        (spine.child("now"), "Back to Live (R)"),
-        (spine.child("cap").child("5"), "Copy receipt as Markdown (⌘⇧C)"),
-        (spine.child("cap").child("6"), "Export receipt (⌘⇧E)"),
-        (spine.child("cap").child("7"), "Fork from checkpoint"),
-        (spine.child("cap").child("8"), "Restore to checkpoint"),
+        (spine.child("now_cap"), "Back to Live (R)"),
+        (spine.child("right").child("export"), "Export receipt (⌘⇧E)"),
+        (spine.child("right").child("fork"), "Fork from checkpoint"),
         (bar.child("span"), "Back to Live (R)"),
     ] {
         play(mut w, mut app, hover_center(w.rect_of(id) ?? ui.Rect.zero()))
         assert tip_text(w) == expected && words_in(expected) <= 6
     }
-
-    // Stopped and paused action tooltips.
-    app.told(.Span(.Live))
-    app.fleet.hosts[0].computers[0].state = .Stopped
-    show(mut w, app)
-    play(mut w, mut app, hover_center(w.rect_of(spine.child("cap").child("0")) ?? ui.Rect.zero()))
-    assert tip_text(w) == "Start computer"
-    app.fleet.hosts[0].computers[0].state = .Paused
-    show(mut w, app)
-    play(mut w, mut app, hover_center(w.rect_of(spine.child("cap").child("3")) ?? ui.Rect.zero()))
-    assert tip_text(w) == "Resume computer"
 
     // Strict layout & contrast lint across all 4 appearances and narrow/wide widths while hovering Spine & LensBar.
     for appearance in APPEARANCES {
@@ -2094,7 +2151,7 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
             let of = App.at(appearance, .Record)
             of.resize(width, if width == 960.0 { 620.0 } else { 760.0 })
             let s = open(of)
-            for id in [spine.child("left"), spine.child("bench"), spine.child("cap").child("4"), lenses.index(0), bar.child("inspector")] {
+            for id in [spine.child("left"), spine.child("bench_wrap"), spine.child("right").child("boundary"), lenses.index(0), bar.child("inspector")] {
                 play(mut s, mut of, hover_center(s.rect_of(id) ?? ui.Rect.zero()))
                 assert !tip_text(s).is_empty() && findings(s, of.look) == ""
             }
@@ -2587,7 +2644,7 @@ test "Receipt Cmd+Shift+C / Cmd+Shift+E shortcuts, Workspace Up/Down/Enter navig
     let bench_app = App.at(.Dark, .Record)
     bench_app.told(.Span(.Receipt { from: 9, to: 12 }))
     let bw = open(bench_app)
-    let bench_box = bw.rect_of(node(["spine", "bench"])) ?? ui.Rect.zero()
+    let bench_box = bw.rect_of(ui.key("window").child("page").child("spine").child("spine_bar").child("bench_wrap").child("bench")) ?? ui.Rect.zero()
     assert bench_box.w > 0.0 && bench_box.h > 0.0
     let (bx, by) = (bench_box.x + bench_box.w / 2.0, bench_box.y + bench_box.h / 2.0)
     play(mut bw, mut bench_app, [
@@ -2597,13 +2654,13 @@ test "Receipt Cmd+Shift+C / Cmd+Shift+E shortcuts, Workspace Up/Down/Enter navig
         .Key { key: .Down },
     ])
     assert bench_app.state.rows[0].selected is .None
-    assert bench_app.workspace.preview == .Some(ravine.parts.Span { from: 5, to: 12 })
+    assert bench_app.spine_draft.preview_span == .Some(ravine.parts.Span { from: 5, to: 12 })
     play(mut bw, mut bench_app, [.Key { key: .Enter }])
-    assert bench_app.state.span == .Receipt { from: 5, to: 12 } && bench_app.workspace.preview is .None
+    assert bench_app.state.span == .Receipt { from: 5, to: 12 } && bench_app.spine_draft.preview_span is .None
     // Up narrows back to #9..#12, and another Up at the boundary stays on the bench without leaking to Record rows.
     play(mut bw, mut bench_app, [.Key { key: .Up }, .Key { key: .Up }])
     assert bench_app.state.rows[0].selected is .None
-    assert bench_app.workspace.preview == .Some(ravine.parts.Span { from: 9, to: 12 })
+    assert bench_app.spine_draft.preview_span == .Some(ravine.parts.Span { from: 9, to: 12 })
 
     // 3. Overview History Down/Up/Enter navigation & Escape clearing picked row.
     let ov = App.new(.Dark)
@@ -2716,7 +2773,7 @@ test "VoiceOver accessibility hygiene on Workspace and Overview: lens CHECKED + 
     assert w.a11y.node(rec_slot.child("shown").child("shortcut")) is .None
 
     // Boundary toggle carries CHECKED when Boundary dock is open, and clears it when closed.
-    let boundary_btn = node(["page", "spine", "spine", "cap", "4", "action"])
+    let boundary_btn = ui.key("window").child("page").child("spine").child("spine_bar").child("right").child("boundary").child("action")
     let .Some(b_off) = w.a11y.node(boundary_btn) else { assert false; return }
     assert (b_off.flags & ui.CHECKED) == 0
     ws.told(.ToggleBoundary)
@@ -2794,7 +2851,7 @@ test "explicit ravine.* AXIdentifiers emit on Overview and Workspace (Spine, Len
     let ww = open(ws)
     let ws_ids = packed_ax_ids(ww)
     for want in [
-        "ravine.workspace.spine", "ravine.workspace.lensBar", "ravine.workspace.inspector",
+        "ravine.spine", "ravine.workspace.lensBar", "ravine.workspace.inspector",
     ] { assert has_ax_id(ws_ids, want) }
 
     ws.told(.Popover(.Some(.Menu(ravine.workspace.MENU_SSH))))

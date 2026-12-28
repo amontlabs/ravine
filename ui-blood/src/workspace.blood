@@ -1786,6 +1786,14 @@ pub fn draw_workspace<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Wor
         }
         draw_lensbar(mut v, s, data, room, look, send)
         ravine.inspector.draw_inspector_scroller(mut v, s, data, look, send)
+        if s.span is .Receipt { .. } && s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None {
+            if data.host.phase == .Live {
+                let copy_keys: [u32; 2] = ['c', 'C']
+                for ch in copy_keys { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, send(export(s, data, .Markdown))) }
+            }
+            let export_keys: [u32; 2] = ['e', 'E']
+            for ch in export_keys { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, send(flipped(s, MENU_EXPORT))) }
+        }
     }
 }
 
@@ -1800,63 +1808,11 @@ pub fn raw_pane_content(s: ravine.state.State, data: WorkspaceData) -> (str, rav
     ravine.inspector.raw_pane_content(s, data)
 }
 
-// Spine
-
-/// What a press at the right of the bench does.
-@derive(Copy, Eq)
-priv enum Act { Start, Checkpoint, Pause, Resume, Boundary, Copy, Export, Fork, Restore, More }
-
-priv const ACTS: [Act; 10] = [.Start, .Checkpoint, .Pause, .Resume, .Boundary, .Copy, .Export, .Fork, .Restore, .More]
-priv const ACT_KEYS: [str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
 priv const LENS_TIPS: [str; 4] = ["Record (1)", "Diff (2)", "Network (3)", "Traffic (4)"]
 priv const LENS_SHORTCUTS: [str; 4] = [
     ravine.copy.SHORTCUTS_RECORD_LENS, ravine.copy.SHORTCUTS_DIFF_LENS
     ravine.copy.SHORTCUTS_NETWORK_LENS, ravine.copy.SHORTCUTS_TRAFFIC_LENS
 ]
-
-priv fn Act.tip(act: Act) -> str {
-    match act {
-        .Start => "Start computer"
-        .Checkpoint => "Take checkpoint (T)"
-        .Pause => "Pause computer"
-        .Resume => "Resume computer"
-        .Boundary => "Boundary (B)"
-        .Copy => "Copy receipt as Markdown (⌘⇧C)"
-        .Export => "Export receipt (⌘⇧E)"
-        .Fork => "Fork from checkpoint"
-        .Restore => "Restore to checkpoint"
-        .More => "More actions"
-    }
-}
-
-/// Whether `act` is offered of the computer as it is, or of the receipt shown.
-priv fn Act.is_shown(act: Act, s: ravine.state.State, computer: ravine.presenter.FleetComputer) -> bool {
-    let is_live = s.span == .Live
-    match act {
-        .Start => is_live && computer.state == .Stopped
-        .Checkpoint => is_live && computer.state is .Running | .Paused
-        .Pause => is_live && computer.state == .Running
-        .Resume => is_live && computer.state == .Paused
-        .Boundary => is_live
-        .Copy | .Export | .Fork | .Restore => !is_live
-        .More => true
-    }
-}
-
-priv fn Act.title(act: Act, data: WorkspaceData, to: u64) -> str {
-    match act {
-        .Start => "Start"
-        .Checkpoint => "Checkpoint"
-        .Pause => "Pause"
-        .Resume => "Resume"
-        .Boundary => match data.row.network_mode { .Open => "Boundary · Open", .Limited => "Boundary · Limited", .Closed => "Boundary · Closed" }
-        .Copy => "Copy receipt"
-        .Export => "Export"
-        .Fork => "Fork #$to"
-        .Restore => "Restore #$to…"
-        .More => "…"
-    }
-}
 
 /// Whether the engine carries out `what` on the computer now.
 priv fn is_under_way(data: WorkspaceData, what: ravine.presenter.KeyWhat) -> bool {
@@ -1885,86 +1841,6 @@ priv fn span_words(s: ravine.state.State, bench: Bench, status: Option<ravine.pr
         "#$from → #$to"
     } else {
         "Up to #$to"
-    }
-}
-
-priv const CAP_GAP: f32 = 6.0
-
-/// The spine, across the whole window under the titlebar and its strips: the aperture, the record over time,
-/// and what can be done with the computer or with the receipt shown. Draw it in a row as tall as the spine.
-pub fn draw_spine<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    let left = if s.breakpoint < .Medium { ravine.theme.LAYOUT_SPINE_LEFT_CAP_NARROW_WIDTH } else { ravine.theme.LAYOUT_SPINE_LEFT_CAP_WIDTH }
-    let to: u64 = if s.span is .Receipt { to, .. } { to } else { 0 }
-    let cap: f32 = 20.0 - CAP_GAP
-    for act in ACTS { if act.is_shown(s, data.computer) { cap += ravine.parts.button_width(mut v, act.title(data, to), look) + CAP_GAP } }
-    let now = ravine.theme.LAYOUT_SPINE_NOW_WIDTH
-    let micro = ui.Font.aligned(ravine.theme.FONT_SIZE_MICRO, look.label_face, .Center)
-    let edge = v.style(ui.Style { color: .Some(look.palette.ink2), font: micro })
-    v.row("spine", ui.Box { h: .Fill, align: .Center }) { mut v =>
-        v.landmark("ravine.workspace.spine", "Spine")
-        ravine.parts.plate_well(mut v, ui.Rect.new(0.0, 0.0, data.width, SPINE), 0.0, look)
-        draw_left_cap(mut v, s, data, left, look, send)
-        let receipt = ravine.parts.Receipt { held: receipt_of(s, data.bench, data.window.answer.receipt_status), preview: data.screen.preview }
-        let scale: Option<(i64, i64, i64)> = if !data.bench.stretches.is_empty() {
-            let own = data.bench.stretches.len() - 1
-            .Some((data.bench.stretches[0].from_ns, data.bench.stretches[own].to_ns, data.utc_offset_s))
-        } else { .None }
-        ravine.parts.grain_bench(mut v, "bench", "Record over time", ui.nonneg_f32(data.width - left - now - cap), data.columns, data.bench.checkpoints, receipt, data.bench.damage, scale, look) { caliper =>
-            send(.Trim(caliper))
-        }
-        v.row("now", ui.Box { w: .Fixed(now), align: .Center, justify: .Center }) { mut v =>
-            if s.span == .Live {
-                v.text_box("live", "NOW", .Fill, .Hug, edge)
-                v.on_input { move _ => .Pass }
-            }
-            else { ravine.parts.flat_button(mut v, "live", "Live", .Off, send(.App(.Span(.Live))), look) }
-        }
-        v.row("cap", ui.Box { w: .Fixed(cap), align: .Center, gap: CAP_GAP, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-            for i in 0..ACTS.len() {
-                let act = ACTS[i]
-                if !act.is_shown(s, data.computer) { continue }
-                if act == .More {
-                    ravine.parts.optical_key(mut v, ACT_KEYS[i], "…", "More actions", send(act.event(s, data, to)), look)
-                    continue
-                }
-                let tone: ravine.parts.ButtonTone = if act == .Start { .Primary } else { .Raised }
-                let flags: u8 = if act == .Boundary && s.dock == .Some(.Boundary) { ui.CHECKED } else { 0u8 }
-                ravine.parts.optical_button_described(mut v, ACT_KEYS[i], act.title(data, to), tone, act.state(data), flags, "", send(act.event(s, data, to)), look)
-            }
-        }
-        if s.span is .Receipt { .. } && s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None {
-            if data.host.phase == .Live {
-                let copy_keys: [u32; 2] = ['c', 'C']
-                for ch in copy_keys { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, send(export(s, data, .Markdown))) }
-            }
-            let export_keys: [u32; 2] = ['e', 'E']
-            for ch in export_keys { v.key(.Char { ch }, ui.Mods { cmd: true, shift: true }, send(flipped(s, MENU_EXPORT))) }
-        }
-    }
-}
-
-/// The aperture, which opens its chamber, and what the bench shows: the record as it grows, or a receipt.
-priv fn draw_left_cap<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, width: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    let chamber = ravine.state.Popover.Aperture { host: data.host.index, computer: data.computer.id }
-    let held: ravine.parts.Held = if s.popover == .Some(chamber) { .Open } else { .Off }
-    let is_live = s.span == .Live
-    let aperture = ravine.parts.Aperture { is_receipt: !is_live, ..ravine.parts.aperture_of(data.host, data.computer, data.chamber.counts) }
-    let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
-    let clay = ui.Color.over_srgb(look.palette.clay, look.palette.ink, 0.2)
-    let caption = v.style(ui.Style { color: .Some(if is_live { look.palette.ink2 } else { clay }), font: micro })
-    let word_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
-    v.stack("left", ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
-        ravine.parts.pick_area(mut v, "Aperture", ravine.parts.state_word(data.computer), held, send(.App(.Popover(if s.popover == .Some(chamber) { .None } else { .Some(chamber) }))), look)
-        v.row("cap", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 6.0 } }) { mut v =>
-            ravine.parts.aperture_stratum_32(mut v, "aperture", ravine.geometry.APERTURE_SIZES_SPINE_CAP, aperture, look)
-            v.col("words", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
-                v.text("caption", if is_live { "LIVE" } else { "RECEIPT" }, caption)
-                ravine.parts.text_line(mut v, "word", if !is_live { span_words(s, data.bench, data.window.answer.receipt_status) }
-                    else if data.computer.state == .Running { "${ravine.parts.grouped(data.meta.lines.to_u64())} lines" }
-                    else if data.computer.state == .Paused { ravine.copy.STATE_WORDS_PAUSED }
-                    else { ravine.parts.state_word(data.computer) }, word_font, look.palette.ink, .End)
-            }
-        }
     }
 }
 
@@ -1999,33 +1875,6 @@ priv fn opened(menu: u64) -> Event { .App(.Popover(.Some(.Menu(menu)))) }
 /// Opens `menu`, or shuts it when it is the one open.
 priv fn flipped(s: ravine.state.State, menu: u64) -> Event {
     .App(.Popover(if s.popover == .Some(.Menu(menu)) { .None } else { .Some(.Menu(menu)) }))
-}
-
-/// What a press on `act` asks for: `to` is the checkpoint the receipt ends at.
-priv fn Act.event(act: Act, s: ravine.state.State, data: WorkspaceData, to: u64) -> Event {
-    let of = ravine.presenter.OfComputer { computer: data.computer.id }
-    match act {
-        .Start => .Do(computers(s, data, .Start(of)))
-        .Pause => .Do(computers(s, data, .Pause(of)))
-        .Resume => .Do(computers(s, data, .Resume(of)))
-        .Checkpoint => naming(s, data, .None)
-        .Fork => naming(s, data, .Some(to))
-        .Restore => .Confirm(offered(s, data, .Call(.Checkpoints(.Restore(ravine.presenter.Restore { computer: of.computer, checkpoint: to })))))
-        .Copy => export(s, data, .Markdown)
-        .Boundary => .App(.ToggleBoundary)
-        .Export => flipped(s, MENU_EXPORT)
-        .More => flipped(s, MENU_MORE)
-    }
-}
-
-/// An act the engine would refuse now cannot be pressed, and a network mode it has not put in force is dashed.
-priv fn Act.state(act: Act, data: WorkspaceData) -> ravine.parts.ButtonState {
-    match act {
-        .Start | .Checkpoint | .Pause | .Resume | .Restore => if is_free(data) { .Ready } else { .Disabled }
-        .Fork | .Copy => if data.host.phase == .Live { .Ready } else { .Disabled }
-        .Boundary => if is_under_way(data, .NetworkMode) { .InFlight } else { .Ready }
-        .Export | .More => .Ready
-    }
 }
 
 // What hangs from the spine and the lens bar
@@ -2071,26 +1920,8 @@ pub fn draw_workspace_menus<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state
     }
 }
 
-/// What a control of the spine or the lens bar does, floated under it while pointed at.
+/// What a control of the lens bar does, floated under it while pointed at.
 priv fn draw_workspace_tooltip<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, look: ravine.parts.Look) {
-    let spine = v.scope_id().child("page").child("spine").child("spine")
-    let spine_top = data.frame.y + 4.0
-    if v.hover_within(spine.child("left")) {
-        return ravine.parts.floating_tooltip(mut v, "work_tip", "Inspect recent activity", ui.Insets { top: spine_top, left: 10.0 }, .Start, .Start, look)
-    }
-    if v.hover_within(spine.child("bench")) {
-        return ravine.parts.floating_tooltip(mut v, "work_tip", "Drag calipers to inspect receipt", ui.Insets { top: spine_top, left: 196.0 }, .Start, .Start, look)
-    }
-    if v.hover_within(spine.child("now")) {
-        let words = if s.span == .Live { "Right edge is now" } else { "Back to Live (R)" }
-        return ravine.parts.floating_tooltip(mut v, "work_tip", words, ui.Insets { top: spine_top, right: 160.0 }, .End, .Start, look)
-    }
-    let cap = spine.child("cap")
-    for i in 0..ACTS.len() {
-        if ACTS[i].is_shown(s, data.computer) && v.hover_within(cap.child(ACT_KEYS[i])) {
-            return ravine.parts.floating_tooltip(mut v, "work_tip", ACTS[i].tip(), ui.Insets { top: spine_top, right: 10.0 }, .End, .Start, look)
-        }
-    }
     let bar = v.scope_id().child("page").child("body").child("stage").child("workspace").child("lensbar")
     let bar_top = data.frame.y + LENSBAR + 4.0
     let lenses = bar.child("lenses").child("names")

@@ -12,6 +12,7 @@ priv enum BenchMsg {
     Chrome(ravine.chrome.Event)
     Overview(ravine.overview.Event)
     Workspace(ravine.workspace.Event)
+    Spine(ravine.spine.Event)
 }
 
 priv struct BenchFrameApp {
@@ -25,6 +26,8 @@ priv struct BenchFrameApp {
     history: Vec<ravine.overview.Entry>
     overview: ravine.overview.Screen
     workspace: ravine.workspace.Screen
+    spine_model: ravine.spine.SpineModel = ravine.spine.SpineModel {}
+    spine_draft: ravine.spine.Drafts = ravine.spine.Drafts {}
     chamber: ravine.workspace.Chamber
     bench: ravine.workspace.Bench
     columns: Vec<ravine.presenter.GrainColumn>
@@ -88,13 +91,13 @@ priv fn make_frame_app(in_workspace: bool) -> BenchFrameApp {
     let _ = ravine.state.reduce(mut s, .Resized(ui.WindowInfo { w: 1280.0, h: 720.0, scale: 2.0, focused: true }))
     if in_workspace { let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 })) }
     let rows_vec = sample_lines(64)
-    let totals = ravine.workspace.host_totals(rows_vec)
+    let totals = ravine.workspace.host_totals_at(rows_vec, 0)
     let rows = ravine.presenter.RecordRows {
         rows: rows_vec, has_more: false, is_read: true, code: 0, held: 64
         may_lack_lines: false, total_lines: 64, total_reports: 12, disk: ravine.presenter.DiskReading {}
     }
     let window = ravine.workspace.Window.of(0, 64, rows, 0)
-    let exchanges = ravine.workspace.exchanges(window.answer.rows, window.words)
+    let exchanges = ravine.workspace.exchanges_at(window.answer.rows, window.words, 0)
     let stretch = ravine.workspace.Stretch {
         computer: 7, name: "api-refactor", from_ns: T0, to_ns: T0 + 30 * MINUTE
         checkpoints: [
@@ -114,13 +117,18 @@ priv fn make_frame_app(in_workspace: bool) -> BenchFrameApp {
             fork: .Some(ravine.parts.Fork { parent: 0, at: 0.4 })
         }
     ]
+    let bench = ravine.workspace.Bench.of([stretch], .None)
+    let spine_draft = ravine.spine.Drafts {}
+    let spine_model = ravine.spine.build_model(
+        s, fleet.hosts[0], engine.projection.computers[0], bench.checkpoints, [], "", [], .None, .On, "", "", spine_draft,
+    )
     BenchFrameApp {
         look: ravine.parts.Look.of(.Dark), s, fleet, engines: [engine]
         lanes, counts: [lane_counts, lane_counts], history: []
         overview: ravine.overview.Screen {}, workspace: ravine.workspace.Screen.new()
+        spine_model, spine_draft
         chamber: ravine.workspace.Chamber { counts: lane_counts }
-        bench: ravine.workspace.Bench.of([stretch], .None)
-        columns: Vec.filled(64u64, ravine.presenter.GrainColumn {})
+        bench, columns: Vec.filled(64u64, ravine.presenter.GrainColumn {})
         window, diff: ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false }
         totals, exchanges, panels: []
     }
@@ -136,15 +144,15 @@ priv fn draw_bench_app(app: BenchFrameApp, mut v: ui.View<BenchMsg>) {
         mut v, app.s, chrome, frame, app.look, { move e => .Chrome(e) },
         { mut v =>
             if !is_overview {
-                let wdata = ravine.workspace.WorkspaceData {
-                    frame: frame.stage, width: app.size.w
-                    host: app.fleet.hosts[0], computer: app.fleet.hosts[0].computers[0], row: app.engines[0].projection.computers[0]
-                    actions: app.engines[0].actions, meta: ravine.presenter.FeedMeta { lines: 64 }, chamber: app.chamber
-                    bench: app.bench, columns: app.columns, window: app.window, inspected: .None
-                    diff: app.diff, diff_gaps: [], since: .None, hosts: app.totals, exchanges: app.exchanges
-                    panels: app.panels, ssh: "ssh api-refactor", screen: app.workspace
+                let sp = ravine.spine.SpineData {
+                    frame: ui.Rect.new(0.0, ui.nonneg_f32(frame.stage.y - ravine.theme.LAYOUT_SPINE_HEIGHT), app.size.w, ravine.theme.LAYOUT_SPINE_HEIGHT)
+                    host: 0, host_phase: app.fleet.hosts[0].phase, recorder_state: app.fleet.hosts[0].recorder_state
+                    computer: app.engines[0].projection.computers[0]
+                    aperture: ravine.parts.aperture_of(app.fleet.hosts[0], app.fleet.hosts[0].computers[0], app.chamber.counts)
+                    columns: app.columns, checkpoints: app.bench.checkpoints, damage: app.bench.damage
+                    model: app.spine_model, drafts: app.spine_draft
                 }
-                ravine.workspace.draw_spine(mut v, app.s, wdata, app.look) { move e => .Workspace(e) }
+                ravine.spine.draw_spine(mut v, app.s, sp, app.look) { move e => .Spine(e) }
             }
         },
         { mut v =>

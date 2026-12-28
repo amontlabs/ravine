@@ -25,7 +25,11 @@ priv enum Msg {
     Chrome(ravine.chrome.Event)
     Overview(ravine.overview.Event)
     Workspace(ravine.workspace.Event)
-    Dock(ravine.dock.Event)
+    Spine(ravine.spine.Event)
+    BoundaryDock(ravine.boundary_dock.Event)
+    SecretsDock(ravine.secrets_dock.Event)
+    ExtensionsPanel(ravine.extensions_panel.Event)
+    NewComputerPanel(ravine.new_computer_panel.Event)
     Panels(ravine.panels.Event)
 }
 
@@ -41,6 +45,7 @@ priv enum ScreenId {
     SecretsDock
     NewComputer
     Deck
+    ExtensionsInspector
 }
 
 priv fn ScreenId.slug(id: ScreenId) -> str {
@@ -55,6 +60,7 @@ priv fn ScreenId.slug(id: ScreenId) -> str {
         .SecretsDock => "08-secrets-dock"
         .NewComputer => "09-new-computer"
         .Deck => "10-deck"
+        .ExtensionsInspector => "11-extensions-inspector"
     }
 }
 
@@ -88,14 +94,37 @@ priv struct Harness {
     since: Option<ravine.workspace.Since> = .None
     totals: Vec<ravine.workspace.HostTotal> = []
     exchanges: Vec<ravine.workspace.Exchange> = []
+    conversations: Vec<ravine.workspace.TrafficConversation> = []
+    panel_cards: Vec<ravine.workspace.PanelCard> = []
     panels: Vec<ravine.workspace.Panel> = []
-    lists: Option<ravine.presenter.HostLists> = .None
-    rules: Vec<ravine.dock.StandingRule> = []
+    spine_model: ravine.spine.SpineModel = ravine.spine.SpineModel {}
+    spine_draft: ravine.spine.Drafts = ravine.spine.Drafts {}
+    boundary_draft: ravine.boundary_dock.Draft = ravine.boundary_dock.Draft.new()
+    host_rows: Vec<ravine.boundary_reads.BoundaryHostRow> = []
+    rule_rows: Vec<ravine.boundary_reads.BoundaryRuleRow> = []
+    seen: ravine.boundary_reads.SeenState = ravine.boundary_reads.SeenState {}
+    ports: Vec<ravine.boundary_reads.PortDisplay> = []
+    services: Vec<ravine.boundary_reads.ServiceItem> = []
     secrets: Vec<ravine.presenter.SecretSummary> = []
-    services: Vec<ravine.dock.Service> = []
-    presets: Vec<ravine.dock.Preset> = []
-    extensions: Vec<ravine.dock.Extension> = []
-    drafts: ravine.dock.Drafts = ravine.dock.Drafts.new()
+    attachments: Vec<ravine.boundary_dock.AttachmentItem> = []
+    installed_extensions: Vec<ravine.boundary_dock.InstalledExtensionItem> = []
+    no_ghosts: Vec<ravine.boundary_dock.GhostItem> = []
+    no_presets: Vec<ravine.presets.ExtensionPresetOption> = []
+    no_port_grants: Vec<ravine.boundary_reads.PortGrantDisplay> = []
+    no_listeners: Vec<ravine.boundary_reads.ListenerDisplay> = []
+    empty_str: str = ""
+    services_title: str = ravine.copy.HOSTS_SERVICE_TITLE
+    services_none: str = ravine.copy.HOSTS_SERVICE_NONE
+    ext_counts: str = "1 shipped"
+    ext_status: str = "Enabled on api"
+    secrets_model: ravine.secrets_dock.SecretsModel = ravine.secrets_dock.SecretsModel {}
+    secrets_draft: ravine.secrets_dock.Drafts = ravine.secrets_dock.Drafts {}
+    ext_draft: ravine.extensions_panel.Draft = ravine.extensions_panel.Draft.new()
+    ext_rows: Vec<ravine.boundary_reads.ExtensionCatalogItem> = []
+    ext_computers: Vec<ravine.extensions_panel.ComputerChoice> = []
+    ext_inspect: Option<ravine.boundary_reads.InspectDisplay> = .None
+    new_comp: ravine.new_computer_panel.Drafts = ravine.new_computer_panel.Drafts {}
+    recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = []
     jump: Vec<ravine.panels.JumpItem> = []
     recipes: Vec<ravine.panels.Recipe> = []
     catalog: Vec<ravine.panels.Entry> = []
@@ -339,25 +368,75 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
         ..ravine.parts.Look.of(appearance)
     }
 
+    let sample_lists = ravine.presenter.HostLists {
+        allowed: ["api.anthropic.com", "pypi.org", "api.github.com"]
+        read: ["api.anthropic.com"]
+        seen: ["api.anthropic.com", "pypi.org", "api.github.com"]
+        denied: ["telemetry.example.com"]
+    }
+    let sample_secrets: Vec<ravine.presenter.SecretSummary> = [
+        ravine.presenter.SecretSummary { id: 1, name: "ANTHROPIC_API_KEY", allowed_hosts: ["api.anthropic.com"], attached_computers: [1] },
+        ravine.presenter.SecretSummary { id: 2, name: "GITHUB_TOKEN", allowed_hosts: ["api.github.com"], attached_computers: [] },
+        ravine.presenter.SecretSummary { id: 3, name: "OPENAI_API_KEY", allowed_hosts: ["api.openai.com"], attached_computers: [] },
+    ]
+    let host_rows = ravine.boundary_reads.boundary_host_rows(hosts[0].projection.computers[0], hosts[0].projection.rules)
+    let rule_rows = ravine.boundary_reads.boundary_rule_rows(1, hosts[0].projection.rules)
+    let seen = ravine.boundary_reads.build_seen(.Some(sample_lists), [], hosts[0].projection.computers[0].hosts, 0, 0)
+    let ports = ravine.boundary_reads.port_displays(hosts[0].projection.ports, hosts[0].projection.listeners, 1, .None)
+    let services: Vec<ravine.boundary_reads.ServiceItem> = [
+        ravine.boundary_reads.ServiceItem { port: 11434, name: "ollama", address: "127.0.0.1:11434", rules_count_text: "2 rules", all_calls: false, refuses_every_call: false, all_calls_rule_ids: [], limiting_rules: [] }
+    ]
+    let attachments: Vec<ravine.boundary_dock.AttachmentItem> = [
+        ravine.boundary_dock.AttachmentItem { secret: 1, secret_name: "ANTHROPIC_API_KEY", env_var: "ANTHROPIC_API_KEY", is_detaching: false }
+    ]
+    let installed_extensions: Vec<ravine.boundary_dock.InstalledExtensionItem> = [
+        ravine.boundary_dock.InstalledExtensionItem {
+            id: "claude-code", name: "Claude Code", digest: DIGEST, origin: .Shipped, is_enabled: true
+            presets: [ravine.boundary_reads.ServicePresetDisplay {
+                id: "postgres", name: "postgres", grant_name: "postgres", port: 5432
+                asks_text: "Allow api to reach postgres on port 5432."
+                step_text: "Grant postgres on port 5432"
+            }]
+        }
+    ]
+    let secrets_model = ravine.secrets_dock.build_model(
+        sample_secrets, hosts[0].projection.attachments, hosts[0].projection.computers, [], .None, "api",
+    )
+    let ext_rows: Vec<ravine.boundary_reads.ExtensionCatalogItem> = [
+        ravine.boundary_reads.ExtensionCatalogItem {
+            id: "claude-code", name: "Claude Code", origin: .Shipped, about: "Anthropic model & tool decoder"
+            digest: DIGEST, status_word: "Enabled", can_disable: true
+        }
+    ]
+    let ext_computers: Vec<ravine.extensions_panel.ComputerChoice> = [
+        ravine.extensions_panel.ComputerChoice { host: 0, id: 1, name: "api", mode_word: "Limited" }
+    ]
+    let ext_inspect = ravine.boundary_reads.InspectDisplay {
+        id: "claude-code", origin: .Shipped, digest: DIGEST, digest_short: DIGEST[0..12].clone()
+        makes_no_computer: false, hosts_allow_text: "api.anthropic.com", hosts_read_text: "api.anthropic.com"
+        secret_templates: ["anthropic_key → ANTHROPIC_API_KEY · sk-ant-…"], rules: []
+        services_text: "", decoders_text: "anthropic-messages", panels_text: "usage-summary"
+        has_plan: true, plan_lines: ["Allow api.anthropic.com", "Read traffic to api.anthropic.com"]
+        sign_in_warning: "", service_presets: []
+        files: [ravine.presenter.ExtensionFile { name: "manifest.json", text: "{\"id\":\"claude-code\",\"origin\":\"shipped\"}" }]
+        files_count_text: "1 file"
+    }
+    let recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = [
+        ravine.new_computer_panel.RecipeItem {
+            name: "python-ml", system: "ubuntu-26.04", summary: "ubuntu-26.04 · 3 packages · 2 hosts"
+            packages_text: "python3, uv, pytest", hosts_text: "pypi.org, files.pythonhosted.org", secrets_text: "None"
+        },
+        ravine.new_computer_panel.RecipeItem {
+            name: "rust-dev", system: "ubuntu-26.04", summary: "ubuntu-26.04 · 2 packages · 1 host"
+            packages_text: "rustc, cargo", hosts_text: "crates.io", secrets_text: "None"
+        },
+    ]
+
     let h_app = Harness {
         is_deck: screen == .Deck
         look, size: ui.Size { w, h }, fleet, hosts, chamber, bench, window: rec_window, diff, diff_gaps, since
-        lists: .Some(ravine.presenter.HostLists {
-            allowed: ["api.anthropic.com", "pypi.org", "api.github.com"]
-            read: ["api.anthropic.com"]
-            seen: ["api.anthropic.com", "pypi.org", "api.github.com"]
-            denied: ["telemetry.example.com"]
-        })
-        secrets: [
-            ravine.presenter.SecretSummary { id: 1, name: "ANTHROPIC_API_KEY", allowed_hosts: ["api.anthropic.com"], attached_computers: [1] },
-            ravine.presenter.SecretSummary { id: 2, name: "GITHUB_TOKEN", allowed_hosts: ["api.github.com"], attached_computers: [] },
-            ravine.presenter.SecretSummary { id: 3, name: "OPENAI_API_KEY", allowed_hosts: ["api.openai.com"], attached_computers: [] },
-        ]
-        services: [ravine.dock.Service { port: 11434, name: "ollama", rules: 2 }]
-        presets: [ravine.dock.Preset { id: "postgres", port: 5432, name: "postgres" }]
-        extensions: [
-            ravine.dock.Extension { id: "claude-code", name: "Claude Code", digest: DIGEST, is_enabled: true },
-        ]
+        host_rows, rule_rows, seen, ports, services, secrets: sample_secrets, attachments, installed_extensions
+        secrets_model, ext_rows, ext_computers, ext_inspect: .Some(ext_inspect), recipe_items
         recipes: [
             ravine.panels.Recipe {
                 name: "python-ml", system: "ubuntu-26.04", says: "ubuntu-26.04 · 3 packages · 2 hosts"
@@ -412,11 +491,24 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
         }
         for i in 0..120u64
     ]
-    h_app.totals = ravine.workspace.host_totals(h_app.window.answer.rows)
-    h_app.exchanges = ravine.workspace.exchanges(h_app.window.answer.rows, h_app.window.words)
+    h_app.totals = ravine.workspace.host_totals_at(h_app.window.answer.rows, 0)
+    h_app.exchanges = ravine.workspace.exchanges_at(h_app.window.answer.rows, h_app.window.words, 0)
+    h_app.conversations = ravine.workspace.traffic_conversations(h_app.exchanges, "api")
     h_app.panels = [
         ravine.workspace.Panel { title: "Spend today", value: "$$1.84" },
         ravine.workspace.Panel { title: "Tokens", value: "48.2K" },
+    ]
+    h_app.panel_cards = [
+        ravine.workspace.PanelCard {
+            id: "spend", title: "Spend today", extension: "claude-code", badge: "Claude Code"
+            widgets: [ravine.workspace.PanelCardWidget.Summary {
+                id: "s1"
+                items: [
+                    ravine.workspace.PanelSummaryChip { id: "total", label: "Total", value: "$$1.84" }
+                    ravine.workspace.PanelSummaryChip { id: "tokens", label: "In / Out", value: "48.2K" }
+                ]
+            }]
+        }
     ]
 
     h_app.s.dark = appearance.is_dark()
@@ -433,7 +525,10 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
             let _ = ravine.state.reduce(mut h_app.s, .Select(.Some(ravine.state.LineSelection.at(144))))
             let picked = rows[2]
             h_app.inspected = .Some(ravine.workspace.Inspected.of(
-                ravine.presenter.InspectedLine { seq: picked.seq, row: picked.row, raw: picked.raw.clone() }, 0
+                ravine.presenter.InspectedLine {
+                    seq: picked.seq, row: picked.row, raw: picked.raw.clone()
+                    opinion: "{\"kind\":\"report_mismatch\",\"claimed\":\"All tests passed\",\"observed\":\"1 failed\"}"
+                }, 0,
             ))
         }
         .WorkspaceDiff => {
@@ -474,19 +569,29 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
             let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
             let _ = ravine.state.reduce(mut h_app.s, .ToggleSecrets)
             let _ = ravine.state.reduce(mut h_app.s, .Form(.Some(.AddSecret)))
-            h_app.drafts.secret_name = "STRIPE_API_KEY"
-            h_app.drafts.secret_hosts = "api.stripe.com"
+            h_app.secrets_draft.secret_name = "STRIPE_API_KEY"
+            h_app.secrets_draft.host_pills = ["api.stripe.com"]
         }
         .NewComputer => {
             let _ = ravine.state.reduce(mut h_app.s, .Toggle(.NewComputer))
-            h_app.panel.name = "worker-2"
-            h_app.panel.mode = .Limited
-            h_app.panel.recipe = .Some(0)
+            h_app.new_comp.name = "worker-2"
+            h_app.new_comp.mode = .Limited
+            h_app.new_comp.recipe = .Some(0)
         }
         .Deck => {
             let _ = ravine.state.reduce(mut h_app.s, .Deck(true))
         }
+        .ExtensionsInspector => {
+            let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
+            let _ = ravine.state.reduce(mut h_app.s, .Toggle(.Extensions))
+            let _ = ravine.state.reduce(mut h_app.s, .SelectExtension(.Some("claude-code")))
+            h_app.ext_draft.selected_id = .Some("claude-code")
+        }
     }
+    h_app.spine_model = ravine.spine.build_model(
+        h_app.s, h_app.fleet.hosts[0], h_app.hosts[0].projection.computers[0], h_app.bench.checkpoints,
+        [], "", h_app.hosts[0].actions.imports, .None, .On, "", "", h_app.spine_draft,
+    )
     h_app
 }
 
@@ -514,21 +619,66 @@ priv fn Harness.workspace_data(h: Harness) -> ravine.workspace.WorkspaceData {
         diff: h.diff, diff_gaps: h.diff_gaps
         since: if h.since is .Some(since) { .Some(since) } else { .None }
         hosts: h.totals, exchanges: h.exchanges, panels: h.panels, ssh: h.ssh, screen: h.workspace
+        conversations: .Some(h.conversations), panel_cards: .Some(h.panel_cards)
     }
 }
 
-priv fn Harness.dock_data(h: Harness) -> ravine.dock.DockData {
+priv fn Harness.spine_data(h: Harness) -> ravine.spine.SpineData {
+    let frame_top = h.frame().stage.y - ravine.theme.LAYOUT_SPINE_HEIGHT
+    ravine.spine.SpineData {
+        frame: ui.Rect.new(0.0, ui.nonneg_f32(frame_top), h.size.w, ravine.theme.LAYOUT_SPINE_HEIGHT)
+        host: 0, host_phase: h.fleet.hosts[0].phase, recorder_state: h.fleet.hosts[0].recorder_state
+        computer: h.hosts[0].projection.computers[0]
+        aperture: ravine.parts.aperture_of(h.fleet.hosts[0], h.fleet.hosts[0].computers[0], h.chamber.counts)
+        columns: h.columns, checkpoints: h.bench.checkpoints, damage: h.bench.damage
+        model: h.spine_model, drafts: h.spine_draft
+    }
+}
+
+priv fn Harness.boundary_data(h: Harness) -> ravine.boundary_dock.Data {
     let row: Option<view ravine.presenter.ComputerRow> = match h.s.place {
         .Workspace { .. } => .Some(h.hosts[0].projection.computers[0])
         .Overview => .None
     }
-    ravine.dock.DockData {
-        host: 0, computer: row
-        hosts: if h.lists is .Some(lists) { .Some(lists) } else { .None }
-        rules: h.rules, ports: h.hosts[0].projection.ports, port_grants: h.hosts[0].projection.port_grants
-        listeners: h.hosts[0].projection.listeners, services: h.services, presets: h.presets
-        secrets: h.secrets, attachments: h.hosts[0].projection.attachments, extensions: h.extensions
-        actions: h.hosts[0].actions, remote_host: .None, stored: "", drafts: h.drafts
+    ravine.boundary_dock.Data {
+        host: 0, is_live: true, remote_host: .None, offline_text: h.empty_str, held_text: h.empty_str
+        computer: row, highlighted_host: .None
+        host_rows: h.host_rows, rule_rows: h.rule_rows, pending_host_ghosts: h.no_ghosts
+        host_presets: h.no_presets, hosts_problem: h.empty_str, seen: h.seen
+        ports: h.ports, port_grants: h.no_port_grants, listeners: h.no_listeners, listeners_more_label: h.empty_str
+        opening_port_ghosts: h.no_ghosts, ports_problem: h.empty_str
+        services_title: h.services_title, services_none: h.services_none
+        services: h.services, service_ghosts: h.no_ghosts, services_problem: h.empty_str
+        rules: h.hosts[0].projection.rules
+        secrets: h.secrets, attachments: h.attachments, attachment_ghosts: h.no_ghosts
+        attach_needs: .None, attach_allow_label: h.empty_str, attach_read_label: h.empty_str
+        all_attachments: h.hosts[0].projection.attachments, extension_list: .None, secrets_problem: h.empty_str
+        installed_extensions: h.installed_extensions
+        preset_grant_kept_text: h.empty_str, extensions_problem: h.empty_str
+        actions: h.hosts[0].actions
+    }
+}
+
+priv fn Harness.secrets_data(h: Harness) -> ravine.secrets_dock.SecretsData {
+    ravine.secrets_dock.SecretsData {
+        host: 0, is_host_live: true, model: h.secrets_model
+        computers: h.hosts[0].projection.computers
+        attachments: h.hosts[0].projection.attachments
+        rules: h.hosts[0].projection.rules, actions: h.hosts[0].actions
+        drafts: h.secrets_draft, viewport_height: h.frame().dock.h
+    }
+}
+
+priv fn Harness.ext_data(h: Harness) -> ravine.extensions_panel.Data {
+    ravine.extensions_panel.Data {
+        host: 0, is_live: true, remote_host: .None, computers: h.ext_computers
+        active_computer: .Some((0, 1)), list_loaded: true, list_error: h.empty_str
+        store_loaded: true, store_refused: h.empty_str, counts_text: h.ext_counts, rows: h.ext_rows
+        inspect: if h.ext_inspect is .Some(i) { .Some(i) } else { .None }
+        inspect_loading: false, inspect_error: h.empty_str
+        target_row: .Some(h.hosts[0].projection.computers[0]), target_status_line: h.ext_status
+        rules: h.hosts[0].projection.rules, actions: h.hosts[0].actions
+        action_problem: h.empty_str, service_grant_problem: h.empty_str, granting_kept_text: h.empty_str
     }
 }
 
@@ -543,6 +693,18 @@ priv fn Harness.panels_data(h: Harness) -> ravine.panels.PanelsData {
     }
 }
 
+priv fn draw_harness_extensions(h: Harness, mut v: ui.View<Msg>) {
+    let veil = ui.Color.from_rgb(0x000000, if h.look.appearance.is_dark() { 0.45 } else { 0.25 })
+    v.stack("extensions_overlay", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(veil) }) }) { mut v =>
+        v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.ExtensionsPanel(.State(.Escape)))
+        v.decorative()
+        v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+            let _ = ravine.extensions_panel.draw(mut v, h.s, h.ext_data(), h.ext_draft, h.look) { move e => .ExtensionsPanel(e) }
+        }
+    }
+}
+
 priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
     if h.is_deck {
         ravine.chrome.draw_deck_window(mut v, h.s, h.chrome_data(), h.look) { move e => .Chrome(e) }
@@ -552,7 +714,7 @@ priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
     ravine.chrome.draw_window(
         mut v, h.s, h.chrome_data(), h.frame(), h.look, { move e => .Chrome(e) },
         { mut v => if !is_overview {
-            ravine.workspace.draw_spine(mut v, h.s, h.workspace_data(), h.look) { move e => .Workspace(e) }
+            ravine.spine.draw_spine(mut v, h.s, h.spine_data(), h.look) { move e => .Spine(e) }
         } },
         { mut v =>
             if is_overview {
@@ -562,9 +724,9 @@ priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
             }
         },
         { mut v => match h.s.dock {
-            .Some(.Boundary) => ravine.dock.draw_boundary_dock(mut v, h.s, h.dock_data(), h.look) { move e => .Dock(e) }
+            .Some(.Boundary) => ravine.boundary_dock.draw(mut v, h.s, h.boundary_data(), h.boundary_draft, h.look) { move e => .BoundaryDock(e) }
             .Some(.Secrets { .. }) => {
-                let _ = ravine.dock.draw_secrets_dock(mut v, h.s, h.dock_data(), h.look) { move e => .Dock(e) }
+                let _ = ravine.secrets_dock.draw_secrets_dock(mut v, h.s, h.secrets_data(), h.look) { move e => .SecretsDock(e) }
             }
             .None => {}
         } },
@@ -573,8 +735,13 @@ priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
                 ravine.overview.draw_overview_menus(mut v, h.s, h.overview_data(), h.look) { move e => .Overview(e) }
             } else {
                 ravine.workspace.draw_workspace_menus(mut v, h.s, h.workspace_data(), h.look) { move e => .Workspace(e) }
+                ravine.spine.draw_spine_popovers(mut v, h.s, h.spine_data(), h.look) { move e => .Spine(e) }
             }
-            ravine.panels.draw_overlay(mut v, h.s, h.panels_data(), h.look) { move e => .Panels(e) }
+            match h.s.overlay {
+                .Some(.Extensions) => draw_harness_extensions(h, mut v)
+                .Some(.NewComputer) => ravine.new_computer_panel.draw_new_computer_panel(mut v, h.s, ravine.new_computer_panel.NewComputerData { fleet: h.fleet, recipes: h.recipe_items, recipes_error: "", earlier_recipes_notice: "", recipe_failure: "", recipe_busy: false, image_label: "", image_fraction: 0.0, drafts: h.new_comp }, h.look) { move e => .NewComputerPanel(e) }
+                _ => ravine.panels.draw_overlay(mut v, h.s, h.panels_data(), h.look) { move e => .Panels(e) }
+            }
         },
     )
 }
@@ -720,9 +887,9 @@ pub fn run() -> u8 needs { ui.WindowHost, ravine.presenter.MacShellApi, std.sys.
         return 1u8
     }
 
-    let screens: [ScreenId; 10] = [
+    let screens: [ScreenId; 11] = [
         .Overview, .WorkspaceRecord, .WorkspaceDiff, .WorkspaceNetwork, .WorkspaceTraffic
-        .JumpTo, .BoundaryDock, .SecretsDock, .NewComputer, .Deck
+        .JumpTo, .BoundaryDock, .SecretsDock, .NewComputer, .Deck, .ExtensionsInspector
     ]
     let appearances: [ravine.theme.Appearance; 2] = [.Dark, .Light]
     let lines = ""

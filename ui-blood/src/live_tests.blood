@@ -194,17 +194,17 @@ test "the windows follow an engine that runs by its descriptor alone, add a secr
 
         send(mut r, mut w, .State(.ToggleSecrets))
         send(mut r, mut w, .State(.Form(.Some(.AddSecret))))
-        send(mut r, mut w, .Dock(.Text { field: .SecretName, text: "GITHUB_TOKEN" }))
-        send(mut r, mut w, .Dock(.Text { field: .SecretHosts, text: "api.github.com, github.com" }))
+        send(mut r, mut w, .SecretsDock(.SecretName("GITHUB_TOKEN")))
+        send(mut r, mut w, .SecretsDock(.HostInput("api.github.com, github.com")))
         assert ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("secret_show ") })
         // Return with nothing typed asks nothing, and the form stays with what was typed in it.
         ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Return))
         send(mut r, mut w, .Woken)
-        assert w.app.s.dock_form == .Some(.AddSecret) && w.app.dock.secret_name == "GITHUB_TOKEN" && w.app.toasts.len() == 1
+        assert w.app.s.dock_form == .Some(.AddSecret) && w.app.secrets_draft.secret_name == "GITHUB_TOKEN" && w.app.toasts.len() == 1
         ravine.presenter.MacShellApi.FakeControl.type_secret("ghp_0123456789ab")
         ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Return))
         send(mut r, mut w, .Woken)
-        assert w.app.s.dock_form is .None && w.app.dock.secret_name == "" && w.app.dock.secret_hosts == ""
+        assert w.app.s.dock_form is .None && w.app.secrets_draft.secret_name == "" && w.app.secrets_draft.all_hosts().is_empty()
         for _ in 0..PATIENCE { if !w.app.secrets.is_empty() { break }; assert ravine.turn(mut r, mut w) }
         assert w.app.secrets.len() == 1 && w.app.secrets[0].name == "GITHUB_TOKEN" && w.app.secrets[0].allowed_hosts == ["api.github.com", "github.com"]
         assert ravine.presenter.MacShellApi.FakeControl.calls().contains("secret_hide")
@@ -252,7 +252,7 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
         send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(8)))))
         send(mut r, mut w, .State(.ToggleInspector))
         assert w.app.shown.inspected is .Some(line) && line.line.seq == 8
-        assert ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("text_pane_show wrap {\"v\":1,\"seq\":8") })
+        assert ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("text_pane_show json {\"v\":1,\"seq\":8") })
         send(mut r, mut w, .State(.CopySelection))
         assert ravine.presenter.MacShellApi.FakeControl.clipboard().starts_with("{\"v\":1,\"seq\":8") && w.app.toasts == ["Copied"]
 
@@ -397,6 +397,7 @@ test "a receipt is written to the file picked in the Mac's panel, whole, and its
             let calls = ui.desktop.MemoryDesktopCtrl.save_calls()
             assert !calls.is_empty() && calls[calls.len() - 1] == ui.desktop.SaveFileOptions {
                 title: .Some(title.clone()), prompt: .Some("Export"), default_name: .Some(name.clone()), allowed_extensions: if extension.is_empty() { [] } else { [extension.clone()] }
+                parent: w.app.window
             }
             let asked = exports()
             assert asked.len() == calls.len() && asked[asked.len() - 1] == ravine.presenter.ReceiptExport {
@@ -483,7 +484,7 @@ test "the letters and the keys that pick a lens reach the state from the window,
         assert w.app.s.lens == .Record
         typed(mut r, mut w, 'b')
         assert w.app.s.dock == .Some(.Boundary) && w.app.shown.hosts is .Some(lists) && lists.denied == ["registry.npmjs.org"]
-        assert w.app.dock_data().secrets.len() == 2
+        assert w.app.boundary_dock_data().secrets.len() == 2
         assert ui.WindowHost.post_event(r.window_handle(.Main), 7, 0, 27, 0) != 0
         for _ in 0..2 { assert ravine.turn(mut r, mut w) }
         assert w.app.s.dock is .None
@@ -593,8 +594,7 @@ test "the Mac's shim answers through the linked C, and does nothing to a window 
         assert ravine.presenter.MacShellApi.folder(.Data).starts_with("/") && ravine.presenter.MacShellApi.folder(.Programs).starts_with("/")
         // The name the web data already on a Mac is under.
         assert ravine.presenter.MacShellApi.preview_store("0000000000000000000000000000abcd", 7) == "08566743-0445-81ef-bc95-87b75daf5680"
-        assert ravine.presenter.MacShellApi.register_fonts("../app/Sources/RavineAppUI/Resources/Fonts") == 3
-        assert ravine.presenter.MacShellApi.register_fonts("resources/Fonts") == 1
+        assert ravine.presenter.MacShellApi.register_fonts("resources/Fonts") == 4
         assert !ravine.presenter.MacShellApi.register_materials(0) && !ravine.presenter.MacShellApi.configure_main_window(0) && !ravine.presenter.MacShellApi.configure_deck(0)
         ravine.presenter.MacShellApi.set_menus(ravine.presenter.Menus { computers: [ravine.presenter.MenuComputer { id: 0, name: "atlas" }], can_inspect: true })
         ravine.presenter.MacShellApi.preview_allow(9, [(3000u32 << 16) | 49152])
@@ -840,7 +840,7 @@ test "open_preview full app pipeline: happy path delivers exact linear key, wipe
         // User clicks Preview on forwarded port 3000 in Boundary dock -> Do.Preview -> sequence completes ->
         // follow_previews dispatches Do.PreviewKey -> finish_jobs runs open_preview -> SecretBytes.from_preview_key
         // reads linear key -> SecretBytes.open_preview passes exact bytes & proxy port -> wipes key!
-        send(mut r, mut w, .Dock(.Ask { pin, ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin, guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
 
@@ -892,7 +892,7 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         ravine.presenter.PresenterApi.FakeControl.set_preview_auto(false)
         ravine.presenter.PresenterApi.FakeControl.set_preview_seq_error(.Some(12))
         w.app.toasts.clear()
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         // Even if ports later appear, the stopped sequence's ask was removed and never requests a key.
         ravine.presenter.PresenterApi.FakeControl.set_preview_ports(.Some(
@@ -908,7 +908,7 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         // 1. PreviewKey job ends with error code (NOT_ALLOWED = 12).
         ravine.presenter.PresenterApi.FakeControl.set_preview_key_override(.Some("{\"v\":10,\"id\":1,\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":12}"))
         w.app.toasts.clear()
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
@@ -920,7 +920,7 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         // 2. PreviewKey job returns empty key (`kind: "key", data: ""`) -> refused as protocol violation, NOT opened as unkeyed.
         ravine.presenter.PresenterApi.FakeControl.set_preview_key_override(.Some("{\"v\":10,\"id\":1,\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"key\",\"data\":\"\"}}"))
         w.app.toasts.clear()
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
@@ -932,7 +932,7 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         // 3. PreviewKey job returns `forgotten` -> clean engine-restarted toast, no preview opened, no pending job.
         ravine.presenter.PresenterApi.FakeControl.set_preview_key_override(.Some("{\"v\":10,\"id\":1,\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"forgotten\"}}"))
         w.app.toasts.clear()
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
@@ -948,7 +948,7 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         ), false)
         send(mut r, mut w, .Woken)
         w.app.toasts.clear()
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
@@ -961,7 +961,7 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         ), false)
         send(mut r, mut w, .Woken)
         w.app.toasts.clear()
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
@@ -976,7 +976,7 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         ravine.presenter.MacShellApi.FakeControl.clear_preview_opens()
         ravine.presenter.MacShellApi.FakeControl.set_preview_open_ok(false)
         w.app.toasts.clear()
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         let opens = ravine.presenter.MacShellApi.FakeControl.preview_opens()
@@ -1007,7 +1007,7 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         send(mut r, mut w, .State(.ToggleBoundary))
 
         // Trigger Preview -> follow_previews queues PreviewKey (held in UnderWay).
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         let key_job_id = ravine.presenter.PresenterApi.FakeControl.acts().len()
         assert ravine.presenter.PresenterApi.FakeControl.has_job(key_job_id)
@@ -1040,7 +1040,7 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
         send(mut r, mut w, .State(.ToggleBoundary))
 
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         let key_job_id = ravine.presenter.PresenterApi.FakeControl.acts().len()
         assert ravine.presenter.PresenterApi.FakeControl.has_job(key_job_id)
@@ -1075,7 +1075,7 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         send(mut r, mut w, .State(.ToggleBoundary))
 
         // 1. First Preview(3000) on initial history h0 -> job1 held UnderWay.
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         let job1 = ravine.presenter.PresenterApi.FakeControl.acts().len()
         assert ravine.presenter.PresenterApi.FakeControl.has_job(job1)
@@ -1085,7 +1085,7 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
         send(mut r, mut w, .State(.ToggleBoundary))
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         let job2 = ravine.presenter.PresenterApi.FakeControl.acts().len()
         assert job2 > job1
@@ -1119,7 +1119,7 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
         send(mut r, mut w, .State(.ToggleBoundary))
 
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         let key_job_id = ravine.presenter.PresenterApi.FakeControl.acts().len()
         assert ravine.presenter.PresenterApi.FakeControl.has_job(key_job_id)
@@ -1147,7 +1147,7 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
         send(mut r, mut w, .State(.ToggleBoundary))
 
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         let acts_before = ravine.presenter.PresenterApi.FakeControl.acts().len()
 
@@ -1166,7 +1166,7 @@ test "open_preview stale host/history or proxy change while PreviewKey is in fli
 
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
         send(mut r, mut w, .State(.ToggleBoundary))
-        send(mut r, mut w, .Dock(.Ask { pin: ravine.state.Pin.of(w.app.s, 0), ask: .Preview(3000) }))
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
         send(mut r, mut w, .Woken)
         let acts_before = ravine.presenter.PresenterApi.FakeControl.acts().len()
 

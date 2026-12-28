@@ -95,7 +95,7 @@ priv fn draw(page: Page, mut v: ui.View<Msg>) {
             }
         }
         ravine.parts.small_caps_label(mut v, "heading", "Read à la carte", look)
-        ravine.parts.optical_toggle(mut v, "reads", "Read traffic", ravine.copy.PROGRESS_READ, 336.0, page.reads, .Read, look)
+        ravine.parts.optical_toggle_id(mut v, "reads", "Read traffic", ravine.copy.PROGRESS_READ, 336.0, page.reads, "", .Read, look)
         ravine.parts.ghost_row(mut v, "allowing", ravine.copy.PROGRESS_ALLOW, 336.0, look)
         v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             ravine.parts.optical_button(mut v, "save", "Save", .Raised, page.save, .Save, look)
@@ -1109,8 +1109,8 @@ priv fn draw_kit(kit: Kit, mut v: ui.View<KitMsg>) {
             ravine.parts.optical_key(mut v, "jump", "⌘K", "Jump to", .Pick(9), look)
             ravine.parts.text_input(mut v, "name", "Name", kit.text, 200.0, .Some(.Enter), .Some(.Escape), look) { move _text => KitMsg.Typed }
             ravine.parts.field(mut v, "host", "Allow host", kit.text, look) { move _text => KitMsg.Typed }
-            ravine.parts.optical_toggle(mut v, "outside", "Claude Code", "", 300.0, ravine.parts.Setting { done: true, sent: true, is_outside: true }, .Tick, look)
-            ravine.parts.optical_toggle(mut v, "own", "Read traffic", "", 300.0, ravine.parts.Setting { done: true, sent: true }, .Tick, look)
+            ravine.parts.optical_toggle_id(mut v, "outside", "Claude Code", "", 300.0, ravine.parts.Setting { done: true, sent: true, is_outside: true }, "", .Tick, look)
+            ravine.parts.optical_toggle_id(mut v, "own", "Read traffic", "", 300.0, ravine.parts.Setting { done: true, sent: true }, "", .Tick, look)
             ravine.parts.flat_button(mut v, "filters", "Filters", if kit.menu { .Open } else { .Off }, .Pick(8), look)
         }
         if kit.menu {

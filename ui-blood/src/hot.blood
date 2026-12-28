@@ -726,7 +726,7 @@ pub fn encode_handoff(app: ravine.app.App) -> ui.handoff.Buf {
             let _ = w.put(TAG_HAS_UNINSTALLING_HOST, .Bool(false))
         }
     }
-    let preview_bytes = encode_open_previews([])
+    let preview_bytes = encode_open_previews(ravine.app.open_previews_meta(app))
     let _ = w.put(TAG_OPEN_PREVIEWS, .Bytes(move preview_bytes))
 
     ui.handoff.Writer.finish(move w)
@@ -831,7 +831,7 @@ priv fn decode_state(r: ui.handoff.Reader) -> DecodedState fails { ui.handoff.De
 }
 
 priv fn apply_decoded_state(move decoded: DecodedState, mut app: ravine.app.App) {
-    let _ = decoded.open_previews.len()
+    ravine.app.restore_open_previews_meta(mut app, decoded.open_previews)
     app.s.place = decoded.place
     app.s.lens = decoded.lens
     app.s.span = decoded.span
@@ -1148,15 +1148,16 @@ priv fn handoff_and_detach(
 priv fn cleanup_orphaned_native_views(app: ravine.app.App, main_handle: u64) needs { ravine.presenter.MacShellApi } {
     if main_handle == 0u64 { return }
     // Keep an active, visible `AddSecret` native field resident so typed secret bytes survive reload.
-    if !app.s.window_visible || ravine.dock.secret_slot(app.s) is .None {
+    if !app.s.window_visible || ravine.secrets_dock.secret_slot(app.s, app.secrets_dock_data()) is .None {
         ravine.presenter.MacShellApi.secret_hide(main_handle)
     }
-    let keeps_pane = if app.workspace_data() is .Some(data) {
+    let keeps_ext_pane = app.s.overlay == .Some(.Extensions)
+    let keeps_ws_pane = if app.workspace_data() is .Some(data) {
         ravine.workspace.raw_pane(app.s, data) is .Some(_)
     } else {
         false
     }
-    if !app.s.window_visible || !keeps_pane {
+    if !app.s.window_visible || (!keeps_ext_pane && !keeps_ws_pane) {
         ravine.presenter.MacShellApi.text_pane_hide(main_handle)
     }
 }
@@ -1243,9 +1244,10 @@ pub fn start_session(
                 return sess
             }
             apply_decoded_state(move decoded, mut w.app)
-            // A cold process has no in-flight uninstall job in `links.waited`, so never restore a lock.
+            // A cold process has no in-flight uninstall job in `links.waited` or resident preview windows.
             w.app.s.uninstalling = false
             w.app.links.uninstalling = .None
+            ravine.app.restore_open_previews_meta(mut w.app, [])
             if w.app.s.place is .Workspace { host: target_host, .. } && !host_has_live_history(w.app, target_host) {
                 // Target host has not reported its first live history yet: hold workspace restore
                 // until it connects, and render Overview cleanly in the meantime.

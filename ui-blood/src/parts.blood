@@ -202,15 +202,9 @@ pub fn ghost_row<Msg>(mut v: ui.View<Msg>, key: str, progress: str, width: f32, 
 priv const TOGGLE_WIDTH: f32 = 36.0
 priv const TOGGLE_KNOB: f32 = 16.0
 
-/// A row that turns a setting on or off. The solid knob is where the engine says it is; a dashed one shows
-/// where it was asked to go, and the switch cannot be pressed until the engine agrees. The Mac's VoiceOver reads
-/// only a switch's label and whether it is on, so meanwhile it is a dimmed button whose value is `progress`:
-/// what is under way is read after its name, and no frame joins the two into a text of its own.
-pub fn optical_toggle<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, move msg: Msg, look: Look) {
-    optical_toggle_id(mut v, key, label, progress, width, setting, "", move msg, look)
-}
-
-/// Like `optical_toggle`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the interactive control.
+/// A row that turns a setting on or off, attaching an explicit macOS `AXIdentifier` (`ax_id`) when non-empty.
+/// The solid knob is where the engine says it is; a dashed one shows where it was asked to go, and the switch
+/// cannot be pressed until the engine agrees.
 pub fn optical_toggle_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, ax_id: str, move msg: Msg, look: Look) {
     let track = ui.Rect.new(width - TOGGLE_WIDTH, 4.0, TOGGLE_WIDTH, TOGGLE_KNOB + 4.0)
     let radius = TOGGLE_KNOB / 2.0

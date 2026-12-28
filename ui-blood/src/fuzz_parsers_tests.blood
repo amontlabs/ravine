@@ -478,7 +478,7 @@ test "Exp 5D: fuzz sanitizers (contains_ci, host_takes_rule, valid_conf_path, se
     let sid = t.utf8(48u64)
     let sname = t.utf8(48u64)
     let port = t.uint_span(0u64, 65535u64).to_u16()
-    let grant = ravine.dock.service_grant_name(sid, sname, port)
+    let grant = ravine.presets.service_preset_grant_name(sid, sname, port)
     assert valid_service_name(grant)
 
     // helpers_ravine_path

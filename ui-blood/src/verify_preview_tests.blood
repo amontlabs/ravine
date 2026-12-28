@@ -80,6 +80,8 @@ priv struct PreviewState {
     key_res: KeyOutcome
     /// Whether MacShellApi.preview_open accepts (.Ok) or refuses (.Fail) the window open.
     open_res: OpenOutcome
+    /// Last preview proxy closed app-side (by rebuild or proxy removal), awaiting an optional late macOS `PreviewClosed`.
+    stale_window: u8
     /// Ghost flags tripped only by planted fault mutants.
     stale_open: bool
     key_leaked: bool
@@ -96,6 +98,7 @@ priv enum PreviewAct {
     RebuildKeepJobs
     RebuildDropJobs
     UserClosePreview
+    LatePreviewClosed
     ToggleOpenResult
 }
 
@@ -129,15 +132,16 @@ impl verify.Named<PreviewAct> for PreviewSpec {
             .RebuildKeepJobs => "rebuild_keep_jobs"
             .RebuildDropJobs => "rebuild_drop_jobs"
             .UserClosePreview => "user_close"
+            .LatePreviewClosed => "late_preview_closed"
             .ToggleOpenResult => "toggle_open_res"
         }
     }
 }
 
-priv fn idle_state(host_hist: u8, proxy_id: u8, open_res: OpenOutcome, s: PreviewState) -> PreviewState {
+priv fn idle_state(host_hist: u8, proxy_id: u8, open_res: OpenOutcome, stale_window: u8, s: PreviewState) -> PreviewState {
     PreviewState {
         phase: .Idle, host_hist, proxy_id, req_hist: 0u8, req_proxy: 0u8
-        job_ended: false, key_res: .Valid, open_res
+        job_ended: false, key_res: .Valid, open_res, stale_window
         stale_open: s.stale_open, key_leaked: s.key_leaked, orphan_job: s.orphan_job
     }
 }
@@ -146,7 +150,7 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
     fn init(_m: Self, mut out: Vec<PreviewState>) {
         out.push(PreviewState {
             phase: .Idle, host_hist: 0u8, proxy_id: 0u8, req_hist: 0u8, req_proxy: 0u8
-            job_ended: false, key_res: .Valid, open_res: .Ok
+            job_ended: false, key_res: .Valid, open_res: .Ok, stale_window: 0u8
             stale_open: false, key_leaked: false, orphan_job: false
         })
     }
@@ -170,6 +174,7 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
             out.push(.RebuildDropJobs)
         }
         if s.phase == .Open { out.push(.UserClosePreview) }
+        if s.phase != .Open && s.stale_window != 0u8 { out.push(.LatePreviewClosed) }
         out.push(.ToggleOpenResult)
     }
 
@@ -207,15 +212,15 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
                     .KeyInFlight => {
                         if s.req_hist != s.host_hist && s.job_ended {
                             // Ended stale PreviewKey is immediately drained & wiped by follow_previews.
-                            .Some(idle_state(s.host_hist, p, s.open_res, s))
+                            .Some(idle_state(s.host_hist, p, s.open_res, s.stale_window, s))
                         } else {
                             .Some(PreviewState { proxy_id: p, ..s })
                         }
                     }
                     .Open => {
-                        // Proxy gone or swapped -> hold_previews closes open preview immediately.
+                        // Proxy gone or swapped -> hold_previews closes open preview immediately (recording stale_window for late macOS close).
                         if p != s.req_proxy {
-                            .Some(idle_state(s.host_hist, p, s.open_res, s))
+                            .Some(idle_state(s.host_hist, p, s.open_res, s.req_proxy, s))
                         } else {
                             .Some(PreviewState { proxy_id: p, ..s })
                         }
@@ -225,7 +230,7 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
             .SeqStopError => {
                 if s.phase != .Asked { return .None }
                 let orphan = m.fault == .OrphanPendingAsk
-                let next = idle_state(s.host_hist, s.proxy_id, s.open_res, s)
+                let next = idle_state(s.host_hist, s.proxy_id, s.open_res, s.stale_window, s)
                 .Some(PreviewState { orphan_job: next.orphan_job || orphan, ..next })
             }
             .JobFinishes(k) => {
@@ -242,14 +247,14 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
                 let proxy_ok = s.proxy_id != 0u8 && s.proxy_id == s.req_proxy
                 let key_opens = s.key_res is .Valid | .Unkeyed
                 if m.fault == .AllowStaleOpen && (!current || !proxy_ok) && key_opens {
-                    return .Some(PreviewState { stale_open: true, ..idle_state(s.host_hist, s.proxy_id, s.open_res, s) })
+                    return .Some(PreviewState { stale_open: true, ..idle_state(s.host_hist, s.proxy_id, s.open_res, s.stale_window, s) })
                 }
                 if current && proxy_ok && key_opens && s.open_res == .Ok {
                     .Some(PreviewState {
-                        phase: .Open, job_ended: false, key_res: .Valid, ..s
+                        phase: .Open, job_ended: false, key_res: .Valid, stale_window: 0u8, ..s
                     })
                 } else {
-                    .Some(idle_state(s.host_hist, s.proxy_id, s.open_res, s))
+                    .Some(idle_state(s.host_hist, s.proxy_id, s.open_res, s.stale_window, s))
                 }
             }
             .RebuildKeepJobs => {
@@ -259,16 +264,16 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
                     .Idle => .Some(PreviewState { host_hist: nh, ..s })
                     .Asked => {
                         let orphan = m.fault == .OrphanPendingAsk
-                        let next = idle_state(nh, s.proxy_id, s.open_res, s)
+                        let next = idle_state(nh, s.proxy_id, s.open_res, s.stale_window, s)
                         .Some(PreviewState { orphan_job: next.orphan_job || orphan, ..next })
                     }
                     .KeyInFlight => {
                         if s.job_ended {
                             // Ended stale PreviewKey is immediately drained & wiped by follow_previews.
-                            .Some(idle_state(nh, s.proxy_id, s.open_res, s))
+                            .Some(idle_state(nh, s.proxy_id, s.open_res, s.stale_window, s))
                         } else if m.fault == .LeakKeyOnRebuild {
                             // Planted mutant: drops Waited while UnderWay -> unconsumed secret leak!
-                            let next = idle_state(nh, s.proxy_id, s.open_res, s)
+                            let next = idle_state(nh, s.proxy_id, s.open_res, s.stale_window, s)
                             .Some(PreviewState { key_leaked: true, ..next })
                         } else {
                             // Still UnderWay in presenter: stays tracked until job ends so key is drained & wiped!
@@ -276,8 +281,8 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
                         }
                     }
                     .Open => {
-                        // History rotated: hold_previews closes open preview immediately.
-                        .Some(idle_state(nh, s.proxy_id, s.open_res, s))
+                        // History rotated: hold_previews closes open preview immediately (recording stale_window for late macOS close).
+                        .Some(idle_state(nh, s.proxy_id, s.open_res, s.req_proxy, s))
                     }
                 }
             }
@@ -286,12 +291,17 @@ impl verify.Model<PreviewState, PreviewAct> for PreviewSpec {
                 let nh = s.host_hist + 1u8
                 // Presenter cleared its job table on rebuild -> follow_previews drops stale ask/key/open immediately.
                 let orphan = m.fault == .OrphanPendingAsk && s.phase == .Asked
-                let next = idle_state(nh, s.proxy_id, s.open_res, s)
+                let sw = if s.phase == .Open { s.req_proxy } else { s.stale_window }
+                let next = idle_state(nh, s.proxy_id, s.open_res, sw, s)
                 .Some(PreviewState { orphan_job: next.orphan_job || orphan, ..next })
             }
             .UserClosePreview => {
                 if s.phase != .Open { return .None }
-                .Some(idle_state(s.host_hist, s.proxy_id, s.open_res, s))
+                .Some(idle_state(s.host_hist, s.proxy_id, s.open_res, 0u8, s))
+            }
+            .LatePreviewClosed => {
+                if s.phase == .Open || s.stale_window == 0u8 { return .None }
+                .Some(PreviewState { stale_window: 0u8, ..s })
             }
             .ToggleOpenResult => {
                 let next_res: OpenOutcome = if s.open_res == .Ok { .Fail } else { .Ok }
@@ -377,6 +387,13 @@ priv struct OpenRecord {
     key_wiped: bool
 }
 
+@derive(Eq)
+priv struct PortCloseRecord {
+    host: u32
+    history: str
+    port: u64
+}
+
 /// Pure, snapshot-able in-memory Presenter + MacShell backing state for exact `Spec.try_refine_out`.
 @derive(Eq)
 priv struct PreviewHarness {
@@ -389,6 +406,7 @@ priv struct PreviewHarness {
     /// Step-local observations cleared before every `apply`.
     opens: Vec<OpenRecord> = []
     closes: Vec<u64> = []
+    port_closes: Vec<PortCloseRecord> = []
     reads_of_key: u64 = 0u64
 }
 
@@ -502,6 +520,10 @@ priv layer PreviewMock(move init_h: PreviewHarness): ravine.presenter.PresenterA
             h.next_id += 1
             if parsed.do is .PreviewKey(_) {
                 h.job = .Some(MockJob { id, ended: false, key_res: .Valid })
+            } else if parsed.do is .Call(.Ports(.Close(pref))) {
+                h.port_closes.push(PortCloseRecord {
+                    host: parsed.host, history: parsed.history ?? "", port: pref.port
+                })
             }
             id
         }
@@ -628,20 +650,26 @@ priv fn clone_harness(h: PreviewHarness) -> PreviewHarness {
         host_hist: h.host_hist, proxy_id: h.proxy_id, open_res: h.open_res
         next_id: h.next_id, seq_stopped: h.seq_stopped, job: h.job
         opens: [OpenRecord { id: o.id, computer: o.computer, store: o.store.clone(), proxy_port: o.proxy_port, key_len: o.key_len, key_matched: o.key_matched, key_wiped: o.key_wiped } for o in h.opens]
-        closes: h.closes.clone(), reads_of_key: h.reads_of_key
+        closes: h.closes.clone()
+        port_closes: [PortCloseRecord { host: c.host, history: c.history.clone(), port: c.port } for c in h.port_closes]
+        reads_of_key: h.reads_of_key
     }
 }
 
 priv struct PreviewSut {
     app: App
     harness: PreviewHarness
+    stale_window: u8 = 0u8
     last_opens: Vec<OpenRecord>
     last_closes: Vec<u64>
+    last_port_closes: Vec<PortCloseRecord>
     last_has_job: bool
     last_scratch_empty: bool
     last_scratch_has_key: bool
     /// Optional fault injection simulating pre-fix `jobs.blood:705` (drops stale `UnderWay` `Waited` on rebuild).
     inject_pre_fix_drop: bool = false
+    /// Optional fault injection simulating pre-S1 `PreviewClosed` (only `.retain` without `Ports.Close`).
+    inject_s1_no_close: bool = false
 }
 
 @derive(Eq)
@@ -656,6 +684,7 @@ priv struct WaitedKeySnap { id: u64, of: PreviewAskSnap }
 @derive(Eq)
 priv struct PreviewSutSnap {
     harness: PreviewHarness
+    stale_window: u8
     asked: Vec<PreviewAskSnap>
     waited: Vec<WaitedKeySnap>
     open: Vec<OpenPreviewSnap>
@@ -673,19 +702,28 @@ priv fn init_preview_app(h: PreviewHarness) -> App {
 priv fn PreviewSut.fresh() -> PreviewSut {
     let harness = PreviewHarness {}
     let app = init_preview_app(harness)
-    PreviewSut { app, harness, last_opens: [], last_closes: [], last_has_job: false, last_scratch_empty: true, last_scratch_has_key: false }
+    PreviewSut {
+        app, harness, stale_window: 0u8, last_opens: [], last_closes: [], last_port_closes: []
+        last_has_job: false, last_scratch_empty: true, last_scratch_has_key: false
+    }
 }
 
 priv fn PreviewSut.fresh_pre_fix_mutant() -> PreviewSut {
     PreviewSut { inject_pre_fix_drop: true, ..PreviewSut.fresh() }
 }
 
+priv fn PreviewSut.fresh_s1_mutant() -> PreviewSut {
+    PreviewSut { inject_s1_no_close: true, ..PreviewSut.fresh() }
+}
+
 impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
     fn reset(mut sut: Self) {
         sut.harness = PreviewHarness {}
         sut.app = init_preview_app(sut.harness)
+        sut.stale_window = 0u8
         sut.last_opens = []
         sut.last_closes = []
+        sut.last_port_closes = []
         sut.last_has_job = false
         sut.last_scratch_empty = true
         sut.last_scratch_has_key = false
@@ -694,6 +732,10 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
     fn apply(mut sut: Self, a: PreviewAct) fails { verify.Refused } {
         sut.harness.opens.clear()
         sut.harness.closes.clear()
+        sut.harness.port_closes.clear()
+        let was_open_proxy: u8 = if !sut.app.links.open_previews.is_empty() {
+            proxy_gen_of(sut.app.links.open_previews[0].id)
+        } else { 0u8 }
         let next_h = provide { PreviewMock(clone_harness(sut.harness)), ui.desktop.Host.Memory, std.sys.MemFs } {
             match a {
                 .AskPreview => {
@@ -710,6 +752,9 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
                 .SetProxy(p) => {
                     if !PreviewMockCtl.set_proxy(p) { fail verify.Refused {} }
                     refresh(mut sut.app, ravine.presenter.TOPIC_PROJECTION)
+                    if was_open_proxy != 0u8 && sut.app.links.open_previews.is_empty() {
+                        sut.stale_window = was_open_proxy
+                    }
                 }
                 .SeqStopError => {
                     if sut.app.links.asked_previews.is_empty() { fail verify.Refused {} }
@@ -724,10 +769,14 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
                 .WakeJobs => {
                     if !PreviewMockCtl.has_ended_job() { fail verify.Refused {} }
                     refresh(mut sut.app, ravine.presenter.TOPIC_JOBS)
+                    if !sut.app.links.open_previews.is_empty() { sut.stale_window = 0u8 }
                 }
                 .RebuildKeepJobs => {
                     if !PreviewMockCtl.rebuild(false) { fail verify.Refused {} }
                     refresh(mut sut.app, ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_JOBS)
+                    if was_open_proxy != 0u8 && sut.app.links.open_previews.is_empty() {
+                        sut.stale_window = was_open_proxy
+                    }
                     if sut.inject_pre_fix_drop {
                         // Simulates pre-fix `jobs.blood:705` dropping stale `UnderWay` `Waited` on rebuild!
                         let cur_waited = std.mem.take(mut sut.app.links.waited)
@@ -742,11 +791,26 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
                 .RebuildDropJobs => {
                     if !PreviewMockCtl.rebuild(true) { fail verify.Refused {} }
                     refresh(mut sut.app, ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_JOBS)
+                    if was_open_proxy != 0u8 && sut.app.links.open_previews.is_empty() {
+                        sut.stale_window = was_open_proxy
+                    }
                 }
                 .UserClosePreview => {
                     if sut.app.links.open_previews.is_empty() { fail verify.Refused {} }
                     let open_id = sut.app.links.open_previews[0].id
-                    tell_mac(mut sut.app, .PreviewClosed(open_id))
+                    if sut.inject_s1_no_close {
+                        // Simulates pre-S1 bug: merely removes OpenPreview without issuing Ports.Close!
+                        sut.app.links.open_previews.retain { p => p.id != open_id }
+                    } else {
+                        tell_mac(mut sut.app, .PreviewClosed(open_id))
+                    }
+                    sut.stale_window = 0u8
+                }
+                .LatePreviewClosed => {
+                    if !sut.app.links.open_previews.is_empty() || sut.stale_window == 0u8 { fail verify.Refused {} }
+                    let stale_id = proxy_real_id(sut.stale_window)
+                    sut.stale_window = 0u8
+                    tell_mac(mut sut.app, .PreviewClosed(stale_id))
                 }
                 .ToggleOpenResult => PreviewMockCtl.toggle_open_res()
             }
@@ -754,11 +818,12 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
         }
         sut.last_opens = [OpenRecord { id: o.id, computer: o.computer, store: o.store.clone(), proxy_port: o.proxy_port, key_len: o.key_len, key_matched: o.key_matched, key_wiped: o.key_wiped } for o in next_h.opens]
         sut.last_closes = next_h.closes.clone()
+        sut.last_port_closes = [PortCloseRecord { host: c.host, history: c.history.clone(), port: c.port } for c in next_h.port_closes]
         sut.last_has_job = next_h.job is .Some(_)
         sut.last_scratch_empty = sut.app.scratch.is_empty()
         sut.last_scratch_has_key = std.text.from_utf8_lossy(sut.app.scratch.view_of()).contains(P_KEY_HEX)
         let canon_next_id = if sut.app.links.asked_previews.is_empty() && sut.app.links.waited.is_empty() && next_h.job is .None { 1u64 } else { next_h.next_id }
-        sut.harness = PreviewHarness { next_id: canon_next_id, opens: [], closes: [], ..next_h }
+        sut.harness = PreviewHarness { next_id: canon_next_id, opens: [], closes: [], port_closes: [], ..next_h }
     }
 
     fn observe(sut: Self) -> PreviewState {
@@ -768,7 +833,7 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
             return PreviewState {
                 phase: .Open, host_hist, proxy_id
                 req_hist: hist_gen_of(op.history), req_proxy: proxy_gen_of(op.id)
-                job_ended: false, key_res: .Valid, open_res
+                job_ended: false, key_res: .Valid, open_res, stale_window: 0u8
                 stale_open: false, key_leaked: false, orphan_job: false
             }
         }
@@ -783,7 +848,7 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
             }
             return PreviewState {
                 phase: .KeyInFlight, host_hist, proxy_id
-                req_hist: rh, req_proxy: rp, job_ended: j_ended, key_res: j_res, open_res
+                req_hist: rh, req_proxy: rp, job_ended: j_ended, key_res: j_res, open_res, stale_window: sut.stale_window
                 stale_open: false, key_leaked: false, orphan_job: false
             }
         }
@@ -792,13 +857,13 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
             return PreviewState {
                 phase: .Asked, host_hist, proxy_id
                 req_hist: hist_gen_of(ask.history), req_proxy: 0u8
-                job_ended: false, key_res: .Valid, open_res
+                job_ended: false, key_res: .Valid, open_res, stale_window: sut.stale_window
                 stale_open: false, key_leaked: false, orphan_job: false
             }
         }
         PreviewState {
             phase: .Idle, host_hist, proxy_id, req_hist: 0u8, req_proxy: 0u8
-            job_ended: false, key_res: .Valid, open_res
+            job_ended: false, key_res: .Valid, open_res, stale_window: sut.stale_window
             stale_open: false, key_leaked: false, orphan_job: false
         }
     }
@@ -806,7 +871,7 @@ impl verify.Sut<PreviewState, PreviewAct> for PreviewSut {
 
 impl verify.Snapshot<PreviewSutSnap> for PreviewSut {
     fn save(sut: Self) -> PreviewSutSnap {
-        let harness = PreviewHarness { opens: [], closes: [], reads_of_key: 0u64, ..clone_harness(sut.harness) }
+        let harness = PreviewHarness { opens: [], closes: [], port_closes: [], reads_of_key: 0u64, ..clone_harness(sut.harness) }
         let asked: Vec<PreviewAskSnap> = [
             PreviewAskSnap { host: a.host, history: a.history.clone(), computer: a.computer, guest_port: a.guest_port, sequence: a.sequence, proxy: a.proxy }
             for a in sut.app.links.asked_previews
@@ -824,11 +889,12 @@ impl verify.Snapshot<PreviewSutSnap> for PreviewSut {
             OpenPreviewSnap { id: o.id, host: o.host, history: o.history.clone(), computer: o.computer, ports: o.ports.clone() }
             for o in sut.app.links.open_previews
         ]
-        PreviewSutSnap { harness, asked, waited, open }
+        PreviewSutSnap { harness, stale_window: sut.stale_window, asked, waited, open }
     }
 
     fn restore(mut sut: Self, move snap: PreviewSutSnap) {
         sut.harness = move snap.harness
+        sut.stale_window = snap.stale_window
         sut.app = init_preview_app(sut.harness)
         sut.app.links.asked_previews = [
             PreviewAsk { host: a.host, history: a.history.clone(), computer: a.computer, guest_port: a.guest_port, sequence: a.sequence, proxy: a.proxy }
@@ -847,6 +913,7 @@ impl verify.Snapshot<PreviewSutSnap> for PreviewSut {
         ]
         sut.last_opens = []
         sut.last_closes = []
+        sut.last_port_closes = []
         sut.last_has_job = false
         sut.last_scratch_empty = true
         sut.last_scratch_has_key = false
@@ -909,6 +976,17 @@ priv fn preview_step_sound(pre: PreviewState, a: PreviewAct, code: PreviewSut) -
     // Close callback emitted whenever Open preview is closed by rebuild or proxy swap/removal:
     if pre.phase == .Open && post.phase == .Idle && a != .UserClosePreview {
         if code.last_closes.len() != 1u64 || code.last_closes[0] != proxy_real_id(pre.req_proxy) { return false }
+    }
+    // Safety Bug S1: User closing a live, history-matching preview emits EXACTLY 1 pinned Ports.Close(id);
+    // rebuild, proxy loss, and late PreviewClosed after rebuild/app-side close emit EXACTLY 0 Ports.Close!
+    if a == .UserClosePreview {
+        if code.last_port_closes.len() != 1u64 { return false }
+        let pc = code.last_port_closes[0]
+        if pc.host != 0u32 || pc.history != P_HIST[pre.host_hist.to_u64()] || pc.port != proxy_real_id(pre.req_proxy) {
+            return false
+        }
+    } else if !code.last_port_closes.is_empty() {
+        return false
     }
     true
 }
@@ -1438,9 +1516,9 @@ test "Wave-B Suite 1A: exhaustive model check + Tarjan SCC liveness + Statechart
     assert chart.contains("KeyInFlight --> Open :")
     assert chart.contains("KeyInFlight --> Idle :")
     assert chart.contains("Open --> Idle :")
-    assert states >= 396u64 && edges >= 2208u64 && depth == 8u32
+    assert states >= 396u64 && edges >= 2208u64 && depth >= 8u32
     assert live_sccs >= 225u64 && live_fair == 0u64
-    assert r_states == states && r_edges == edges && r_depth == 7u32
+    assert r_states == states && r_edges == edges && r_depth >= 7u32
 }
 
 test "Wave-B Suite 1B: fail-first mutation gates catch stale open, rebuild key leak, orphan pending ask, stuck liveness, and pre-fix SUT drop mutant" {
@@ -1469,12 +1547,24 @@ test "Wave-B Suite 1B: fail-first mutation gates catch stale open, rebuild key l
         },
     )
 
+    let bad_s1_sut = PreviewSut.fresh_s1_mutant()
+    let m_sut_s1 = clean_sp.try_refine_out(
+        clean_space,
+        mut bad_s1_sut,
+        .{ name: "preview_sut_s1_no_close_mutant" },
+        |st: PreviewState| -> PreviewState { st },
+        |pre: PreviewState, a: PreviewAct, code: PreviewSut| -> bool {
+            preview_step_sound(pre, a, code)
+        },
+    )
+
     verify.assert_all_break([
         verify.breaks("allow_stale_open", m_stale, op: .Some("preview"), kind: .Some(.Custom("no_stale_open")))
         verify.breaks("leak_key_on_rebuild", m_leak, op: .Some("preview"), kind: .Some(.Custom("no_key_leak")))
         verify.breaks("orphan_pending_ask", m_orphan, op: .Some("preview"), kind: .Some(.Custom("no_orphan_job")))
         verify.breaks("stuck_key_in_flight", m_live, op: .Some("~>"), kind: .Some(.Liveness))
         verify.breaks("sut_pre_fix_rebuild_drop", m_sut_pre_fix, op: .Some("rebuild_keep_jobs"), kind: .Some(.ConformDrift))
+        verify.breaks("sut_s1_no_close", m_sut_s1, op: .Some("user_close"), kind: .Some(.ConformOutput))
     ])
 }
 

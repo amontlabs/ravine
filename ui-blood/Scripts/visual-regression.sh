@@ -210,7 +210,7 @@ fi
 (cd "$pkg" && env BLOOD_DAEMON=0 ${build_env[@]+"${build_env[@]}"} "$blood" --db "$work/db" --color never build ravine.visual_golden_entry --release -o "$bin")
 
 report_jsonl="$work/blood-frames.jsonl"
-echo "visual-regression: rendering 20 2x Retina frames (10 screens x Dark/Light) -> $out_dir"
+echo "visual-regression: rendering 22 2x Retina frames (11 screens x Dark/Light) -> $out_dir"
 RAVINE_VISUAL_OUT_DIR="$out_dir" \
 RAVINE_VISUAL_FONTS_DIR="$fonts_dir" \
 RAVINE_VISUAL_REPORT_PATH="$report_jsonl" \
@@ -225,8 +225,8 @@ import { inflateSync } from 'node:zlib';
 
 const [outDir, reportPath] = process.argv.slice(2);
 const lines = readFileSync(reportPath, 'utf8').trim().split('\n').filter(Boolean);
-if (lines.length !== 20) {
-  throw new Error(`expected 20 rendered frames in report, got ${lines.length}`);
+if (lines.length !== 22) {
+  throw new Error(`expected 22 rendered frames in report, got ${lines.length}`);
 }
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -410,7 +410,7 @@ for (const f of frames) {
   pair[f.theme] = f;
   byScreen.set(f.screen, pair);
 }
-if (byScreen.size !== 10) errors.push(`expected 10 distinct screens, got ${byScreen.size}`);
+if (byScreen.size !== 11) errors.push(`expected 11 distinct screens, got ${byScreen.size}`);
 for (const [screen, pair] of byScreen) {
   if (!pair.dark || !pair.light) {
     errors.push(`${screen}: missing dark or light frame`);

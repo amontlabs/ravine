@@ -710,7 +710,7 @@ priv fn refresh_grow_command(mut d: Drafts, servers: [ServerSummary], host: u32)
     match parse_grow_gib(d.grow_size_gib) {
         .Some(gib) => {
             d.grow_error = ""
-            d.grow_command = format_grow_command(srv.ssh_target, srv.remote_ravine_path, srv.remote_data_dir, gib)
+            d.grow_command = ravine.app.grow_command_for_gib(srv.ssh_target, srv.remote_ravine_path, srv.remote_data_dir, gib)
         }
         .None => {
             d.grow_error = "Enter a whole number of GiB (1 or greater)."

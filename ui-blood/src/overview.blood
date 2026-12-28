@@ -570,20 +570,15 @@ priv fn computer_known_on_host(fleet: ravine.presenter.Fleet, hosts: [ravine.pre
     for e in hosts {
         if e.host == hc.host {
             if e.projection.computer(hc.id) is .Some(_) { return true }
-            if e.history.computer_names.get_view("${hc.id}") is .Some(_) { return true }
+            if e.history.computer_name(hc.id) is .Some(_) { return true }
         }
     }
     false
 }
 
-/// Keeps the screen true to the engines: call it when a state or a History was read again.
-/// Automatically tracks History shifts for the 700ms guard, clears in-flight paging once a page lands,
+/// Keeps the screen true to the engines, stamping `now_ns` onto the 700ms `RowStanding` guard when History rows shift.
+/// Automatically tracks History shifts, clears in-flight paging once a page lands,
 /// resets paging on host history change, and prunes vanished computer filters.
-pub fn Screen.settle(mut screen: Screen, s: ravine.state.State, fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine]) {
-    screen.settle_at(s, fleet, hosts, 0)
-}
-
-/// Like `Screen.settle`, stamping `now_ns` onto the 700ms `RowStanding` guard when History rows shift.
 pub fn Screen.settle_at(mut screen: Screen, s: ravine.state.State, fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine], now_ns: u64) {
     let is_stale = screen.naming is .Some(naming) && naming.pin != ravine.state.Pin.of(s, naming.host)
     if is_stale { screen.naming = .None }
