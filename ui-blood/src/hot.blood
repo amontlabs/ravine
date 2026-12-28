@@ -747,7 +747,7 @@ priv fn decode_state(r: ui.handoff.Reader) -> DecodedState fails { ui.handoff.De
 
     let has_kinds = read_bool(r, TAG_FILTER_HAS_KINDS, false)?
     let kinds: Option<u64> = if has_kinds { .Some(read_u64(r, TAG_FILTER_KINDS, 0u64)?) } else { .None }
-    let shown = u64_to_record_is(read_u64(r, TAG_FILTER_SHOWN, 0u64)?)
+    let shown = u64_to_record_is(read_u64(r, TAG_FILTER_SHOWN, record_is_to_u64(.Fact))?)
     let filter_search = clamp_filter_search(read_text(r, TAG_FILTER_SEARCH, "")?)
     let has_since = read_bool(r, TAG_FILTER_HAS_SINCE, false)?
     let since_ns: Option<i64> = if has_since { .Some(decode_i64(read_u64(r, TAG_FILTER_SINCE_NS, I64_SIGN_BIT)?)) } else { .None }
@@ -1108,7 +1108,8 @@ priv fn close_open_previews_for_checkpoint(
     let previews = ravine.app.open_previews_meta(app)
     ravine.app.restore_open_previews_meta(mut app, [])
     for coming in move ravine.app.take_coming_previews_meta(mut app) {
-        if !(previews.any { open => open.id == coming.id && open.host == coming.host }) { previews.push(move coming) }
+        // A port of an engine that was rebuilt is another one under the same number.
+        if !(previews.any { open => open.id == coming.id && open.host == coming.host && open.history == coming.history }) { previews.push(move coming) }
     }
     let cmds = ui.Cmds.new<ravine.app.Msg>()
     for preview in previews {

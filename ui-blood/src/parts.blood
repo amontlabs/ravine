@@ -292,6 +292,11 @@ pub fn optical_button_described_id<Msg>(mut v: ui.View<Msg>, key: str, label: st
 /// One of a few things to pick from, as a button: the one picked rises cleanly on an elevated surface,
 /// unselected options sit recessed, and VoiceOver reads which is picked.
 pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked: bool, state: ButtonState, move msg: Msg, look: Look) {
+    optical_choice_id(mut v, key, label, is_picked, state, "", move msg, look)
+}
+
+/// Like `optical_choice`, with a macOS `AXIdentifier` for the button.
+pub fn optical_choice_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked: bool, state: ButtonState, ax_id: str, move msg: Msg, look: Look) {
     let flags = if is_picked { ui.SELECTABLE | ui.SELECTED | ui.CHECKED } else { ui.SELECTABLE }
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
@@ -310,6 +315,7 @@ pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked:
             color: .Some(p.ink), radius, font
         }), move msg)
         v.describe(flags, "")
+        if !ax_id.is_empty() { v.identify(ax_id) }
         return
     }
     let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
@@ -326,6 +332,7 @@ pub fn optical_choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_picked:
             hover_color: .Some(p.ink)
             radius, font
         }), move msg)
+        if !ax_id.is_empty() { v.identify(ax_id) }
         match state {
             .Ready => v.describe(flags, "")
             .Disabled => v.describe(ui.DISABLED | flags, "")
@@ -1646,6 +1653,8 @@ pub struct Lane {
     pub checkpoint_names: Vec<str> = []
     /// Record gap moments along the shared axis (`0.0..=1.0`), from `Query.GrainGaps`.
     pub gap_ats: Vec<f32> = []
+    /// The host the computer is on.
+    pub host: u32 = 0
     /// What is said of a computer that is still being made: its lane is a dashed outline. None once it is there.
     pub coming: Option<str> = .None
 }
@@ -2261,22 +2270,22 @@ priv fn fitting<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) 
 /// numbered `alert` carries a carmine dot.
 pub fn optical_segments<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
     let none: [str; 0] = []
-    optical_segments_inner(mut v, key, names, none, on, alert, true, look, send)
+    optical_segments_inner(mut v, key, names, none, none, on, alert, true, look, send)
 }
 
 /// Like `optical_segments`, for one that takes no press unless `is_enabled`.
 pub fn optical_segments_with<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, is_enabled: bool, look: Look, send: |u64| -> Msg) {
     let none: [str; 0] = []
-    optical_segments_inner(mut v, key, names, none, on, .None, is_enabled, look, send)
+    optical_segments_inner(mut v, key, names, none, none, on, .None, is_enabled, look, send)
 }
 
 /// Like `optical_segments`, showing each segment's shortcut keycap decoratively so VoiceOver speaks only the
-/// segment's name (for example "Record" rather than "Record 1").
-pub fn optical_segments_keys<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
-    optical_segments_inner(mut v, key, names, keys, on, alert, true, look, send)
+/// segment's name (for example "Record" rather than "Record 1"). `ax_ids` are the macOS `AXIdentifier`s of the segments.
+pub fn optical_segments_keys<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], ax_ids: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+    optical_segments_inner(mut v, key, names, keys, ax_ids, on, alert, true, look, send)
 }
 
-priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, is_enabled: bool, look: Look, send: |u64| -> Msg) {
+priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], ax_ids: [str], on: u64, alert: Option<u64>, is_enabled: bool, look: Look, send: |u64| -> Msg) {
     let radius = ravine.theme.RADIUS_CONTROL
     let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
     let (track, start, picked) = (0.0f32, 0.0f32, 0.0f32)
@@ -2319,9 +2328,11 @@ priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str],
                         let ink = if is_alert { if i == on { held_alert } else { off_alert } } else if i == on { held } else { off }
                         v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
                         v.describe(if is_enabled { flags } else { flags | ui.DISABLED }, if is_alert { "damaged" } else { "" })
+                        if i < ax_ids.len() { v.identify(ax_ids[i]) }
                     } else {
                         v.button_box("segment", names[i], .Fill, .Fill, if i == on { unseen_btn_on } else { unseen_btn_off }, send(i))
                         v.describe(flags, if is_alert { "damaged" } else { "" })
+                        if i < ax_ids.len() { v.identify(ax_ids[i]) }
                         let shown_pad = if is_alert { ui.Insets { right: SEGMENT_DOT } } else { ui.Insets.zero() }
                         v.row("shown", ui.Box { h: .Fill, gap: 4.0, align: .Center, justify: .Center, pad: shown_pad }) { mut v =>
                             v.decorative()
@@ -2338,6 +2349,14 @@ priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str],
 priv fn segment_width<Msg>(mut v: ui.View<Msg>, name: str, shortcut: str, is_alert: bool, key_font: ui.Font, look: Look) -> f32 {
     let key_w: f32 = if shortcut.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(shortcut, key_font)) + 6.0 }
     button_width(mut v, name, look) + key_w + (if is_alert { SEGMENT_DOT } else { 0.0 })
+}
+
+/// How wide `optical_segments_keys` is with these names and keys.
+pub fn segments_width<Msg>(mut v: ui.View<Msg>, names: [str], keys: [str], alert: Option<u64>, look: Look) -> f32 {
+    let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
+    let width: f32 = 0.0
+    for i in 0..names.len() { width += segment_width(mut v, names[i], if i < keys.len() { keys[i] } else { "" }, alert == .Some(i), key_font, look) }
+    width
 }
 
 /// How much wider a segment is for its dot.

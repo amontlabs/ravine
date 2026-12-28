@@ -532,6 +532,8 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
     h_app.s.is_connected = true
     let _ = ravine.state.reduce(mut h_app.s, .Fleet(ravine.state.seen(h_app.fleet)))
     let _ = ravine.state.reduce(mut h_app.s, .Resized(ui.WindowInfo { w, h, scale: 2.0, focused: true }))
+    // The record below lists a report and a line that cannot be read, which only show with Reports on.
+    let _ = ravine.state.reduce(mut h_app.s, .Filter(ravine.presenter.Filter {}))
 
     match screen {
         .Overview => {}

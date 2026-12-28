@@ -1741,6 +1741,21 @@ test "a quit names what runs first, then what is paused, unseen, being set up an
     assert s.active_names == "web, api, held and 3 more"
 }
 
+test "a stop of all the computers is for when one of this Mac is more than set up" {
+    let s = State {}
+    assert !s.only_sets_up()
+    for (first, second, only) in [
+        (ravine.presenter.ComputerState.SettingUp, ravine.presenter.ComputerState.SettingUp, true), (.SettingUp, .Stopped, true)
+        (.SettingUp, .Running, false), (.Stopped, .Stopped, false), (.SettingUp, .NotObserved, false)
+    ] {
+        let _ = reduce(mut s, .Fleet(mac_with(first, second)))
+        assert s.only_sets_up() == only
+    }
+    // Those of a server are not stopped with Ravine.
+    let _ = reduce(mut s, .Fleet([mac(MAC, true, []), HostSeen { computers: [computer(1, 3, "docs-site", .SettingUp)], ..server() }]))
+    assert !s.only_sets_up()
+}
+
 test "operations under way count as active, and those of a server do not" {
     let s = State {}
     let busy: Vec<HostSeen> = [
@@ -2054,14 +2069,14 @@ test "a workspace shows the presenter its computer, lens, receipt, filter, line 
 
 test "the rows asked of the presenter are those drawn, of the receipt and the filter shown" {
     let s = window(1440.0, [scrolled(2800.0, 500)])
-    assert s.rows_query(500) == .Some(.RecordRows(ravine.presenter.RowsQuery { computer: 7, first: 96, count: 62 }))
+    assert s.rows_query(500) == .Some(.RecordRows(ravine.presenter.RowsQuery { computer: 7, first: 96, count: 62, filter: ravine.presenter.Filter { shown: .Fact } }))
     let _ = reduce(mut s, .Span(.Receipt { from: 1, to: 3 }))
-    let _ = reduce(mut s, .Filter(ravine.presenter.Filter { shown: .Fact }))
+    let _ = reduce(mut s, .Filter(ravine.presenter.Filter { shown: .Fact, search: "api" }))
     assert s.rows_query(20) == .Some(.RecordRows(ravine.presenter.RowsQuery {
-        computer: 7, from: 1, to: 3, first: 0, count: 20, filter: ravine.presenter.Filter { shown: .Fact }
+        computer: 7, from: 1, to: 3, first: 0, count: 20, filter: ravine.presenter.Filter { shown: .Fact, search: "api" }
     }))
     let on_server = window(1440.0, [.Open(ON_SERVER)])
-    assert on_server.rows_query(3) == .Some(.RecordRows(ravine.presenter.RowsQuery { host: 1, computer: 3, first: 0, count: 3 }))
+    assert on_server.rows_query(3) == .Some(.RecordRows(ravine.presenter.RowsQuery { host: 1, computer: 3, first: 0, count: 3, filter: ravine.presenter.Filter { shown: .Fact } }))
 }
 
 /// Does what `effects` ask with the two services, as the app does after each message.
@@ -2232,6 +2247,74 @@ test "a pin holds an action to the history a frame showed, and asks nothing whil
     assert Pin.of(s, 0).action(s, 0, .ReadAgain) is .Some(_)
 }
 
+/// Opens the form of a secret, a question and a menu.
+priv fn ask_all(mut s: State) {
+    let _ = reduce(mut s, .Form(.Some(.AddSecret)))
+    let _ = reduce(mut s, .Confirm(.Some(Confirm { title: "Stop api-refactor?", action: stop_in(MAC, 7) })))
+    let _ = reduce(mut s, .Popover(.Some(.Menu(1))))
+    assert s.dock_form is .Some(_) && s.confirm is .Some(_) && s.popover is .Some(_)
+}
+
+test "Overview of another host closes the form, the question and the menu that were of the host it left" {
+    let s = window(1440.0, [.Open(.Overview), .ToggleSecrets])
+    ask_all(mut s)
+    let _ = reduce(mut s, .OpenHost(1))
+    assert s.place == .Overview && s.overview_host == 1 && s.dock == .Some(.Secrets { over_boundary: false })
+    assert s.dock_form is .None && s.confirm is .None && s.popover is .None
+
+    // The host already shown keeps its form and its question.
+    ask_all(mut s)
+    let _ = reduce(mut s, .OpenHost(1))
+    assert s.dock_form is .Some(_) && s.confirm is .Some(_)
+
+    // While Ravine is uninstalled from a server Overview stays on its host, with what is open there.
+    let _ = reduce(mut s, .Uninstalling(true))
+    let _ = reduce(mut s, .OpenHost(0))
+    assert s.overview_host == 1 && s.dock_form is .Some(_) && s.confirm is .Some(_)
+    let _ = reduce(mut s, .Uninstalling(false))
+
+    // A server that is followed no more leaves Overview on this Mac, and takes them with it.
+    let fleet = fleet_in(MAC)
+    fleet.truncate(1)
+    let _ = reduce(mut s, .Fleet(move fleet))
+    assert s.overview_host == 0 && s.dock_form is .None && s.confirm is .None && s.popover is .None
+}
+
+/// The fleet of `fleet_in`, with the server's engine in another history.
+priv fn fleet_with_server_rebuilt() -> Vec<HostSeen> {
+    let hosts = fleet_in(MAC)
+    hosts[1].history = .Some("000000000000000000000000000000b2")
+    hosts
+}
+
+test "an extension stays picked while another host is rebuilt, and goes with the host it was picked on" {
+    // In Overview, on the computer of a server that was picked in Extensions.
+    let s = window(1440.0, [.Open(.Overview), .Toggle(.Extensions), .SelectExtensionComputer(.Some((1, 3))), .SelectExtension(.Some("ollama"))])
+    assert s.overview_host == 0 && s.extension_target() == (1, .Some(3))
+    let _ = reduce(mut s, .Fleet(fleet_in(OTHER)))
+    assert s.selected_extension == .Some("ollama") && s.extension_computer == .Some((1, 3))
+    let _ = reduce(mut s, .Fleet(fleet_with_server_rebuilt()))
+    assert s.selected_extension is .None && s.extension_computer is .None
+
+    // With none picked Extensions is on the first computer, which is on this Mac, whatever host Overview is of.
+    let first = window(1440.0, [.OpenHost(1), .Toggle(.Extensions), .SelectExtension(.Some("ollama"))])
+    assert first.overview_host == 1 && first.extension_target() == (0, .Some(7))
+    let _ = reduce(mut first, .Fleet(fleet_with_server_rebuilt()))
+    assert first.selected_extension == .Some("ollama")
+    let _ = reduce(mut first, .Fleet(fleet_in(OTHER)))
+    assert first.selected_extension is .None
+
+    // With no computer anywhere it is on the host of Overview.
+    let none = window(1440.0, [])
+    let empty: Vec<HostSeen> = [mac(MAC, true, []), HostSeen { computers: [], ..server() }]
+    let _ = reduce(mut none, .Fleet(empty.clone()))
+    for msg in [Msg.OpenHost(1), .Toggle(.Extensions), .SelectExtension(.Some("ollama"))] { let _ = reduce(mut none, msg.clone()) }
+    assert none.extension_target() == (1, .None) && none.selected_extension == .Some("ollama")
+    empty[1].history = .Some("000000000000000000000000000000b2")
+    let _ = reduce(mut none, .Fleet(move empty))
+    assert none.selected_extension is .None
+}
+
 test "an offer acts at once, and asks first before a stop, a drop or a restore, by the computer's name" {
     let s = window(1440.0, [])
     let pause = Offer.of(s, 0, .Call(.Computers(.Pause(of(7)))))
@@ -2243,6 +2326,9 @@ test "an offer acts at once, and asks first before a stop, a drop or a restore, 
     assert confirm_title(s, restore) == .Some("Restore api-refactor-try to #4?")
     let unknown = ravine.presenter.Action { history: .Some(MAC), do: .Call(.Computers(.Drop(of(99)))) }
     assert confirm_title(s, unknown) == .Some("Drop computer #99?") && confirm_title(s, ravine.presenter.Action { do: .ReadAgain }) is .None
+    // One on a server is named with it.
+    let remote = ravine.presenter.Action { host: 1, history: .Some(SERVER), do: .Call(.Computers(.Drop(of(3)))) }
+    assert confirm_title(s, remote) == .Some("Drop docs-site on build-box?")
     assert s.computer_name(0, 8) == "api-refactor-try" && s.computer_name(1, 3) == "docs-site" && s.computer_name(1, 7) == ""
     let _ = reduce(mut s, .Fleet(fleet_in(OTHER)))
     assert stop is .Some(_) && Offer { host: 0, pin: Pin {}, do: .Call(.Computers(.Stop(of(7)))) }.act(s) is .None
@@ -2668,7 +2754,7 @@ test "list_realized keeps ROWS_REALIZED floor and scales up to 6K displays in St
     assert s.viewport_h == 2160.0
     let at = s.list_at(Rows { top: 10, inspector: false }, 500)
     assert at.first == 6 && at.end == 97
-    assert s.rows_query(500) == .Some(.RecordRows(ravine.presenter.RowsQuery { computer: 7, first: 0, count: 87 }))
+    assert s.rows_query(500) == .Some(.RecordRows(ravine.presenter.RowsQuery { computer: 7, first: 0, count: 87, filter: ravine.presenter.Filter { shown: .Fact } }))
 }
 
 namespace ravine.toasts

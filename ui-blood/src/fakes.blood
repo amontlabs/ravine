@@ -143,6 +143,8 @@ priv struct FakePresenter {
     priv host1_extensions_override: Option<str> = .None
     priv host1_extension_inspect_override: Option<str> = .None
     priv panel_view_override: Option<str> = .None
+    /// Optional override for the `ssh_include_state`, `ssh_include_install` and `ssh_include_uninstall` local job results.
+    priv ssh_include_override: Option<str> = .None
     /// Optional override for `hosts_read` local job result (for BecameActive server sync tests).
     priv hosts_read_override: Option<str> = .None
     /// When set, `act()` fails synchronously with this engine error code.
@@ -151,6 +153,7 @@ priv struct FakePresenter {
     priv history_has_more: bool = false
     /// When true, host 0 reports zero computers in `Fleet` (for Overview remote-only Extensions tests).
     priv mac_empty_computers: bool = false
+    priv is_server_left: bool = false
     priv one_more_computer: Option<str> = .None
     priv image: str = ""
     priv one_more_ended: Option<str> = .None
@@ -568,6 +571,8 @@ pub service PresenterApi.FakeControl {
     fn set_host1_extension_inspect_result(raw: Option<str>)
     /// Overrides the `Kept<PanelView>` JSON returned for `Ask.Panel` on host 0.
     fn set_panel_view_result(raw: Option<str>)
+    /// Overrides the JSON result returned for the `ssh_include_*` local jobs.
+    fn set_ssh_include_result(raw: Option<str>)
     /// Overrides the JSON result returned for a `hosts_read` local job.
     fn set_hosts_read_result(raw: Option<str>)
     /// Forces `act()` to fail synchronously with `code` until cleared.
@@ -576,6 +581,8 @@ pub service PresenterApi.FakeControl {
     fn set_history_has_more(on: bool)
     /// Reports zero computers on host 0 in `Fleet` and raises `TOPIC_FLEET`.
     fn set_mac_empty_computers(on: bool)
+    /// Follows host 1, the server, no more, or follows it again, and raises `TOPIC_FLEET`.
+    fn set_server_left(is_left: bool)
     /// Adds one computer to the Mac's, as `Fleet` writes one, and raises `TOPIC_FLEET`.
     fn set_one_more_computer(raw: Option<str>)
     /// What `Fleet.image` holds, as the engine writes it, empty for nothing.
@@ -666,6 +673,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     fn set_panel_view_result(raw: Option<str>) {
         state.with_mutex { s => s.panel_view_override = raw.clone(); s.moved(TOPIC_AUX) }
     }
+    fn set_ssh_include_result(raw: Option<str>) {
+        state.with_mutex { s => s.ssh_include_override = raw.clone() }
+    }
     fn set_hosts_read_result(raw: Option<str>) {
         state.with_mutex { s => s.hosts_read_override = raw.clone() }
     }
@@ -677,6 +687,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     }
     fn set_mac_empty_computers(on: bool) {
         state.with_mutex { s => s.mac_empty_computers = on; s.moved(TOPIC_FLEET) }
+    }
+    fn set_server_left(is_left: bool) {
+        state.with_mutex { s => s.is_server_left = is_left; s.moved(TOPIC_FLEET) }
     }
     fn set_one_more_computer(raw: Option<str>) {
         state.with_mutex { s => s.one_more_computer = raw.clone(); s.moved(TOPIC_FLEET) }
@@ -802,6 +815,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             .Local(local) => if local.op == "recipes_list" {
                 let over = state.with_mutex { s => s.recipes_override.clone() }
                 over ?? fake_local(local.op)
+            } else if local.op.starts_with("ssh_include_") {
+                let over = state.with_mutex { s => s.ssh_include_override.clone() }
+                over ?? fake_local(local.op)
             } else if local.op == "hosts_read" {
                 let over = state.with_mutex { s => s.hosts_read_override.clone() }
                 over ?? fake_local(local.op)
@@ -882,8 +898,8 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             )
         }
         let answer = fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?
-        let (computer, image, ended, under_way, is_disk_full) = state.with_mutex { s =>
-            (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone(), s.more_under_way.clone(), s.is_disk_full)
+        let (computer, image, ended, under_way, is_disk_full, is_server_left) = state.with_mutex { s =>
+            (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone(), s.more_under_way.clone(), s.is_disk_full, s.is_server_left)
         }
         if is_disk_full {
             let runs = "\"name\":\"api-refactor\",\"state\":\"running\""
@@ -895,6 +911,7 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             }
         }
         if q is .Fleet {
+            if is_server_left { answer = std.text.replace(answer, "\"name\":\"build-box\",\"is_followed\":true", "\"name\":\"build-box\",\"is_followed\":false") }
             if computer is .Some(raw) { answer = std.text.replace(answer, "\"damaged_above\":7}]", "\"damaged_above\":7},$raw]") }
             if !image.is_empty() { answer = std.text.replace(answer, "{\"v\":10,\"hosts\":", "{\"v\":10,\"image\":$image,\"hosts\":") }
         }

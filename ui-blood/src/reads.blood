@@ -204,7 +204,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
             }
             out.counts.push(counts)
             out.lanes.push(ravine.parts.Lane {
-                name: computer.name.clone(), from: share(life.from_ns, out.from_ns, now), to: share(life.to_ns, out.from_ns, now)
+                name: computer.name.clone(), host: life.host, from: share(life.from_ns, out.from_ns, now), to: share(life.to_ns, out.from_ns, now)
                 lifecycle: ravine.parts.aperture_of(host, computer, counts).lifecycle
                 crest: if is_counted { ravine.parts.ridge_crest([sum(column) for column in columns]) } else { [] }
                 fork: if above is .Some(lane) { .Some(ravine.parts.Fork { parent: lane, at: share(life.forked_ns ?? life.from_ns, out.from_ns, now) }) } else { .None }
@@ -228,7 +228,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
                 }
             }
             out.counts.push(ravine.presenter.StratumCounts {})
-            out.lanes.push(ravine.parts.Lane { name: action.key.name.clone(), from, to: 1.0, lifecycle: .Changing, fork, coming: .Some(says) })
+            out.lanes.push(ravine.parts.Lane { name: action.key.name.clone(), host: host.index, from, to: 1.0, lifecycle: .Changing, fork, coming: .Some(says) })
         }
     }
     out
@@ -914,6 +914,7 @@ priv fn build_spine_cache(mut app: App) {
         engine.actions.imports, ssh_view, to_spine_ssh_link(app.links.ssh),
         app.links.ssh_conf_path, app.data, app.spine_draft, include_line_of(app.links.ssh_include_line, app.links.ssh_error, app.data),
     )
+    app.spine_model.ssh_problem = ssh_problem_of(app.links.ssh_error)
     app.spine_model.live_detail = if row.state == .Running && app.shown.meta.lines > 0 {
         "${ravine.parts.grouped(app.shown.meta.lines.to_u64())} lines"
     } else if row.state == .Paused {
@@ -953,6 +954,7 @@ priv fn build_servers_cache(mut app: App) needs { ravine.presenter.MacShellApi }
         ssh_link: to_servers_mac_link(app.links.ssh)
         cli_link: to_servers_mac_link(app.links.cli)
         ssh_include_line: include_line_of(app.links.ssh_include_line, app.links.ssh_error, app.data)
+        ssh_problem: ssh_problem_of(app.links.ssh_error)
         local_version: local_ver
         list_problem: if app.links.list_problem is .Some(problem) { problem.title() } else { "" }
         list_fix: if app.links.list_problem is .Some(problem) { problem.fix("${app.data}/hosts.json") } else { "" }
@@ -1039,9 +1041,32 @@ pub fn valid_include_path(path: str) -> bool {
     true
 }
 
+/// What the engine answers for a `~/.ssh/config` that is a link, which it never writes through.
+priv const SSH_SYMLINK: str = "symlink"
+
+/// What is wrong with `~/.ssh/config`, from the engine's `error`. Empty for none, and for a link: that one has a line to add
+/// by hand and words of its own.
+pub fn ssh_problem_of(error: str) -> str {
+    if error == SSH_SYMLINK { return "" }
+    match error {
+        "not_regular" => "~/.ssh/config is not a regular file."
+        "not_yours" => "~/.ssh/config is owned by another user."
+        "writable_by_others" => "~/.ssh/config is writable by others."
+        "too_large" => "~/.ssh/config is too large to edit."
+        "busy" => "~/.ssh/config is busy. Try again."
+        "alias_collision" => "A Host line in ~/.ssh/config collides with a Ravine computer."
+        "read_failed" => "Could not read ~/.ssh/config."
+        "write_failed" => "Could not write ~/.ssh/config."
+        "bad_path" | "name_too_long" => ravine.copy.ONBOARDING_SSH_BAD_PATH.clone()
+        _ => error.clone()
+    }
+}
+
 /// The line that includes Ravine's hosts in `~/.ssh/config`, for the person to copy: `said`, which the engine checked,
-/// or before it answered the one for `data_dir`. Empty when `error` says the engine gave none, or the path is refused.
+/// or before it answered the one for `data_dir`. Empty when the path is refused, and when `error` is anything but a link:
+/// the line would not help until that is put right.
 pub fn include_line_of(said: str, error: str, data_dir: str) -> str {
+    if !error.is_empty() && error != SSH_SYMLINK { return "" }
     if !said.is_empty() { return said.clone() }
     if !error.is_empty() || data_dir.is_empty() { return "" }
     let path = "$data_dir/ssh/ravine.conf"
@@ -1390,7 +1415,7 @@ pub fn jump_items_from(
             for c in h.computers {
                 if c.id != computer { continue }
                 let is_busy = ravine.presenter.engine_of(engines, host) is .Some(e) && e.is_at_work_on(computer)
-                let can_cp = h.phase == .Live && c.state is .Running | .Paused && !is_busy
+                let can_cp = h.phase == .Live && c.state.takes_checkpoint() && !is_busy
                 offered.push(Candidate {
                     item: ravine.panels.JumpItem {
                         title: "Take checkpoint", detail: c.name.clone()

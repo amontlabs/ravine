@@ -1367,6 +1367,10 @@ pub fn ComputerState.is_changing(state: ComputerState) -> bool {
     state is .SettingUp | .Starting | .Stopping | .Pausing | .Resuming | .Dropping | .Restoring
 }
 
+/// Whether a checkpoint may be asked for: the engine takes one of a computer that runs or is paused, and none of one it
+/// does not see. Every place that offers one asks this.
+pub fn ComputerState.takes_checkpoint(state: ComputerState) -> bool { state is .Running | .Paused }
+
 /// Why a computer is paused that nobody asked to pause.
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum PauseCause { DiskFull, DiskFailed }

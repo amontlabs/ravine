@@ -791,7 +791,7 @@ priv fn draw_switcher<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State
                 if !host.is_followed { continue }
                 let .Some(engine) = ravine.presenter.engine_of(data.engines, host.index) else { continue }
                 for action in engine.actions.under_way {
-                    if action.key.what == .NewComputer { draw_made(mut v, s, host.index, action, look) }
+                    if engine.awaits(action) { draw_made(mut v, s, host.index, action, look) }
                 }
             }
         }
@@ -877,7 +877,8 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, drafts: Drafts, host: rav
 priv fn draw_made<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, host: u32, action: ravine.presenter.ActionRow, look: ravine.parts.Look) {
     let p = look.palette
     let height = ravine.theme.LAYOUT_ROW_HEIGHT
-    v.stack_at("made", action.id, ui.Box { h: .Fixed(height) }) { mut v =>
+    // Each engine numbers its own actions.
+    v.stack_at("made", (host.to_u64() << 32) | action.id, ui.Box { h: .Fixed(height) }) { mut v =>
         ravine.parts.ghost_knob(mut v, "outline", ui.Rect.new(0.0, 0.0, INNER, height), ravine.theme.RADIUS_CONTROL, look)
         v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
             let small = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)

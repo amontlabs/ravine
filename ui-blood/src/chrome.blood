@@ -702,14 +702,16 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                 // The spine says it of the computer shown: here nothing else does.
                 if host_of(data.fleet, s.overview_host) is .Some(h) && h.phase == .Live && h.recorder_state == .Some(.Behind) && !h.computers.is_empty() {
                     let lag = h.recorder_lag ?? 0
+                    let events = if lag == 0 { "" } else if lag == 1 { "1 event" } else { "${ravine.parts.grouped(lag)} events" }
                     v.stack("recorder", ui.Box { w: .Hug }) { mut v =>
                         v.row("shown", ui.Box { w: .Hug, align: .Center }) { mut v =>
                             ravine.parts.optical_badge(mut v, "behind", ravine.copy.SPINE_RECORDER_BEHIND, .Waiting, look)
                             if lag > 0 && s.breakpoint > .ExtraNarrow {
-                                v.text("lag", if lag == 1 { " 1 event" } else { " ${ravine.parts.grouped(lag)} events" }, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+                                v.text("lag", " $events", ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_MICRO, look.label_face))
                             }
                         }
-                        ravine.parts.tip_area(mut v, "over", "Recorder behind: newest events not yet written", look)
+                        let behind = if lag == 0 { ravine.copy.SPINE_RECORDER_BEHIND } else { "${ravine.copy.SPINE_RECORDER_BEHIND} · $events" }
+                        ravine.parts.tip_area(mut v, "over", "$behind: newest events not yet written", look)
                     }
                 }
                 ravine.parts.optical_button_id(mut v, "new", "New computer", .Raised, .Ready, "ravine.topBar.newComputer", send(.State(.Toggle(.NewComputer))), look)
@@ -2075,18 +2077,22 @@ pub fn draw_settings_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, loo
         let why = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
         ravine.parts.heading(mut v, "appearance", "APPEARANCE", 2, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), p.ink3, .End)
         v.row("looks", ui.Box { gap: 8.0 }) { mut v =>
-            for (choice, label) in [(ravine.presenter.Look.Dark, "Dark"), (.Light, "Light"), (.System, "System")] {
-                ravine.parts.optical_choice(mut v, label, label, s.look == choice, .Ready, send(.State(.SetLook(choice))), look)
+            for (choice, label, ax_id) in [
+                (ravine.presenter.Look.Dark, "Dark", "ravine.settings.appearance.dark")
+                (.Light, "Light", "ravine.settings.appearance.light")
+                (.System, "System", "ravine.settings.appearance.system")
+            ] {
+                ravine.parts.optical_choice_id(mut v, label, label, s.look == choice, .Ready, ax_id, send(.State(.SetLook(choice))), look)
             }
         }
         ravine.parts.heading(mut v, "quitting", "WHEN QUITTING", 2, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), p.ink3, .End)
-        for (policy, label, says) in [
-            (ravine.state.QuitPolicy.Ask, "Ask every time", "Asks while computers are running or paused."),
-            (.KeepRunning, "Keep running", "Closes Ravine and leaves active computers running."),
-            (.StopComputers, "Stop computers", "Stops active computers and the engine, then quits."),
+        for (policy, label, says, ax_id) in [
+            (ravine.state.QuitPolicy.Ask, "Ask every time", "Asks while computers are running or paused.", "ravine.settings.quitBehavior.ask"),
+            (.KeepRunning, "Keep running", "Closes Ravine and leaves active computers running.", "ravine.settings.quitBehavior.keep_running"),
+            (.StopComputers, "Stop computers", "Stops active computers and the engine, then quits.", "ravine.settings.quitBehavior.stop_computers"),
         ] {
             v.row(label, ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                ravine.parts.optical_choice(mut v, "pick", label, s.quit_policy == policy, .Ready, send(.State(.QuitPolicy(policy))), look)
+                ravine.parts.optical_choice_id(mut v, "pick", label, s.quit_policy == policy, .Ready, ax_id, send(.State(.QuitPolicy(policy))), look)
                 v.text_box("says", says, .Fill, .Hug, why)
             }
         }
@@ -2098,6 +2104,7 @@ pub fn draw_settings_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, loo
 priv const QUIT_WIDTH: f32 = 440.0
 priv const QUIT_KEEP: str = "Keep Running in Background"
 priv const QUIT_STOP: str = "Stop Computers and Quit"
+priv const QUIT_SETS_UP: str = "A computer is being set up, and cannot be stopped yet."
 
 /// The question a quit asks while computers are active, and once told to stop them, the wait for it. Escape
 /// calls the quit off, and a second ⌘Q leaves without waiting. Nothing while no quit is asked.
@@ -2151,18 +2158,22 @@ priv fn quit_question<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: rav
             let said = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
             let says = match why {
                 .Disconnected => "The engine is not reached, so nothing was stopped."
-                .SettingUp => "A computer is being set up, and cannot be stopped yet."
+                .SettingUp => QUIT_SETS_UP
                 .Refused(_) => "A computer did not stop."
             }
             v.text_box("why", says, .Fill, .Hug, said)
             if why is .Refused(code) { v.text_box("more", refusal_words(code), .Fill, .Hug, said) }
         }
     }
+    // The card stands over the tips of the window, so why its Stop takes no press is part of it.
+    let stops = !s.only_sets_up()
+    if !stops && s.quit_failure != .Some(.SettingUp) { v.text_box("no_stop", QUIT_SETS_UP, .Fill, .Hug, words) }
     ravine.parts.optical_check(mut v, "remember", "Don't ask again (make this the default)", s.quit_remember, send(.State(.QuitRemember(!s.quit_remember))), look)
+    v.text_box("later", "You can change this anytime in Settings (⌘,).", .Fill, .Hug, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
     v.row("keys", ui.Box { gap: 8.0, justify: .End }) { mut v =>
         let remember = s.quit_remember
         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.QuitChoice(.Cancel))), look)
         ravine.parts.optical_button(mut v, "keep", QUIT_KEEP, .Raised, .Ready, send(.State(.QuitChoice(.KeepRunning { remember }))), look)
-        ravine.parts.optical_button(mut v, "stop", QUIT_STOP, .Danger, .Ready, send(.State(.QuitChoice(.StopComputers { remember }))), look)
+        ravine.parts.optical_button(mut v, "stop", QUIT_STOP, .Danger, if stops { .Ready } else { .Disabled }, send(.State(.QuitChoice(.StopComputers { remember }))), look)
     }
 }

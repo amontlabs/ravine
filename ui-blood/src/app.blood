@@ -103,6 +103,8 @@ pub struct App {
     pub tools_unnamed: Vec<ravine.chrome.ToolUnnamed> = []
     /// The secrets of the host shown and the extensions its engine holds.
     pub secrets: Vec<ravine.presenter.SecretSummary> = []
+    /// The host `secrets` was read of, and the history its engine was in. None while nothing is read of the host shown.
+    pub secrets_scope: Option<(u32, Option<str>)> = .None
     pub extensions: ravine.presenter.ExtensionList = ravine.presenter.ExtensionList { extensions: [] }
     pub extensions_host: Option<u32> = .None
     /// What Jump to / New Computer / Import panels list.
@@ -907,13 +909,14 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
         reduce_motion: app.s.reduced_motion
     }
     for told in move app.workspace.apply(app.s, reads, move event) { tell(mut app, move told) }
+    if app.workspace.take_pending_line() is .Some(line) { app.scroll_to_line = .Some(line) }
     if move app.workspace.take_pending_window() is .Some(pending) {
         app.shown.window = move pending
         app.shown.window_meta_sig = .None
         app.shown.window.set_receipt_notice(app.s.span, app.shown.bench)
     }
     if filters { app.focus = .Some(ravine.workspace.filter_field(stage())) }
-    if names { app.focus = .Some(ravine.workspace.naming_field(floats())) }
+    if names && app.s.popover == .Some(.Menu(ravine.workspace.MENU_NAMING)) { app.focus = .Some(ravine.workspace.naming_field(floats())) }
     if stepped {
         let reveal: Option<ravine.state.Msg> = if app.workspace_data() is .Some(data) { ravine.workspace.reveal_selected(app.s, data, is_up) } else { .None }
         if move reveal is .Some(told) { tell(mut app, move told) }
@@ -1159,8 +1162,6 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if dirty & ravine.presenter.TOPIC_FLEET != 0 {
         if move got<ravine.presenter.Fleet>(.Fleet, mut app.scratch) is .Some(fleet) { app.fleet = move fleet }
         app.image = image_of(app.fleet)
-        // A server taken off the list is no place for a new computer.
-        if !(app.fleet.hosts.any { h => h.index == app.new_comp.server && h.is_followed }) { app.new_comp.server = app.s.host() }
         let has_live_local = app.fleet.hosts.any { h => h.name is .None && h.phase == .Live }
         if !has_live_local {
             app.local_answered = false
@@ -1175,6 +1176,9 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION) != 0 {
         let hosts = hosts_seen(app.fleet, app.engines)
         tell(mut app, .Fleet(move hosts))
+        // A server taken off the list is no place for a new computer. The state has left it by now, and is on one that is
+        // followed.
+        if !(app.fleet.hosts.any { h => h.index == app.new_comp.server && h.is_followed }) { app.new_comp.server = app.s.host() }
         for words in move app.toasts.follow_pauses(app.fleet, app.host_ns) { app.pending_announcements.push(move words) }
         build_link_plain_checks(mut app)
         find_tools_unnamed(mut app)
@@ -1512,8 +1516,17 @@ priv fn App.extension_target(app: App) -> (u32, Option<u64>) {
 /// What the docks and the panels read of the host shown, and the command that reaches the computer.
 priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi } {
     let host = app.host()
+    let secrets_scope: Option<(u32, Option<str>)> = .Some((host, app.host_history(host)))
+    // What another host or another history keeps is not shown while the engine's answer for this one is on its way.
+    if app.secrets_scope != secrets_scope {
+        app.secrets = []
+        app.secrets_scope = .None
+    }
     if app.s.dock is .Some(_) {
-        if move kept<ravine.presenter.Secrets>(aux(host, .Secrets), mut app.scratch) is .Some(held) { app.secrets = held.rows }
+        if move kept<ravine.presenter.Secrets>(aux(host, .Secrets), mut app.scratch) is .Some(held) {
+            app.secrets = held.rows
+            app.secrets_scope = move secrets_scope
+        }
         let dock_exts = ravine.boundary_reads.read_extension_list(host, mut app.scratch)
         if dock_exts.value is .Some(list) {
             app.extensions = list.clone()

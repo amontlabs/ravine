@@ -1454,7 +1454,7 @@ priv fn draw_a11y_parts(cut_w: f32, mut v: ui.View<Msg>) {
         ravine.parts.field_id(mut v, "name_field", "Computer name", "api", look, "") { move _ => .Save }
         ravine.parts.optical_choice(mut v, "mode_on", "Limited", true, .Ready, .Save, look)
         ravine.parts.optical_choice(mut v, "mode_off", "Open", false, .Ready, .Save, look)
-        ravine.parts.optical_segments_keys(mut v, "lenses", ["Record", "Diff", "Network", "Traffic"], ["1", "2", "3", "4"], 0, .None, look) { _ => .Save }
+        ravine.parts.optical_segments_keys(mut v, "lenses", ["Record", "Diff", "Network", "Traffic"], ["1", "2", "3", "4"], ["ravine.lens.record", "ravine.lens.diff"], 0, .None, look) { _ => .Save }
         ravine.parts.optical_button_described(mut v, "revoke_btn", "Revoke", .Raised, .Ready, 0u8, "api.github.com", .Save, look)
         ravine.parts.optical_button_described(mut v, "busy_btn", "Revoke", .Raised, .InFlight, 0u8, "api.github.com", .Save, look)
         ravine.parts.optical_key_id(mut v, "secrets_key", "Secrets ⌘5", "Secrets", ui.CHECKED, "", "ravine.topBar.secrets", .Save, look)

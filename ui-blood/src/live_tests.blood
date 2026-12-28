@@ -293,6 +293,9 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
 
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
         assert w.app.spine_model.ssh_include_line == w.app.links.ssh_include_line
+        // The record opens on its facts and gaps, and its report and its line that does not read come with the rest.
+        assert [row.seq for row in w.app.shown.window.answer.rows] == [8, 6, 5, 4, 3, 2]
+        send(mut r, mut w, .State(.Filter(ravine.presenter.Filter {})))
         let shown = w.app.shown
         assert shown.window.count == 8
         assert shown.window.words.len() == 8 && shown.window.has_gap
@@ -362,6 +365,7 @@ test "a line that does not read is inspected and copied, and not the one under t
         defer r.close()
         let w = fake_windows(mut r)?
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Filter(ravine.presenter.Filter {})))
         send(mut r, mut w, .State(.ToggleInspector))
         let rows = w.app.shown.window.answer.rows
         let (unread, read) = ([row.sub for row in rows if row.seq == 4 && row.row is .None], [row.sub for row in rows if row.seq == 4 && row.row is .Some(_)])
@@ -821,6 +825,49 @@ test "Pass 2B HIGH #3: a recipe runs nowhere when the server picked is followed 
         give(mut r, mut w, .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 99) }))
         assert !w.app.recipe_busy
         assert !ravine.presenter.MacShellApi.FakeControl.calls().any({ c => c.starts_with("run_recipe ") })
+    }
+}
+
+test "a new computer goes to a server that is followed when the one picked, which was on screen, is taken off the list" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 1, computer: 3 })))
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        assert w.app.new_comp.server == 1
+        ravine.presenter.PresenterApi.FakeControl.set_server_left(true)
+        send(mut r, mut w, .Woken)
+        assert w.app.s.host() == 0 && w.app.new_comp.server == 0
+    }
+}
+
+test "what is wrong with ~/.ssh/config is said in Servers and on the spine, with no line to copy, and a link still has its line" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        let mac = ui.key("window").child("servers_panel").child("middle").child("card").child("list_page").child("scroll").child("this_mac")
+        assert shown(mut r, mac).at is .Some(_) && shown(mut r, mac.child("ssh_problem")).at is .None
+        let line = "Include \\\"/fake/data/ssh/ravine.conf\\\""
+        for (error, is_symlink, says) in [
+            ("bad_path", false, "SSH config path is not usable."), ("not_yours", false, "~/.ssh/config is owned by another user.")
+            ("writable_by_others", true, "~/.ssh/config is writable by others.")
+            ("alias_collision", false, "A Host line in ~/.ssh/config collides with a Ravine computer."), ("symlink", true, "")
+        ] {
+            ravine.presenter.PresenterApi.FakeControl.set_ssh_include_result(.Some(
+                "{\"v\":10,\"state\":\"absent\",\"is_symlink\":$is_symlink,\"include_line\":\"$line\",\"error\":\"$error\"}"
+            ))
+            ravine.presenter.MacShellApi.FakeControl.tell(.BecameActive)
+            for _ in 0..2 { send(mut r, mut w, .Woken) }
+            assert w.app.links.ssh_error == error && w.app.links.ssh == (if is_symlink { ravine.panels.Link.Blocked } else { .Off })
+            let is_link = error == "symlink"
+            assert w.app.servers_model.ssh_problem == says && w.app.spine_model.ssh_problem == says
+            assert w.app.servers_model.ssh_include_line.is_empty() == !is_link && w.app.spine_model.ssh_include_line.is_empty() == !is_link
+            assert shown(mut r, mac.child("ssh_problem")).says == says && shown(mut r, mac.child("ssh_manual")).at is .Some(_) == is_link
+        }
     }
 }
 
@@ -2588,6 +2635,7 @@ test "the keys of a list go by what is in view before it was ever scrolled, and 
         let w = fake_windows(mut r)?
         ravine.presenter.PresenterApi.FakeControl.arrive(100)
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Filter(ravine.presenter.Filter {})))
         for _ in 0..2 { assert ravine.turn(mut r, mut w) }
         assert w.app.shown.window.count == 108
         let rows = ravine.app.stage_id().child("workspace").child("lens").child("rows").child("Record").child("rows")
@@ -2833,5 +2881,161 @@ test "the card of a computer that is set up on this Mac says how far the Linux i
         ravine.presenter.PresenterApi.FakeControl.set_image("")
         send(mut r, mut w, .Woken)
         assert shown(mut r, state).says == ravine.copy.STATE_WORDS_SETTING_UP
+    }
+}
+
+/// How many parts of the main window have `text` in what they say.
+priv fn times_shown(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, text: str) -> u64 {
+    let count: u64 = 0
+    let .Some(ix) = r.find_slot(.Main) else { return 0 }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        let d = lw.session.scene.slab.v.decl
+        for node in 0..d.id.len() {
+            let from = d.text_at[node].to_u64()
+            if std.text.from_utf8_lossy(d.bytes[from..from + d.text_len[node].to_u64()]).contains(text) { count += 1 }
+        }
+    }
+    count
+}
+
+/// How many parts of the main window name a secret kept on this Mac, which has GITHUB_TOKEN and NPM_TOKEN.
+priv fn local_secrets_shown(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>) -> u64 {
+    times_shown(mut r, "GITHUB_TOKEN") + times_shown(mut r, "NPM_TOKEN")
+}
+
+test "a dock names no secret of the host shown before, while those of the host shown now are on their way" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // Overview, with Secrets open on this Mac, then on a server whose secrets were not read yet.
+        send(mut r, mut w, .State(.ToggleSecrets))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.secrets.len() == 2 && w.app.secrets_model.items.len() == 2 && local_secrets_shown(mut r) > 0
+        send(mut r, mut w, .State(.OpenHost(1)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.host() == 1 && w.app.s.dock is .Some(.Secrets { .. })
+        assert w.app.secrets.is_empty() && w.app.secrets_model.items.is_empty() && local_secrets_shown(mut r) == 0
+        send(mut r, mut w, .State(.OpenHost(0)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.secrets.len() == 2 && local_secrets_shown(mut r) > 0
+
+        // The Secrets dock of a computer here, then of one on the server.
+        send(mut r, mut w, .State(.Open(.Workspace { host: 1, computer: 3 })))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.secrets.len() == 2 && local_secrets_shown(mut r) > 0
+        send(mut r, mut w, .State(.Open(.Workspace { host: 1, computer: 3 })))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.host() == 1 && w.app.s.dock is .Some(.Secrets { .. })
+        assert w.app.secrets.is_empty() && w.app.secrets_model.items.is_empty() && local_secrets_shown(mut r) == 0
+
+        // The Boundary dock offers the secrets of the host to attach.
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .State(.ToggleBoundary))
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .State(.ToggleBoundary))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.dock == .Some(.Boundary) && w.app.boundary_dock_data().secrets.len() == 2 && local_secrets_shown(mut r) > 0
+        send(mut r, mut w, .State(.Open(.Workspace { host: 1, computer: 3 })))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.host() == 1 && w.app.s.dock == .Some(.Boundary)
+        assert w.app.boundary_dock_data().secrets.is_empty() && local_secrets_shown(mut r) == 0
+    }
+}
+
+test "a dock names no secret of an engine that was rebuilt" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.ToggleSecrets))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.secrets.len() == 2 && local_secrets_shown(mut r) > 0
+        ravine.presenter.PresenterApi.FakeControl.rebuild()
+        send(mut r, mut w, .Woken)
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.dock is .Some(.Secrets { .. }) && w.app.secrets.is_empty() && local_secrets_shown(mut r) == 0
+    }
+}
+
+/// How many times the Mac was asked for `call`.
+priv fn times_called(call: str) -> u64 needs { ravine.presenter.MacShellApi.FakeControl } {
+    ravine.presenter.MacShellApi.FakeControl.calls().filter({ made => made == call }).len()
+}
+
+test "Overview of another host takes the secret field away with what was typed in it, the form and the question" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .SecretsDock(.OpenAdd))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        send(mut r, mut w, .SecretsDock(.SecretName("DEPLOY_KEY")))
+        assert w.app.natives.secret is .Some(_) && times_called("secret_hide") == 0
+
+        // The same host again keeps the form and what the field holds.
+        send(mut r, mut w, .State(.OpenHost(0)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.dock_form == .Some(.AddSecret) && times_called("secret_hide") == 0
+
+        send(mut r, mut w, .State(.OpenHost(1)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.host() == 1 && w.app.s.dock_form is .None && w.app.s.confirm is .None && w.app.s.popover is .None
+        assert w.app.natives.secret is .None && times_called("secret_hide") == 1
+        assert w.app.secrets_draft.secret_name == ""
+
+        // The form of the server has a field of its own, and a question about the server ends with it.
+        send(mut r, mut w, .SecretsDock(.OpenAdd))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.natives.secret is .Some(_)
+        let drop = ravine.presenter.Action {
+            host: 1, history: w.app.s.histories.lookup(1)
+            do: .Call(.Computers(.Drop(ravine.presenter.OfComputer { computer: 3 })))
+        }
+        send(mut r, mut w, .State(.Confirm(.Some(ravine.state.Confirm { title: "Drop docs-site?", action: drop }))))
+        assert w.app.s.confirm is .Some(_)
+        send(mut r, mut w, .State(.OpenHost(0)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.dock_form is .None && w.app.s.confirm is .None && times_called("secret_hide") == 2
+    }
+}
+
+test "a jump to a report or to a line that does not read lists it, though the record leaves both out until asked" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        ravine.presenter.PresenterApi.FakeControl.arrive(100)
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        let facts = ravine.presenter.Filter { shown: .Fact }
+        assert w.app.s.filter == facts && w.app.shown.window.count == 106
+        // A fact is there already.
+        send(mut r, mut w, .Workspace(.JumpToRecord { seq: 6, sub: 0 }))
+        assert w.app.s.filter == facts && w.app.s.rows[0].selected == .Some(ravine.state.LineSelection.at(6))
+        // Line 7 is a report, and the second line under 4 does not read.
+        for (seq, sub) in [(7u64, 0u64), (4, 1)] {
+            send(mut r, mut w, .State(.Filter(facts.clone())))
+            send(mut r, mut w, .State(.Select(.None)))
+            send(mut r, mut w, .Workspace(.Move(.First)))
+            for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+            assert w.app.s.rows[0].top == 0
+            send(mut r, mut w, .Workspace(.JumpToRecord { seq, sub }))
+            for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+            let line = ravine.state.LineSelection.of(seq, sub)
+            assert w.app.s.filter == ravine.presenter.Filter {} && w.app.s.rows[0].selected == .Some(line) && w.app.s.rows[0].top > 0
+            let at: Option<ui.Rect> = if w.app.workspace_data() is .Some(data) {
+                if ravine.workspace.selected_row_id(ravine.app.stage_id(), w.app.s, data) is .Some(id) { shown(mut r, id).at } else { .None }
+            } else { .None }
+            assert at is .Some(row) && row.y >= w.app.frame().stage.y && row.bottom() <= w.app.size.h
+        }
     }
 }

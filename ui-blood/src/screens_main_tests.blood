@@ -40,6 +40,8 @@ priv struct App {
     totals: Vec<ravine.workspace.HostTotal> = []
     exchanges: Vec<ravine.workspace.Exchange> = []
     panels: Vec<ravine.workspace.Panel> = []
+    /// How far the Linux image of this Mac is, empty when it is there.
+    image: str = ""
     /// What reaches atlas over SSH.
     ssh: str = "ssh atlas"
     ssh_link: ravine.spine.SshLinkState = .On
@@ -278,6 +280,7 @@ priv fn overview_data(app: App) -> ravine.overview.OverviewData {
     ravine.overview.OverviewData {
         frame: app.frame().stage, fleet: app.fleet, hosts: app.hosts, lanes: app.lanes, counts: app.counts
         from_ns: T0, to_ns: T0 + 60 * MINUTE, history: app.entries, screen: app.overview, preview_chamber: .Some(app.chamber)
+        image_words: if app.image.is_empty() { .None } else { .Some(app.image) }
     }
 }
 
@@ -673,15 +676,27 @@ test "a computer still being made has a card and a dashed lane that open nothing
         assert says(w, "5 computers") && says(w, "blank") && says(w, "Setting up…") && says(w, "Setting up… · fork of atlas #12")
         assert w.rect_of(node(["overview", "lanes", "scroll", "all", "ridge", "coming"])) is .Some(_)
         let cards = stage().child("overview").child("lanes").child("scroll").child("all").child("cards")
-        assert w.rect_of(cards.index(5).child("outline")) is .Some(_) && w.rect_of(cards.index(5).child("actions")) is .None
+        let coming = cards.child("coming")
+        assert w.rect_of(coming.index(5).child("outline")) is .Some(_) && w.rect_of(coming.index(5).child("actions")) is .None
         // A card and its lane stand side by side.
         let ridge = rect(w, ["overview", "lanes", "scroll", "all", "ridge"])
-        assert (w.rect_of(cards.index(6)) ?? ui.Rect.zero()).bottom() == ridge.bottom()
+        assert (w.rect_of(coming.index(6)) ?? ui.Rect.zero()).bottom() == ridge.bottom()
         assert findings(w, app.look) == ""
         for lane in [5u64, 6] {
             let msgs = app.overview.apply(app.state, app.fleet, app.hosts, .Point(.Open { at: ravine.parts.Place { lane, at: 0.99 } }))
             assert msgs.is_empty()
         }
+    }
+}
+
+test "how far the Linux image of this Mac is stands on the card of its own first computer, and on none of a server" {
+    for (host, says_it) in [(0u32, true), (1u32, false)] {
+        let app = App.new(.Dark)
+        app.lanes.push(ravine.parts.Lane { name: "blank", from: 0.99, to: 1.0, lifecycle: .Changing, coming: .Some("Setting up…"), host })
+        app.counts.push(ravine.presenter.StratumCounts {})
+        app.image = "Downloading Linux: 40 MB of 212 MB"
+        let w = open(app)
+        assert says(w, "blank") && draws(w, app.image) == says_it && draws(w, "Setting up…") == !says_it
     }
 }
 
@@ -875,7 +890,7 @@ priv fn App.in_state(state: ravine.presenter.ComputerState) -> App {
     let app = App.at(.Dark, .Record)
     app.fleet.hosts[0].computers[0].state = state
     app.hosts[0].projection.computers[0].state = state
-    app.sync_spine()
+    app.told(.Fleet(ravine.state.seen(app.fleet)))
     app
 }
 
@@ -944,20 +959,59 @@ test "the More menu of the spine starts a stopped computer, stops one that is up
     let up = App.at(.Dark, .Record)
     let u = open(up)
     press(mut u, mut up, "More")
-    for label in ["Copy SSH command", "SSH details…", "Fork from #12…", "Stop…", "Drop…"] { assert flags_of(u, label) & ui.DISABLED == 0 && says(u, label) }
+    let above: f32 = 0.0
+    for label in ["Copy SSH command", "SSH details…", "Import…", "Fork from #12…", "Stop…", "Drop…"] {
+        let row = at(u, label) ?? ui.Rect.zero()
+        assert flags_of(u, label) & ui.DISABLED == 0 && row.w > 0.0 && row.y > above
+        above = row.y
+    }
     assert u.rect_of(menu.child("start")) is .None && u.rect_of(menu.child("boundary")) is .None
+}
+
+test "a computer on its way to another state is not dropped" {
+    for (state, drops) in [(ravine.presenter.ComputerState.Running, true), (.NotObserved, true), (.Stopping, false), (.Restoring, false), (.SettingUp, false)] {
+        let app = App.in_state(state)
+        let w = open(app)
+        press(mut w, mut app, "More")
+        assert (flags_of(w, "Drop…") & ui.DISABLED == 0) == drops
+        press(mut w, mut app, "Drop…")
+        assert app.state.confirm is .Some(_) == drops
+    }
+}
+
+test "a computer the engine does not see takes no checkpoint, by its button, by T or by a name typed before" {
+    for (state, takes) in [(ravine.presenter.ComputerState.Running, true), (.Paused, true), (.NotObserved, false)] {
+        let app = App.in_state(state)
+        let w = open(app)
+        assert says(w, "Checkpoint") && (flags_of(w, "Checkpoint") & ui.DISABLED == 0) == takes
+        press(mut w, mut app, "Checkpoint")
+        assert app.workspace.naming is .Some(_) == takes
+        app.workspace.naming = .None
+        app.told(.Popover(.None))
+        app.typed('t')
+        assert app.workspace.naming is .Some(_) == takes
+        // Its name was typed while it ran, and it is asked for once it is not seen.
+        let named = ravine.overview.Naming { host: 0, pin: ravine.state.Pin.of(app.state, 0), computer: 1, checkpoint: .None, name: "before" }
+        app.workspace.naming = .Some(move named)
+        app.take(.Workspace(.Make))
+        assert asked(app).is_empty() == !takes
+    }
 }
 
 test "the lens bar lists reports or leaves them out, counts them, and agrees with the kinds" {
     let app = App.at(.Dark, .Record)
     let w = open(app)
     let reports = node(["workspace", "lensbar"]).child("reports")
-    assert flags_of(w, "Reports · 9") & ui.SELECTED != 0 && tip_over(mut w, mut app, w.rect_of(reports) ?? ui.Rect.zero()) == "Hide unverified inside reports"
-    press(mut w, mut app, "Reports · 9")
-    assert app.state.filter.shown == .Fact && app.state.filter.kinds is .None && flags_of(w, "Reports · 9") & ui.SELECTED == 0
+    // A record opens on what was seen from outside: the reports are counted, and one press away.
+    assert app.state.filter == ravine.presenter.Filter { shown: .Fact } && flags_of(w, "Reports · 9") & ui.SELECTED == 0
+    assert flags_of(w, "Kinds") & ui.SELECTED == 0
     assert tip_over(mut w, mut app, w.rect_of(reports) ?? ui.Rect.zero()) == "Show unverified inside reports"
     press(mut w, mut app, "Reports · 9")
-    assert app.state.filter == ravine.presenter.Filter {}
+    assert app.state.filter == ravine.presenter.Filter {} && flags_of(w, "Reports · 9") & ui.SELECTED != 0
+    assert flags_of(w, "Kinds") & ui.SELECTED == 0
+    assert tip_over(mut w, mut app, w.rect_of(reports) ?? ui.Rect.zero()) == "Hide unverified inside reports"
+    press(mut w, mut app, "Reports · 9")
+    assert app.state.filter == ravine.presenter.Filter { shown: .Fact } && flags_of(w, "Reports · 9") & ui.SELECTED == 0
     // What the menu picks shows on the button, and the button takes the kind of a report with it.
     press(mut w, mut app, "Kinds")
     press(mut w, mut app, "Reports only")
@@ -977,6 +1031,15 @@ test "the lens bar lists reports or leaves them out, counts them, and agrees wit
     show(mut w, app)
     press(mut w, mut app, "Reports · 9")
     assert app.state.filter == ravine.presenter.Filter { shown: .Fact }
+    // The kind of a report picked in the menu lists the reports, and the last kind taken off leaves the facts.
+    app.take(.Workspace(.Kind(.Report)))
+    assert app.state.filter == ravine.presenter.Filter { kinds: .Some(64) }
+    app.take(.Workspace(.Kind(.ModelCall)))
+    assert app.state.filter == ravine.presenter.Filter { kinds: .Some(64 | 1) }
+    app.take(.Workspace(.Kind(.Report)))
+    assert app.state.filter == ravine.presenter.Filter { shown: .Fact, kinds: .Some(1) }
+    app.take(.Workspace(.Kind(.ModelCall)))
+    assert app.state.filter == ravine.presenter.Filter { shown: .Fact }
     // Until the engine counted them, those held stand for them, and say when there may be more.
     app.window.answer.total_reports = 0
     app.meta.reports = 1_204
@@ -986,10 +1049,53 @@ test "the lens bar lists reports or leaves them out, counts them, and agrees wit
     app.meta.reports = 0
     show(mut w, app)
     assert says(w, "Reports")
+    // A record of which only reports are held says why it lists nothing, and one with nothing at all says that.
+    app.window = ravine.workspace.Window.of(0, 0, ravine.presenter.RecordRows {
+        rows: [], has_more: false, is_read: true, code: 0, held: 0, may_lack_lines: false, total_lines: 0, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }, 0)
+    show(mut w, app)
+    assert says(w, "No lines yet")
+    app.meta.reports = 3
+    show(mut w, app)
+    assert says(w, "No outside facts yet")
+    app.told(.Filter(ravine.presenter.Filter { shown: .Fact, search: "pytest" }))
+    show(mut w, app)
+    assert says(w, "No lines match")
+    // Of a receipt the button counts what the aperture does, since the rows listed hold none.
+    app.told(.Filter(ravine.presenter.Filter { shown: .Fact }))
+    app.told(.Span(.Receipt { from: 11, to: 12 }))
+    show(mut w, app)
+    assert says(w, "Reports · 2")
     // The other lenses have none.
     app.told(.Lens(.Diff))
     show(mut w, app)
     assert w.rect_of(reports) is .None
+}
+
+test "a lens bar with no room for the count of the reports says it in their tip" {
+    let app = App.at(.Dark, .Record)
+    app.told(.ToggleBoundary)
+    app.resize(960.0, 620.0)
+    app.window.answer.total_reports = 0
+    app.meta.reports = 17_204
+    app.meta.may_lack_lines = true
+    app.workspace.arrived = 12
+    app.state.rows[0].top = 12
+    let w = open(app)
+    let bar = node(["workspace", "lensbar"])
+    assert app.frame().stage.w == 600.0 && says(w, "12 ↑") && !says(w, "Reports · ≥17,204") && !says(w, "Kinds")
+    let inspector = w.rect_of(bar.child("inspector")) ?? ui.Rect.zero()
+    assert inspector.w > 0.0 && inspector.right() <= app.frame().stage.right()
+    assert tip_over(mut w, mut app, w.rect_of(bar.child("reports")) ?? ui.Rect.zero()) == "Show unverified inside reports · ≥17,204"
+    press(mut w, mut app, "Reports")
+    assert app.state.filter == ravine.presenter.Filter {}
+    // A room as wide as the window has them all again.
+    app.told(.ToggleBoundary)
+    app.resize(1280.0, 760.0)
+    app.workspace.arrived = 12
+    app.state.rows[0].top = 12
+    show(mut w, app)
+    assert says(w, "12 new ↑") && says(w, "Reports · ≥17,204") && says(w, "Kinds")
 }
 
 test "Stop asks by name before anything is stopped" {
@@ -2589,7 +2695,7 @@ test "Overview 96pt chamber stratum and particle clicks reset span to Live and c
     let stratum_msgs = app.overview.apply(app.state, app.fleet, app.hosts, .ApertureStratum { host: 0, computer: 1, kind: .ToolCall })
     assert stratum_msgs.any { m => m is .Span(.Live) }
     assert stratum_msgs.any { m => m is .Lens(.Record) }
-    assert stratum_msgs.any { m => m is .Filter(f) && f == ravine.presenter.Filter { kinds: .Some(ravine.workspace.kind_bit(.ToolCall)) } }
+    assert stratum_msgs.any { m => m is .Filter(f) && f == ravine.presenter.Filter { shown: .Fact, kinds: .Some(ravine.workspace.kind_bit(.ToolCall)) } }
 
     app.overview.preview = .Open { host: 0, computer: 1, y: 120.0, pinned: false }
     let particle_msgs = app.overview.apply(app.state, app.fleet, app.hosts, .ApertureRead(.Open { at: 1199 }))
@@ -3100,8 +3206,12 @@ test "explicit ravine.* AXIdentifiers emit on Overview and Workspace (Spine, Len
 
     for want in [
         "ravine.spine.boundary", "ravine.spine.more", "ravine.spine.pause", "ravine.spine.checkpoint", "ravine.lens.reports", "ravine.lens.kinds"
-        "ravine.lens.scope", "ravine.lens.inspector"
+        "ravine.lens.scope", "ravine.lens.inspector", "ravine.lens.filter", "ravine.lens.record", "ravine.lens.diff", "ravine.lens.network"
+        "ravine.lens.traffic", "ravine.workspace", "ravine.workspace.record"
     ] { assert has_ax_id(ws_ids, want) }
+    let aperture = App.new(.Dark)
+    aperture.overview.preview = .Open { host: 0, computer: 1, y: 196.0, pinned: false }
+    assert has_ax_id(packed_ax_ids(open(aperture)), "ravine.aperture.preview")
     assert !has_ax_id(ws_ids, "ravine.spine.forked")
     ws.spine_model.open_fork_label = "Open atlas-fork"
     show(mut ww, ws)

@@ -263,6 +263,8 @@ pub struct ServersModel {
     pub ssh_link: MacLink = .Off
     pub cli_link: MacLink = .Off
     pub ssh_include_line: str = ""
+    /// What is wrong with `~/.ssh/config`, empty when nothing is.
+    pub ssh_problem: str = ""
     pub local_version: str = ""
     /// What is wrong with the list itself and what to do about it, empty when nothing is.
     pub list_problem: str = ""
@@ -900,7 +902,9 @@ priv fn draw_list<Msg>(mut v: ui.View<Msg>, data: ServersData, look: ravine.part
                 match data.model.ssh_link {
                     .On => ravine.copy.ONBOARDING_SSH_ENABLED
                     .Off => ravine.copy.ONBOARDING_ENABLE_SSH_WHY
-                    .Blocked => if data.model.ssh_include_line.is_empty() { ravine.copy.ONBOARDING_SSH_BAD_PATH } else { ravine.copy.ONBOARDING_SSH_MANUAL_WHY }
+                    .Blocked => if !data.model.ssh_include_line.is_empty() { ravine.copy.ONBOARDING_SSH_MANUAL_WHY }
+                        else if data.model.ssh_problem.is_empty() { ravine.copy.ONBOARDING_SSH_BAD_PATH }
+                        else { ravine.copy.ONBOARDING_SSH_ABSENT }
                 },
                 ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face), p.ink2, .End,
             )
@@ -909,6 +913,9 @@ priv fn draw_list<Msg>(mut v: ui.View<Msg>, data: ServersData, look: ravine.part
             } else if data.model.ssh_link == .Off {
                 ravine.parts.optical_button_id(mut v, "on", ravine.copy.ONBOARDING_ENABLE_SSH, .Raised, .Ready, "ravine.panel.hosts.enableSsh", send(.SetSsh(true)), look)
             }
+        }
+        if !data.model.ssh_problem.is_empty() {
+            v.text_box("ssh_problem", data.model.ssh_problem, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
         }
         if data.model.ssh_link == .Blocked && !data.model.ssh_include_line.is_empty() {
             v.row("ssh_manual", ui.Box { gap: 6.0, align: .Center }) { mut v =>

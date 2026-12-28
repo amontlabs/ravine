@@ -569,7 +569,7 @@ test "Overview says in the titlebar that the recorder is behind, and a computer 
     let b = open(page)
     assert spoken(b, bar("recorder").child("shown").child("behind").child("text")) == ravine.copy.SPINE_RECORDER_BEHIND
     assert spoken(b, bar("recorder").child("shown").child("lag")) == " 1,200 events" && findings(b) == ""
-    assert tip_over(mut b, mut page, rect(b, bar("recorder"))) == "Recorder behind: newest events not yet written"
+    assert tip_over(mut b, mut page, rect(b, bar("recorder"))) == "Recorder behind · 1,200 events: newest events not yet written"
     // Another server's recorder is not that of the one shown, and one not reached is behind nothing.
     take(mut page, [ravine.state.Msg.OpenHost(1)])
     b.show(page)
@@ -995,6 +995,7 @@ test "the quit question keeps running, stops or cancels, and says why a stop fai
     assert spoken(b, quit_card().child("names")) == page.s.active_names
     assert spoken(b, quit_card().child("head").child("title")) == "Quit Ravine?" && spoken(b, quit_card().child("active").child("count")) == "2 active"
     assert !is_drawn(b, quit_card().child("failure"))
+    assert spoken(b, quit_card().child("later")) == "You can change this anytime in Settings (⌘,)."
     let at = rect(b, quit_card())
     assert at.w >= 440.0 && at.x == (WIDTH - at.w) / 2.0
     b.play(mut page, click(rect(b, quit_card().child("keys").child("keep"))))
@@ -1009,6 +1010,27 @@ test "the quit question keeps running, stops or cancels, and says why a stop fai
     assert spoken(b, quit_card().child("failure").child("why")) == "The engine is not reached, so nothing was stopped."
     b.play(mut page, click(rect(b, quit_card().child("keys").child("cancel"))))
     assert page.s.overlay is .None && page.s.quit_phase == .Running
+}
+
+test "the quit question offers no stop while the only computer up is being set up, and says why" {
+    let page = fake()
+    let stop = quit_card().child("keys").child("stop")
+    for (state, stops) in [(ravine.presenter.ComputerState.SettingUp, false), (.Running, true)] {
+        let making = ravine.state.ComputerSeen { host: 0, id: 7, name: "blank", state }
+        let _ = ravine.state.reduce(mut page.s, .Fleet([ravine.state.HostSeen {
+            host: 0, history: .Some(MAC.clone()), is_local: true, is_live: true, computers: [making]
+        }]))
+        let _ = ravine.state.reduce(mut page.s, .Quit)
+        let b = open(page)
+        let is_disabled = b.w.a11y.node(stop.child("action")) is .Some(node) && node.flags & ui.DISABLED != 0
+        assert is_drawn(b, stop) && is_disabled == !stops
+        assert spoken(b, quit_card().child("no_stop")) == (if stops { "" } else { "A computer is being set up, and cannot be stopped yet." })
+        assert findings(b) == ""
+        page.effects.clear()
+        b.play(mut page, click(rect(b, stop)))
+        assert page.effects.is_empty() == !stops
+        let _ = ravine.state.reduce(mut page.s, .QuitChoice(.Cancel))
+    }
 }
 
 test "while the computers stop, the question waits: Escape cancels and a second quit leaves" {
@@ -1368,6 +1390,20 @@ test "the switcher counts the computers, opens the one pressed, and shows the on
     assert page.s.place == .Workspace { host: 1, computer: 3 } && page.s.overlay is .None
     let calm = floating(fake(), .Switcher)
     assert !is_drawn(open(calm), made.index(9))
+}
+
+test "the switcher shows one being made once: not beside the computer it became, and apart from another engine's of its number" {
+    let page = floating(in_computer(), .Switcher)
+    page.engines[0].actions.under_way = [under_way(.NewComputer, 0, "blank")]
+    page.engines[1].actions.under_way = [under_way(.NewComputer, 0, "remote")]
+    let made = card("switcher").child("list").child("scroll").child("made")
+    let b = open(page)
+    assert spoken(b, made.index(9).child("words").child("name")) == "blank"
+    assert spoken(b, made.index((1u64 << 32) | 9).child("words").child("name")) == "remote"
+    // The engine lists the computer before its action ends.
+    page.engines[0].actions.under_way[0].accepted = "{\"kind\":\"computer\",\"data\":{\"op\":90,\"computer\":8}}"
+    b.show(page)
+    assert !is_drawn(b, made.index(9)) && is_drawn(b, peer(0, 8)) && is_drawn(b, made.index((1u64 << 32) | 9))
 }
 
 test "the switcher puts the computers that need the person first, and marks why" {
@@ -2748,5 +2784,9 @@ test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree acros
     // 5. Menu Bar Deck and Settings windows.
     assert has_ax_id(packed_ax_ids(open(deck()).w), "ravine.menuBar.deck")
     let st = Page { shown: .Settings, size: SETTINGS, ..fake() }
-    assert has_ax_id(packed_ax_ids(open(st).w), "ravine.settings")
+    let st_ids = packed_ax_ids(open(st).w)
+    for want in [
+        "ravine.settings", "ravine.settings.appearance.system", "ravine.settings.appearance.light", "ravine.settings.appearance.dark"
+        "ravine.settings.quitBehavior.ask", "ravine.settings.quitBehavior.keep_running", "ravine.settings.quitBehavior.stop_computers"
+    ] { assert has_ax_id(st_ids, want) }
 }

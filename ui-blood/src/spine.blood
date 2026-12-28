@@ -296,6 +296,8 @@ pub struct SpineModel {
     pub fork_title: str = ""
     pub open_fork_label: str = ""
     pub ssh_include_line: str = ""
+    /// What is wrong with `~/.ssh/config`, empty when nothing is.
+    pub ssh_problem: str = ""
     /// Validated SSH command built exclusively through `ravine.app.safe_ssh_command` (empty when unsafe/unavailable).
     pub ssh_command: str = ""
     pub ssh_note: str = ""
@@ -616,11 +618,13 @@ pub fn Drafts.apply(
             Applied { msgs: [ravine.state.confirm_msg(s, move action, .Window)] }
         }
         .TakeCheckpoint { pin } => {
+            if !computer.state.takes_checkpoint() { return Applied {} }
             let call = ravine.presenter.Call.Checkpoints(.Create(ravine.presenter.CheckpointCreate { computer: computer.id }))
             let .Some(action) = pin.action(s, host, .Call(call)) else { return Applied {} }
             Applied { msgs: [.Act(action)] }
         }
         .NameCheckpoint { pin } => {
+            if !computer.state.takes_checkpoint() { return Applied {} }
             Applied { open_naming: .Some(ravine.overview.Naming { host, pin, computer: computer.id, checkpoint: .None }) }
         }
         .CopyReceipt { pin } => {
@@ -885,7 +889,7 @@ pub fn draw_spine<Msg>(
             if show_copy_receipt {
                 ravine.parts.optical_button_id(
                     mut v, "copy_receipt", "Copy receipt", .Raised, if is_live { .Ready } else { .Disabled },
-                    "ravine.spine.copyReceipt", send(.CopyReceipt { pin }), look,
+                    "ravine.spine.copy", send(.CopyReceipt { pin }), look,
                 )
                 ravine.parts.tip(mut v, "copy_receipt", "Copy receipt as Markdown (⌘⇧C)", look)
             }
@@ -900,7 +904,7 @@ pub fn draw_spine<Msg>(
             }
             if is_up {
                 ravine.parts.optical_button_id(
-                    mut v, "checkpoint", "Checkpoint", .Raised, if is_free { .Ready } else { .Disabled },
+                    mut v, "checkpoint", "Checkpoint", .Raised, if is_free && state.takes_checkpoint() { .Ready } else { .Disabled },
                     "ravine.spine.checkpoint", send(.NameCheckpoint { pin }), look,
                 )
                 ravine.parts.tip(mut v, "checkpoint", "Take checkpoint (T)", look)
@@ -1158,7 +1162,7 @@ priv fn draw_fork_popover_body<Msg>(
         let is_ready = !data.drafts.fork_name.trim().is_empty() && data.drafts.fork_checkpoint > 0
         ravine.parts.field_with(
             mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.fork_name, true
-            if is_ready { .Some(send(.SubmitFork { pin })) } else { .None }, look, "ravine.spine.fork.nameField",
+            if is_ready { .Some(send(.SubmitFork { pin })) } else { .None }, look, "ravine.spine.fork.name",
         ) { move text => send(.ForkName(text)) }
         v.text_box("note", note, .Fill, .Hug, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
         v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
@@ -1228,11 +1232,17 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
                 ravine.parts.rule(mut v, "setup_rule", p.line_on_e2)
                 v.col("ssh_setup", ui.Box { gap: 6.0 }) { mut v =>
                     v.landmark("ravine.topBar.sshPopover", ravine.copy.ONBOARDING_SSH_TITLE)
+                    let problem: view str = data.model.ssh_problem
+                    if !problem.is_empty() {
+                        v.text_box("problem", problem, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+                    }
                     if data.ssh_link == .Blocked {
                         v.text("manual_title", ravine.copy.ONBOARDING_SSH_MANUAL_TITLE, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.label_face))
                         let has_line = !data.model.ssh_include_line.is_empty()
-                        let why = if has_line { ravine.copy.ONBOARDING_SSH_MANUAL_WHY } else { ravine.copy.ONBOARDING_SSH_BAD_PATH }
-                        v.text_box("manual_why", why, .Fill, .Hug, quiet)
+                        if has_line || problem.is_empty() {
+                            let why = if has_line { ravine.copy.ONBOARDING_SSH_MANUAL_WHY } else { ravine.copy.ONBOARDING_SSH_BAD_PATH }
+                            v.text_box("manual_why", why, .Fill, .Hug, quiet)
+                        }
                         if has_line {
                             v.row("include_box", ui.Box {
                                 gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0)

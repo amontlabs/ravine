@@ -781,6 +781,18 @@ test "spine: real api.FilesImported decoding, decimal sizes, out-of-range needle
     let refused = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .Blocked, sh.model, .CopySshInclude)
     assert refused.msgs.is_empty()
 
+    // What is wrong with the file takes the place of that, and stands beside the button when Ravine could write it.
+    sh.model.ssh_problem = "~/.ssh/config is owned by another user."
+    for link in [ravine.spine.SshLinkState.Blocked, .Off] {
+        sh.ssh_link = link
+        scene.invalidate()
+        let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_spine_harness)
+        let setup = ssh_body.child("ssh_setup")
+        assert spoken(scene, setup.child("problem")) == sh.model.ssh_problem
+        assert scene.rect_of(setup.child("manual_why")) is .None && scene.rect_of(setup.child("include_box")) is .None
+        assert scene.rect_of(setup.child("enable_row")) is .Some(_) == (link == .Off) && strict_findings(scene) == ""
+    }
+
     // History change AFTER fork appeared clears "Open api-refactor-3" immediately!
     let copy_drafts = sh.drafts.clone()
     copy_drafts.settle(0, .Some(HIST_OLD.clone()), 7, fleet.hosts[0].computers, [])

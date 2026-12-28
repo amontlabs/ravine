@@ -198,8 +198,8 @@ pub struct State {
     pub span: Span = .Live
     /// By lens, in `Lens`'s order.
     pub rows: [Rows; 4] = FRESH_ROWS
-    /// Which lines the record's list holds.
-    pub filter: ravine.presenter.Filter = ravine.presenter.Filter {}
+    /// Which lines the record's list holds: the facts and the gaps, until the reports are asked for too.
+    pub filter: ravine.presenter.Filter = ravine.presenter.Filter { shown: .Fact }
     pub dock: Option<Dock> = .None
     /// The places left, each as it was.
     pub kept: Map<Place, Kept> = Map.new()
@@ -397,6 +397,12 @@ pub fn State.computer_name(s: State, host: u32, computer: u64) -> view str {
     ""
 }
 
+/// The state the window last read for a computer, none for one it does not know.
+pub fn State.computer_state(s: State, host: u32, computer: u64) -> Option<ravine.presenter.ComputerState> {
+    for seen in s.computers { if seen.host == host && seen.id == computer { return .Some(seen.state) } }
+    .None
+}
+
 /// The name the window last read for a computer with that of its server, or its own alone on this Mac.
 pub fn State.full_name(s: State, host: u32, computer: u64) -> view str {
     for seen in s.computers {
@@ -414,7 +420,7 @@ pub fn confirm_title(s: State, action: ravine.presenter.Action) -> Option<str> {
         .Call(.Checkpoints(.Restore(to))) => ("Restore", to.computer, " to #${to.checkpoint}?")
         _ => return .None
     }
-    let name = s.computer_name(action.host, computer)
+    let name = s.full_name(action.host, computer)
     .Some(if name.is_empty() { "$verb computer #$computer$end" } else { "$verb $name$end" })
 }
 
@@ -634,6 +640,18 @@ priv fn open(mut s: State, place: Place) -> Vec<Effect> {
     float(mut s, .None)
 }
 
+/// Overview is of `host` from now on. The form, the question and the menu open in it were of the host it leaves, and
+/// the Mac's secret field goes with its form, so that nothing typed for one host is sent to another.
+priv fn look_at(mut s: State, host: u32) {
+    if s.overview_host == host { return }
+    s.overview_host = host
+    if s.place == .Overview {
+        s.dock_form = .None
+        s.confirm = .None
+        s.popover = .None
+    }
+}
+
 /// Is at `place` from now on, as it was kept.
 priv fn arrive(mut s: State, place: Place) {
     let back = s.kept.remove(place) ?? Kept { lens: .Record, span: .Live, rows: FRESH_ROWS, dock: .None }
@@ -728,17 +746,16 @@ priv fn has(computers: Vec<ComputerSeen>, place: Place) -> bool {
 }
 
 /// Nothing kept of `host` holds any more: its engine has another history, in which every number is of
-/// another thing, or the window follows it no more.
-priv fn forget(mut s: State, host: u32) {
+/// another thing, or the window follows it no more. `extension_host` is the one Extensions was on.
+priv fn forget(mut s: State, host: u32, extension_host: u32) {
     s.kept.retain { place, _ => !of_host(place, host) }
     s.asks.retain { standing => standing.key.host != host }
     if s.ask_read is .Some(read) && read.host == host { s.ask_read = .None }
     s.stopping.retain { place => !of_host(place, host) }
     let asks_of_it = s.confirm is .Some(confirm) && confirm.action.host == host
     if asks_of_it { s.confirm = .None }
-    let ext_was_on_host = s.extension_computer is .Some((h, _)) && h == host
-    if ext_was_on_host { s.extension_computer = .None }
-    if ext_was_on_host || (s.place == .Overview && host == 0) || of_host(s.place, host) { s.selected_extension = .None }
+    if s.extension_computer is .Some((h, _)) && h == host { s.extension_computer = .None }
+    if extension_host == host { s.selected_extension = .None }
     if of_host(s.place, host) { arrive(mut s, .Overview) }
 }
 
@@ -756,6 +773,18 @@ priv fn quit_rank(state: ravine.presenter.ComputerState) -> Option<u8> {
         .SettingUp => .Some(3)
         .Starting | .Stopping | .Pausing | .Resuming | .Dropping | .Restoring => .Some(4)
     }
+}
+
+/// Whether the computers of this Mac that are active are all being set up. None of them can be stopped, so that stopping
+/// them all before a quit cannot be asked for.
+pub fn State.only_sets_up(s: State) -> bool {
+    let sets_up = false
+    for seen in s.computers {
+        if !s.locals.contains(seen.host) || seen.state == .Stopped { continue }
+        if seen.state != .SettingUp { return false }
+        sets_up = true
+    }
+    sets_up
 }
 
 /// Names the active computers of this Mac in the order of `quit_rank`: the first few, then how many more there are.
@@ -778,9 +807,10 @@ priv fn name_active(mut s: State) {
 /// Takes what the fleet says now: the history of each host, its computers, and what a quit waits for.
 priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     let followed: Vec<u32> = [host.host for host in hosts]
+    let (extension_host, _) = s.extension_target()
     for host in s.histories.keys() {
         if !followed.contains(host) {
-            forget(mut s, host)
+            forget(mut s, host, extension_host)
             let _ = s.histories.remove(host)
         }
     }
@@ -788,7 +818,7 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     // still drop any stale confirm, ask standing, or open ask belonging to an unfollowed host.
     if s.confirm is .Some(confirm) && !followed.contains(confirm.action.host) { s.confirm = .None }
     s.asks.retain { standing => followed.contains(standing.key.host) }
-    if !followed.contains(s.overview_host) { s.overview_host = 0 }
+    if !followed.contains(s.overview_host) { look_at(mut s, 0) }
     if s.ask_read is .Some(read) && !followed.contains(read.host) { s.ask_read = .None }
     let was = std.mem.take(mut s.computers)
     let active: u32 = 0
@@ -800,7 +830,7 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
         match host.history {
             .Some(history) => {
                 let is_other = s.histories.get_view(host.host) is .Some(before) && before != history
-                if is_other { forget(mut s, host.host) }
+                if is_other { forget(mut s, host.host, extension_host) }
                 s.histories.insert(host.host, history.clone())
                 for computer in host.computers { s.computers.push(computer.clone()) }
             }
@@ -1033,7 +1063,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
     match move msg {
         .Open(place) => return open(mut s, place)
         .OpenHost(host) => {
-            if !s.uninstalling { s.overview_host = host }
+            if !s.uninstalling { look_at(mut s, host) }
             return open(mut s, .Overview)
         }
         .Lens(lens) => if in_computer { s.lens = lens }

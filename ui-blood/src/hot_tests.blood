@@ -1130,6 +1130,10 @@ test "checkpoint closes the proxy port of a preview that is still on its way, an
                 assert ravine.presenter.PresenterApi.FakeControl.acts().is_empty()
                 FaultHotControl.set_fail_put_handoff(false)
 
+                // The preview of the engine before this one had a port of the same number: it does not stand for this one.
+                ravine.app.restore_open_previews_meta(mut sess.w.app, [
+                    ravine.hot.OpenPreviewMeta { id: 9u64, host: 0u32, computer: 7u64, history: "000000000000000000000000000000a9" }
+                ])
                 ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
                 assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_CHECKPOINT)
                 let acts = ravine.presenter.PresenterApi.FakeControl.acts()

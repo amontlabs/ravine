@@ -18,6 +18,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// A terminal that closes fails every later read and write with EIO or EPIPE. Unheard, that error ends
+// the process in the middle of `shutdown()` and leaves the lock, the run folder and the daemon behind.
+for (const stream of [process.stdin, process.stdout, process.stderr]) stream.on('error', () => {});
+
+/** Writes `text` for whoever still reads it: a terminal that closed is no reason to stop. */
+function say(stream, text) {
+  try { stream.write(text); } catch {}
+}
+
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const UI_BLOOD = path.resolve(SCRIPT_DIR, '..');
 const REPO = path.resolve(UI_BLOOD, '..');
@@ -103,12 +112,12 @@ const ANSI = process.stdout.isTTY
 
 function log(tag, msg, color = ANSI.cyan) {
   const ts = new Date().toTimeString().slice(0, 8);
-  process.stdout.write(`${ANSI.dim}${ts}${ANSI.reset} ${color}[${tag}]${ANSI.reset} ${msg}\n`);
+  say(process.stdout, `${ANSI.dim}${ts}${ANSI.reset} ${color}[${tag}]${ANSI.reset} ${msg}\n`);
 }
 
 function logErr(tag, msg) {
   const ts = new Date().toTimeString().slice(0, 8);
-  process.stderr.write(`${ANSI.dim}${ts}${ANSI.reset} ${ANSI.red}[${tag}]${ANSI.reset} ${msg}\n`);
+  say(process.stderr, `${ANSI.dim}${ts}${ANSI.reset} ${ANSI.red}[${tag}]${ANSI.reset} ${msg}\n`);
 }
 
 class FatalError extends Error {
@@ -123,7 +132,7 @@ function fail(msg, code = 1) {
 }
 
 function usage() {
-  process.stdout.write(`Usage: ui-blood/Scripts/dev-hot.sh [options]
+  say(process.stdout, `Usage: ui-blood/Scripts/dev-hot.sh [options]
 
 Options:
   --engine mock|local|none   Engine to start alongside the dev app (default: none)
@@ -260,38 +269,100 @@ function pidAlive(pid) {
   }
 }
 
+const LOCK_GUARD = `${SESSION_LOCK}.reclaim`;
+/** A lock file whose owner writes its PID late, or a guard held for a few file calls, is never older than this. */
+const LOCK_SETTLE_MS = 5000;
+
+/** Gives `file` the second name `name`, and says whether it was free. */
+function linkIfFree(file, name) {
+  try {
+    fs.linkSync(file, name);
+    return true;
+  } catch (err) {
+    if (err.code === 'EEXIST') return false;
+    throw err;
+  }
+}
+
+/** Who holds the lock file `name`: a PID, alone or as `pid` in JSON. `null` when there is no such file. */
+function readLockOwner(name) {
+  try {
+    const text = fs.readFileSync(name, 'utf8').trim();
+    const st = fs.statSync(name);
+    let pid = Number(text);
+    if (text.startsWith('{')) {
+      try { pid = Number(JSON.parse(text).pid); } catch {}
+    }
+    return { pid, isEmpty: text === '', isAlive: pidAlive(pid), ageMs: Date.now() - st.mtimeMs, ino: st.ino };
+  } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/**
+ * Removes the guard when its launcher died under it, and says whether the name may be free now. It is
+ * moved aside first, and put back when it is a newer one than was read: another launcher may have
+ * retired the old one meanwhile.
+ */
+function retireStaleGuard() {
+  const seen = readLockOwner(LOCK_GUARD);
+  if (!seen) return true;
+  if (seen.isAlive && seen.ageMs < LOCK_SETTLE_MS) return false;
+  const aside = `${LOCK_GUARD}.${process.pid}.${crypto.randomUUID()}`;
+  try {
+    fs.renameSync(LOCK_GUARD, aside);
+  } catch (err) {
+    if (err.code === 'ENOENT') return true;
+    throw err;
+  }
+  const isSeen = fs.statSync(aside).ino === seen.ino;
+  if (!isSeen) linkIfFree(aside, LOCK_GUARD);
+  fs.rmSync(aside, { force: true });
+  return isSeen;
+}
+
+function failLockHeld(owner) {
+  if (owner?.isEmpty) fail(`another dev-hot session is publishing its PID in ${SESSION_LOCK}`);
+  const who = owner ? `pid ${owner.pid}, ` : '';
+  fail(`another dev-hot session is already running in ${UI_BLOOD} (${who}lock ${SESSION_LOCK})`);
+}
+
 function acquireSessionLock() {
   fs.mkdirSync(DEV_ROOT, { recursive: true });
   const candidate = `${SESSION_LOCK}.${process.pid}.${crypto.randomUUID()}`;
+  // Older launchers write the PID after creating the file.
+  const isHeld = (owner) => owner.isAlive || (owner.isEmpty && owner.ageMs < LOCK_SETTLE_MS);
   try {
     // Publish the PID and the lock in one operation. Readers never see a partial write.
     fs.writeFileSync(candidate, `${process.pid}\n`, { flag: 'wx', mode: 0o600 });
-    try {
-      fs.linkSync(candidate, SESSION_LOCK);
-      return;
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-    }
+    // A pass that neither takes the lock nor names its owner found a file that went meanwhile.
+    for (let pass = 0; pass < 8; pass += 1) {
+      if (linkIfFree(candidate, SESSION_LOCK)) {
+        retireStaleGuard();
+        return;
+      }
+      const owner = readLockOwner(SESSION_LOCK);
+      if (!owner) continue;
+      if (isHeld(owner)) failLockHeld(owner);
 
-    // Only one contender may retire a dead owner's lock. Check the owner under the
-    // guard so a second contender cannot unlink the first one's newly published PID.
-    const guard = `${SESSION_LOCK}.reclaim`;
-    fs.linkSync(candidate, guard);
-    try {
-      const owner = fs.readFileSync(SESSION_LOCK, 'utf8').trim();
-      // Older launchers write the PID after creating the file.
-      if (!owner && Date.now() - fs.statSync(SESSION_LOCK).mtimeMs < 5000) {
-        fail(`another dev-hot session is publishing its PID in ${SESSION_LOCK}`);
+      // Only one contender may replace a dead owner's lock. The owner is read again under the guard,
+      // so a second contender cannot replace the lock the first one has just published.
+      if (!linkIfFree(candidate, LOCK_GUARD)) {
+        if (!retireStaleGuard()) failLockHeld(readLockOwner(LOCK_GUARD));
+        continue;
       }
-      const ownerPid = Number(owner);
-      if (pidAlive(ownerPid)) {
-        fail(`another dev-hot session is already running in ${UI_BLOOD} (pid ${ownerPid}, lock ${SESSION_LOCK})`);
+      try {
+        const dead = readLockOwner(SESSION_LOCK);
+        if (!dead) continue;
+        if (isHeld(dead)) failLockHeld(dead);
+        fs.renameSync(candidate, SESSION_LOCK);
+        return;
+      } finally {
+        if (readLockOwner(LOCK_GUARD)?.pid === process.pid) fs.rmSync(LOCK_GUARD, { force: true });
       }
-      fs.unlinkSync(SESSION_LOCK);
-      fs.linkSync(candidate, SESSION_LOCK);
-    } finally {
-      fs.unlinkSync(guard);
     }
+    failLockHeld(readLockOwner(SESSION_LOCK));
   } finally {
     fs.rmSync(candidate, { force: true });
   }
@@ -370,7 +441,7 @@ function runSyncOrFail(cmd, args, opts = {}) {
   const res = spawnSync(cmd, args, { stdio: 'inherit', ...opts });
   if (res.error) fail(`${cmd} failed to spawn: ${res.error.message}`);
   if (res.status !== 0) {
-    if (res.stderr) process.stderr.write(res.stderr);
+    if (res.stderr) say(process.stderr, res.stderr);
     fail(`${cmd} ${args.join(' ')} exited with status ${res.status}`);
   }
   return res;
@@ -1039,7 +1110,7 @@ function adhocSign(target, identifier, entitlements = '') {
   const res = spawnSync('codesign', args, { encoding: 'utf8', stdio: ['ignore', 'ignore', 'pipe'] });
   if (res.error) fail(`codesign failed to spawn: ${res.error.message}`);
   if (res.status !== 0) {
-    if (res.stderr) process.stderr.write(res.stderr);
+    if (res.stderr) say(process.stderr, res.stderr);
     fail(`codesign failed for ${target} (exit ${res.status})`);
   }
 }
@@ -1152,8 +1223,8 @@ async function buildHostIfNeeded(bloodBin, pin, forkSrc, stdStorePath, metallibP
 
   if (res.code !== 0) {
     logErr('host', `host build failed (${res.ms} ms):`);
-    if (res.stdout) process.stderr.write(res.stdout);
-    if (res.stderr) process.stderr.write(res.stderr);
+    if (res.stdout) say(process.stderr, res.stdout);
+    if (res.stderr) say(process.stderr, res.stderr);
     return false;
   }
 
@@ -1820,8 +1891,8 @@ async function main() {
       '--db', DB_DIR, 'build', 'ravine.hot_run', '--dev', '--emit', 'dylib', '-o', latestDylib,
     ], { cwd: DYLIB_PKG_DIR, env: daemonEnv });
     if (gen1.code !== 0) {
-      if (gen1.stdout) process.stderr.write(gen1.stdout);
-      if (gen1.stderr) process.stderr.write(gen1.stderr);
+      if (gen1.stdout) say(process.stderr, gen1.stdout);
+      if (gen1.stderr) say(process.stderr, gen1.stderr);
       fail(`initial ravine.hot_run dylib build failed (${gen1.ms} ms)`);
     }
     log('build', `gen ${gen} built in ${gen1.ms} ms`, ANSI.green);
@@ -1935,7 +2006,7 @@ async function main() {
 
       let stderrLineBuf = '';
       child.stderr.on('data', (chunk) => {
-        process.stderr.write(chunk);
+        say(process.stderr, chunk);
         stderrLineBuf += chunk.toString('utf8');
         let nl;
         while ((nl = stderrLineBuf.indexOf('\n')) >= 0) {
@@ -1968,6 +2039,11 @@ async function main() {
           void shutdown(0, true);
           return;
         }
+        // A terminal that closes hangs up on the app as well, whose end may be heard of first.
+        if (signal === 'SIGHUP') {
+          void shutdown(0, true);
+          return;
+        }
         state.hadAbnormalExit = true;
         awaitingRecovery = true;
         const lifetimeMs = Date.now() - lastLaunchAt;
@@ -1994,8 +2070,8 @@ async function main() {
       if (res.code !== 0) {
         fs.rmSync(outPath, { force: true });
         logErr('build', `gen ${gen} failed (${res.ms} ms):`);
-        if (res.stdout) process.stderr.write(res.stdout);
-        if (res.stderr) process.stderr.write(res.stderr);
+        if (res.stdout) say(process.stderr, res.stdout);
+        if (res.stderr) say(process.stderr, res.stderr);
         sendToast(`Compile error: ${firstErrorSummary(`${res.stderr}\n${res.stdout}`, 'build failed')}`);
         return null;
       }
@@ -2117,6 +2193,8 @@ async function main() {
         state.rawModeActive = true;
         process.stdin.resume();
         process.stdin.setEncoding('utf8');
+        // The terminal is gone. It sends SIGHUP only to the session it controls.
+        for (const event of ['end', 'close']) process.stdin.on(event, () => void shutdown(0, true));
         process.stdin.on('data', (key) => {
           if (key === '\x03' || key === 'q') {
             void shutdown(0, true);
@@ -2157,7 +2235,7 @@ async function main() {
                   if (fs.existsSync(traceFile)) {
                     const lines = fs.readFileSync(traceFile, 'utf8').trim().split(/\r?\n/);
                     const last = lines[lines.length - 1];
-                    if (last) process.stdout.write(`${ANSI.dim}${last}${ANSI.reset}\n`);
+                    if (last) say(process.stdout, `${ANSI.dim}${last}${ANSI.reset}\n`);
                   }
                 } catch {}
               }, 150).unref();
@@ -2169,6 +2247,8 @@ async function main() {
       } catch {}
     }
   } catch (err) {
+    // A signal that ended a build step is heard here only once the event loop turns.
+    await new Promise((resolve) => setTimeout(resolve, 20));
     if (state.shuttingDown) return;
     const code = err instanceof FatalError ? err.exitCode : 1;
     logErr('dev-hot', err instanceof FatalError ? err.message : (err?.stack || String(err)));

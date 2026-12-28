@@ -828,7 +828,7 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             screen.let_go()
             return [
                 .Open(.Workspace { host, computer }), .Span(.Live), .Lens(.Record)
-                .Filter(ravine.presenter.Filter { kinds: .Some(ravine.workspace.kind_bit(kind)) })
+                .Filter(ravine.workspace.only_kind(kind))
             ]
         }
     }
@@ -1065,6 +1065,7 @@ priv fn draw_inside<Msg>(mut v: ui.View<Msg>, data: OverviewData, spot: Spot, lo
     let host = data.fleet.hosts[spot.host]
     let computer = host.computers[spot.at]
     let (on, id) = (host.index, computer.id)
+    v.landmark("ravine.aperture.preview", computer.name)
     let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let (word, count) = (v.style(ui.Style { color: .Some(look.palette.ink2), font }), v.style(ui.Style {
         color: .Some(look.palette.ink), font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.mono_face, .Right)
@@ -1287,7 +1288,7 @@ priv fn draw_lanes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
                             true
                         }
                     }
-                    for at in lane..data.lanes.len() { draw_coming(mut v, data, at, rail, look) }
+                    for at in 0..data.lanes.len() { if data.lanes[at].coming is .Some(says) { draw_coming(mut v, data, at, says, rail, look) } }
                 }
                 ravine.parts.overview_ridge(mut v, "ridge", "Computers over time", ui.nonneg_f32(width - rail), data.lanes, data.screen.lit, data.picked(), data.screen.sweep, look) { did =>
                     send(.Point(did))
@@ -1401,16 +1402,17 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
 
 /// A computer that is still being made, beside its lane: a dashed ring where its aperture will be, its name, and what it
 /// waits for. There is nothing to open yet.
-priv fn draw_coming<Msg>(mut v: ui.View<Msg>, data: OverviewData, lane: u64, rail: f32, look: ravine.parts.Look) {
+priv fn draw_coming<Msg>(mut v: ui.View<Msg>, data: OverviewData, lane: u64, waits: str, rail: f32, look: ravine.parts.Look) {
     let coming = data.lanes[lane]
     let p = look.palette
     let size = ravine.geometry.APERTURE_SIZES_OVERVIEW_LANE
     let is_lit = data.screen.lit is .Some(lit) && lit.lane == lane
     let lit = v.style(ui.Style { bg: .Some(if !is_lit { p.e1 } else if look.appearance.is_dark() { p.e3 } else { p.e4 }) })
-    // The first computer of this Mac waits for its image, which says how far it is.
-    let awaited: view str = if coming.fork is .None { data.image_words ?? "" } else { "" }
-    let says: view str = if !awaited.is_empty() { awaited } else if coming.coming is .Some(words) { words } else { "" }
-    v.row_ix(lane, ui.Box { h: .Fixed(LANE), align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0, right: 8.0 }, style: lit }) { mut v =>
+    // The first computer of this Mac waits for its image, which says how far it is. One of a server waits for none here.
+    let is_here = data.fleet.hosts.any { host => host.index == coming.host && host.name is .None }
+    let awaited: view str = if is_here && coming.fork is .None { data.image_words ?? "" } else { "" }
+    let says: view str = if awaited.is_empty() { waits } else { awaited }
+    v.row_at("coming", lane, ui.Box { h: .Fixed(LANE), align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0, right: 8.0 }, style: lit }) { mut v =>
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, LANE - 1.0, rail, 1.0), look)
         ravine.parts.ghost_knob(mut v, "outline", ui.Rect.new(0.0, 0.0, size, size), size / 2.0, look)
         v.col("words", ui.Box { gap: 3.0 }) { mut v =>
