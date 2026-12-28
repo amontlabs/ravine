@@ -34,29 +34,29 @@ Package {
     deps: [
         Dep {
             name: "ui"
-            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "a0a708f07103f0dbfd1e9080fc01141bb0f1cd07", path: "pkg/ui" }
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "bbfa2f0871b55846067bb8a476910926c2bb2d5e", path: "pkg/ui" }
             allow_ffi: true
             allow_callbacks: ["blood_ui_live_relayout_cb"]
         }
         Dep {
             name: "ui.app"
-            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "a0a708f07103f0dbfd1e9080fc01141bb0f1cd07", path: "pkg/ui/app" }
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "bbfa2f0871b55846067bb8a476910926c2bb2d5e", path: "pkg/ui/app" }
             allow_ffi: true
         }
         Dep {
             name: "ui.desktop"
-            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "a0a708f07103f0dbfd1e9080fc01141bb0f1cd07", path: "pkg/ui/desktop" }
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "bbfa2f0871b55846067bb8a476910926c2bb2d5e", path: "pkg/ui/desktop" }
             allow_ffi: true
         }
         Dep {
             name: "ui.handoff"
-            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "a0a708f07103f0dbfd1e9080fc01141bb0f1cd07", path: "pkg/ui/handoff" }
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "bbfa2f0871b55846067bb8a476910926c2bb2d5e", path: "pkg/ui/handoff" }
         }
     ]
     test_deps: [
         Dep {
             name: "verify"
-            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "a0a708f07103f0dbfd1e9080fc01141bb0f1cd07", path: "pkg/verify" }
+            source: .Git { url: "https://github.com/amontlabs/blood.git", rev: "bbfa2f0871b55846067bb8a476910926c2bb2d5e", path: "pkg/verify" }
         }
     ]
 }

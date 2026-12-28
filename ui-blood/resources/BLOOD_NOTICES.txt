@@ -9,7 +9,7 @@ License: MIT License
 Upstream repository: https://github.com/anomalyco/blood
 Pinned upstream Blood release: v0.0.22
 Ravine fork: https://github.com/amontlabs/blood
-Pinned Ravine fork tag: ravine-v0.0.22-r4 (commit a0a708f07103f0dbfd1e9080fc01141bb0f1cd07)
+Pinned Ravine fork tag: ravine-v0.0.22-r5 (commit bbfa2f0871b55846067bb8a476910926c2bb2d5e)
 
 MIT License
 
