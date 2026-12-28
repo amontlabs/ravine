@@ -1774,6 +1774,7 @@ blood_shim_tests_run() {
     local common_sources=(
       -std=c23 -fobjc-arc -Wall -Wextra -Werror
       -I"$fork_src/pkg/ui/mac"
+      -I"$fork_src/pkg/ui"
       "$ROOT/ui-blood/mac/shim_tests.m"
       "$ROOT/ui-blood/mac/shell_shim.m"
       "$ROOT/ui-blood/mac/text_pane.m"
@@ -1786,7 +1787,7 @@ blood_shim_tests_run() {
       -Wl,-framework,UniformTypeIdentifiers -Wl,-framework,CoreVideo
       -Wl,-framework,IOSurface -Wl,-framework,Network -Wl,-framework,WebKit
     )
-    local fonts_dir="$ROOT/app/Sources/RavineAppUI/Resources/Fonts"
+    local fonts_dir="$ROOT/ui-blood/resources/Fonts"
 
     run_shim_pass() {
       local label=$1 subdir=$2 sanitize=$3 bin log rc summary
@@ -1823,9 +1824,48 @@ blood_shim_tests_run() {
       echo "blood-shim-tests [$label]: $summary"
     }
 
+    run_hot_host_pass() {
+      local label=$1 subdir=$2 sanitize=$3 bin log rc summary
+      shift 3
+      mkdir -p "$work/$subdir"
+      bin="$work/$subdir/hot_host_tests"
+      log="$work/$subdir/run.log"
+      echo "blood-shim-tests [hot-host $label]: compiling..."
+      (cd "$ROOT/ui-blood" && xcrun clang -std=c23 -fobjc-arc -Wall -Wextra -Werror "$@" \
+        -Wl,-export_dynamic mac/hot_host_tests.m mac/hot_host.m \
+        -framework Foundation -framework AppKit -o "$bin") || {
+        echo "blood-shim-tests [hot-host $label]: compilation failed" >&2
+        return 1
+      }
+      echo "blood-shim-tests [hot-host $label]: running..."
+      rc=0
+      if [ "$sanitize" -eq 1 ]; then
+        (ASAN_OPTIONS="detect_leaks=0:halt_on_error=1" \
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+          "$bin") >"$log" 2>&1 || rc=$?
+      else
+        "$bin" >"$log" 2>&1 || rc=$?
+      fi
+      cat "$log"
+      if [ "$rc" -ne 0 ]; then
+        echo "blood-shim-tests [hot-host $label]: failed (rc=$rc)" >&2
+        return 1
+      fi
+      summary=$(grep -E 'hot_host_tests: [1-9][0-9]* checks, 0 failed$' "$log" | tail -n 1 || true)
+      if [ -z "$summary" ] || grep -qE '^  FAILED |^FAIL ' "$log"; then
+        echo "blood-shim-tests [hot-host $label]: missing clean pass summary or recorded failure" >&2
+        return 1
+      fi
+      echo "blood-shim-tests [hot-host $label]: $summary"
+    }
+
     run_shim_pass "unsanitized (SANITIZED=0)" unsanitized 0 \
       -O1 -fno-omit-frame-pointer || exit 1
     run_shim_pass "asan+ubsan" sanitized 1 \
+      -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all || exit 1
+    run_hot_host_pass "unsanitized" hot-unsanitized 0 \
+      -O1 -fno-omit-frame-pointer || exit 1
+    run_hot_host_pass "asan+ubsan" hot-sanitized 1 \
       -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all || exit 1
   )
 }
