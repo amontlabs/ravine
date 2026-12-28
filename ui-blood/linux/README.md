@@ -12,8 +12,8 @@ C11 + WGSL Linux desktop host backend for `RavineBlood`. It has the 44 FFI entry
 | `recipe_linux.c` | Bounded POSIX recipe runner (`pipe2`, `fork`, `setpgid(0, 0)`, Linux `PR_SET_PDEATHSIG(SIGKILL)`, `execve`, `poll` + `pidfd_open`, `waitid(..., WNOWAIT)`, repeated `kill(-pgid, SIGKILL)`). Enforces the 200-minute default policy (`RAVINE_RECIPE_TIMEOUT_MS`), singular/non-scientific timeout formatting, rolling 4096-byte UTF-8 tail, and `EMFILE`/`ENFILE` pipe-exhaustion safety. `stop_recipe` ends a running recipe through a pipe that wakes the runner at once. |
 | `secret_linux.c` | Locked, zero-malloc secret input buffer using anonymous `mmap` + `mlock` + Linux `MADV_DONTDUMP`, explicit volatile zeroize on backspace/delete/take/clear/hide/close, single trailing newline strip + multi-line rejection (`RAVINE_LINUX_SECRET_LINES`), UTF-8 codepoint-boundary cursor editing, and clipboard copy disabled by design. |
 | `text_pane_linux.c` | Read-only selectable UTF-8 text pane with lossy U+FFFD sanitization for truncated logs, three styles (wrapped, fixed-width, JSON with the Mac's token colours), selection preservation across unchanged updates, clipboard copy hook, incremental case-insensitive search, and Escape/Tab/Shift-Tab focus resigning. |
-| `shell_shim_linux.c` | 256-entry event ring buffer + wake descriptor (`eventfd` on Linux, `pipe` fallback on POSIX), sleep/wake/activation events with a `login1` `PrepareForSleep` watcher, async-signal-safe `SIGUSR1` `0600` `O_NOFOLLOW` `fstat`-verified 1s rate-limited JSONL state dump, `org.freedesktop.portal.Settings` & `org.kde.StatusNotifierItem` runtime `dlopen("libsystemd.so.0")` bridge with headless fallback, detached `setsid()` `ravine-engine` launcher (`ravine_launcher_resolve`) that tracks the engine it started until it answers, XDG folder/preference storage, Fontconfig font registration, material shader hook, and the wrappers over `libravine_client`'s stateless checks. |
-| `preview_linux.c` | Isolated out-of-process `ravine-preview-linux` helper launcher + stdin proxy-lock JSON protocol (`WebKitNetworkSession` HTTP CONNECT proxy with failover disabled, `WebKitUserContentFilterStore` loopback rule list, link preview & WebRTC disabled, per-computer partitioned storage + safe no-symlink sweep, RFC 9562 v8 SHA-256 `preview_store` UUID derivation, and process-group teardown). |
+| `shell_shim_linux.c` | 256-entry event ring buffer + wake descriptor (`eventfd` on Linux, `pipe` fallback on POSIX), sleep/wake/activation events with a `login1` `PrepareForSleep` watcher, async-signal-safe `SIGUSR1` `0600` `O_NOFOLLOW` `fstat`-verified 1s rate-limited JSONL state dump, `org.freedesktop.portal.Settings` appearance queries through a runtime `dlopen("libsystemd.so.0")` bridge with headless fallback, the tray state that `set_status_item` keeps (the shim does not register an `org.kde.StatusNotifierItem` on the session bus yet, so the desktop shows no tray item), detached `setsid()` `ravine-engine` launcher (`ravine_launcher_resolve`) that tracks the engine it started until it answers, XDG folder/preference storage, Fontconfig font registration, material shader hook, and the wrappers over `libravine_client`'s stateless checks. |
+| `preview_linux.c` | Isolated out-of-process `ravine-preview-linux` helper launcher + stdin proxy-lock JSON protocol (`WebKitNetworkSession` HTTP CONNECT proxy with failover disabled, `WebKitUserContentFilterStore` loopback rule list, link preview & WebRTC disabled, per-computer partitioned storage + safe no-symlink sweep, RFC 9562 v8 SHA-256 `preview_store` UUID derivation, process-group teardown, and one watcher thread per helper that makes the wake descriptor readable when the helper ends by itself). |
 | `linux_shim_tests.c` | Standalone C11 test suite exercising every module natively and under sanitizers. |
 
 ## Entry points
@@ -31,7 +31,7 @@ Every entry point of `ravine_mac.h` exists here under two names with the same C 
 | 7 | `set_menus` | Sets the computers the menus list and the commands that are enabled. |
 | 8 | `set_appearance` | Keeps the look (system, dark or light) and posts `APPEARANCE`. |
 | 9 | `answer_quit` | Answers a quit that was asked for. Returns 1 when one was waiting. |
-| 10 | `set_status_item` | Updates the tray item with how many computers wait and whether the engine is connected. |
+| 10 | `set_status_item` | Keeps how many computers wait and whether the engine is connected, which is what the tray item will show once the shim registers one. |
 | 11 | `configure_deck` | Records the deck window. |
 | 12 | `secret_show` | Shows the locked secret field at a place in a window. |
 | 13 | `secret_focus` | Gives the secret field the keyboard. |
@@ -41,7 +41,7 @@ Every entry point of `ravine_mac.h` exists here under two names with the same C 
 | 17 | `text_pane_show` | Shows read-only text, wrapped or fixed-width. |
 | 18 | `text_pane_show_styled` | Shows read-only text in one of three styles: `PANE_WRAP`, `PANE_MONO`, or `PANE_JSON`, which colours JSON tokens for texts of up to 16384 bytes. |
 | 19 | `text_pane_hide` | Hides the text pane. |
-| 20 | `preview_open` | Opens a preview window on a computer's port through the proxy-locked helper. |
+| 20 | `preview_open` | Opens a preview window on a computer's port through the proxy-locked helper. Returns 0 and keeps no helper when no thread can be started to watch for the helper's end. |
 | 21 | `preview_allow` | Replaces the ports a preview may reach. |
 | 22 | `preview_close` | Closes one preview. |
 | 23 | `preview_close_all` | Closes every preview. |
@@ -54,7 +54,7 @@ Every entry point of `ravine_mac.h` exists here under two names with the same C 
 | 30 | `keep_quit_choice` | Saves that choice. |
 | 31 | `history_height` | Returns the saved height of the Overview history split, or `fallback` when none is saved. |
 | 32 | `set_history_height` | Saves a height. One that is not finite or not above 0 is ignored. |
-| 33 | `start_engine` | Starts `ravine-engine` detached on a data folder. Returns 0 when an engine already runs there, or when the engine this process started has not answered and is still alive. |
+| 33 | `start_engine` | Starts `ravine-engine` detached on a data folder. Returns 0 when an engine already runs there, or when the engine this process started has not answered and is still alive. It also returns 0, and starts no engine, when no thread can be started to wait for the engine's end. |
 | 34 | `engine_answered` | Tells the shim the engine it started is live. A later `stop_unconnected_engine` then leaves it alone. |
 | 35 | `stop_unconnected_engine` | Sends `SIGTERM` to the engine this process started, if that engine has not answered and has not ended. Returns 1 when it sent the signal. |
 | 36 | `run_recipe` | Runs `ravine computers setup` on a worker thread and posts `RECIPE_DONE` when it ends. |
@@ -87,7 +87,7 @@ The five wrappers call `libravine_client` only when the shim is compiled with `-
 | 6 | `RAVINE_LINUX_SECRET_FOCUS` | 1 when the secret field takes the keyboard, 0 when it loses it. |
 | 7 | `RAVINE_LINUX_SECRET_LINES` | 0. Text of several lines was pasted in the secret field and refused. |
 | 8 | `RAVINE_LINUX_PANE_KEY` | Escape 27, Tab 9 or Shift-Tab 25 in the text pane. |
-| 9 | `RAVINE_LINUX_PREVIEW_CLOSED` | The preview whose window the person closed. |
+| 9 | `RAVINE_LINUX_PREVIEW_CLOSED` | The preview whose window the person closed. The wake descriptor becomes readable when the helper ends, so a loop that sleeps on it gets this event without waiting for another one. |
 | 10 | `RAVINE_LINUX_RECIPE_DONE` | 1 when the recipe succeeded, 0 when it failed, timed out or was stopped. |
 | 11 | `RAVINE_LINUX_WILL_SLEEP` | 0. The machine is about to sleep. |
 | 12 | `RAVINE_LINUX_DID_WAKE` | 0. The machine woke. |

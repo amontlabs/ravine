@@ -338,6 +338,41 @@ bool rv_linux_json_append_str(char *buf, size_t cap, size_t *pos, const char *s,
 }
 
 /* --------------------------------------------------------------------------
+ * Detached threads
+ * -------------------------------------------------------------------------- */
+
+static _Atomic uint32_t g_refused_threads = 0;
+static _Atomic int      g_refused_thread_error = 0;
+
+/* For tests: the next `count` calls of rv_linux_start_detached start nothing and return `error`, as
+ * pthread_create does with EAGAIN when the system has no room for one more thread. */
+void rv_linux_refuse_threads_for_test(uint32_t count, int error);
+void rv_linux_refuse_threads_for_test(uint32_t count, int error) {
+    atomic_store_explicit(&g_refused_thread_error, error != 0 ? error : EAGAIN, memory_order_release);
+    atomic_store_explicit(&g_refused_threads, count, memory_order_release);
+}
+
+/* Starts `fn(arg)` on a detached thread. Returns 0, or the error pthread gave when it started none. */
+int rv_linux_start_detached(void *(*fn)(void *), void *arg);
+int rv_linux_start_detached(void *(*fn)(void *), void *arg) {
+    uint32_t left = atomic_load_explicit(&g_refused_threads, memory_order_acquire);
+    while (left > 0) {
+        if (atomic_compare_exchange_weak_explicit(
+                &g_refused_threads, &left, left - 1u, memory_order_acq_rel, memory_order_acquire)) {
+            return atomic_load_explicit(&g_refused_thread_error, memory_order_acquire);
+        }
+    }
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (error != 0) return error;
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t thr;
+    error = pthread_create(&thr, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return error;
+}
+
+/* --------------------------------------------------------------------------
  * Event ring buffer and wake pipe / eventfd
  * -------------------------------------------------------------------------- */
 
@@ -389,6 +424,14 @@ static void wake_write_fd(int fd, bool is_efd) {
 
 static void wake_locked(void) {
     wake_write_fd(g_wake, g_wake_is_eventfd);
+}
+
+/* Makes the wake descriptor readable with no event queued, for a thread that has seen something the
+ * main thread reports from its next poll_event. Called with rv_linux_lock held, so that it never
+ * writes to a descriptor install_menus has replaced. */
+void rv_linux_wake_locked(void);
+void rv_linux_wake_locked(void) {
+    wake_locked();
 }
 
 void rv_linux_wake_signal_async_safe(void) {
@@ -2066,13 +2109,15 @@ size_t ravine_linux_launcher_resolve_request(
 }
 
 /* An engine this process started. Its reaper thread owns it and frees it; g_launched_engine points at
- * it only while it has not answered, and is read and cleared under g_engine_lock alone. */
+ * it only while it has not answered, and is read and cleared under g_engine_lock alone. The reaper is
+ * started before the engine is: `pid` is 0 until the engine runs, and -1 when it could not be started. */
 typedef struct {
     pid_t pid;
     bool  reaped;
 } EngineChild;
 
 static pthread_mutex_t g_engine_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_engine_told = PTHREAD_COND_INITIALIZER;
 static EngineChild    *g_launched_engine = NULL;
 
 /* With g_engine_lock held: true once `box` is waited for, false while its process still runs. The PID
@@ -2094,11 +2139,20 @@ static bool reap_engine_child_locked(EngineChild *box) {
 
 static void *engine_reaper(void *arg) {
     EngineChild *box = (EngineChild *)arg;
+    /* Told which engine it waits for, or that none was started. */
+    (void)pthread_mutex_lock(&g_engine_lock);
+    while (box->pid == 0) (void)pthread_cond_wait(&g_engine_told, &g_engine_lock);
+    pid_t pid = box->pid;
+    (void)pthread_mutex_unlock(&g_engine_lock);
+    if (pid < 0) {
+        free(box);
+        return NULL;
+    }
     /* Waits for its end and leaves it unwaited for: the PID stays its own until the lock is held. */
     for (;;) {
         siginfo_t info;
         memset(&info, 0, sizeof info);
-        if (waitid(P_PID, (id_t)box->pid, &info, WEXITED | WNOWAIT) == 0 || errno != EINTR) break;
+        if (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT) == 0 || errno != EINTR) break;
     }
     /* It has ended by now. Where waitid could not say so, its end is looked for until it comes. */
     for (;;) {
@@ -2112,30 +2166,28 @@ static void *engine_reaper(void *arg) {
     return NULL;
 }
 
-/* Remembers the engine just started as the unconnected one, and has a thread wait for its end. */
-static void track_engine_child(pid_t pid) {
+/* Starts the thread that will wait for an engine, before there is one. An engine is started only once
+ * this has answered, so that none runs that nothing waits for: one would stay a zombie when it ends,
+ * and no stop could reach it. NULL when the thread could not be started. */
+static EngineChild *start_engine_reaper(void) {
     EngineChild *box = calloc(1, sizeof *box);
-    if (!box) return;
-    box->pid = pid;
-    (void)pthread_mutex_lock(&g_engine_lock);
-    g_launched_engine = box;
-    (void)pthread_mutex_unlock(&g_engine_lock);
-
-    pthread_t thr;
-    pthread_attr_t attr;
-    bool started = false;
-    if (pthread_attr_init(&attr) == 0) {
-        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        started = (pthread_create(&thr, &attr, engine_reaper, box) == 0);
-        pthread_attr_destroy(&attr);
-    }
-    if (!started) {
-        /* Nothing will wait for it: it is not kept, so that no stop signals a PID nobody holds. */
-        (void)pthread_mutex_lock(&g_engine_lock);
-        if (g_launched_engine == box) g_launched_engine = NULL;
-        (void)pthread_mutex_unlock(&g_engine_lock);
+    if (!box) return NULL;
+    if (rv_linux_start_detached(engine_reaper, box) != 0) {
         free(box);
+        return NULL;
     }
+    return box;
+}
+
+/* Tells the reaper which engine was started, and remembers that engine as the unconnected one. A `pid`
+ * that is not above 0 says that none was started, and the reaper ends. The reaper frees `box` either
+ * way: the caller does not use it after this. */
+static void tell_engine_reaper(EngineChild *box, pid_t pid) {
+    (void)pthread_mutex_lock(&g_engine_lock);
+    box->pid = pid > 0 ? pid : -1;
+    if (pid > 0) g_launched_engine = box;
+    (void)pthread_cond_broadcast(&g_engine_told);
+    (void)pthread_mutex_unlock(&g_engine_lock);
 }
 
 void ravine_linux_engine_answered(void) {
@@ -2464,7 +2516,8 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
 
     int32_t pid = 0;
     RavineStatus sp_st = { .code = RAVINE_INVALID_ARGUMENT, .message = { NULL, 0 } };
-    if (eok) {
+    EngineChild *reaper = eok ? start_engine_reaper() : NULL;
+    if (reaper) {
         sp_st = ravine_launcher_spawn(
             (RavineStr){ .ptr = plan_obj, .len = plan_len },
             resolved_log_len > 0
@@ -2475,9 +2528,9 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
     }
     ravine_buf_free(&plan_buf);
     ravine_buf_free(&sp_st.message);
-    if (sp_st.code != RAVINE_OK || pid <= 0) return 0;
-    track_engine_child((pid_t)pid);
-    return 1;
+    bool started = (sp_st.code == RAVINE_OK && pid > 0);
+    if (reaper) tell_engine_reaper(reaper, started ? (pid_t)pid : -1);
+    return started ? 1u : 0u;
 #else
     if (!engine_lock_is_free(data)) return 0;
 
@@ -2608,8 +2661,10 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
                ? open_private_log(log_path)
                : -1;
 
-    pid_t pid = fork();
+    EngineChild *reaper = start_engine_reaper();
+    pid_t pid = reaper ? fork() : -1;
     if (pid < 0) {
+        if (reaper) tell_engine_reaper(reaper, -1);
         close(exec_pipe[0]);
         close(exec_pipe[1]);
         if (log_fd >= 0) close(log_fd);
@@ -2657,9 +2712,10 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
     close(exec_pipe[0]);
     if (rn > 0) {
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        tell_engine_reaper(reaper, -1);
         return 0;
     }
-    track_engine_child(pid);
+    tell_engine_reaper(reaper, pid);
     return 1;
 #endif
 }

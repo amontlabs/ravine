@@ -71,6 +71,10 @@
 #  define RV_SANITIZED 0
 #endif
 
+/* Defined in shell_shim_linux.c: the next `count` detached threads the shim starts are refused with
+ * `error`, as pthread_create refuses one when the system has no room for it. */
+void rv_linux_refuse_threads_for_test(uint32_t count, int error);
+
 static int g_checks = 0;
 static int g_failed = 0;
 static char g_self_exe[PATH_MAX];
@@ -148,6 +152,19 @@ static bool wait_for_file(const char *path, uint32_t timeout_ms) {
         rv_linux_sleep_ms(10);
     }
     return false;
+}
+
+/* Whether this process has no child at all, running or ended and not yet waited for. It waits for
+ * none: WNOWAIT leaves whatever it finds as it was. */
+static bool no_child_left(void) {
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    return waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) < 0 && errno == ECHILD;
+}
+
+static void drain_wake(int wake_r) {
+    char b[16];
+    while (read(wake_r, b, sizeof b) > 0) {}
 }
 
 static bool write_file_mode(const char *path, const char *content, mode_t mode) {
@@ -3278,6 +3295,33 @@ static void test_unconnected_engine(void) {
     CHECK(access(started, F_OK) != 0);
     unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
 
+    /* Where no thread can be started to wait for it (pthread_create answers EAGAIN), the start fails
+     * and leaves no engine: none runs, none is a zombie, and there is none to stop. Every engine
+     * started above has been waited for by now, so this process has no child before or after. */
+    (void)unlink(started);
+    (void)unlink(stopped);
+    CHECK(no_child_left());
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    int spawned_before = g_mock_spawn_calls;
+#endif
+    rv_linux_refuse_threads_for_test(1, EAGAIN);
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 0);
+    rv_linux_refuse_threads_for_test(0, 0);
+    CHECK(no_child_left());
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    CHECK(g_mock_spawn_calls == spawned_before);
+#endif
+    CHECK(access(started, F_OK) != 0);
+    CHECK(ravine_linux_stop_unconnected_engine() == 0);
+    /* The thread that could not be started is the only thing refused: the next start works, and that
+     * engine is stopped and waited for as any other. */
+    CHECK(ravine_host_start_engine((const uint8_t *)data, data_len) == 1);
+    pid_t after_refusal = wait_for_pid_file(started, 0, 5000);
+    CHECK(after_refusal > 1 && kill(after_refusal, 0) == 0);
+    CHECK(ravine_linux_stop_unconnected_engine() == 1);
+    CHECK(wait_for_file(stopped, 5000) && wait_until_gone(after_refusal, 5000));
+    CHECK(no_child_left());
+
 #ifdef RAVINE_LINUX_WITH_CLIENT
     g_mock_spawn_script[0] = '\0';
     g_mock_spawn_data[0] = '\0';
@@ -3424,22 +3468,31 @@ static void test_recipe_stop(void) {
     CHECK(ravine_linux_recipe_is_running() == 0);
 
     /* A stop that comes once the recipe has ended well, while its output is still waited for, does not
-     * turn it into a failure. */
-    char drain_sh[PATH_MAX], exited[PATH_MAX], body[PATH_MAX * 2];
+     * turn it into a failure. The clock is held from before the start, so that neither the limit nor
+     * the wait for its output runs out, however long the shell takes to start. The runner waits for
+     * the leader as it sees that it ended: once the leader is gone the runner is waiting for output,
+     * which the child keeps open, and that is when the stop comes. */
+    char drain_sh[PATH_MAX], leader_pid[PATH_MAX], body[PATH_MAX * 2];
     snprintf(drain_sh, sizeof drain_sh, "%s/drain.sh", dir);
-    snprintf(exited, sizeof exited, "%s/exited", dir);
-    snprintf(body, sizeof body, "#!/bin/sh\n(sleep 2) &\ntouch '%s'\nexit 0\n", exited);
+    snprintf(leader_pid, sizeof leader_pid, "%s/leader", dir);
+    snprintf(body, sizeof body, "#!/bin/sh\n(sleep 30) &\necho $$ > '%s'\nexit 0\n", leader_pid);
     CHECK(write_file_mode(drain_sh, body, 0700));
     setenv("RAVINE_CLI_BIN", drain_sh, 1);
     setenv("RAVINE_RECIPE_TIMEOUT_MS", "400", 1);
+    atomic_store(&g_clock_ahead_ms, 0);
+    atomic_store(&g_clock_held_ms, rv_linux_awake_ms());
+    ravine_linux_recipe_set_test_clock(fake_awake_ms);
     drain_events();
     CHECK(start_recipe_c("/ignored", "/tmp/d", "dev", "", "box", "isolated") == 1);
-    CHECK(wait_for_file(exited, 5000));
-    rv_linux_sleep_ms(50);
+    pid_t leader = wait_for_pid_file(leader_pid, 0, 5000);
+    CHECK(leader > 1 && wait_until_gone(leader, 5000));
+    CHECK(ravine_linux_recipe_is_running() == 1);
     ravine_linux_stop_recipe();
+    atomic_store(&g_clock_held_ms, 0);
     arg = 99;
     CHECK(wait_for_event(RAVINE_LINUX_RECIPE_DONE, &arg, 5000) && arg == 1);
     CHECK(ravine_linux_recipe_is_running() == 0 && get_recipe_error_str(err) == 0);
+    ravine_linux_recipe_set_test_clock(NULL);
 
     /* After all of it a recipe runs as before, and one that fails says why and not that it was stopped. */
     unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
@@ -3452,6 +3505,98 @@ static void test_recipe_stop(void) {
 
     unsetenv("RAVINE_CLI_BIN");
     unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    rm_rf(dir);
+}
+
+/* --------------------------------------------------------------------------
+ * Test 21: a preview helper that ends by itself wakes whoever sleeps on the wake descriptor
+ * (run on the pipe the host gave install_menus, and again on the descriptor open_events made)
+ * -------------------------------------------------------------------------- */
+
+static uint32_t open_test_preview(uint64_t preview, const uint8_t store[36]) {
+    static const char key[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static const char url[] = "http://3000.c7.localhost:49152/";
+    uint32_t ports[] = { (3000u << 16) | 49152u };
+    return ravine_linux_preview_open(
+        preview, 7, store, 36, 49999, (const uint8_t *)key, 64, ports, 1,
+        (const uint8_t *)"api", 3, (const uint8_t *)url, sizeof(url) - 1u);
+}
+
+static void test_preview_exit_wakes(int wake_r) {
+    char dir[PATH_MAX], helper_sh[PATH_MAX], log_file[PATH_MAX], pid_file[PATH_MAX], hbody[PATH_MAX * 3];
+    CHECK(make_temp_dir(dir, "preview-wake"));
+    setenv("RAVINE_DATA", dir, 1);
+    snprintf(helper_sh, sizeof helper_sh, "%s/preview-helper.sh", dir);
+    snprintf(log_file, sizeof log_file, "%s/helper.log", dir);
+    snprintf(pid_file, sizeof pid_file, "%s/helper.pid", dir);
+    setenv("RAVINE_PREVIEW_BIN", helper_sh, 1);
+
+    const char *hist = "0000000000000000000000000000abcd";
+    uint8_t store[37];
+    memset(store, 0, sizeof store);
+    CHECK(ravine_linux_preview_store((const uint8_t *)hist, strlen(hist), 7, store, 36) == 36);
+    struct pollfd woken = { .fd = wake_r, .events = POLLIN, .revents = 0 };
+
+    /* A helper that stays until it is told to close, or is killed. */
+    snprintf(hbody, sizeof hbody,
+        "#!/bin/sh\nexec '%s' --preview-helper '%s' '%s' 0\n", g_self_exe, log_file, pid_file);
+    CHECK(write_file_mode(helper_sh, hbody, 0700));
+
+    /* Its window closed, or the helper crashed, while the app sleeps on the descriptor: from the kill
+     * to the wake nothing calls the shim, and the descriptor still becomes readable. The next
+     * poll_event then says which preview closed. */
+    drain_events();
+    drain_wake(wake_r);
+    CHECK(open_test_preview(21, store) == 1);
+    pid_t helper = wait_for_pid_file(pid_file, 0, 5000);
+    CHECK(helper > 1 && kill(helper, 0) == 0);
+    CHECK(poll(&woken, 1, 0) == 0);
+    if (helper > 1) (void)kill(helper, SIGKILL);
+    CHECK(poll(&woken, 1, 5000) == 1);
+    CHECK(next_event_is(RAVINE_LINUX_PREVIEW_CLOSED, 21));
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+    CHECK(ravine_linux_preview_count() == 0);
+    /* Once the closing is reported nothing wakes the descriptor again for that helper. */
+    drain_wake(wake_r);
+    CHECK(poll(&woken, 1, 100) == 0);
+
+    /* One the app closes itself posts no event and wakes nobody. */
+    (void)unlink(pid_file);
+    CHECK(open_test_preview(22, store) == 1);
+    pid_t closed_by_app = wait_for_pid_file(pid_file, 0, 5000);
+    CHECK(closed_by_app > 1 && kill(closed_by_app, 0) == 0);
+    ravine_linux_preview_close(22);
+    CHECK(kill(closed_by_app, 0) != 0);
+    CHECK(poll(&woken, 1, 150) == 0);
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+    CHECK(ravine_linux_preview_count() == 0);
+
+    /* Where no thread can be started to watch the helper (pthread_create answers EAGAIN), the preview
+     * does not open and no helper is left, running or unwaited for. */
+    (void)unlink(pid_file);
+    CHECK(no_child_left());
+    rv_linux_refuse_threads_for_test(1, EAGAIN);
+    CHECK(open_test_preview(23, store) == 0);
+    rv_linux_refuse_threads_for_test(0, 0);
+    CHECK(no_child_left());
+    CHECK(ravine_linux_preview_count() == 0);
+    CHECK(poll(&woken, 1, 0) == 0 && next_event_is(RAVINE_LINUX_NONE, 0));
+
+    /* A helper that ends by itself as soon as it has its first command wakes the descriptor too, with
+     * no call into the shim after the opening. */
+    snprintf(hbody, sizeof hbody,
+        "#!/bin/sh\nexec '%s' --preview-helper '%s' '%s' 1\n", g_self_exe, log_file, pid_file);
+    CHECK(write_file_mode(helper_sh, hbody, 0700));
+    CHECK(open_test_preview(24, store) == 1);
+    CHECK(poll(&woken, 1, 5000) == 1);
+    CHECK(next_event_is(RAVINE_LINUX_PREVIEW_CLOSED, 24));
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+    CHECK(ravine_linux_preview_count() == 0 && no_child_left());
+    drain_wake(wake_r);
+
+    ravine_linux_preview_sweep(NULL, 0);
+    unsetenv("RAVINE_PREVIEW_BIN");
+    unsetenv("RAVINE_DATA");
     rm_rf(dir);
 }
 
@@ -3763,12 +3908,14 @@ int main(int argc, char **argv) {
     RUN_TEST(test_recipe_fork_race());
     RUN_TEST(test_recipe_emfile_starvation());
     RUN_TEST(test_preview_protocol_and_lifecycle());
+    RUN_TEST(test_preview_exit_wakes(wake[0]));
     RUN_TEST(test_desktop_host_misc());
     RUN_TEST(test_audit_regressions());
     RUN_TEST(test_unconnected_engine());
     RUN_TEST(test_client_wrappers());
     RUN_TEST(test_history_height());
     RUN_TEST(test_open_events());
+    RUN_TEST(test_preview_exit_wakes(ravine_linux_open_events()));
 
     close(wake[0]);
     close(wake[1]);

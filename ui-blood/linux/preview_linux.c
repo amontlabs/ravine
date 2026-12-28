@@ -14,6 +14,8 @@
  *     no-symlink recursive sweep
  *   - Process-group isolation (`setpgid(0, 0)` + Linux `PR_SET_PDEATHSIG(SIGKILL)`) and clean
  *     group-kill teardown on close
+ *   - One watcher thread per helper that makes the wake descriptor readable when the helper ends by
+ *     itself, so that a loop asleep on it posts PREVIEW_CLOSED without waiting for another event
  */
 #if defined(__linux__)
 #  ifndef _GNU_SOURCE
@@ -35,6 +37,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,20 +53,34 @@
 
 extern char **environ;
 
+/* Defined in shell_shim_linux.c. */
+void rv_linux_wake_locked(void);
+int  rv_linux_start_detached(void *(*fn)(void *), void *arg);
+
 enum {
     PREVIEW_MAX_OPEN = 32,
     PREVIEW_STOP_MS = 250,
     PREVIEW_KILL_DRAIN_MS = 250
 };
 
+/* What a helper's watcher thread and the main thread share. `quiet` and `holders` are read and written
+ * under rv_linux_lock, and the one of the two that lets go of it last frees it. */
 typedef struct {
-    bool     in_use;
-    bool     closed_by_app;
-    uint64_t preview;
-    uint64_t computer;
-    char     store[37];
-    pid_t    pid;
-    int      ctrl_fd;
+    pid_t pid;
+    /* Set by the main thread once it sees to the helper's end itself: no wake is wanted after that. */
+    bool  quiet;
+    int   holders;
+} PreviewWatch;
+
+typedef struct {
+    bool          in_use;
+    bool          closed_by_app;
+    uint64_t      preview;
+    uint64_t      computer;
+    char          store[37];
+    pid_t         pid;
+    int           ctrl_fd;
+    PreviewWatch *watch;
 } LinuxPreview;
 
 static LinuxPreview g_previews[PREVIEW_MAX_OPEN];
@@ -493,9 +510,67 @@ static bool resolve_preview_helper(char *out, size_t cap) {
     return access(out, X_OK) == 0;
 }
 
+/* Waits for a helper to end and leaves it unwaited for (WNOWAIT): its PID stays the main thread's to
+ * wait for. Then it makes the wake descriptor readable, and the main thread finds the helper ended in
+ * its next poll_event and posts PREVIEW_CLOSED. A loop asleep on the descriptor would otherwise not
+ * learn that the person closed the window until another event woke it. */
+static void *preview_exit_watcher(void *arg) {
+    PreviewWatch *w = (PreviewWatch *)arg;
+    sigset_t all;
+    sigfillset(&all);
+    (void)pthread_sigmask(SIG_BLOCK, &all, NULL);
+
+    bool ended = false;
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_PID, (id_t)w->pid, &info, WEXITED | WNOWAIT) == 0) {
+            ended = (info.si_pid == w->pid);
+            break;
+        }
+        /* ECHILD: the main thread waited for it first, and needs no wake. */
+        if (errno != EINTR) break;
+    }
+
+    rv_linux_lock();
+    if (ended && !w->quiet) rv_linux_wake_locked();
+    bool last = (--w->holders == 0);
+    rv_linux_unlock();
+    if (last) free(w);
+    return NULL;
+}
+
+/* Has a thread watch for the end of the helper in `p`. False when none could be started. */
+static bool watch_preview_exit(LinuxPreview *p) {
+    PreviewWatch *w = calloc(1, sizeof *w);
+    if (!w) return false;
+    w->pid = p->pid;
+    w->holders = 2;
+    if (rv_linux_start_detached(preview_exit_watcher, w) != 0) {
+        free(w);
+        return false;
+    }
+    p->watch = w;
+    return true;
+}
+
+/* The main thread sees to the end of the helper in `p` from here on: its watcher writes no wake after
+ * this returns, whenever it runs. */
+static void release_preview_watch(LinuxPreview *p) {
+    PreviewWatch *w = p->watch;
+    if (!w) return;
+    p->watch = NULL;
+    rv_linux_lock();
+    w->quiet = true;
+    bool last = (--w->holders == 0);
+    rv_linux_unlock();
+    if (last) free(w);
+}
+
 static void stop_preview_slot(LinuxPreview *p, bool by_app) {
     if (!p || !p->in_use) return;
     p->closed_by_app = by_app;
+    release_preview_watch(p);
 
     if (p->ctrl_fd >= 0) {
         static const char close_cmd[] = "{\"op\":\"close\"}\n";
@@ -553,6 +628,7 @@ void rv_linux_preview_poll_exits(void) {
         if (r == p->pid || (r < 0 && errno == ECHILD)) {
             uint64_t id = p->preview;
             bool by_app = p->closed_by_app;
+            release_preview_watch(p);
             (void)kill(-p->pid, SIGKILL);
             if (p->ctrl_fd >= 0) close(p->ctrl_fd);
             memset(p, 0, sizeof *p);
@@ -805,6 +881,12 @@ uint32_t ravine_linux_preview_open(
     memcpy(slot->store, uuid, sizeof slot->store);
     slot->pid = pid;
     slot->ctrl_fd = ctrl_pipe[1];
+
+    /* A helper whose end would wake nobody is not kept, and is sent no proxy key. */
+    if (!watch_preview_exit(slot)) {
+        stop_preview_slot(slot, true);
+        return 0;
+    }
 
     if (!send_open_or_nav_cmd(
             slot->ctrl_fd, "open", preview, computer, uuid, storage_dir,
