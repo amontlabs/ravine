@@ -9,6 +9,8 @@
  *   - EMFILE/ENFILE pipe-exhaustion safety (all fds initialized to -1; fd 0 never touched)
  *   - Deadline-landing exit check via waitid(P_PID, ..., WEXITED | WNOHANG | WNOWAIT)
  *   - Repeated kill(-pgid, SIGKILL) loop for fork-racing child process groups
+ *   - stop_recipe: a flag and a wake pipe the worker polls, so that every process-group signal is
+ *     sent by the worker alone, and recipe_is_running for a caller that waits for the cleanup
  *   - PR_SET_PDEATHSIG(SIGKILL) on Linux with getppid() race check so children never orphan
  */
 #if defined(__linux__)
@@ -60,7 +62,8 @@ enum {
 typedef enum {
     RECIPE_ENDED = 0,
     RECIPE_TIMED_OUT = 1,
-    RECIPE_NOT_STARTED = 2
+    RECIPE_NOT_STARTED = 2,
+    RECIPE_STOPPED = 3
 } RecipeEnd;
 
 typedef struct {
@@ -78,7 +81,11 @@ typedef struct {
     int   limit_ms;
 } RecipeJob;
 
+/* All under rv_linux_lock. The wake descriptor is the write end of the running recipe's stop pipe,
+ * -1 while it has none. */
 static bool    g_recipe_running = false;
+static bool    g_recipe_stop_requested = false;
+static int     g_recipe_wake_fd = -1;
 static uint8_t g_recipe_error[RECIPE_ERROR_CAP];
 static size_t  g_recipe_error_len = 0;
 
@@ -269,28 +276,53 @@ static void close_fd_if_open(int *fd) {
     }
 }
 
+static bool recipe_stop_pending(void) {
+    rv_linux_lock();
+    bool stop = g_recipe_stop_requested;
+    rv_linux_unlock();
+    return stop;
+}
+
+static void set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
 static RecipeEnd run_bounded(
     const char *exe, char *const argv[], int limit_ms, Tail *tail, int *out_wstatus, int *out_launch_errno) {
     int out_pipe[2] = { -1, -1 };
     int exec_pipe[2] = { -1, -1 };
+    /* ravine_linux_stop_recipe writes a byte here, so that a wait of any length ends at once. */
+    int stop_pipe[2] = { -1, -1 };
     int pidfd = -1;
     *out_wstatus = 0;
     *out_launch_errno = 0;
 
     /* EMFILE/ENFILE safety: every fd starts at -1, and only fds >= 0 are ever closed. */
-    if (rv_linux_pipe_cloexec(out_pipe) != 0 || rv_linux_pipe_cloexec(exec_pipe) != 0) {
+    if (rv_linux_pipe_cloexec(out_pipe) != 0 || rv_linux_pipe_cloexec(exec_pipe) != 0 ||
+        rv_linux_pipe_cloexec(stop_pipe) != 0) {
         *out_launch_errno = errno;
         close_fd_if_open(&out_pipe[0]);
         close_fd_if_open(&out_pipe[1]);
         close_fd_if_open(&exec_pipe[0]);
         close_fd_if_open(&exec_pipe[1]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
         return RECIPE_NOT_STARTED;
     }
-
-    int oflags = fcntl(out_pipe[0], F_GETFL);
-    if (oflags >= 0) {
-        (void)fcntl(out_pipe[0], F_SETFL, oflags | O_NONBLOCK);
+    if (recipe_stop_pending()) {
+        close_fd_if_open(&out_pipe[0]);
+        close_fd_if_open(&out_pipe[1]);
+        close_fd_if_open(&exec_pipe[0]);
+        close_fd_if_open(&exec_pipe[1]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
+        return RECIPE_STOPPED;
     }
+
+    set_nonblocking(out_pipe[0]);
+    set_nonblocking(stop_pipe[0]);
+    set_nonblocking(stop_pipe[1]);
 
     pid_t parent_pid = getpid();
     pid_t pid = fork();
@@ -300,6 +332,8 @@ static RecipeEnd run_bounded(
         close_fd_if_open(&out_pipe[1]);
         close_fd_if_open(&exec_pipe[0]);
         close_fd_if_open(&exec_pipe[1]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
         return RECIPE_NOT_STARTED;
     }
 
@@ -384,6 +418,8 @@ static RecipeEnd run_bounded(
 
     if (got_err > 0) {
         close_fd_if_open(&out_pipe[0]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         *out_launch_errno = child_errno;
         return RECIPE_NOT_STARTED;
@@ -402,9 +438,25 @@ static RecipeEnd run_bounded(
     uint64_t kill_at = 0;
     enum { RUNNING = 0, ASKED_TO_END = 1, KILLED = 2 } stage = RUNNING;
     bool has_ended = false;
+    bool ended_before_stop = false;
     bool is_ending = false;
+    bool stopped_by_app = false;
+    bool timed_out = false;
     bool reaped = false;
     int wstatus = 0;
+
+    /* From here on a stop finds the pipe. One asked for while the program started is seen now. */
+    rv_linux_lock();
+    g_recipe_wake_fd = stop_pipe[1];
+    bool early_stop = g_recipe_stop_requested;
+    rv_linux_unlock();
+    if (early_stop) {
+        stopped_by_app = true;
+        stage = ASKED_TO_END;
+        kill_at = recipe_awake_ms() + (uint64_t)stop_ms;
+        deadline = kill_at;
+        (void)kill(-pid, SIGTERM);
+    }
 
     while (!has_ended || (out_pipe[0] >= 0 && stage == RUNNING)) {
         if (!has_ended && has_exited(pid)) {
@@ -414,12 +466,21 @@ static RecipeEnd run_bounded(
                 if (r == pid || (r < 0 && errno == ECHILD)) reaped = true;
             }
             if (stage == RUNNING) {
+                ended_before_stop = true;
                 deadline = recipe_awake_ms() + RECIPE_DRAIN_MS;
             }
             if (out_pipe[0] < 0 || stage != RUNNING) break;
         }
 
         uint64_t now = recipe_awake_ms();
+        if (stage == RUNNING && recipe_stop_pending()) {
+            stopped_by_app = true;
+            stage = ASKED_TO_END;
+            kill_at = now + (uint64_t)stop_ms;
+            deadline = kill_at;
+            (void)kill(-pid, SIGTERM);
+            continue;
+        }
         if (now >= deadline) {
             if (has_ended || stage == KILLED) break;
             if (stage == RUNNING && !is_ending) {
@@ -429,6 +490,7 @@ static RecipeEnd run_bounded(
                 if (is_ending) continue;
             }
             if (stage == RUNNING) {
+                timed_out = true;
                 (void)kill(-pid, SIGTERM);
                 kill_at = now + (uint64_t)stop_ms;
                 stage = ASKED_TO_END;
@@ -449,10 +511,15 @@ static RecipeEnd run_bounded(
         }
         if (wait_ms < 1) wait_ms = 1;
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         nfds_t nfds = 0;
         int out_idx = -1;
         int pid_idx = -1;
+        int stop_idx = (int)nfds;
+        pfds[nfds].fd = stop_pipe[0];
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
         if (out_pipe[0] >= 0) {
             out_idx = (int)nfds;
             pfds[nfds].fd = out_pipe[0];
@@ -468,14 +535,14 @@ static RecipeEnd run_bounded(
             nfds++;
         }
 
-        if (nfds == 0) {
-            rv_linux_sleep_ms((uint32_t)wait_ms);
-            continue;
-        }
-
         int pr = poll(pfds, nfds, wait_ms);
         if (pr <= 0) continue;
 
+        if (pfds[stop_idx].revents != 0) {
+            /* The byte only wakes this: what it asks for is read from the flag, at the top. */
+            uint8_t woke[16];
+            while (read(stop_pipe[0], woke, sizeof woke) > 0) {}
+        }
         if (out_idx >= 0 && pfds[out_idx].revents != 0) {
             uint8_t chunk[RECIPE_ERROR_CAP];
             ssize_t n = read(out_pipe[0], chunk, sizeof chunk);
@@ -493,6 +560,7 @@ static RecipeEnd run_bounded(
             }
             close_fd_if_open(&pidfd);
             if (stage == RUNNING) {
+                ended_before_stop = true;
                 deadline = recipe_awake_ms() + RECIPE_DRAIN_MS;
             }
         }
@@ -515,6 +583,28 @@ static RecipeEnd run_bounded(
     close_fd_if_open(&out_pipe[0]);
     close_fd_if_open(&pidfd);
 
+    /* No stop writes to the pipe once it is forgotten under the lock, so it can be closed. */
+    rv_linux_lock();
+    if (g_recipe_wake_fd == stop_pipe[1]) g_recipe_wake_fd = -1;
+    bool stop_was_asked = g_recipe_stop_requested;
+    rv_linux_unlock();
+    close_fd_if_open(&stop_pipe[0]);
+    close_fd_if_open(&stop_pipe[1]);
+
+    /* One that has ended is a zombie until it is waited for: this does not block. */
+    if (has_ended && !reaped) {
+        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+        reaped = true;
+    }
+    /* A recipe that ended well before it was asked to stop succeeded, whatever it left running. */
+    bool natural_exit_zero = ended_before_stop && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+    /* A stop that came as the leader ended was not seen in the loop: the group is still swept. */
+    if (stage == RUNNING && stop_was_asked && !natural_exit_zero) {
+        stopped_by_app = true;
+        stage = ASKED_TO_END;
+        kill_at = recipe_awake_ms() + (uint64_t)stop_ms;
+    }
+
     if (stage == RUNNING) {
         if (!reaped) {
             while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
@@ -522,6 +612,10 @@ static RecipeEnd run_bounded(
         *out_wstatus = wstatus;
         return RECIPE_ENDED;
     }
+
+    /* Asked once more, so that a child forked as the first SIGTERM went out does not sit through the
+     * whole grace. A group that is gone is left alone: its number may be another's by now. */
+    if (!reaped || kill(-pid, 0) == 0) (void)kill(-pid, SIGTERM);
 
     /* Repeatedly SIGKILL the process group until every fork-racing survivor is gone. */
     uint64_t kill_end = 0;
@@ -555,7 +649,9 @@ static RecipeEnd run_bounded(
         while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
     }
     *out_wstatus = wstatus;
-    return RECIPE_TIMED_OUT;
+    if (natural_exit_zero) return RECIPE_ENDED;
+    if (timed_out) return RECIPE_TIMED_OUT;
+    return stopped_by_app ? RECIPE_STOPPED : RECIPE_TIMED_OUT;
 }
 
 static void free_job(RecipeJob *job) {
@@ -601,6 +697,10 @@ static void *recipe_worker(void *arg) {
     if (!ok) {
         if (end == RECIPE_TIMED_OUT) {
             why_len = timed_out_text(job->limit_ms, &tail, why);
+        } else if (end == RECIPE_STOPPED) {
+            static const char msg[] = "The recipe was stopped.";
+            why_len = sizeof(msg) - 1;
+            memcpy(why, msg, why_len);
         } else if (end == RECIPE_NOT_STARTED) {
             static const char msg[] = "The ravine command could not be started.";
             why_len = sizeof(msg) - 1;
@@ -623,6 +723,8 @@ static void *recipe_worker(void *arg) {
     rv_linux_lock();
     if (why_len > 0) memcpy(g_recipe_error, why, why_len);
     g_recipe_error_len = why_len;
+    g_recipe_wake_fd = -1;
+    g_recipe_stop_requested = false;
     g_recipe_running = false;
     rv_linux_push_locked(RAVINE_LINUX_RECIPE_DONE, ok ? 1u : 0u);
     rv_linux_unlock();
@@ -684,6 +786,8 @@ uint32_t ravine_linux_run_recipe(
         return 0;
     }
     g_recipe_running = true;
+    g_recipe_stop_requested = false;
+    g_recipe_wake_fd = -1;
     g_recipe_error_len = 0;
     rv_linux_unlock();
 
@@ -697,12 +801,33 @@ uint32_t ravine_linux_run_recipe(
     }
     if (!started) {
         rv_linux_lock();
+        g_recipe_stop_requested = false;
         g_recipe_running = false;
         rv_linux_unlock();
         free_job(job);
         return 0;
     }
     return 1;
+}
+
+uint32_t ravine_linux_recipe_is_running(void) {
+    rv_linux_lock();
+    bool running = g_recipe_running;
+    rv_linux_unlock();
+    return running ? 1u : 0u;
+}
+
+void ravine_linux_stop_recipe(void) {
+    rv_linux_lock();
+    if (g_recipe_running && !g_recipe_stop_requested) {
+        g_recipe_stop_requested = true;
+        if (g_recipe_wake_fd >= 0) {
+            /* Its read end is open for as long as it is named here, and it does not block. */
+            uint8_t byte = 2;
+            while (write(g_recipe_wake_fd, &byte, 1) < 0 && errno == EINTR) {}
+        }
+    }
+    rv_linux_unlock();
 }
 
 uint64_t ravine_linux_recipe_error(uint8_t *out, size_t cap) {
@@ -724,6 +849,14 @@ uint32_t ravine_host_run_recipe(
     return ravine_linux_run_recipe(
         ravine_path, ravine_path_len, data_dir, data_dir_len,
         recipe, recipe_len, server, server_len, name, name_len, mode, mode_len);
+}
+
+uint32_t ravine_host_recipe_is_running(void) {
+    return ravine_linux_recipe_is_running();
+}
+
+void ravine_host_stop_recipe(void) {
+    ravine_linux_stop_recipe();
 }
 
 uint64_t ravine_host_recipe_error(uint8_t *out, size_t cap) {

@@ -21,6 +21,9 @@ bool     rv_linux_push_locked(uint32_t kind, uint64_t arg);
 void     rv_linux_wake_signal_async_safe(void);
 uint32_t rv_linux_event_count_locked(void);
 
+/* Whether the desktop asks for more contrast, as the settings portal last said (main thread). */
+bool     rv_linux_more_contrast(void);
+
 /* Cross-TU lifecycle hooks. */
 void     rv_linux_text_pane_resign(uint64_t host);
 void     rv_linux_text_pane_on_window_close(uint64_t host);

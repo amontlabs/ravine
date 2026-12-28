@@ -3,7 +3,8 @@
  *
  * Mirrors ui-blood/mac/text_pane.m:
  *   - Lossy UTF-8 sanitization (truncated or invalid bytes replaced with U+FFFD)
- *   - Preserves selection when text_pane_show is called again with unchanged text
+ *   - WRAP / MONO / JSON styles, with the JSON token colors of the Mac's palette up to 16 KiB
+ *   - Preserves selection when the pane is shown again with unchanged text, whatever else changed
  *   - Escape / Tab / Shift-Tab resign focus and push RAVINE_LINUX_PANE_KEY (Return ignored)
  *   - UTF-8 codepoint-boundary selection clamping, clipboard copy hook, and Find Next/Prev
  */
@@ -27,7 +28,9 @@
 #include <string.h>
 
 enum {
-    PANE_MAX_SLOTS = 16
+    PANE_MAX_SLOTS = 16,
+    /* JSON longer than this, in the bytes given, is shown in plain mono. */
+    JSON_HIGHLIGHT_MAX = 16384
 };
 
 typedef struct {
@@ -37,6 +40,9 @@ typedef struct {
     bool     focused;
     bool     mono;
     bool     dark;
+    bool     high_contrast;
+    bool     highlighted;
+    uint32_t style;
     float    x, y, w, h;
     uint8_t *text;
     size_t   len;
@@ -140,23 +146,27 @@ static size_t clamp_utf8_boundary(const uint8_t *text, size_t len, size_t off) {
     return off;
 }
 
-void ravine_linux_text_pane_show(
-    uint64_t host, float x, float y, float w, float h,
-    const uint8_t *text, size_t text_len, bool mono, bool dark) {
-    if (host == 0) return;
-    TextPaneSlot *p = find_or_create_pane(host);
+void ravine_linux_text_pane_show_styled(
+    uint64_t handle, float x, float y, float w, float h,
+    const uint8_t *text, size_t len, uint32_t dark, uint32_t style) {
+    if (handle == 0) return;
+    TextPaneSlot *p = find_or_create_pane(handle);
     if (!p) return;
 
+    uint32_t norm_style = style <= RAVINE_LINUX_PANE_JSON ? style : RAVINE_LINUX_PANE_WRAP;
     p->x = x;
     p->y = y;
     p->w = w;
     p->h = h;
-    p->mono = mono;
-    p->dark = dark;
+    p->style = norm_style;
+    p->mono = (norm_style == RAVINE_LINUX_PANE_MONO || norm_style == RAVINE_LINUX_PANE_JSON);
+    p->dark = dark != 0;
+    p->high_contrast = rv_linux_more_contrast();
+    p->highlighted = (norm_style == RAVINE_LINUX_PANE_JSON && text && len > 0 && len <= JSON_HIGHLIGHT_MAX);
     p->visible = true;
 
     size_t clean_len = 0;
-    uint8_t *clean = sanitize_utf8_alloc(text, text_len, &clean_len);
+    uint8_t *clean = sanitize_utf8_alloc(text, len, &clean_len);
     if (!clean) return;
 
     /* Unchanged text preserves selection and scroll state (matching text_pane.m). */
@@ -170,6 +180,14 @@ void ravine_linux_text_pane_show(
     p->len = clean_len;
     p->anchor = 0;
     p->focus = 0;
+}
+
+void ravine_linux_text_pane_show(
+    uint64_t host, float x, float y, float w, float h,
+    const uint8_t *text, size_t text_len, bool mono, bool dark) {
+    ravine_linux_text_pane_show_styled(
+        host, x, y, w, h, text, text_len,
+        dark ? 1u : 0u, mono ? RAVINE_LINUX_PANE_MONO : RAVINE_LINUX_PANE_WRAP);
 }
 
 void ravine_linux_text_pane_hide(uint64_t host) {
@@ -208,6 +226,94 @@ bool ravine_linux_text_pane_is_visible(uint64_t host) {
 bool ravine_linux_text_pane_is_mono(uint64_t host) {
     TextPaneSlot *p = find_pane(host);
     return p != NULL && p->visible && p->mono;
+}
+
+uint32_t ravine_linux_text_pane_style(uint64_t host) {
+    TextPaneSlot *p = find_pane(host);
+    return (p != NULL && p->visible) ? p->style : (uint32_t)RAVINE_LINUX_PANE_WRAP;
+}
+
+bool ravine_linux_text_pane_is_highlighted(uint64_t host) {
+    TextPaneSlot *p = find_pane(host);
+    return p != NULL && p->visible && p->highlighted;
+}
+
+static bool is_json_letter(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+}
+
+static bool is_json_digit(uint8_t c) {
+    return c >= '0' && c <= '9';
+}
+
+static bool is_json_word(const uint8_t *t, size_t start, size_t end) {
+    size_t n = end - start;
+    return (n == 4 && (memcmp(t + start, "true", 4) == 0 || memcmp(t + start, "null", 4) == 0)) ||
+           (n == 5 && memcmp(t + start, "false", 5) == 0);
+}
+
+/* The palette of ui-blood/mac/text_pane.m (app/Sources/RavineAppUI/DesignSystem/Palette.swift):
+ *   punctuation / base:  light 0x525965 (more contrast 0x3F4654), dark 0xA1A8B5 (more contrast 0xB4BBC8)
+ *   key:                 light 0x1A46C4, dark 0x93C5FD
+ *   string:              light 0x15603A, dark 0x86EFAC
+ *   number:              light 0x9A3412, dark 0xFDBA74
+ *   true, false, null:   light 0x9D174D, dark 0xF9A8D4
+ * The scan is that file's, over UTF-8 bytes in place of UTF-16 units: every byte it looks for is
+ * ASCII, and no byte of a longer character is. */
+size_t ravine_linux_text_pane_json_spans(
+    uint64_t host, RavineLinuxTextSpan *out, size_t cap, uint32_t *base_rgb) {
+    TextPaneSlot *p = find_pane(host);
+    bool lit = p != NULL && p->visible && p->highlighted && p->text != NULL;
+    bool dark = p != NULL && p->dark;
+    if (base_rgb) {
+        if (!lit) *base_rgb = dark ? 0xF3F5F8u : 0x111318u;
+        else if (p->high_contrast) *base_rgb = dark ? 0xB4BBC8u : 0x3F4654u;
+        else *base_rgb = dark ? 0xA1A8B5u : 0x525965u;
+    }
+    if (!lit) return 0;
+
+    const uint8_t *t = p->text;
+    size_t n = p->len;
+    size_t count = 0;
+    for (size_t i = 0; i < n;) {
+        uint8_t c = t[i];
+        size_t end = i + 1;
+        uint32_t kind = 0;
+        if (c == '"') {
+            while (end < n && t[end] != '"') {
+                end += (t[end] == '\\' && end + 1 < n) ? 2 : 1;
+            }
+            if (end < n) end++;
+            size_t after = end;
+            while (after < n && (t[after] == ' ' || t[after] == '\t' || t[after] == '\r' || t[after] == '\n')) {
+                after++;
+            }
+            kind = (after < n && t[after] == ':') ? RAVINE_LINUX_JSON_KEY : RAVINE_LINUX_JSON_STRING;
+        } else if (is_json_letter(c)) {
+            while (end < n && (is_json_letter(t[end]) || is_json_digit(t[end]))) end++;
+            if (is_json_word(t, i, end)) kind = RAVINE_LINUX_JSON_WORD;
+        } else if (is_json_digit(c) || (c == '-' && end < n && is_json_digit(t[end]))) {
+            while (end < n && (is_json_digit(t[end]) || t[end] == '.' || t[end] == 'e' ||
+                               t[end] == 'E' || t[end] == '+' || t[end] == '-')) {
+                end++;
+            }
+            kind = RAVINE_LINUX_JSON_NUMBER;
+        }
+        if (kind != 0) {
+            if (out && count < cap) {
+                out[count].start = i;
+                out[count].end = end;
+                out[count].kind = kind;
+                out[count].rgb = kind == RAVINE_LINUX_JSON_KEY ? (dark ? 0x93C5FDu : 0x1A46C4u)
+                               : kind == RAVINE_LINUX_JSON_STRING ? (dark ? 0x86EFACu : 0x15603Au)
+                               : kind == RAVINE_LINUX_JSON_NUMBER ? (dark ? 0xFDBA74u : 0x9A3412u)
+                               : (dark ? 0xF9A8D4u : 0x9D174Du);
+            }
+            count++;
+        }
+        i = end;
+    }
+    return count;
 }
 
 bool ravine_linux_text_pane_set_selection(uint64_t host, size_t anchor_byte, size_t focus_byte) {
@@ -342,6 +448,12 @@ void ravine_host_text_pane_show(
     uint64_t host, float x, float y, float w, float h,
     const uint8_t *text, size_t text_len, bool mono, bool dark) {
     ravine_linux_text_pane_show(host, x, y, w, h, text, text_len, mono, dark);
+}
+
+void ravine_host_text_pane_show_styled(
+    uint64_t handle, float x, float y, float w, float h,
+    const uint8_t *text, size_t len, uint32_t dark, uint32_t style) {
+    ravine_linux_text_pane_show_styled(handle, x, y, w, h, text, len, dark, style);
 }
 
 void ravine_host_text_pane_hide(uint64_t host) {

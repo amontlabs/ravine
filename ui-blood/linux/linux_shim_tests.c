@@ -32,10 +32,12 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -72,6 +74,8 @@
 static int g_checks = 0;
 static int g_failed = 0;
 static char g_self_exe[PATH_MAX];
+/* True where no PrepareForSleep watcher can have been started: no desktop session, or no Linux. */
+static bool g_no_sleep_watch = false;
 
 #define CHECK(expr) do { \
     g_checks++; \
@@ -562,12 +566,61 @@ static char g_mock_spawn_plan[1024];
 static char g_mock_spawn_log[PATH_MAX];
 static bool g_mock_spawn_log_null = false;
 static int  g_mock_spawn_calls = 0;
+/* When set, ravine_launcher_spawn starts this script as `<script> --data <data> --managed-by-app`. */
+static char g_mock_spawn_script[PATH_MAX];
+static char g_mock_spawn_data[PATH_MAX];
+
+/* What the stateless checks answer, and what they were asked. Buffers handed out and not yet freed
+ * are counted, so that a wrapper that keeps one is seen. */
+static _Atomic int g_mock_live_bufs = 0;
+static _Atomic int g_mock_client_calls = 0;
+static int32_t     g_mock_status_code = RAVINE_OK;
+static const char *g_mock_status_message = NULL;
+static const char *g_mock_out_text = NULL;
+static bool        g_mock_record = true;
+static int32_t     g_mock_seen_kind = 0;
+static char        g_mock_seen[4][128];
+static size_t      g_mock_seen_len[4];
+
+static RavineBuf mock_buf(const char *text) {
+    if (!text) return (RavineBuf){ NULL, 0 };
+    size_t len = strlen(text);
+    uint8_t *copy = malloc(len + 1u);
+    if (!copy) return (RavineBuf){ NULL, 0 };
+    memcpy(copy, text, len + 1u);
+    atomic_fetch_add(&g_mock_live_bufs, 1);
+    return (RavineBuf){ copy, len };
+}
+
+static RavineStatus mock_status(void) {
+    atomic_fetch_add(&g_mock_client_calls, 1);
+    return (RavineStatus){ .code = g_mock_status_code, .message = mock_buf(g_mock_status_message) };
+}
+
+static void mock_see(int slot, RavineStr text) {
+    if (!g_mock_record) return;
+    size_t n = text.len < sizeof g_mock_seen[slot] - 1u ? text.len : sizeof g_mock_seen[slot] - 1u;
+    if (text.ptr && n > 0) memcpy(g_mock_seen[slot], text.ptr, n);
+    g_mock_seen[slot][n] = '\0';
+    g_mock_seen_len[slot] = text.len;
+}
+
+static void mock_answers(int32_t code, const char *message, const char *out_text) {
+    g_mock_status_code = code;
+    g_mock_status_message = message;
+    g_mock_out_text = out_text;
+}
+
+static bool mock_saw(int slot, const char *want) {
+    return g_mock_seen_len[slot] == strlen(want) && strcmp(g_mock_seen[slot], want) == 0;
+}
 
 RavineStatus ravine_buf_free(RavineBuf *buf) {
     if (buf && buf->ptr) {
         free(buf->ptr);
         buf->ptr = NULL;
         buf->len = 0;
+        atomic_fetch_sub(&g_mock_live_bufs, 1);
     }
     return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
 }
@@ -583,12 +636,8 @@ RavineStatus ravine_launcher_resolve(RavineStr config_json, RavineBuf *out_plan_
     if (!g_mock_plan_json || !out_plan_json) {
         return (RavineStatus){ .code = RAVINE_INVALID_ARGUMENT, .message = { NULL, 0 } };
     }
-    size_t len = strlen(g_mock_plan_json);
-    uint8_t *copy = malloc(len + 1u);
-    if (!copy) return (RavineStatus){ .code = RAVINE_OUT_OF_MEMORY, .message = { NULL, 0 } };
-    memcpy(copy, g_mock_plan_json, len + 1u);
-    out_plan_json->ptr = copy;
-    out_plan_json->len = len;
+    *out_plan_json = mock_buf(g_mock_plan_json);
+    if (!out_plan_json->ptr) return (RavineStatus){ .code = RAVINE_OUT_OF_MEMORY, .message = { NULL, 0 } };
     return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
 }
 
@@ -606,8 +655,52 @@ RavineStatus ravine_launcher_spawn(RavineStr plan_json, RavineStr log_path, Ravi
     } else {
         g_mock_spawn_log[0] = '\0';
     }
+    if (g_mock_spawn_script[0] != '\0') {
+        pid_t pid = fork();
+        if (pid < 0) return (RavineStatus){ .code = RAVINE_INVALID_ARGUMENT, .message = { NULL, 0 } };
+        if (pid == 0) {
+            (void)setsid();
+            execl(g_mock_spawn_script, g_mock_spawn_script, "--data", g_mock_spawn_data, "--managed-by-app", (char *)NULL);
+            _exit(127);
+        }
+        if (out_pid) *out_pid = (int32_t)pid;
+        return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
+    }
     if (out_pid) *out_pid = 999999;
     return (RavineStatus){ .code = RAVINE_OK, .message = { NULL, 0 } };
+}
+
+RavineStatus ravine_text_check(int32_t kind, RavineStr text) {
+    if (g_mock_record) g_mock_seen_kind = kind;
+    mock_see(0, text);
+    return mock_status();
+}
+
+RavineStatus ravine_hosts_infer_name(RavineStr ssh_target, RavineBuf *out_name) {
+    mock_see(0, ssh_target);
+    if (out_name && g_mock_status_code == RAVINE_OK) *out_name = mock_buf(g_mock_out_text);
+    return mock_status();
+}
+
+RavineStatus ravine_version_info(RavineBuf *out_json) {
+    if (out_json && g_mock_status_code == RAVINE_OK) *out_json = mock_buf(g_mock_out_text);
+    return mock_status();
+}
+
+RavineStatus ravine_extension_files_check(RavineStr manifest_path, RavineStr manifest_json) {
+    mock_see(0, manifest_path);
+    mock_see(1, manifest_json);
+    return mock_status();
+}
+
+RavineStatus ravine_extension_refusal_about(
+    RavineStr manifest_path, RavineStr manifest_json, RavineStr reason, RavineStr field, RavineBuf *out_text) {
+    mock_see(0, manifest_path);
+    mock_see(1, manifest_json);
+    mock_see(2, reason);
+    mock_see(3, field);
+    if (out_text && g_mock_status_code == RAVINE_OK) *out_text = mock_buf(g_mock_out_text);
+    return mock_status();
 }
 #endif
 
@@ -2202,6 +2295,8 @@ static void test_audit_regressions(void) {
     CHECK(write_file_mode(fake_eng, hbody, 0700));
     setenv("RAVINE_ENGINE_BIN", fake_eng, 1);
     setenv("RAVINE_SECRET_CANARY", "do_not_leak_this", 1);
+    /* An engine started before counts as live from here, so that this one starts while it still ends. */
+    ravine_linux_engine_answered();
     /* Try .. path traversal putting XDG_STATE_HOME/ravine/engine.log inside eng_data -> must be refused! */
     char inside_state[PATH_MAX], forbidden_log[PATH_MAX];
     snprintf(inside_state, sizeof inside_state, "%s/../eng-data", eng_data);
@@ -2228,6 +2323,7 @@ static void test_audit_regressions(void) {
     CHECK(write_file_mode(fresh_fake_eng, hbody, 0700));
     setenv("RAVINE_ENGINE_BIN", fresh_fake_eng, 1);
     setenv("XDG_STATE_HOME", fresh_state, 1);
+    ravine_linux_engine_answered();
     CHECK(ravine_linux_start_engine((const uint8_t *)fresh_data, strlen(fresh_data)) == 1);
     CHECK(wait_for_file(fresh_env_dump, 3000));
     CHECK(access(fresh_forbidden_log, F_OK) != 0);
@@ -2241,6 +2337,1363 @@ static void test_audit_regressions(void) {
     unsetenv("RAVINE_DATA");
     rm_rf(dir);
 }
+
+/* --------------------------------------------------------------------------
+ * Test 14: every entry point and constant of ravine_mac.h has its counterparts here
+ * -------------------------------------------------------------------------- */
+
+typedef void (*AnyFn)(void);
+
+typedef struct {
+    const char *name;
+    AnyFn       linux_fn;
+    AnyFn       host_fn;
+} AbiEntry;
+
+/* The entry points of ui-blood/mac/ravine_mac.h, in that file's order. Naming both functions here is
+ * what makes the link fail when one of them is declared and not defined. */
+#define ABI(name) { #name, (AnyFn)ravine_linux_##name, (AnyFn)ravine_host_##name }
+static const AbiEntry ABI_TABLE[] = {
+    ABI(poll_event), ABI(open_events), ABI(register_fonts), ABI(register_materials),
+    ABI(configure_main_window), ABI(install_menus), ABI(set_menus), ABI(set_appearance),
+    ABI(answer_quit), ABI(set_status_item), ABI(configure_deck),
+    ABI(secret_show), ABI(secret_focus), ABI(secret_resign), ABI(secret_hide), ABI(secret_take),
+    ABI(text_pane_show), ABI(text_pane_show_styled), ABI(text_pane_hide),
+    ABI(preview_open), ABI(preview_allow), ABI(preview_close), ABI(preview_close_all),
+    ABI(preview_sweep), ABI(preview_store),
+    ABI(clock), ABI(key_char), ABI(folder), ABI(quit_choice), ABI(keep_quit_choice),
+    ABI(history_height), ABI(set_history_height),
+    ABI(start_engine), ABI(engine_answered), ABI(stop_unconnected_engine),
+    ABI(run_recipe), ABI(recipe_is_running), ABI(stop_recipe), ABI(recipe_error),
+    ABI(text_check), ABI(hosts_infer_name), ABI(version_info),
+    ABI(extension_files_check), ABI(extension_refusal_about)
+};
+#undef ABI
+
+enum { ABI_COUNT = sizeof ABI_TABLE / sizeof *ABI_TABLE };
+
+typedef struct {
+    char name[64];
+    char text[640];
+} Proto;
+
+static bool is_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* The file next to this one at `relative`, with its comments blanked so that nothing in one reads
+ * as code. NULL where it cannot be read. */
+static char *read_header_code(const char *relative) {
+    char path[PATH_MAX];
+    const char *slash = strrchr(__FILE__, '/');
+    if (slash) snprintf(path, sizeof path, "%.*s/%s", (int)(slash - __FILE__), __FILE__, relative);
+    else snprintf(path, sizeof path, "%s", relative);
+    size_t len = 0;
+    char *src = read_entire_file(path, &len);
+    if (!src) return NULL;
+    size_t i = 0;
+    while (i < len) {
+        if (src[i] == '/' && i + 1 < len && src[i + 1] == '/') {
+            while (i < len && src[i] != '\n') src[i++] = ' ';
+        } else if (src[i] == '/' && i + 1 < len && src[i + 1] == '*') {
+            size_t end = i + 2;
+            while (end + 1 < len && !(src[end] == '*' && src[end + 1] == '/')) end++;
+            end = end + 1 < len ? end + 2 : len;
+            for (; i < end; i++) {
+                if (src[i] != '\n') src[i] = ' ';
+            }
+        } else {
+            i++;
+        }
+    }
+    return src;
+}
+
+/* The prototypes of `code` whose names start with `prefix`, each as "<type> @<name>(<parameters>)"
+ * with its white space folded, so that two headers laid out differently compare equal. Returns how
+ * many there are, which is more than `cap` when `out` could not hold them. */
+static size_t collect_protos(const char *code, const char *prefix, Proto *out, size_t cap) {
+    size_t plen = strlen(prefix);
+    size_t count = 0;
+    for (const char *at = strstr(code, prefix); at != NULL; at = strstr(at + plen, prefix)) {
+        if (at > code && is_ident_char(at[-1])) continue;
+        const char *name_end = at + plen;
+        while (is_ident_char(*name_end)) name_end++;
+        const char *open = name_end;
+        while (*open == ' ' || *open == '\t') open++;
+        const char *end = strchr(open, ';');
+        if (*open != '(' || name_end == at + plen || !end) continue;
+        const char *start = at;
+        while (start > code && start[-1] != '\n' && start[-1] != ';' && start[-1] != '}') start--;
+        if (count++ >= cap) continue;
+
+        Proto *p = &out[count - 1u];
+        snprintf(p->name, sizeof p->name, "%.*s", (int)(name_end - (at + plen)), at + plen);
+        size_t n = 0;
+        bool gap = false;
+        for (const char *c = start; c < end && n + 2u < sizeof p->text; c++) {
+            char ch = *c;
+            if (c == at) {
+                ch = '@';
+                c += plen - 1u;
+            }
+            if (isspace((unsigned char)ch)) {
+                gap = n > 0;
+                continue;
+            }
+            if (gap && p->text[n - 1u] != '(' && ch != ')') p->text[n++] = ' ';
+            gap = false;
+            p->text[n++] = ch;
+        }
+        p->text[n] = '\0';
+    }
+    return count;
+}
+
+static const Proto *find_proto(const Proto *list, size_t count, const char *name) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i].name, name) == 0) return &list[i];
+    }
+    return NULL;
+}
+
+/* Where `code` names `token` as a whole word, or NULL. */
+static const char *find_token(const char *code, const char *token) {
+    size_t tlen = strlen(token);
+    for (const char *at = strstr(code, token); at != NULL; at = strstr(at + tlen, token)) {
+        if ((at == code || !is_ident_char(at[-1])) && !is_ident_char(at[tlen])) return at;
+    }
+    return NULL;
+}
+
+typedef struct {
+    char name[64];
+    long value;
+} Constant;
+
+/* The enumerators of `code` whose names start with `prefix`, each without that prefix and with the
+ * number it stands for: the one written after it, or one more than the enumerator before it. One
+ * that is given anything but a plain number is left out, with those that count on from it. Returns
+ * how many there are, which is more than `cap` when `out` could not hold them. */
+static size_t collect_constants(const char *code, const char *prefix, Constant *out, size_t cap) {
+    size_t plen = strlen(prefix);
+    size_t count = 0;
+    for (const char *e = find_token(code, "enum"); e != NULL; e = find_token(e + 4, "enum")) {
+        const char *c = strchr(e, '{');
+        const char *close = c ? strchr(c, '}') : NULL;
+        if (!close) break;
+        long next = 0;
+        bool have = true;
+        for (c++; c < close;) {
+            while (c < close && !is_ident_char(*c)) c++;
+            const char *name = c;
+            while (c < close && is_ident_char(*c)) c++;
+            if (c == name) break;
+            size_t nlen = (size_t)(c - name);
+            while (c < close && isspace((unsigned char)*c)) c++;
+            if (c < close && *c == '=') {
+                c++;
+                char *after = NULL;
+                long given = strtol(c, &after, 0);
+                while (after < close && isspace((unsigned char)*after)) after++;
+                have = after > c && (after == close || *after == ',');
+                if (have) next = given;
+            }
+            const char *comma = memchr(c, ',', (size_t)(close - c));
+            c = comma ? comma + 1 : close;
+            if (have && nlen > plen && strncmp(name, prefix, plen) == 0) {
+                if (count < cap) {
+                    snprintf(out[count].name, sizeof out[count].name, "%.*s", (int)(nlen - plen), name + plen);
+                    out[count].value = next;
+                }
+                count++;
+            }
+            next++;
+        }
+    }
+    return count;
+}
+
+/* The number of the constant `name` in `list`, or -1 where it is not there. */
+static long constant_value(const Constant *list, size_t count, const char *name) {
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(list[i].name, name) == 0) return list[i].value;
+    }
+    return -1;
+}
+
+static void test_abi_full_parity(void) {
+    CHECK(ABI_COUNT == 44);
+    bool all_there = true;
+    for (size_t i = 0; i < ABI_COUNT; i++) {
+        if (!ABI_TABLE[i].linux_fn || !ABI_TABLE[i].host_fn || ABI_TABLE[i].linux_fn == ABI_TABLE[i].host_fn) {
+            all_there = false;
+        }
+        for (size_t k = 0; k < i; k++) {
+            if (strcmp(ABI_TABLE[i].name, ABI_TABLE[k].name) == 0) all_there = false;
+        }
+    }
+    CHECK(all_there);
+
+    CHECK(RAVINE_HOST_WILL_SLEEP == 11 && RAVINE_HOST_DID_WAKE == 12 && RAVINE_HOST_BECAME_ACTIVE == 13);
+    CHECK(RAVINE_LINUX_WILL_SLEEP == 11 && RAVINE_LINUX_DID_WAKE == 12 && RAVINE_LINUX_BECAME_ACTIVE == 13);
+    CHECK(RAVINE_MAC_WILL_SLEEP == 11 && RAVINE_MAC_DID_WAKE == 12 && RAVINE_MAC_BECAME_ACTIVE == 13);
+    CHECK(RAVINE_HOST_PANE_WRAP == 0 && RAVINE_HOST_PANE_MONO == 1 && RAVINE_HOST_PANE_JSON == 2);
+    CHECK(RAVINE_LINUX_PANE_WRAP == 0 && RAVINE_LINUX_PANE_MONO == 1 && RAVINE_LINUX_PANE_JSON == 2);
+
+    /* The two headers themselves: the same prototypes, parameter names included, and the same numbers. */
+    char *mac = read_header_code("../mac/ravine_mac.h");
+    char *lin = read_header_code("ravine_linux.h");
+    CHECK(mac != NULL && lin != NULL);
+    enum { MOST = 192 };
+    Proto *protos = calloc(3u * MOST, sizeof *protos);
+    CHECK(protos != NULL);
+    if (mac && lin && protos) {
+        /* What follows is Objective-C's alone and is no part of what Blood binds. */
+        char *objc = strstr(mac, "#ifdef __OBJC__");
+        if (objc) *objc = '\0';
+
+        Proto *mac_protos = protos, *linux_protos = protos + MOST, *host_protos = protos + 2 * MOST;
+        size_t mac_count = collect_protos(mac, "ravine_mac_", mac_protos, MOST);
+        size_t linux_count = collect_protos(lin, "ravine_linux_", linux_protos, MOST);
+        size_t host_count = collect_protos(lin, "ravine_host_", host_protos, MOST);
+        CHECK(mac_count == ABI_COUNT && host_count == ABI_COUNT);
+        CHECK(linux_count >= ABI_COUNT && linux_count <= MOST);
+
+        size_t same = 0;
+        for (size_t i = 0; i < mac_count && i < MOST; i++) {
+            const Proto *want = &mac_protos[i];
+            const Proto *as_linux = find_proto(linux_protos, linux_count < MOST ? linux_count : MOST, want->name);
+            const Proto *as_host = find_proto(host_protos, host_count < MOST ? host_count : MOST, want->name);
+            bool listed = false;
+            for (size_t k = 0; k < ABI_COUNT; k++) {
+                if (strcmp(ABI_TABLE[k].name, want->name) == 0) listed = true;
+            }
+            if (listed && as_linux && as_host &&
+                strcmp(as_linux->text, want->text) == 0 && strcmp(as_host->text, want->text) == 0) {
+                same++;
+            } else {
+                fprintf(stderr, "  ravine_mac_%s has no exact counterpart:\n    mac   %s\n    linux %s\n    host  %s\n",
+                        want->name, want->text, as_linux ? as_linux->text : "(none)", as_host ? as_host->text : "(none)");
+            }
+        }
+        CHECK(same == ABI_COUNT);
+
+        enum { MOST_CONSTANTS = 128 };
+        static Constant mac_constants[MOST_CONSTANTS], host_constants[MOST_CONSTANTS];
+        size_t mac_n = collect_constants(mac, "RAVINE_MAC_", mac_constants, MOST_CONSTANTS);
+        size_t host_n = collect_constants(lin, "RAVINE_HOST_", host_constants, MOST_CONSTANTS);
+        CHECK(mac_n >= 39 && mac_n <= MOST_CONSTANTS && host_n >= mac_n && host_n <= MOST_CONSTANTS);
+        size_t matching = 0;
+        for (size_t i = 0; i < mac_n && i < MOST_CONSTANTS; i++) {
+            char linux_name[96];
+            snprintf(linux_name, sizeof linux_name, "RAVINE_LINUX_%s", mac_constants[i].name);
+            if (constant_value(host_constants, host_n < MOST_CONSTANTS ? host_n : MOST_CONSTANTS, mac_constants[i].name) ==
+                    mac_constants[i].value && find_token(lin, linux_name) != NULL) {
+                matching++;
+            } else {
+                fprintf(stderr, "  RAVINE_MAC_%s = %ld has no counterpart\n", mac_constants[i].name, mac_constants[i].value);
+            }
+        }
+        CHECK(matching == mac_n);
+
+        /* The event tags, by number, and the names Blood's Mac bindings know them by. */
+        static const char *const EVENT_TAGS[] = {
+            "NONE", "APPEARANCE", "REOPEN", "QUIT", "STATUS_ITEM", "SECRET_KEY", "SECRET_FOCUS",
+            "SECRET_LINES", "PANE_KEY", "PREVIEW_CLOSED", "RECIPE_DONE", "WILL_SLEEP", "DID_WAKE",
+            "BECAME_ACTIVE"
+        };
+        bool tags_ok = true;
+        for (size_t i = 0; i < sizeof EVENT_TAGS / sizeof *EVENT_TAGS; i++) {
+            char mac_name[64];
+            snprintf(mac_name, sizeof mac_name, "RAVINE_MAC_%s", EVENT_TAGS[i]);
+            if (constant_value(mac_constants, mac_n < MOST_CONSTANTS ? mac_n : MOST_CONSTANTS, EVENT_TAGS[i]) != (long)i ||
+                constant_value(host_constants, host_n < MOST_CONSTANTS ? host_n : MOST_CONSTANTS, EVENT_TAGS[i]) != (long)i ||
+                find_token(lin, mac_name) == NULL) {
+                tags_ok = false;
+            }
+        }
+        CHECK(tags_ok);
+    }
+    free(protos);
+    free(mac);
+    free(lin);
+}
+
+/* --------------------------------------------------------------------------
+ * Test 15: sleep, wake and activation events
+ * -------------------------------------------------------------------------- */
+
+static _Atomic int g_race_go = 0;
+
+static void *lifecycle_storm(void *arg) {
+    uint32_t odd = (uint32_t)(uintptr_t)arg;
+    while (!atomic_load(&g_race_go)) sched_yield();
+    for (uint32_t i = 0; i < 3000; i++) {
+        ravine_linux_note_sleep(((i + odd) & 1u) == 0);
+        ravine_linux_note_app_active((i & 1u) == 0);
+    }
+    return NULL;
+}
+
+static void test_lifecycle_events(int wake_r) {
+    char b[16];
+    ravine_linux_note_app_active(false);
+    drain_events();
+    while (read(wake_r, b, sizeof b) > 0) {}
+
+    /* One event for each, in the order they came, and one wake byte for the three. */
+    ravine_linux_note_sleep(true);
+    ravine_linux_note_sleep(false);
+    ravine_linux_note_app_active(true);
+    ravine_linux_note_app_active(true); /* still forward: nothing new */
+    CHECK(read(wake_r, b, sizeof b) == 1);
+    CHECK(next_event_is(RAVINE_LINUX_WILL_SLEEP, 0));
+    CHECK(next_event_is(RAVINE_HOST_DID_WAKE, 0));
+    CHECK(next_event_is(RAVINE_MAC_BECAME_ACTIVE, 0));
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+
+    /* Leaving says nothing; coming forward again does. */
+    ravine_linux_note_app_active(false);
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+    ravine_linux_note_app_active(true);
+    CHECK(next_event_is(RAVINE_LINUX_BECAME_ACTIVE, 0));
+
+    /* Consecutive duplicates coalesce into one, and add no wake byte. */
+    while (read(wake_r, b, sizeof b) > 0) {}
+    ravine_linux_note_sleep(false);
+    ravine_linux_note_sleep(false);
+    ravine_linux_note_app_active(false);
+    ravine_linux_note_app_active(true);
+    ravine_linux_note_app_active(false);
+    ravine_linux_note_app_active(true);
+    CHECK(read(wake_r, b, sizeof b) == 1 && read(wake_r, b, sizeof b) < 0);
+    CHECK(next_event_is(RAVINE_LINUX_DID_WAKE, 0));
+    CHECK(next_event_is(RAVINE_LINUX_BECAME_ACTIVE, 0));
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+
+    /* Only neighbours coalesce: a sleep between two wakes keeps all three. */
+    ravine_linux_note_sleep(false);
+    ravine_linux_note_sleep(true);
+    ravine_linux_note_sleep(false);
+    CHECK(next_event_is(RAVINE_LINUX_DID_WAKE, 0));
+    CHECK(next_event_is(RAVINE_LINUX_WILL_SLEEP, 0));
+    CHECK(next_event_is(RAVINE_LINUX_DID_WAKE, 0));
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+
+    /* A queue full of ordinary events gives up its oldest so that the wake arrives. */
+    for (uint32_t i = 0; i < 256; i++) (void)ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, i);
+    ravine_linux_note_sleep(false);
+    CHECK(next_event_is(RAVINE_LINUX_PANE_KEY, 1));
+    bool keys_ok = true;
+    for (uint32_t i = 2; i < 256; i++) {
+        uint64_t got = 0;
+        if (ravine_linux_poll_event(&got) != RAVINE_LINUX_PANE_KEY || got != i) keys_ok = false;
+    }
+    CHECK(keys_ok && next_event_is(RAVINE_LINUX_DID_WAKE, 0) && next_event_is(RAVINE_LINUX_NONE, 0));
+
+    /* Full of sleeps and wakes: the oldest of them goes, and the newest transition is last. */
+    bool filled = true;
+    for (uint32_t i = 0; i < 256; i++) {
+        filled = ravine_linux_push_event(i % 2 ? RAVINE_LINUX_WILL_SLEEP : RAVINE_LINUX_DID_WAKE, 0) && filled;
+    }
+    CHECK(filled);
+    ravine_linux_note_app_active(false);
+    ravine_linux_note_app_active(true);
+    CHECK(next_event_is(RAVINE_LINUX_WILL_SLEEP, 0));
+    uint32_t last_kind = RAVINE_LINUX_NONE, left = 0;
+    for (uint64_t a = 0, k = 0; (k = ravine_linux_poll_event(&a)) != RAVINE_LINUX_NONE;) {
+        last_kind = (uint32_t)k;
+        left++;
+    }
+    CHECK(last_kind == RAVINE_LINUX_BECAME_ACTIVE && left == 255);
+
+    /* A critical event gets in there too. */
+    for (uint32_t i = 0; i < 256; i++) {
+        (void)ravine_linux_push_event(i % 2 ? RAVINE_LINUX_WILL_SLEEP : RAVINE_LINUX_DID_WAKE, 0);
+    }
+    CHECK(ravine_linux_push_event(RAVINE_LINUX_RECIPE_DONE, 1));
+    CHECK(next_event_is(RAVINE_LINUX_WILL_SLEEP, 0));
+    drain_events();
+
+    /* A critical event takes the place of an ordinary event before that of a sleep. */
+    CHECK(ravine_linux_push_event(RAVINE_LINUX_WILL_SLEEP, 0));
+    for (uint32_t i = 1; i < 256; i++) (void)ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, i);
+    CHECK(ravine_linux_push_event(RAVINE_LINUX_RECIPE_DONE, 1));
+    CHECK(next_event_is(RAVINE_LINUX_WILL_SLEEP, 0));
+    CHECK(next_event_is(RAVINE_LINUX_PANE_KEY, 2));
+    drain_events();
+
+    /* Nothing critical is given up for a sleep, a wake or an activation: they are refused. */
+    for (uint32_t i = 0; i < 256; i++) (void)ravine_linux_push_event(RAVINE_LINUX_PREVIEW_CLOSED, i);
+    CHECK(!ravine_linux_push_event(RAVINE_LINUX_WILL_SLEEP, 0));
+    CHECK(!ravine_linux_push_event(RAVINE_LINUX_DID_WAKE, 0));
+    CHECK(!ravine_linux_push_event(RAVINE_LINUX_BECAME_ACTIVE, 0));
+    bool kept = true;
+    for (uint32_t i = 0; i < 256; i++) {
+        uint64_t got = 0;
+        if (ravine_linux_poll_event(&got) != RAVINE_LINUX_PREVIEW_CLOSED || got != i) kept = false;
+    }
+    CHECK(kept && next_event_is(RAVINE_LINUX_NONE, 0));
+
+    /* A quit that waits is never the one that goes. */
+    CHECK(ravine_linux_push_event(RAVINE_LINUX_QUIT, 1));
+    for (uint32_t i = 1; i < 256; i++) {
+        (void)ravine_linux_push_event(i % 2 ? RAVINE_LINUX_WILL_SLEEP : RAVINE_LINUX_DID_WAKE, 0);
+    }
+    ravine_linux_note_app_active(false);
+    ravine_linux_note_app_active(true);
+    CHECK(next_event_is(RAVINE_LINUX_QUIT, 1));
+    CHECK(next_event_is(RAVINE_LINUX_DID_WAKE, 0)); /* the sleep at index 1 went */
+    drain_events();
+    CHECK(ravine_linux_answer_quit(true) == 1 && ravine_linux_answer_quit(true) == 0);
+
+    /* From several threads at once, while the queue is read: nothing but these three kinds comes out,
+     * and the queue is left whole. */
+    enum { STORMS = 4 };
+    pthread_t storm[STORMS];
+    uint32_t started = 0;
+    atomic_store(&g_race_go, 0);
+    for (; started < STORMS; started++) {
+        if (pthread_create(&storm[started], NULL, lifecycle_storm, (void *)(uintptr_t)started) != 0) break;
+    }
+    CHECK(started == STORMS);
+    atomic_store(&g_race_go, 1);
+    bool only_these = true;
+    for (uint32_t i = 0; i < 20000; i++) {
+        uint64_t arg = 7;
+        uint32_t kind = ravine_linux_poll_event(&arg);
+        if (arg != 0 || (kind != RAVINE_LINUX_NONE && (kind < RAVINE_LINUX_WILL_SLEEP || kind > RAVINE_LINUX_BECAME_ACTIVE))) {
+            only_these = false;
+        }
+    }
+    for (uint32_t i = 0; i < started; i++) pthread_join(storm[i], NULL);
+    left = 0;
+    for (uint64_t a = 0; ravine_linux_poll_event(&a) != RAVINE_LINUX_NONE;) left++;
+    CHECK(only_these && left <= 256);
+    CHECK(ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, 5) && next_event_is(RAVINE_LINUX_PANE_KEY, 5));
+    CHECK(ravine_linux_answer_quit(true) == 0);
+    ravine_linux_note_app_active(false);
+
+    /* No watcher sits on the system bus where there is no desktop session to speak of. */
+    if (g_no_sleep_watch) CHECK(!ravine_linux_sleep_watch_active());
+}
+
+/* --------------------------------------------------------------------------
+ * Test 16: styled text pane and JSON colouring
+ * -------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *text;
+    uint32_t    kind;
+} WantSpan;
+
+/* Whether the pane of `host` colours exactly `want`, in order, with the colour of each kind for `dark`. */
+static bool spans_are(uint64_t host, const WantSpan *want, size_t count, bool dark) {
+    enum { MOST = 64 };
+    RavineLinuxTextSpan got[MOST];
+    uint8_t text[4096];
+    size_t len = ravine_linux_text_pane_text(host, text, sizeof text);
+    size_t n = ravine_linux_text_pane_json_spans(host, got, MOST, NULL);
+    if (n != count || n > MOST) {
+        fprintf(stderr, "  %zu spans, wanted %zu\n", n, count);
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t wlen = strlen(want[i].text);
+        uint32_t rgb = want[i].kind == RAVINE_LINUX_JSON_KEY ? (dark ? 0x93C5FDu : 0x1A46C4u)
+                     : want[i].kind == RAVINE_LINUX_JSON_STRING ? (dark ? 0x86EFACu : 0x15603Au)
+                     : want[i].kind == RAVINE_LINUX_JSON_NUMBER ? (dark ? 0xFDBA74u : 0x9A3412u)
+                     : (dark ? 0xF9A8D4u : 0x9D174Du);
+        bool ok = got[i].start <= got[i].end && got[i].end <= len && got[i].end - got[i].start == wlen &&
+                  memcmp(text + got[i].start, want[i].text, wlen) == 0 &&
+                  got[i].kind == want[i].kind && got[i].rgb == rgb &&
+                  (i == 0 || got[i].start >= got[i - 1].end);
+        if (!ok) {
+            fprintf(stderr, "  span %zu is [%zu, %zu) kind %u rgb %06x, wanted %s kind %u\n",
+                    i, got[i].start, got[i].end, got[i].kind, got[i].rgb, want[i].text, want[i].kind);
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_text_pane_styled(void) {
+    const uint64_t host = 303;
+    const char *json =
+        "{\"name\": \"atlas\", \"n\": -12.5e3, \"ok\": true, \"none\": null, \"no\": false, \"esc\": \"a\\\"b\"}";
+    static const WantSpan WANT[] = {
+        { "\"name\"", RAVINE_LINUX_JSON_KEY }, { "\"atlas\"", RAVINE_LINUX_JSON_STRING },
+        { "\"n\"", RAVINE_LINUX_JSON_KEY }, { "-12.5e3", RAVINE_LINUX_JSON_NUMBER },
+        { "\"ok\"", RAVINE_LINUX_JSON_KEY }, { "true", RAVINE_LINUX_JSON_WORD },
+        { "\"none\"", RAVINE_LINUX_JSON_KEY }, { "null", RAVINE_LINUX_JSON_WORD },
+        { "\"no\"", RAVINE_LINUX_JSON_KEY }, { "false", RAVINE_LINUX_JSON_WORD },
+        { "\"esc\"", RAVINE_LINUX_JSON_KEY }, { "\"a\\\"b\"", RAVINE_LINUX_JSON_STRING }
+    };
+    enum { WANT_COUNT = sizeof WANT / sizeof *WANT };
+    uint32_t base = 0;
+
+    /* Nothing shown: no style, no colour, and nothing is written past what was asked. */
+    CHECK(ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_WRAP && !ravine_linux_text_pane_is_highlighted(host));
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == 0 && base == 0x111318u);
+    ravine_linux_text_pane_show_styled(0, 0, 0, 10, 10, (const uint8_t *)json, strlen(json), 1, RAVINE_LINUX_PANE_JSON);
+    CHECK(!ravine_linux_text_pane_is_visible(0));
+
+    /* Wrapped and fixed-width text is one colour: that of the text of the app. */
+    ravine_host_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 0, RAVINE_HOST_PANE_WRAP);
+    CHECK(ravine_linux_text_pane_is_visible(host) && !ravine_linux_text_pane_is_mono(host));
+    CHECK(ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_WRAP && !ravine_linux_text_pane_is_highlighted(host));
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == 0 && base == 0x111318u);
+    ravine_linux_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 1, RAVINE_LINUX_PANE_MONO);
+    CHECK(ravine_linux_text_pane_is_mono(host) && ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_MONO);
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == 0 && base == 0xF3F5F8u);
+
+    /* JSON is fixed-width and coloured, in the dark palette and in the light one. */
+    ravine_linux_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 1, RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_is_mono(host) && ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_is_highlighted(host));
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == WANT_COUNT && base == 0xA1A8B5u);
+    CHECK(spans_are(host, WANT, WANT_COUNT, true));
+    ravine_linux_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 0, RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == WANT_COUNT && base == 0x525965u);
+    CHECK(spans_are(host, WANT, WANT_COUNT, false));
+
+    /* Any dark value but 0 is dark, and a style that is not known wraps. */
+    ravine_linux_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 7, RAVINE_LINUX_PANE_JSON);
+    CHECK(spans_are(host, WANT, WANT_COUNT, true));
+    ravine_linux_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 0, 3);
+    CHECK(ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_WRAP && !ravine_linux_text_pane_is_mono(host));
+    ravine_linux_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 0, UINT32_MAX);
+    CHECK(ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_WRAP && !ravine_linux_text_pane_is_highlighted(host));
+
+    /* Fewer places than spans: the count is whole, and nothing is written past the places. */
+    ravine_linux_text_pane_show_styled(host, 10, 20, 300, 200, (const uint8_t *)json, strlen(json), 0, RAVINE_LINUX_PANE_JSON);
+    RavineLinuxTextSpan few[4];
+    memset(few, 0xAA, sizeof few);
+    CHECK(ravine_linux_text_pane_json_spans(host, few, 3, NULL) == WANT_COUNT);
+    CHECK(few[2].kind == RAVINE_LINUX_JSON_KEY && few[3].kind == 0xAAAAAAAAu && few[3].rgb == 0xAAAAAAAAu);
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 8, NULL) == WANT_COUNT);
+
+    /* The same text in another style keeps what is selected; other text does not. */
+    CHECK(ravine_linux_text_pane_set_selection(host, 2, 6));
+    size_t s = 0, e = 0;
+    ravine_linux_text_pane_show_styled(host, 12, 24, 280, 180, (const uint8_t *)json, strlen(json), 1, RAVINE_LINUX_PANE_MONO);
+    CHECK(ravine_linux_text_pane_get_selection(host, &s, &e) && s == 2 && e == 6);
+    ravine_linux_text_pane_show_styled(host, 12, 24, 280, 180, (const uint8_t *)"[1]", 3, 1, RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_get_selection(host, &s, &e) && s == 0 && e == 0);
+    static const WantSpan ONE[] = { { "1", RAVINE_LINUX_JSON_NUMBER } };
+    CHECK(spans_are(host, ONE, 1, true));
+    /* The older entry point is the styled one with two of its styles. */
+    ravine_linux_text_pane_show(host, 12, 24, 280, 180, (const uint8_t *)"[1]", 3, true, false);
+    CHECK(ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_MONO && !ravine_linux_text_pane_is_highlighted(host));
+    ravine_host_text_pane_show(host, 12, 24, 280, 180, (const uint8_t *)"[1]", 3, false, true);
+    CHECK(ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_WRAP);
+
+    /* What is not JSON's is left in the colour of punctuation. */
+    const char *odd =
+        "[nul, truex, True, null1, - , -x, 1e+5, 3.14, \"k\" \n\t: \"\xC3\xA9\", \"open";
+    static const WantSpan ODD[] = {
+        { "1e+5", RAVINE_LINUX_JSON_NUMBER }, { "3.14", RAVINE_LINUX_JSON_NUMBER },
+        { "\"k\"", RAVINE_LINUX_JSON_KEY }, { "\"\xC3\xA9\"", RAVINE_LINUX_JSON_STRING },
+        { "\"open", RAVINE_LINUX_JSON_STRING }
+    };
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)odd, strlen(odd), 0, RAVINE_LINUX_PANE_JSON);
+    CHECK(spans_are(host, ODD, sizeof ODD / sizeof *ODD, false));
+    /* A string cut short at its escape ends with the text. */
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)"\"a\\", 3, 0, RAVINE_LINUX_PANE_JSON);
+    static const WantSpan CUT[] = { { "\"a\\", RAVINE_LINUX_JSON_STRING } };
+    CHECK(spans_are(host, CUT, 1, false));
+
+    /* Colouring stops past 16384 bytes: the text is still shown, fixed-width, in one colour. */
+    enum { LIMIT = 16384 };
+    char *big = malloc(LIMIT + 2u);
+    CHECK(big != NULL);
+    if (big) {
+        memset(big, '1', LIMIT + 1u);
+        for (size_t i = 1; i < LIMIT + 1u; i += 2) big[i] = ',';
+        ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)big, LIMIT, 1, RAVINE_LINUX_PANE_JSON);
+        CHECK(ravine_linux_text_pane_is_highlighted(host));
+        CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == LIMIT / 2 && base == 0xA1A8B5u);
+        ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)big, LIMIT + 1u, 1, RAVINE_LINUX_PANE_JSON);
+        CHECK(ravine_linux_text_pane_is_visible(host) && ravine_linux_text_pane_is_mono(host));
+        CHECK(ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_JSON && !ravine_linux_text_pane_is_highlighted(host));
+        CHECK(ravine_linux_text_pane_json_spans(host, few, 4, &base) == 0 && base == 0xF3F5F8u);
+        free(big);
+    }
+
+    /* No text at all is an empty pane, not a crash. */
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, NULL, 0, 0, RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_is_visible(host) && !ravine_linux_text_pane_is_highlighted(host));
+    CHECK(ravine_linux_text_pane_json_spans(host, few, 4, &base) == 0 && base == 0x111318u);
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)json, 0, 0, RAVINE_LINUX_PANE_JSON);
+    CHECK(!ravine_linux_text_pane_is_highlighted(host));
+
+    /* Bytes that are not UTF-8 are replaced before anything is coloured, and every span stays inside. */
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)"{\"k\xFF\": 1}", 9, 0, RAVINE_LINUX_PANE_JSON);
+    static const WantSpan FIXED[] = { { "\"k\xEF\xBF\xBD\"", RAVINE_LINUX_JSON_KEY }, { "1", RAVINE_LINUX_JSON_NUMBER } };
+    CHECK(spans_are(host, FIXED, 2, false));
+
+    /* More contrast darkens the punctuation of a light pane and lightens that of a dark one. */
+    drain_events();
+    ravine_linux_portal_apply(false, true, false);
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)json, strlen(json), 0, RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == WANT_COUNT && base == 0x3F4654u);
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)json, strlen(json), 1, RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == WANT_COUNT && base == 0xB4BBC8u);
+    CHECK(spans_are(host, WANT, WANT_COUNT, true));
+    ravine_linux_portal_apply(false, false, false);
+    ravine_linux_text_pane_show_styled(host, 0, 0, 300, 200, (const uint8_t *)json, strlen(json), 1, RAVINE_LINUX_PANE_JSON);
+    CHECK(ravine_linux_text_pane_json_spans(host, NULL, 0, &base) == WANT_COUNT && base == 0xA1A8B5u);
+    drain_events();
+
+    ravine_host_text_pane_hide(host);
+    CHECK(!ravine_linux_text_pane_is_visible(host) && ravine_linux_text_pane_style(host) == RAVINE_LINUX_PANE_WRAP);
+    CHECK(ravine_linux_text_pane_json_spans(host, few, 4, &base) == 0);
+}
+
+/* --------------------------------------------------------------------------
+ * Test 17: the Overview history height, kept in prefs.conf
+ * -------------------------------------------------------------------------- */
+
+/* Runs this program again with the environment as it is, so that it reads prefs.conf afresh. It keeps
+ * `set` as the history height unless `set` is "-", and exits 0 when the height it then reads over a
+ * fallback of 240 is `want`. */
+static bool history_in_fresh_process(const char *set, const char *want) {
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+        char *argv[] = { g_self_exe, (char *)"--history", (char *)set, (char *)want, NULL };
+        execv(g_self_exe, argv);
+        _exit(2);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+static int subproc_history(const char *set, const char *want) {
+    if (strcmp(set, "-") != 0) ravine_host_set_history_height(strtof(set, NULL));
+    float got = ravine_host_history_height(240.0f);
+    float wanted = strtof(want, NULL);
+    if (got != wanted || ravine_linux_history_height(240.0f) != wanted) {
+        fprintf(stderr, "  [history] read %.9g, wanted %.9g\n", (double)got, (double)wanted);
+        return 1;
+    }
+    return 0;
+}
+
+static void test_history_height(void) {
+    char dir[PATH_MAX], conf_dir[PATH_MAX], conf[PATH_MAX];
+    CHECK(make_temp_dir(dir, "history"));
+    snprintf(conf_dir, sizeof conf_dir, "%s/ravine", dir);
+    snprintf(conf, sizeof conf, "%s/prefs.conf", conf_dir);
+    const char *was = getenv("XDG_CONFIG_HOME");
+    char was_copy[PATH_MAX] = { 0 };
+    if (was) snprintf(was_copy, sizeof was_copy, "%s", was);
+    setenv("XDG_CONFIG_HOME", dir, 1);
+
+    /* Nothing kept: the fallback, whatever it is. Reading keeps nothing either. */
+    CHECK(history_in_fresh_process("-", "240"));
+    CHECK(access(conf, F_OK) != 0);
+
+    /* A height that is set is read back by the process that set it and by the next one. */
+    CHECK(history_in_fresh_process("312.5", "312.5"));
+    char *kept = read_entire_file(conf, NULL);
+    CHECK(kept != NULL && strcmp(kept, "appearance=system\nquit_behavior=ask\nhistory_height=312.5\nhistory_auto=false\n") == 0);
+    free(kept);
+    struct stat st;
+    CHECK(stat(conf, &st) == 0 && (st.st_mode & 0777) == 0600);
+    CHECK(history_in_fresh_process("-", "312.5"));
+    /* One that has no short decimal comes back as the same float. */
+    CHECK(history_in_fresh_process("280.3", "280.3"));
+    CHECK(history_in_fresh_process("-", "280.3"));
+    CHECK(history_in_fresh_process("0.001", "0.001") && history_in_fresh_process("-", "0.001"));
+    CHECK(history_in_fresh_process("3e38", "3e38") && history_in_fresh_process("-", "3e38"));
+    /* The largest float is written as nine digits that stand a hair above it, and is still read. */
+    CHECK(history_in_fresh_process("3.40282347e+38", "3.40282347e+38") && history_in_fresh_process("-", "3.40282347e+38"));
+    CHECK(history_in_fresh_process("1e-45", "1e-45") && history_in_fresh_process("-", "1e-45"));
+
+    /* What is not a height is not kept, and what was kept stays. */
+    CHECK(history_in_fresh_process("312.5", "312.5"));
+    static const char *const NOT_HEIGHTS[] = { "0", "-12", "nan", "inf", "-inf", "-0.0" };
+    for (size_t i = 0; i < sizeof NOT_HEIGHTS / sizeof *NOT_HEIGHTS; i++) {
+        CHECK(history_in_fresh_process(NOT_HEIGHTS[i], "312.5"));
+    }
+
+    /* The look and the quit choice kept beside it are not lost. */
+    CHECK(write_file_mode(conf, "appearance=dark\nquit_behavior=keep_running\nhistory_height=256.25\nhistory_auto=false\n", 0600));
+    CHECK(history_in_fresh_process("-", "256.25"));
+    CHECK(history_in_fresh_process("300", "300"));
+    kept = read_entire_file(conf, NULL);
+    CHECK(kept != NULL && strcmp(kept, "appearance=dark\nquit_behavior=keep_running\nhistory_height=300\nhistory_auto=false\n") == 0);
+    free(kept);
+
+    /* The height counts only once history_auto is a plain false, and only when it is a height. */
+    static const struct {
+        const char *body;
+        const char *want;
+    } KEPT[] = {
+        { "history_height=300\n", "240" },
+        { "history_height=300\nhistory_auto=true\n", "240" },
+        { "history_height=300\nhistory_auto=FALSE\n", "240" },
+        { "history_height=300\nhistory_auto=0\n", "240" },
+        { "history_height=300\nhistory_auto=\n", "240" },
+        { "history_height=300\nhistory_auto=false \n", "240" },
+        { "history_auto=false\n", "240" },
+        { "history_auto=false\nhistory_height=300\n", "300" },
+        { "history_height=300\nhistory_auto=false\n", "300" },
+        { "history_height=300.75\nhistory_auto=false", "300.75" },
+        { "history_height=3e2\nhistory_auto=false\n", "300" },
+        { "history_height=2.5E+2\nhistory_auto=false\n", "250" },
+        { "history_height=25000e-2\nhistory_auto=false\n", "250" },
+        { "history_height=bad\nhistory_auto=false\n", "240" },
+        { "history_height=\nhistory_auto=false\n", "240" },
+        { "history_height=300px\nhistory_auto=false\n", "240" },
+        { "history_height= 300\nhistory_auto=false\n", "240" },
+        { "history_height=312,5\nhistory_auto=false\n", "240" },
+        { "history_height=3.1.2\nhistory_auto=false\n", "240" },
+        { "history_height=3e\nhistory_auto=false\n", "240" },
+        { "history_height=0x12c\nhistory_auto=false\n", "240" },
+        { "history_height=-12\nhistory_auto=false\n", "240" },
+        { "history_height=+12\nhistory_auto=false\n", "240" },
+        { "history_height=0\nhistory_auto=false\n", "240" },
+        { "history_height=0.0\nhistory_auto=false\n", "240" },
+        { "history_height=nan\nhistory_auto=false\n", "240" },
+        { "history_height=inf\nhistory_auto=false\n", "240" },
+        { "history_height=true\nhistory_auto=false\n", "240" },
+        { "history_height=1e300\nhistory_auto=false\n", "240" },
+        { "history_height=1e-300\nhistory_auto=false\n", "240" },
+        { "history_height=1e999999999999\nhistory_auto=false\n", "240" },
+        { "history_height=1e-999999999999\nhistory_auto=false\n", "240" },
+        { "history_height=99999999999999999999999999999999999999999999999999\nhistory_auto=false\n", "240" },
+        { "history_height=300\nhistory_auto=false\nhistory_height=bad\n", "240" },
+        { "history_height=300\nhistory_auto=false\nhistory_auto=true\n", "240" }
+    };
+    bool all_read = true;
+    for (size_t i = 0; i < sizeof KEPT / sizeof *KEPT; i++) {
+        if (!write_file_mode(conf, KEPT[i].body, 0600) || !history_in_fresh_process("-", KEPT[i].want)) {
+            fprintf(stderr, "  prefs %zu read wrong: %s", i, KEPT[i].body);
+            all_read = false;
+        }
+    }
+    CHECK(all_read);
+
+    /* In this process: set, read through both names, and what is not a height changes nothing. */
+    (void)unlink(conf);
+    ravine_linux_set_history_height(312.5f);
+    CHECK(ravine_linux_history_height(240.0f) == 312.5f && ravine_host_history_height(1.0f) == 312.5f);
+    ravine_linux_set_history_height(0.0f);
+    ravine_linux_set_history_height(-12.0f);
+    ravine_linux_set_history_height(NAN);
+    ravine_linux_set_history_height(INFINITY);
+    ravine_host_set_history_height(-INFINITY);
+    CHECK(ravine_linux_history_height(240.0f) == 312.5f);
+    kept = read_entire_file(conf, NULL);
+    CHECK(kept != NULL && strstr(kept, "history_height=312.5\nhistory_auto=false\n") != NULL);
+    free(kept);
+    ravine_host_set_history_height(280.0f);
+    CHECK(ravine_host_history_height(240.0f) == 280.0f);
+    ravine_linux_set_history_height(FLT_MAX);
+    CHECK(ravine_linux_history_height(240.0f) == FLT_MAX);
+    ravine_linux_set_history_height(FLT_MIN);
+    CHECK(ravine_linux_history_height(240.0f) == FLT_MIN);
+    CHECK(history_in_fresh_process("-", "1.17549435e-38"));
+    /* The fallback is given back as it came, whatever it is, only while nothing is kept. */
+    ravine_linux_set_history_height(260.0f);
+    CHECK(ravine_linux_history_height(NAN) == 260.0f && ravine_linux_history_height(-5.0f) == 260.0f);
+    /* Another choice kept later does not lose the height. */
+    uint32_t quit_was = ravine_linux_quit_choice();
+    ravine_linux_keep_quit_choice(quit_was);
+    CHECK(history_in_fresh_process("-", "260"));
+
+    if (was_copy[0] != '\0') setenv("XDG_CONFIG_HOME", was_copy, 1);
+    else unsetenv("XDG_CONFIG_HOME");
+    rm_rf(dir);
+}
+
+/* --------------------------------------------------------------------------
+ * Test 18: the engine this app started, while it has not answered
+ * -------------------------------------------------------------------------- */
+
+static pid_t read_pid_file(const char *path) {
+    char *txt = read_entire_file(path, NULL);
+    long v = txt ? strtol(txt, NULL, 10) : 0;
+    free(txt);
+    return v > 1 ? (pid_t)v : 0;
+}
+
+/* The PID `path` comes to hold that is not `other`, or 0 when it holds none in time. */
+static pid_t wait_for_pid_file(const char *path, pid_t other, uint32_t timeout_ms) {
+    uint64_t end = rv_linux_awake_ms() + timeout_ms;
+    while (rv_linux_awake_ms() <= end) {
+        pid_t pid = read_pid_file(path);
+        if (pid > 1 && pid != other) return pid;
+        rv_linux_sleep_ms(10);
+    }
+    return 0;
+}
+
+static bool wait_until_gone(pid_t pid, uint32_t timeout_ms) {
+    if (pid <= 1) return false;
+    uint64_t end = rv_linux_awake_ms() + timeout_ms;
+    while (rv_linux_awake_ms() <= end) {
+        if (kill(pid, 0) != 0) return true;
+        rv_linux_sleep_ms(10);
+    }
+    return false;
+}
+
+static _Atomic uint32_t g_race_sent = 0;
+
+static void *engine_stop_racer(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_race_go)) sched_yield();
+    atomic_fetch_add(&g_race_sent, ravine_host_stop_unconnected_engine());
+    return NULL;
+}
+
+static void test_unconnected_engine(void) {
+    char dir[PATH_MAX], data[PATH_MAX], state[PATH_MAX], script[PATH_MAX], fast[PATH_MAX];
+    char started[PATH_MAX], stopped[PATH_MAX], fast_pid_file[PATH_MAX];
+    CHECK(make_temp_dir(dir, "engine"));
+    snprintf(data, sizeof data, "%s/data", dir);
+    snprintf(state, sizeof state, "%s/state", dir);
+    snprintf(script, sizeof script, "%s/fake-engine.sh", dir);
+    snprintf(fast, sizeof fast, "%s/fast-engine.sh", dir);
+    snprintf(started, sizeof started, "%s/started", data);
+    snprintf(stopped, sizeof stopped, "%s/stopped", data);
+    snprintf(fast_pid_file, sizeof fast_pid_file, "%s/fast.pid", data);
+    CHECK(mkdir(data, 0700) == 0);
+    CHECK(write_file_mode(script,
+        "#!/bin/sh\n"
+        "DATA=\"$2\"\n"
+        "trap 'touch \"$DATA/stopped\"; exit 0' TERM\n"
+        "echo $$ > \"$DATA/started\"\n"
+        "i=0\n"
+        "while [ $i -lt 300 ]; do sleep 0.1; i=$((i + 1)); done\n", 0700));
+    CHECK(write_file_mode(fast, "#!/bin/sh\necho $$ > \"$2/fast.pid\"\nexit 0\n", 0700));
+    const size_t data_len = strlen(data);
+
+    unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
+    setenv("XDG_STATE_HOME", state, 1);
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    g_mock_lock_free = true;
+    g_mock_plan_json = "{\"v\":10,\"plan\":{\"executable\":\"/opt/ravine-engine\",\"arguments\":[],\"log_path\":null}}";
+    snprintf(g_mock_spawn_script, sizeof g_mock_spawn_script, "%s", script);
+    snprintf(g_mock_spawn_data, sizeof g_mock_spawn_data, "%s", data);
+#else
+    setenv("RAVINE_ENGINE_BIN", script, 1);
+#endif
+
+    /* Nothing started, or one that answered: nothing to stop. */
+    ravine_host_engine_answered();
+    CHECK(ravine_linux_stop_unconnected_engine() == 0 && ravine_host_stop_unconnected_engine() == 0);
+
+    /* One that has not answered is asked to end, once. A second is not started beside it. */
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 1);
+    pid_t first = wait_for_pid_file(started, 0, 5000);
+    CHECK(first > 1 && kill(first, 0) == 0);
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    int spawned = g_mock_spawn_calls;
+#endif
+    CHECK(ravine_host_start_engine((const uint8_t *)data, data_len) == 0);
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    CHECK(g_mock_spawn_calls == spawned);
+#endif
+    CHECK(access(stopped, F_OK) != 0);
+    CHECK(ravine_linux_stop_unconnected_engine() == 1);
+    CHECK(wait_for_file(stopped, 5000));
+    CHECK(ravine_linux_stop_unconnected_engine() == 0);
+    CHECK(wait_until_gone(first, 5000));
+
+    /* One that answered is never signalled: neither by a stop, nor by the stop of the next one. */
+    (void)unlink(started);
+    (void)unlink(stopped);
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 1);
+    pid_t live = wait_for_pid_file(started, 0, 5000);
+    CHECK(live > 1 && kill(live, 0) == 0);
+    ravine_linux_engine_answered();
+    CHECK(ravine_linux_stop_unconnected_engine() == 0);
+    rv_linux_sleep_ms(150);
+    CHECK(access(stopped, F_OK) != 0 && kill(live, 0) == 0);
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 1);
+    pid_t next = wait_for_pid_file(started, live, 5000);
+    CHECK(next > 1 && next != live);
+    CHECK(ravine_linux_stop_unconnected_engine() == 1);
+    CHECK(wait_for_file(stopped, 5000) && wait_until_gone(next, 5000));
+    CHECK(kill(live, 0) == 0);
+    (void)unlink(stopped);
+    if (live > 1) (void)kill(live, SIGTERM);
+    CHECK(wait_for_file(stopped, 5000) && wait_until_gone(live, 5000));
+    CHECK(ravine_linux_stop_unconnected_engine() == 0);
+
+    /* One that ended by itself is waited for, and no signal goes to whatever has its PID by then. */
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    snprintf(g_mock_spawn_script, sizeof g_mock_spawn_script, "%s", fast);
+#else
+    setenv("RAVINE_ENGINE_BIN", fast, 1);
+#endif
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 1);
+    pid_t brief = wait_for_pid_file(fast_pid_file, 0, 5000);
+    CHECK(brief > 1 && wait_until_gone(brief, 5000));
+    CHECK(ravine_linux_stop_unconnected_engine() == 0);
+    /* And it does not stand in the way of the next one. */
+    (void)unlink(fast_pid_file);
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 1);
+    brief = wait_for_pid_file(fast_pid_file, 0, 5000);
+    CHECK(brief > 1 && wait_until_gone(brief, 5000));
+
+    /* Asked from several threads at once: one of them signals it, and it is signalled once. */
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    snprintf(g_mock_spawn_script, sizeof g_mock_spawn_script, "%s", script);
+#else
+    setenv("RAVINE_ENGINE_BIN", script, 1);
+#endif
+    (void)unlink(started);
+    (void)unlink(stopped);
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 1);
+    pid_t raced = wait_for_pid_file(started, 0, 5000);
+    CHECK(raced > 1);
+    enum { RACERS = 8 };
+    pthread_t racers[RACERS];
+    uint32_t racing = 0;
+    atomic_store(&g_race_go, 0);
+    atomic_store(&g_race_sent, 0);
+    for (; racing < RACERS; racing++) {
+        if (pthread_create(&racers[racing], NULL, engine_stop_racer, NULL) != 0) break;
+    }
+    CHECK(racing == RACERS);
+    atomic_store(&g_race_go, 1);
+    for (uint32_t i = 0; i < racing; i++) pthread_join(racers[i], NULL);
+    CHECK(atomic_load(&g_race_sent) == 1);
+    CHECK(wait_for_file(stopped, 5000) && wait_until_gone(raced, 5000));
+    CHECK(ravine_linux_stop_unconnected_engine() == 0);
+
+    /* Where the person says no engine is started, none is, and there is none to stop. */
+    (void)unlink(started);
+    setenv("RAVINE_NO_AUTOSTART_ENGINE", "1", 1);
+    CHECK(ravine_linux_start_engine((const uint8_t *)data, data_len) == 0);
+    CHECK(ravine_linux_stop_unconnected_engine() == 0);
+    rv_linux_sleep_ms(50);
+    CHECK(access(started, F_OK) != 0);
+    unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
+
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    g_mock_spawn_script[0] = '\0';
+    g_mock_spawn_data[0] = '\0';
+    CHECK(atomic_load(&g_mock_live_bufs) == 0);
+#else
+    unsetenv("RAVINE_ENGINE_BIN");
+#endif
+    unsetenv("XDG_STATE_HOME");
+    rm_rf(dir);
+}
+
+/* --------------------------------------------------------------------------
+ * Test 19: stopping a recipe
+ * -------------------------------------------------------------------------- */
+
+static _Atomic uint32_t g_race_bad = 0;
+
+static void *recipe_stop_racer(void *arg) {
+    (void)arg;
+    while (!atomic_load(&g_race_go)) sched_yield();
+    for (int i = 0; i < 200; i++) {
+        ravine_host_stop_recipe();
+        if (ravine_host_recipe_is_running() > 1) atomic_fetch_add(&g_race_bad, 1);
+    }
+    return NULL;
+}
+
+/* Whether the recipe under way ends within five seconds as one that was stopped, and only once. */
+static bool recipe_ends_stopped(void) {
+    uint64_t arg = 99;
+    char err[4097];
+    if (!wait_for_event(RAVINE_LINUX_RECIPE_DONE, &arg, 5000) || arg != 0) return false;
+    if (ravine_linux_recipe_is_running() != 0) return false;
+    return get_recipe_error_str(err) > 0 && strcmp(err, "The recipe was stopped.") == 0;
+}
+
+static void test_recipe_stop(void) {
+    char dir[PATH_MAX], path[PATH_MAX], err[4097];
+    CHECK(make_temp_dir(dir, "stop"));
+    uint64_t arg = 99;
+    bool ok = false;
+
+    /* With nothing under way a stop does nothing, and is not kept for the recipe that comes next. */
+    CHECK(ravine_linux_recipe_is_running() == 0 && ravine_host_recipe_is_running() == 0);
+    ravine_linux_stop_recipe();
+    ravine_host_stop_recipe();
+    CHECK(ravine_linux_recipe_is_running() == 0);
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    CHECK(run_script_recipe(dir, "sleep 0.1\n", &ok) && ok);
+    CHECK(ravine_linux_recipe_is_running() == 0);
+
+    /* A recipe with a child in its process group: the stop ends the whole group. */
+    CHECK(begin_recipe_script(dir, NULL, "(exec sh -c 'echo $$ > pid; touch begun; sleep 30') &\nwait\nsleep 30\n"));
+    CHECK(ravine_linux_recipe_is_running() == 1 && ravine_host_recipe_is_running() == 1);
+    snprintf(path, sizeof path, "%s/pid", dir);
+    pid_t child = read_pid_file(path);
+    CHECK(child > 1 && kill(child, 0) == 0);
+    ravine_linux_stop_recipe();
+    ravine_linux_stop_recipe(); /* asked twice: stopped once */
+    CHECK(recipe_ends_stopped());
+    CHECK(!wait_for_event(RAVINE_LINUX_RECIPE_DONE, &arg, 150));
+    bool child_gone = wait_until_gone(child, 3000);
+    CHECK(child_gone);
+    if (child > 1 && !child_gone) (void)kill(child, SIGKILL);
+
+    /* One that ignores SIGTERM is killed once it has had the time a recipe is given to end. The clock
+     * is held while the shell starts, so that it is the stop and not the limit that ends it. */
+    atomic_store(&g_clock_ahead_ms, 0);
+    ravine_linux_recipe_set_test_clock(fake_awake_ms);
+    atomic_store(&g_clock_held_ms, rv_linux_awake_ms());
+    CHECK(begin_recipe_script(dir, "400",
+        "trap '' TERM\n(trap '' TERM; exec sh -c 'echo $$ > pid2; touch begun; sleep 30') &\nwait\nsleep 30\n"));
+    CHECK(ravine_linux_recipe_is_running() == 1);
+    snprintf(path, sizeof path, "%s/pid2", dir);
+    pid_t stubborn = read_pid_file(path);
+    CHECK(stubborn > 1 && kill(stubborn, 0) == 0);
+    ravine_host_stop_recipe();
+    atomic_store(&g_clock_held_ms, 0);
+    CHECK(recipe_ends_stopped());
+    bool stubborn_gone = wait_until_gone(stubborn, 3000);
+    CHECK(stubborn_gone);
+    if (stubborn > 1 && !stubborn_gone) (void)kill(stubborn, SIGKILL);
+
+    /* The leader ends at once on SIGTERM and leaves a child that ignores it: the group is still swept. */
+    atomic_store(&g_clock_held_ms, rv_linux_awake_ms());
+    CHECK(begin_recipe_script(dir, "400",
+        "(trap '' TERM; exec sh -c 'echo $$ > pid3; touch begun; exec sleep 30' </dev/null >/dev/null 2>&1) &\n"
+        "exec >/dev/null 2>&1\nexec sleep 30\n"));
+    CHECK(ravine_linux_recipe_is_running() == 1);
+    snprintf(path, sizeof path, "%s/pid3", dir);
+    pid_t orphan = read_pid_file(path);
+    CHECK(orphan > 1 && kill(orphan, 0) == 0);
+    ravine_linux_stop_recipe();
+    atomic_store(&g_clock_held_ms, 0);
+    CHECK(recipe_ends_stopped());
+    bool orphan_gone = wait_until_gone(orphan, 3000);
+    CHECK(orphan_gone);
+    if (orphan > 1 && !orphan_gone) (void)kill(orphan, SIGKILL);
+    ravine_linux_recipe_set_test_clock(NULL);
+
+    /* A stop right after the start ends it promptly, wherever the start had got to. */
+    char imm[PATH_MAX];
+    snprintf(imm, sizeof imm, "%s/imm.sh", dir);
+    CHECK(write_file_mode(imm, "#!/bin/sh\nsleep 30\n", 0700));
+    setenv("RAVINE_CLI_BIN", imm, 1);
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    drain_events();
+    uint64_t imm_start = rv_linux_awake_ms();
+    CHECK(start_recipe_c("/ignored", "/tmp/d", "dev", "", "box", "isolated") == 1);
+    ravine_linux_stop_recipe();
+    CHECK(recipe_ends_stopped() && rv_linux_awake_ms() - imm_start < 2000);
+
+    /* Started and stopped again and again, the stop coming at every point of the start: each ends as
+     * stopped, and no descriptor is left open. */
+    int fds_before = count_open_fds();
+    bool all_stopped = true;
+    for (uint32_t i = 0; i < 24; i++) {
+        drain_events();
+        if (start_recipe_c("/ignored", "/tmp/d", "dev", "", "box", "isolated") != 1) all_stopped = false;
+        if (i % 4 != 0) rv_linux_sleep_ms(i % 4 == 1 ? 1 : i % 4 == 2 ? 5 : 25);
+        ravine_host_stop_recipe();
+        if (!recipe_ends_stopped()) all_stopped = false;
+    }
+    CHECK(all_stopped);
+    CHECK(count_open_fds() == fds_before);
+
+    /* Stopped and asked about from several threads at once: it ends once, as stopped. */
+    drain_events();
+    CHECK(start_recipe_c("/ignored", "/tmp/d", "dev", "", "box", "isolated") == 1);
+    enum { RACERS = 6 };
+    pthread_t racers[RACERS];
+    uint32_t racing = 0;
+    atomic_store(&g_race_go, 0);
+    atomic_store(&g_race_bad, 0);
+    for (; racing < RACERS; racing++) {
+        if (pthread_create(&racers[racing], NULL, recipe_stop_racer, NULL) != 0) break;
+    }
+    CHECK(racing == RACERS);
+    atomic_store(&g_race_go, 1);
+    CHECK(recipe_ends_stopped());
+    for (uint32_t i = 0; i < racing; i++) pthread_join(racers[i], NULL);
+    CHECK(atomic_load(&g_race_bad) == 0);
+    CHECK(!wait_for_event(RAVINE_LINUX_RECIPE_DONE, &arg, 150));
+    CHECK(ravine_linux_recipe_is_running() == 0);
+
+    /* A stop that comes once the recipe has ended well, while its output is still waited for, does not
+     * turn it into a failure. */
+    char drain_sh[PATH_MAX], exited[PATH_MAX], body[PATH_MAX * 2];
+    snprintf(drain_sh, sizeof drain_sh, "%s/drain.sh", dir);
+    snprintf(exited, sizeof exited, "%s/exited", dir);
+    snprintf(body, sizeof body, "#!/bin/sh\n(sleep 2) &\ntouch '%s'\nexit 0\n", exited);
+    CHECK(write_file_mode(drain_sh, body, 0700));
+    setenv("RAVINE_CLI_BIN", drain_sh, 1);
+    setenv("RAVINE_RECIPE_TIMEOUT_MS", "400", 1);
+    drain_events();
+    CHECK(start_recipe_c("/ignored", "/tmp/d", "dev", "", "box", "isolated") == 1);
+    CHECK(wait_for_file(exited, 5000));
+    rv_linux_sleep_ms(50);
+    ravine_linux_stop_recipe();
+    arg = 99;
+    CHECK(wait_for_event(RAVINE_LINUX_RECIPE_DONE, &arg, 5000) && arg == 1);
+    CHECK(ravine_linux_recipe_is_running() == 0 && get_recipe_error_str(err) == 0);
+
+    /* After all of it a recipe runs as before, and one that fails says why and not that it was stopped. */
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    CHECK(run_script_recipe(dir, "sleep 0.1\n", &ok) && ok && get_recipe_error_str(err) == 0);
+    CHECK(run_script_recipe(dir, "echo 'recipe failed: no disk'\nexit 1\n", &ok) && !ok);
+    CHECK(get_recipe_error_str(err) > 0 && strcmp(err, "recipe failed: no disk") == 0);
+    setenv("RAVINE_RECIPE_TIMEOUT_MS", "200", 1);
+    CHECK(run_script_recipe(dir, "exec sleep 8\n", &ok) && !ok);
+    CHECK(get_recipe_error_str(err) > 0 && strcmp(err, "ravine had not finished after 0.2 seconds, and was stopped.") == 0);
+
+    unsetenv("RAVINE_CLI_BIN");
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    rm_rf(dir);
+}
+
+/* --------------------------------------------------------------------------
+ * Test 20: the checks libravine_client answers without an engine
+ * -------------------------------------------------------------------------- */
+
+#define U8(s) ((const uint8_t *)(s))
+
+static bool untouched(const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] != 0xAAu) return false;
+    }
+    return true;
+}
+
+#ifdef RAVINE_LINUX_WITH_CLIENT
+static void *client_wrapper_racer(void *arg) {
+    uintptr_t refused = (uintptr_t)arg;
+    uint32_t bad = 0;
+    while (!atomic_load(&g_race_go)) sched_yield();
+    for (int i = 0; i < 300; i++) {
+        uint8_t out[32];
+        memset(out, 0xAA, sizeof out);
+        uint64_t n = ravine_host_text_check(RAVINE_TEXT_GUEST_PATH, U8(".ravine/x"), 9, out, sizeof out);
+        if (refused ? (n != 8 || memcmp(out, "reserved", 8) != 0) : (n != 0 || !untouched(out, sizeof out))) bad++;
+        memset(out, 0xAA, sizeof out);
+        n = ravine_host_extension_files_check(U8("/e/ext.json"), 11, U8("{}"), 2, out, 4);
+        if (n != (refused ? 8u : 0u) || !untouched(out, sizeof out)) bad++;
+        n = ravine_host_hosts_infer_name(U8("me@atlas.example.com"), 20, out, sizeof out);
+        if (refused ? (n != 0 || !untouched(out, sizeof out)) : (n != 5 || memcmp(out, "atlas", 5) != 0)) bad++;
+        memset(out, 0xAA, sizeof out);
+        n = ravine_host_version_info(out, sizeof out);
+        if (refused ? n != 0 : (n != 5 || memcmp(out, "atlas", 5) != 0)) bad++;
+        n = ravine_host_extension_refusal_about(U8("a.json"), 6, U8("{}"), 2, U8("badHost"), 7, NULL, 0, out, sizeof out);
+        if (refused ? n != 0 : (n != 5 || memcmp(out, "atlas", 5) != 0)) bad++;
+    }
+    atomic_fetch_add(&g_race_bad, bad);
+    return NULL;
+}
+#endif
+
+static void test_client_wrappers(void) {
+    uint8_t out[256];
+    memset(out, 0xAA, sizeof out);
+    const char *manifest = "{\"v\":1,\"kind\":\"declarative\",\"id\":\"ext\",\"name\":\"Ext\",\"decoders\":[\"a.rvn\"]}";
+    const size_t manifest_len = strlen(manifest);
+
+#ifndef RAVINE_LINUX_WITH_CLIENT
+    /* Built without libravine_client nothing can be checked: every check refuses, so that nothing
+     * unchecked passes for valid, and no text comes back. */
+    CHECK(ravine_linux_text_check(1, U8("STRIPE_KEY"), 10, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_host_text_check(1, U8("STRIPE_KEY"), 10, NULL, 0) == UINT64_MAX);
+    CHECK(ravine_linux_text_check(1, NULL, 0, NULL, 0) == UINT64_MAX);
+    CHECK(ravine_linux_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_host_extension_files_check(NULL, 0, NULL, 0, NULL, 0) == UINT64_MAX);
+    CHECK(ravine_linux_hosts_infer_name(U8("me@atlas.example.com"), 20, out, sizeof out) == 0);
+    CHECK(ravine_host_hosts_infer_name(U8("me@atlas.example.com"), 20, out, sizeof out) == 0);
+    CHECK(ravine_linux_version_info(out, sizeof out) == 0 && ravine_host_version_info(out, sizeof out) == 0);
+    CHECK(ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, U8("presets.hosts[0]"), 16, out, sizeof out) == 0);
+    CHECK(ravine_host_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, NULL, 0, out, sizeof out) == 0);
+    CHECK(untouched(out, sizeof out));
+#else
+    const char *refusal = "{\"error\":\"syntax\",\"file\":\"a.rvn\",\"about\":\"a.rvn, line 4: a field has no type\"}";
+    const size_t refusal_len = strlen(refusal);
+    const char *about = "acme.json, line 2 (badHost at presets.hosts[0]): the host is not one";
+    const size_t about_len = strlen(about);
+    const char *version = "{\"version\":\"1.2.3\",\"protocol\":10,\"min_protocol\":9,\"versions\":[9,10]}";
+    const size_t version_len = strlen(version);
+    uint64_t n = 0;
+    g_mock_record = true;
+
+    /* text_check: 0 for valid text, with or without a place for the reason. */
+    mock_answers(RAVINE_OK, NULL, NULL);
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_ENV_VAR, U8("STRIPE_KEY"), 10, out, sizeof out) == 0);
+    CHECK(g_mock_seen_kind == RAVINE_TEXT_ENV_VAR && mock_saw(0, "STRIPE_KEY") && untouched(out, sizeof out));
+    CHECK(ravine_host_text_check(RAVINE_TEXT_LINK, U8("https://example.com"), 19, NULL, 0) == 0);
+    CHECK(g_mock_seen_kind == RAVINE_TEXT_LINK && mock_saw(0, "https://example.com"));
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_GUEST_PATH, NULL, 0, out, sizeof out) == 0 && mock_saw(0, ""));
+    /* The bytes go as they are, for as long as they are said to be. */
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_GUEST_PATH, U8("a\0b\xFF"), 4, out, sizeof out) == 0);
+    CHECK(g_mock_seen_len[0] == 4 && memcmp(g_mock_seen[0], "a\0b\xFF", 4) == 0);
+
+    /* A refusal: its reason and its length, the length alone where the reason does not fit, never 0. */
+    mock_answers(RAVINE_INVALID_INPUT, "reserved", NULL);
+    n = ravine_linux_text_check(RAVINE_TEXT_GUEST_PATH, U8(".ravine/x"), 9, out, sizeof out);
+    CHECK(n == 8 && memcmp(out, "reserved", 8) == 0 && untouched(out + 8, sizeof out - 8));
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_host_text_check(RAVINE_TEXT_GUEST_PATH, U8(".ravine/x"), 9, out, 8) == 8);
+    CHECK(memcmp(out, "reserved", 8) == 0 && untouched(out + 8, sizeof out - 8));
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_GUEST_PATH, U8(".ravine/x"), 9, out, 7) == 8);
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_GUEST_PATH, U8(".ravine/x"), 9, out, 3) == 8);
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_GUEST_PATH, U8(".ravine/x"), 9, out, 0) == 8);
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_GUEST_PATH, U8(".ravine/x"), 9, NULL, 0) == 8);
+    CHECK(untouched(out, sizeof out));
+    /* A refusal that gives no reason, and a failure of any other kind, are not "valid" either. */
+    mock_answers(RAVINE_INVALID_INPUT, NULL, NULL);
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_ENV_VAR, U8("x"), 1, out, sizeof out) == UINT64_MAX);
+    mock_answers(RAVINE_INVALID_INPUT, "", NULL);
+    CHECK(ravine_linux_text_check(RAVINE_TEXT_ENV_VAR, U8("x"), 1, out, sizeof out) == UINT64_MAX);
+    mock_answers(RAVINE_INVALID_ARGUMENT, "unknown kind", NULL);
+    CHECK(ravine_linux_text_check(0, U8("x"), 1, out, sizeof out) == UINT64_MAX && g_mock_seen_kind == 0);
+    mock_answers(RAVINE_OUT_OF_MEMORY, NULL, NULL);
+    CHECK(ravine_host_text_check(RAVINE_TEXT_ENV_VAR, U8("x"), 1, NULL, 0) == UINT64_MAX);
+    CHECK(untouched(out, sizeof out) && atomic_load(&g_mock_live_bufs) == 0);
+
+    /* hosts_infer_name: the name whole, or nothing. */
+    mock_answers(RAVINE_OK, NULL, "atlas");
+    n = ravine_linux_hosts_infer_name(U8("me@atlas.example.com"), 20, out, sizeof out);
+    CHECK(n == 5 && memcmp(out, "atlas", 5) == 0 && untouched(out + 5, sizeof out - 5));
+    CHECK(mock_saw(0, "me@atlas.example.com"));
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_host_hosts_infer_name(U8("me@atlas.example.com"), 20, out, 5) == 5 && memcmp(out, "atlas", 5) == 0);
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_linux_hosts_infer_name(U8("me@atlas.example.com"), 20, out, 4) == 0 && untouched(out, sizeof out));
+    CHECK(ravine_linux_hosts_infer_name(NULL, 0, out, sizeof out) == 5 && mock_saw(0, ""));
+    memset(out, 0xAA, sizeof out);
+    mock_answers(RAVINE_OK, NULL, NULL);
+    CHECK(ravine_linux_hosts_infer_name(U8("!!!"), 3, out, sizeof out) == 0);
+    mock_answers(RAVINE_OK, NULL, "");
+    CHECK(ravine_linux_hosts_infer_name(U8("!!!"), 3, out, sizeof out) == 0);
+    mock_answers(RAVINE_INVALID_INPUT, "not a target", NULL);
+    CHECK(ravine_linux_hosts_infer_name(U8("!!!"), 3, out, sizeof out) == 0);
+    CHECK(untouched(out, sizeof out) && atomic_load(&g_mock_live_bufs) == 0);
+
+    /* version_info */
+    mock_answers(RAVINE_OK, NULL, version);
+    n = ravine_linux_version_info(out, sizeof out);
+    CHECK(n == version_len && memcmp(out, version, version_len) == 0 && untouched(out + n, sizeof out - n));
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_host_version_info(out, version_len) == version_len);
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_linux_version_info(out, version_len - 1u) == 0 && ravine_linux_version_info(out, 4) == 0);
+    mock_answers(RAVINE_OUT_OF_MEMORY, "no memory", NULL);
+    CHECK(ravine_linux_version_info(out, sizeof out) == 0);
+    CHECK(untouched(out, sizeof out) && atomic_load(&g_mock_live_bufs) == 0);
+
+    /* extension_files_check: as text_check, with the refusal as JSON. */
+    mock_answers(RAVINE_OK, NULL, NULL);
+    CHECK(ravine_linux_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, out, sizeof out) == 0);
+    CHECK(mock_saw(0, "/e/ext.json") && mock_saw(1, manifest) && untouched(out, sizeof out));
+    CHECK(ravine_host_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, NULL, 0) == 0);
+    mock_answers(RAVINE_INVALID_INPUT, refusal, NULL);
+    n = ravine_linux_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, out, sizeof out);
+    CHECK(n == refusal_len && memcmp(out, refusal, refusal_len) == 0 && untouched(out + n, sizeof out - n));
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_host_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, out, 4) == refusal_len);
+    CHECK(ravine_linux_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, out, refusal_len - 1u) == refusal_len);
+    CHECK(ravine_linux_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, NULL, 0) == refusal_len);
+    CHECK(untouched(out, sizeof out));
+    mock_answers(RAVINE_INVALID_INPUT, NULL, NULL);
+    CHECK(ravine_linux_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, out, sizeof out) == UINT64_MAX);
+    mock_answers(RAVINE_INVALID_ARGUMENT, "not a path", NULL);
+    CHECK(ravine_linux_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, out, sizeof out) == UINT64_MAX);
+    CHECK(untouched(out, sizeof out) && atomic_load(&g_mock_live_bufs) == 0);
+
+    /* extension_refusal_about: the sentence whole, or nothing. */
+    mock_answers(RAVINE_OK, NULL, about);
+    n = ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, U8("presets.hosts[0]"), 16, out, sizeof out);
+    CHECK(n == about_len && memcmp(out, about, about_len) == 0 && untouched(out + n, sizeof out - n));
+    CHECK(mock_saw(0, "acme.json") && mock_saw(1, manifest) && mock_saw(2, "badHost") && mock_saw(3, "presets.hosts[0]"));
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_host_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, NULL, 0, out, about_len) == about_len);
+    CHECK(mock_saw(3, ""));
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, U8(""), 0, out, about_len - 1u) == 0);
+    mock_answers(RAVINE_OK, NULL, NULL);
+    CHECK(ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("unknownReason"), 13, U8(""), 0, out, sizeof out) == 0);
+    mock_answers(RAVINE_INVALID_ARGUMENT, "not UTF-8", NULL);
+    CHECK(ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, U8(""), 0, out, sizeof out) == 0);
+    CHECK(untouched(out, sizeof out) && atomic_load(&g_mock_live_bufs) == 0);
+
+    /* From several threads at once, refused and then accepted: every answer is whole, and every
+     * buffer the library handed out is given back. */
+    g_mock_record = false;
+    for (uintptr_t refused = 0; refused < 2; refused++) {
+        if (refused) mock_answers(RAVINE_INVALID_INPUT, "reserved", NULL);
+        else mock_answers(RAVINE_OK, NULL, "atlas");
+        enum { RACERS = 4 };
+        pthread_t racers[RACERS];
+        uint32_t racing = 0;
+        int calls_at_start = atomic_load(&g_mock_client_calls);
+        atomic_store(&g_race_go, 0);
+        atomic_store(&g_race_bad, 0);
+        for (; racing < RACERS; racing++) {
+            if (pthread_create(&racers[racing], NULL, client_wrapper_racer, (void *)refused) != 0) break;
+        }
+        CHECK(racing == RACERS);
+        atomic_store(&g_race_go, 1);
+        for (uint32_t i = 0; i < racing; i++) pthread_join(racers[i], NULL);
+        CHECK(atomic_load(&g_race_bad) == 0);
+        CHECK(atomic_load(&g_mock_client_calls) - calls_at_start == (int)racing * 300 * 5);
+        CHECK(atomic_load(&g_mock_live_bufs) == 0);
+    }
+    g_mock_record = true;
+    mock_answers(RAVINE_OK, NULL, "atlas");
+    int calls_before = atomic_load(&g_mock_client_calls);
+#endif
+
+    /* What no build takes: a length without bytes, or a place of some size that is no place. The
+     * library is not asked. */
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_linux_text_check(UINT32_MAX, U8("x"), 1, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_linux_text_check((uint32_t)INT32_MAX + 1u, U8("x"), 1, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_linux_text_check(1, NULL, 5, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_host_text_check(1, U8("FOO"), 3, NULL, 16) == UINT64_MAX);
+    CHECK(ravine_linux_hosts_infer_name(NULL, 5, out, sizeof out) == 0);
+    CHECK(ravine_linux_hosts_infer_name(U8("me@dev.example.com"), 18, NULL, sizeof out) == 0);
+    CHECK(ravine_host_hosts_infer_name(U8("me@dev.example.com"), 18, out, 0) == 0);
+    CHECK(ravine_linux_version_info(NULL, sizeof out) == 0 && ravine_host_version_info(out, 0) == 0);
+    CHECK(ravine_linux_version_info(NULL, 0) == 0);
+    CHECK(ravine_linux_extension_files_check(NULL, 3, U8(manifest), manifest_len, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_linux_extension_files_check(U8("/e/ext.json"), 11, NULL, 3, out, sizeof out) == UINT64_MAX);
+    CHECK(ravine_host_extension_files_check(U8("/e/ext.json"), 11, U8(manifest), manifest_len, NULL, sizeof out) == UINT64_MAX);
+    CHECK(ravine_linux_extension_refusal_about(
+        NULL, 2, U8(manifest), manifest_len, U8("badHost"), 7, U8(""), 0, out, sizeof out) == 0);
+    CHECK(ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, NULL, 2, U8("badHost"), 7, U8(""), 0, out, sizeof out) == 0);
+    CHECK(ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, NULL, 7, U8(""), 0, out, sizeof out) == 0);
+    CHECK(ravine_linux_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, NULL, 1, out, sizeof out) == 0);
+    CHECK(ravine_host_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, U8(""), 0, NULL, sizeof out) == 0);
+    CHECK(ravine_host_extension_refusal_about(
+        U8("acme.json"), 9, U8(manifest), manifest_len, U8("badHost"), 7, U8(""), 0, out, 0) == 0);
+    CHECK(untouched(out, sizeof out));
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    CHECK(atomic_load(&g_mock_client_calls) == calls_before && atomic_load(&g_mock_live_bufs) == 0);
+    mock_answers(RAVINE_OK, NULL, NULL);
+#endif
+}
+
+#undef U8
 
 static void test_open_events(void) {
     int32_t fd = ravine_host_open_events();
@@ -2272,6 +3725,15 @@ int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--cloexec-stdio") == 0) {
         return subproc_cloexec_stdio(argv[2]);
     }
+    if (argc == 4 && strcmp(argv[1], "--history") == 0) {
+        return subproc_history(argv[2], argv[3]);
+    }
+
+    const char *session_bus = getenv("DBUS_SESSION_BUS_ADDRESS");
+    g_no_sleep_watch = !session_bus || session_bus[0] == '\0';
+#if !defined(__linux__)
+    g_no_sleep_watch = true;
+#endif
 
     int wake[2] = { -1, -1 };
     CHECK(rv_linux_pipe_cloexec(wake) == 0);
@@ -2288,17 +3750,24 @@ int main(int argc, char **argv) {
 } while (0)
 
     RUN_TEST(test_abi_and_wgsl_parity());
+    RUN_TEST(test_abi_full_parity());
     RUN_TEST(test_event_ring_and_wake(wake[0], wake[1]));
+    RUN_TEST(test_lifecycle_events(wake[0]));
     RUN_TEST(test_secret_buffer());
     RUN_TEST(test_text_pane());
+    RUN_TEST(test_text_pane_styled());
     RUN_TEST(test_sigusr1_dump());
     RUN_TEST(test_recipe_basic_and_tail());
     RUN_TEST(test_recipe_timeouts_and_deadline());
+    RUN_TEST(test_recipe_stop());
     RUN_TEST(test_recipe_fork_race());
     RUN_TEST(test_recipe_emfile_starvation());
     RUN_TEST(test_preview_protocol_and_lifecycle());
     RUN_TEST(test_desktop_host_misc());
     RUN_TEST(test_audit_regressions());
+    RUN_TEST(test_unconnected_engine());
+    RUN_TEST(test_client_wrappers());
+    RUN_TEST(test_history_height());
     RUN_TEST(test_open_events());
 
     close(wake[0]);

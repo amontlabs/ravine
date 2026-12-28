@@ -21,6 +21,15 @@ Package {
             libs: ["ravine_client"]
             frameworks: ["AppKit", "CoreServices", "CoreText", "Network", "QuartzCore", "WebKit"]
         }
+        // `linux/` holds the same entry points for the Linux desktop host, named `ravine_host_*`.
+        // `linux/README.md` says what a Linux build still needs before it links.
+        linux: Link {
+            c_sources: ["linux/shell_shim_linux.c", "linux/recipe_linux.c", "linux/secret_linux.c", "linux/text_pane_linux.c", "linux/preview_linux.c"]
+            include_dirs: ["linux"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror", "-DRAVINE_LINUX_WITH_CLIENT=1"]
+            lib_dirs: ["lib"]
+            libs: ["ravine_client", "pthread", "dl", "m"]
+        }
     }
     deps: [
         Dep {

@@ -2,15 +2,19 @@
  * shell_shim_linux.c: Linux desktop host shim core (ui-blood/linux/).
  *
  * Implements:
- *   - Bounded 256-entry event ring buffer with appearance coalescing, must-arrive eviction,
- *     and wake descriptor (eventfd on Linux, pipe fallback on POSIX)
+ *   - Bounded 256-entry event ring buffer with appearance and sleep/wake/active coalescing,
+ *     must-arrive eviction, and wake descriptor (eventfd on Linux, pipe fallback on POSIX)
  *   - Async-signal-safe SIGUSR1 handler + main-thread 0600 O_NOFOLLOW fstat-verified
  *     1-second rate-limited JSONL state dump (strictly no secrets or user text)
  *   - org.freedesktop.portal.Settings (color-scheme, contrast, reduced-motion) and
  *     org.kde.StatusNotifierItem tray bridge via runtime dlopen("libsystemd.so.0") with
  *     clean headless fallback
+ *   - org.freedesktop.login1 PrepareForSleep watcher on the system bus (same dlopen, own thread)
+ *     and the sleep/wake/active hooks the windowing host and the tests call
  *   - Detached ravine-engine launcher (setsid, lock check, private 0600 log, env whitelist,
- *     and ravine_launcher_resolve wire JSON / direct libravine_client hooks when linked)
+ *     and ravine_launcher_resolve wire JSON / direct libravine_client hooks when linked), the
+ *     unconnected-engine handle behind engine_answered / stop_unconnected_engine
+ *   - Buffer-safe wrappers over the stateless libravine_client checks
  *   - Font directory registration (dlopen libfontconfig.so.1 on Linux), custom WGSL materials
  *     registration hook, XDG folders/prefs persistence, wall clock, and keyboard layout probe
  */
@@ -38,6 +42,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <float.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
@@ -400,32 +405,48 @@ void rv_linux_wake_signal_async_safe(void) {
     }
 }
 
+/* An appearance replaces a trailing appearance, and consecutive sleep/wake/active notices coalesce,
+ * so a queue nobody reads does not fill with duplicates. On overflow, critical events (quit, closed
+ * preview, finished recipe) and sleep/wake/active events evict the oldest ordinary event first, and
+ * fall back to the oldest sleep/wake/active event: neither a critical event nor a fresh transition
+ * is dropped, and a quit is never evicted. */
 static bool must_arrive(uint32_t kind) {
     return kind == RAVINE_LINUX_QUIT ||
            kind == RAVINE_LINUX_PREVIEW_CLOSED ||
            kind == RAVINE_LINUX_RECIPE_DONE;
 }
 
-static void evict_locked(void) {
+static bool is_lifecycle(uint32_t kind) {
+    return kind == RAVINE_LINUX_WILL_SLEEP ||
+           kind == RAVINE_LINUX_DID_WAKE ||
+           kind == RAVINE_LINUX_BECAME_ACTIVE;
+}
+
+static bool evict_matching_locked(bool include_lifecycle) {
     uint32_t gone = 0;
-    while (gone < g_count && must_arrive(g_events[(g_first + gone) % EVENT_CAP].kind)) {
+    while (gone < g_count) {
+        uint32_t k = g_events[(g_first + gone) % EVENT_CAP].kind;
+        if (!must_arrive(k) && (include_lifecycle || !is_lifecycle(k))) break;
         gone++;
     }
-    if (gone == g_count) return;
+    if (gone == g_count) return false;
     for (uint32_t i = gone; i + 1 < g_count; i++) {
         g_events[(g_first + i) % EVENT_CAP] = g_events[(g_first + i + 1) % EVENT_CAP];
     }
     g_count--;
+    return true;
 }
 
 bool rv_linux_push_locked(uint32_t kind, uint64_t arg) {
-    if (g_count == EVENT_CAP && must_arrive(kind)) {
-        evict_locked();
+    if (g_count > 0) {
+        uint32_t last = (g_first + g_count + EVENT_CAP - 1u) % EVENT_CAP;
+        if (g_events[last].kind == kind && (kind == RAVINE_LINUX_APPEARANCE || is_lifecycle(kind))) {
+            g_events[last].arg = arg;
+            return true;
+        }
     }
-    uint32_t last = (g_first + g_count + EVENT_CAP - 1u) % EVENT_CAP;
-    if (g_count > 0 && kind == RAVINE_LINUX_APPEARANCE && g_events[last].kind == kind) {
-        g_events[last].arg = arg;
-        return true;
+    if (g_count == EVENT_CAP && (must_arrive(kind) || is_lifecycle(kind))) {
+        if (!evict_matching_locked(false)) (void)evict_matching_locked(true);
     }
     if (g_count < EVENT_CAP) {
         uint32_t at = (g_first + g_count++) % EVENT_CAP;
@@ -496,6 +517,9 @@ static bool     g_portal_dark = false;
 static bool     g_portal_more_contrast = false;
 static bool     g_portal_less_motion = false;
 static uint32_t g_quit_choice = 0;
+/* The Overview history split: no height kept is 0, and it is used only once history_auto is false. */
+static double   g_history_height = 0.0;
+static bool     g_history_auto = true;
 static bool     g_prefs_loaded = false;
 
 static RavineLinuxTrayState g_tray = {
@@ -550,6 +574,44 @@ static void mkdir_parent_private(const char *path) {
     }
 }
 
+/* Reads digits[.digits][e[+-]digits] whatever the locale is, which strtod does not: false for
+ * anything else. Nine significant digits, as save_prefs writes them, give back the same float. */
+static bool parse_plain_decimal(const char *s, double *out) {
+    double mantissa = 0.0;
+    int scale = 0;
+    bool any = false, dot = false;
+    for (; (*s >= '0' && *s <= '9') || (*s == '.' && !dot); s++) {
+        if (*s == '.') {
+            dot = true;
+            continue;
+        }
+        any = true;
+        if (mantissa < 1e17) {
+            mantissa = mantissa * 10.0 + (double)(*s - '0');
+            if (dot) scale--;
+        } else if (!dot) {
+            scale++;
+        }
+    }
+    if (!any) return false;
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        bool neg = (*s == '-');
+        if (*s == '-' || *s == '+') s++;
+        if (*s < '0' || *s > '9') return false;
+        int exp10 = 0;
+        for (; *s >= '0' && *s <= '9'; s++) {
+            if (exp10 < 10000) exp10 = exp10 * 10 + (*s - '0');
+        }
+        scale += neg ? -exp10 : exp10;
+    }
+    if (*s != '\0') return false;
+    for (; scale > 0 && isfinite(mantissa); scale--) mantissa *= 10.0;
+    for (; scale < 0 && mantissa > 0.0; scale++) mantissa /= 10.0;
+    *out = mantissa;
+    return true;
+}
+
 static void load_prefs_once(void) {
     if (g_prefs_loaded) return;
     g_prefs_loaded = true;
@@ -582,6 +644,12 @@ static void load_prefs_once(void) {
             for (uint32_t i = 0; i < 3; i++) {
                 if (strcmp(v, QUIT_NAMES[i]) == 0) g_quit_choice = i;
             }
+        } else if (strncmp(line, "history_height=", 15) == 0) {
+            double h = 0.0;
+            g_history_height = parse_plain_decimal(line + 15, &h) ? h : 0.0;
+        } else if (strncmp(line, "history_auto=", 13) == 0) {
+            /* Anything but a plain false leaves the height automatic. */
+            g_history_auto = strcmp(line + 13, "false") != 0;
         }
         line = nl ? nl + 1 : NULL;
     }
@@ -602,6 +670,23 @@ static void save_prefs(void) {
     int bn = snprintf(body, sizeof body, "appearance=%s\nquit_behavior=%s\n",
                       LOOK_NAMES[g_look < 3 ? g_look : 0],
                       QUIT_NAMES[g_quit_choice < 3 ? g_quit_choice : 0]);
+    if (bn > 0 && (size_t)bn < sizeof body && g_history_height > 0.0 && isfinite(g_history_height)) {
+        /* %g writes the decimal point of the locale, which may be more than one byte: whatever
+         * stands between the digits becomes a '.', so that the file reads the same everywhere. */
+        char raw[48], num[48];
+        snprintf(raw, sizeof raw, "%.9g", g_history_height);
+        size_t nn = 0;
+        for (size_t i = 0; raw[i] != '\0' && nn + 1 < sizeof num; i++) {
+            char c = raw[i];
+            bool plain = (c >= '0' && c <= '9') || c == 'e' || c == 'E' || c == '+' || c == '-';
+            if (plain) num[nn++] = c;
+            else if (nn == 0 || num[nn - 1] != '.') num[nn++] = '.';
+        }
+        num[nn] = '\0';
+        int hn = snprintf(body + bn, sizeof body - (size_t)bn, "history_height=%s\nhistory_auto=%s\n",
+                          num, g_history_auto ? "true" : "false");
+        bn = (hn > 0) ? bn + hn : -1;
+    }
     bool ok = false;
     if (bn > 0 && (size_t)bn < sizeof body) {
         ssize_t wr = write(fd, body, (size_t)bn);
@@ -641,6 +726,11 @@ typedef int (*FnSdBusMsgExit)(sd_bus_message *m);
 typedef int (*FnSdBusMsgReadBasic)(sd_bus_message *m, char type, void *p);
 typedef sd_bus_message *(*FnSdBusMsgUnref)(sd_bus_message *m);
 typedef void (*FnSdBusErrorFree)(RvSdBusError *e);
+typedef int (*FnSdBusOpenSystem)(sd_bus **ret);
+typedef int (*RvSdBusHandler)(sd_bus_message *m, void *userdata, RvSdBusError *ret_error);
+typedef int (*FnSdBusAddMatch)(sd_bus *bus, void **slot, const char *match, RvSdBusHandler cb, void *userdata);
+typedef int (*FnSdBusProcess)(sd_bus *bus, sd_bus_message **ret);
+typedef int (*FnSdBusWait)(sd_bus *bus, uint64_t timeout_usec);
 
 typedef struct {
     bool                 probed;
@@ -653,6 +743,12 @@ typedef struct {
     FnSdBusMsgReadBasic  read_basic;
     FnSdBusMsgUnref      msg_unref;
     FnSdBusErrorFree     error_free;
+    /* What the sleep watcher needs besides: all four are there, or `can_watch` is false. */
+    bool                 can_watch;
+    FnSdBusOpenSystem    open_system;
+    FnSdBusAddMatch      add_match;
+    FnSdBusProcess       process;
+    FnSdBusWait          wait;
 } SdBusApi;
 
 static SdBusApi g_sdbus = { 0 };
@@ -683,6 +779,10 @@ static bool ensure_sdbus(void) {
         dlclose(lib);
         return false;
     }
+    g_sdbus.can_watch = load_sdbus_sym(lib, "sd_bus_open_system", &g_sdbus.open_system)
+                     && load_sdbus_sym(lib, "sd_bus_add_match", &g_sdbus.add_match)
+                     && load_sdbus_sym(lib, "sd_bus_process", &g_sdbus.process)
+                     && load_sdbus_sym(lib, "sd_bus_wait", &g_sdbus.wait);
     g_sdbus.lib = lib;
     return true;
 }
@@ -793,6 +893,86 @@ void ravine_linux_tray_state(RavineLinuxTrayState *out) {
 
 void ravine_linux_tray_activate(void) {
     (void)ravine_linux_push_event(RAVINE_LINUX_STATUS_ITEM, 0u);
+}
+
+bool rv_linux_more_contrast(void) {
+    return g_portal_more_contrast;
+}
+
+/* --------------------------------------------------------------------------
+ * Sleep, wake and activation
+ * -------------------------------------------------------------------------- */
+
+static bool         g_app_active = false;
+static _Atomic bool g_sleep_watch_on = false;
+
+void ravine_linux_note_sleep(bool going_to_sleep) {
+    (void)ravine_linux_push_event(going_to_sleep ? RAVINE_LINUX_WILL_SLEEP : RAVINE_LINUX_DID_WAKE, 0u);
+}
+
+void ravine_linux_note_app_active(bool active) {
+    rv_linux_lock();
+    bool came_forward = active && !g_app_active;
+    g_app_active = active;
+    if (came_forward) (void)rv_linux_push_locked(RAVINE_LINUX_BECAME_ACTIVE, 0u);
+    rv_linux_unlock();
+}
+
+bool ravine_linux_sleep_watch_active(void) {
+    return atomic_load_explicit(&g_sleep_watch_on, memory_order_acquire);
+}
+
+#if defined(__linux__)
+/* logind says PrepareForSleep(true) before the machine sleeps and PrepareForSleep(false) once it woke. */
+static int on_prepare_for_sleep(sd_bus_message *m, void *userdata, RvSdBusError *ret_error) {
+    (void)userdata;
+    (void)ret_error;
+    int going = 0;
+    if (g_sdbus.read_basic(m, 'b', &going) >= 0) ravine_linux_note_sleep(going != 0);
+    return 0;
+}
+
+/* Holds a connection of its own to the system bus, which no other thread touches, until the bus goes. */
+static void *sleep_watch_thread(void *arg) {
+    (void)arg;
+    sigset_t all;
+    sigfillset(&all);
+    (void)pthread_sigmask(SIG_BLOCK, &all, NULL);
+
+    sd_bus *bus = NULL;
+    if (g_sdbus.open_system(&bus) < 0 || !bus) return NULL;
+    int r = g_sdbus.add_match(
+        bus, NULL,
+        "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',"
+        "interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+        on_prepare_for_sleep, NULL);
+    if (r >= 0) {
+        atomic_store_explicit(&g_sleep_watch_on, true, memory_order_release);
+        for (;;) {
+            r = g_sdbus.process(bus, NULL);
+            if (r > 0) continue;
+            if (r == 0) r = g_sdbus.wait(bus, UINT64_MAX);
+            if (r < 0 && r != -EINTR) break;
+        }
+        atomic_store_explicit(&g_sleep_watch_on, false, memory_order_release);
+    }
+    g_sdbus.unref(bus);
+    return NULL;
+}
+#endif
+
+/* Starts the PrepareForSleep watcher where there is a desktop session and a libsystemd to load. Called
+ * once, on the main thread, after ensure_sdbus: the thread only reads what that resolved. */
+static void start_sleep_watch(void) {
+#if defined(__linux__)
+    if (!ensure_sdbus() || !g_sdbus.can_watch) return;
+    pthread_t thr;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return;
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    (void)pthread_create(&thr, &attr, sleep_watch_thread, NULL);
+    pthread_attr_destroy(&attr);
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -1048,6 +1228,7 @@ static uint32_t install_menus_internal(int32_t wake_fd, bool is_eventfd) {
     install_sigusr1_once();
     load_prefs_once();
     (void)ravine_linux_portal_refresh(NULL);
+    start_sleep_watch();
     push_appearance();
     return 1;
 }
@@ -1778,6 +1959,26 @@ void ravine_linux_keep_quit_choice(uint32_t choice) {
     save_prefs();
 }
 
+float ravine_linux_history_height(float fallback) {
+    load_prefs_once();
+    if (g_history_auto) return fallback;
+    double h = g_history_height;
+    /* Nine digits can stand a hair above the float they were written from, as FLT_MAX's do: what
+     * rounds to the largest float is the largest float. */
+    if (h > (double)FLT_MAX && h < (double)FLT_MAX * (1.0 + 0x1p-25)) h = (double)FLT_MAX;
+    if (!isfinite(h) || h <= 0.0 || h > (double)FLT_MAX) return fallback;
+    float f = (float)h;
+    return isfinite(f) && f > 0.0f ? f : fallback;
+}
+
+void ravine_linux_set_history_height(float h) {
+    if (!isfinite(h) || h <= 0.0f) return;
+    load_prefs_once();
+    g_history_height = (double)h;
+    g_history_auto = false;
+    save_prefs();
+}
+
 /* --------------------------------------------------------------------------
  * Detached ravine-engine launcher (setsid + ravine_launcher_resolve protocol)
  * -------------------------------------------------------------------------- */
@@ -1864,20 +2065,96 @@ size_t ravine_linux_launcher_resolve_request(
     return ok ? pos : 0;
 }
 
+/* An engine this process started. Its reaper thread owns it and frees it; g_launched_engine points at
+ * it only while it has not answered, and is read and cleared under g_engine_lock alone. */
+typedef struct {
+    pid_t pid;
+    bool  reaped;
+} EngineChild;
+
+static pthread_mutex_t g_engine_lock = PTHREAD_MUTEX_INITIALIZER;
+static EngineChild    *g_launched_engine = NULL;
+
+/* With g_engine_lock held: true once `box` is waited for, false while its process still runs. The PID
+ * is waited for once, here, so that nothing signals or waits for a process that took it over. */
+static bool reap_engine_child_locked(EngineChild *box) {
+    if (!box || box->reaped || box->pid <= 0) return true;
+    pid_t rc;
+    do {
+        rc = waitpid(box->pid, NULL, WNOHANG);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0) return false;
+    if (rc > 0 || errno == ECHILD) {
+        box->reaped = true;
+        if (g_launched_engine == box) g_launched_engine = NULL;
+        return true;
+    }
+    return false;
+}
+
 static void *engine_reaper(void *arg) {
-    pid_t pid = (pid_t)(intptr_t)arg;
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    EngineChild *box = (EngineChild *)arg;
+    /* Waits for its end and leaves it unwaited for: the PID stays its own until the lock is held. */
+    for (;;) {
+        siginfo_t info;
+        memset(&info, 0, sizeof info);
+        if (waitid(P_PID, (id_t)box->pid, &info, WEXITED | WNOWAIT) == 0 || errno != EINTR) break;
+    }
+    /* It has ended by now. Where waitid could not say so, its end is looked for until it comes. */
+    for (;;) {
+        (void)pthread_mutex_lock(&g_engine_lock);
+        bool gone = reap_engine_child_locked(box);
+        (void)pthread_mutex_unlock(&g_engine_lock);
+        if (gone) break;
+        rv_linux_sleep_ms(50);
+    }
+    free(box);
     return NULL;
 }
 
-static void spawn_reaper_thread(pid_t pid) {
+/* Remembers the engine just started as the unconnected one, and has a thread wait for its end. */
+static void track_engine_child(pid_t pid) {
+    EngineChild *box = calloc(1, sizeof *box);
+    if (!box) return;
+    box->pid = pid;
+    (void)pthread_mutex_lock(&g_engine_lock);
+    g_launched_engine = box;
+    (void)pthread_mutex_unlock(&g_engine_lock);
+
     pthread_t thr;
     pthread_attr_t attr;
+    bool started = false;
     if (pthread_attr_init(&attr) == 0) {
         (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        (void)pthread_create(&thr, &attr, engine_reaper, (void *)(intptr_t)pid);
+        started = (pthread_create(&thr, &attr, engine_reaper, box) == 0);
         pthread_attr_destroy(&attr);
     }
+    if (!started) {
+        /* Nothing will wait for it: it is not kept, so that no stop signals a PID nobody holds. */
+        (void)pthread_mutex_lock(&g_engine_lock);
+        if (g_launched_engine == box) g_launched_engine = NULL;
+        (void)pthread_mutex_unlock(&g_engine_lock);
+        free(box);
+    }
+}
+
+void ravine_linux_engine_answered(void) {
+    (void)pthread_mutex_lock(&g_engine_lock);
+    g_launched_engine = NULL;
+    (void)pthread_mutex_unlock(&g_engine_lock);
+}
+
+uint32_t ravine_linux_stop_unconnected_engine(void) {
+    bool sent = false;
+    (void)pthread_mutex_lock(&g_engine_lock);
+    EngineChild *box = g_launched_engine;
+    g_launched_engine = NULL;
+    if (box && !reap_engine_child_locked(box)) {
+        /* The lock is still held, so the reaper cannot wait for it and free its PID meanwhile. */
+        sent = (kill(box->pid, SIGTERM) == 0);
+    }
+    (void)pthread_mutex_unlock(&g_engine_lock);
+    return sent ? 1u : 0u;
 }
 
 #ifdef RAVINE_LINUX_WITH_CLIENT
@@ -2113,6 +2390,11 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
     }
     if (env_is_yes(getenv("RAVINE_NO_AUTOSTART_ENGINE"))) return 0;
 
+    (void)pthread_mutex_lock(&g_engine_lock);
+    bool already_running = g_launched_engine != NULL && !reap_engine_child_locked(g_launched_engine);
+    (void)pthread_mutex_unlock(&g_engine_lock);
+    if (already_running) return 0;
+
     char data[PATH_MAX];
     memcpy(data, data_dir, data_dir_len);
     data[data_dir_len] = '\0';
@@ -2194,7 +2476,7 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
     ravine_buf_free(&plan_buf);
     ravine_buf_free(&sp_st.message);
     if (sp_st.code != RAVINE_OK || pid <= 0) return 0;
-    spawn_reaper_thread((pid_t)pid);
+    track_engine_child((pid_t)pid);
     return 1;
 #else
     if (!engine_lock_is_free(data)) return 0;
@@ -2377,8 +2659,116 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         return 0;
     }
-    spawn_reaper_thread(pid);
+    track_engine_child(pid);
     return 1;
+#endif
+}
+
+/* --------------------------------------------------------------------------
+ * Stateless libravine_client wrappers (no engine, no ravine_client_init, any thread)
+ * -------------------------------------------------------------------------- */
+
+#ifdef RAVINE_LINUX_WITH_CLIENT
+static uint64_t copy_buf(const RavineBuf *buf, uint8_t *out, size_t cap) {
+    if (!out || !buf->ptr || buf->len == 0 || buf->len > cap) return 0;
+    memcpy(out, buf->ptr, buf->len);
+    return (uint64_t)buf->len;
+}
+
+/* What a check answered: 0, the length of the refusal it wrote or would write, or UINT64_MAX. */
+static uint64_t refusal_of(RavineStatus st, uint8_t *out, size_t cap) {
+    uint64_t result = UINT64_MAX;
+    if (st.code == RAVINE_OK) {
+        result = 0;
+    } else if (st.code == (int32_t)RAVINE_INVALID_INPUT && st.message.ptr && st.message.len > 0) {
+        if (out && st.message.len <= cap) memcpy(out, st.message.ptr, st.message.len);
+        result = (uint64_t)st.message.len;
+    }
+    ravine_buf_free(&st.message);
+    return result;
+}
+#endif
+
+uint64_t ravine_linux_text_check(uint32_t kind, const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+    if (kind > (uint32_t)INT32_MAX || (!text && len > 0) || (!out && cap > 0)) return UINT64_MAX;
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    return refusal_of(
+        ravine_text_check((int32_t)kind, (RavineStr){ .ptr = (const char *)text, .len = len }), out, cap);
+#else
+    return UINT64_MAX;
+#endif
+}
+
+uint64_t ravine_linux_hosts_infer_name(const uint8_t *target, size_t len, uint8_t *out, size_t cap) {
+    if ((!target && len > 0) || !out || cap == 0) return 0;
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    RavineBuf name = { 0 };
+    RavineStatus st = ravine_hosts_infer_name((RavineStr){ .ptr = (const char *)target, .len = len }, &name);
+    uint64_t written = st.code == RAVINE_OK ? copy_buf(&name, out, cap) : 0;
+    ravine_buf_free(&name);
+    ravine_buf_free(&st.message);
+    return written;
+#else
+    return 0;
+#endif
+}
+
+uint64_t ravine_linux_version_info(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    RavineBuf info = { 0 };
+    RavineStatus st = ravine_version_info(&info);
+    uint64_t written = st.code == RAVINE_OK ? copy_buf(&info, out, cap) : 0;
+    ravine_buf_free(&info);
+    ravine_buf_free(&st.message);
+    return written;
+#else
+    return 0;
+#endif
+}
+
+uint64_t ravine_linux_extension_files_check(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    uint8_t *out, size_t cap) {
+    if ((!manifest_path && path_len > 0) || (!manifest_json && json_len > 0) || (!out && cap > 0)) {
+        return UINT64_MAX;
+    }
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    return refusal_of(
+        ravine_extension_files_check(
+            (RavineStr){ .ptr = (const char *)manifest_path, .len = path_len },
+            (RavineStr){ .ptr = (const char *)manifest_json, .len = json_len }),
+        out, cap);
+#else
+    return UINT64_MAX;
+#endif
+}
+
+uint64_t ravine_linux_extension_refusal_about(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    const uint8_t *reason, size_t reason_len,
+    const uint8_t *field, size_t field_len,
+    uint8_t *out, size_t cap) {
+    if ((!manifest_path && path_len > 0) || (!manifest_json && json_len > 0) ||
+        (!reason && reason_len > 0) || (!field && field_len > 0) || !out || cap == 0) {
+        return 0;
+    }
+#ifdef RAVINE_LINUX_WITH_CLIENT
+    RavineBuf about = { 0 };
+    RavineStatus st = ravine_extension_refusal_about(
+        (RavineStr){ .ptr = (const char *)manifest_path, .len = path_len },
+        (RavineStr){ .ptr = (const char *)manifest_json, .len = json_len },
+        (RavineStr){ .ptr = (const char *)reason, .len = reason_len },
+        (RavineStr){ .ptr = (const char *)field, .len = field_len },
+        &about);
+    uint64_t written = st.code == RAVINE_OK ? copy_buf(&about, out, cap) : 0;
+    ravine_buf_free(&about);
+    ravine_buf_free(&st.message);
+    return written;
+#else
+    return 0;
 #endif
 }
 
@@ -2404,4 +2794,30 @@ uint32_t ravine_host_key_char(uint32_t code) { return ravine_linux_key_char(code
 uint64_t ravine_host_folder(uint32_t which, uint8_t *out, size_t cap) { return ravine_linux_folder(which, out, cap); }
 uint32_t ravine_host_quit_choice(void) { return ravine_linux_quit_choice(); }
 void     ravine_host_keep_quit_choice(uint32_t choice) { ravine_linux_keep_quit_choice(choice); }
+float    ravine_host_history_height(float fallback) { return ravine_linux_history_height(fallback); }
+void     ravine_host_set_history_height(float h) { ravine_linux_set_history_height(h); }
 uint32_t ravine_host_start_engine(const uint8_t *data_dir, size_t data_dir_len) { return ravine_linux_start_engine(data_dir, data_dir_len); }
+void     ravine_host_engine_answered(void) { ravine_linux_engine_answered(); }
+uint32_t ravine_host_stop_unconnected_engine(void) { return ravine_linux_stop_unconnected_engine(); }
+uint64_t ravine_host_text_check(uint32_t kind, const uint8_t *text, size_t len, uint8_t *out, size_t cap) {
+    return ravine_linux_text_check(kind, text, len, out, cap);
+}
+uint64_t ravine_host_hosts_infer_name(const uint8_t *target, size_t len, uint8_t *out, size_t cap) {
+    return ravine_linux_hosts_infer_name(target, len, out, cap);
+}
+uint64_t ravine_host_version_info(uint8_t *out, size_t cap) { return ravine_linux_version_info(out, cap); }
+uint64_t ravine_host_extension_files_check(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    uint8_t *out, size_t cap) {
+    return ravine_linux_extension_files_check(manifest_path, path_len, manifest_json, json_len, out, cap);
+}
+uint64_t ravine_host_extension_refusal_about(
+    const uint8_t *manifest_path, size_t path_len,
+    const uint8_t *manifest_json, size_t json_len,
+    const uint8_t *reason, size_t reason_len,
+    const uint8_t *field, size_t field_len,
+    uint8_t *out, size_t cap) {
+    return ravine_linux_extension_refusal_about(
+        manifest_path, path_len, manifest_json, json_len, reason, reason_len, field, field_len, out, cap);
+}
