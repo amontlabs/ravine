@@ -20,12 +20,12 @@
     <script src="/theme.js" defer></script>
     <meta
       name="description"
-      content="Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, giving you reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch."
+      content="Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, so agents work with approval prompts off in reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch."
     />
     <meta property="og:title" content="Ravine" />
     <meta
       property="og:description"
-      content="Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, giving you reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch."
+      content="Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, so agents work with approval prompts off in reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://ravine.sh/" />
@@ -309,7 +309,7 @@
 
         <section class="band-two premise" id="model" aria-labelledby="premise-title">
           <h2 class="band-title premise-title" id="premise-title">Stop asking agents to police themselves</h2>
-          <p class="prose premise-body">Prompt instructions rely on <b>self-policing</b>. Auto-mode classifiers <b>guess</b> what to allow, interrupt work and can still be <b>tricked</b>. Hooks, allowlists, logs and keys live in the system the agent controls, so it can <b>read, tamper with or bypass</b> them.</p>
+          <p class="prose premise-body">Prompt instructions rely on <b>self-policing</b>. Auto-mode classifiers <b>guess</b> what to allow, interrupt work and can still be <b>tricked</b>. Hooks, allowlists, logs and keys live in the system the agent controls, so it can <b>read, tamper with or bypass</b> them. Ravine moves the agent into a computer of its own, with nothing of yours inside unless you put it there. You turn approval prompts off and write rules only for what leaves that computer.</p>
         </section>
 
         <section class="prims" id="features" aria-labelledby="prim-title">
@@ -320,7 +320,7 @@
                 <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><rect class="g-ink" x="1.75" y="2.5" width="12.5" height="8.5" rx="1.75" /><path class="g-wire" d="M8 11v2.5" /><path class="g-ink" d="M5.25 13.5h5.5" /></svg></span>
                 <h3 class="prim-name">Computers</h3>
               </div>
-              <p class="prose">Isolated macOS and Linux VMs built from plain-text recipes, managed from one app and CLI across your Mac and Linux servers. Agents get sudo and a dedicated display without touching your host files, ports or local network.</p>
+              <p class="prose">Isolated macOS and Linux VMs built from plain-text recipes, managed from one app and CLI across your Mac and Linux servers. Agents get sudo and a dedicated display without touching your host files, ports or local network, so two agents in separate computers can both run on port 3000 with their own local database.</p>
             </li>
             <li class="prim-cell" id="prim-02">
               <div class="prim-head">
@@ -334,7 +334,7 @@
                 <span class="prim-glyph-wrap" aria-hidden="true"><svg class="prim-glyph" viewBox="0 0 16 16"><path class="g-wire" d="M2 8h2.75M11.25 8H14" /><path class="g-ink" d="M8 2v2.75M8 11.25V14" /><circle class="g-bead" cx="8" cy="8" r="1.85" /></svg></span>
                 <h3 class="prim-name">Rules &amp; secrets</h3>
               </div>
-              <p class="prose">Rules match facts at the boundary to allow, hold for your approval or deny requests. Secrets never enter the VM; agents see only placeholders that Ravine swaps on the way out for permitted hosts and scrubs from replies.</p>
+              <p class="prose">Rules match facts at the boundary to allow, hold for your approval or deny requests, regardless of which command or script sends them. Secrets never enter the VM; agents see only placeholders that Ravine swaps on the way out for permitted hosts and scrubs from replies.</p>
             </li>
             <li class="prim-cell" id="prim-04">
               <div class="prim-head">

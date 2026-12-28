@@ -5,7 +5,9 @@ description: What Ravine is, where to start, and how these docs relate to the re
 
 # Ravine
 
-Ravine is an open-source Mac app and CLI for running AI agents inside isolated Linux computers you can rewind, fork and share. Instead of trusting an agent's summary of its work, Ravine records disk changes and network calls from outside the virtual machine so you can see what happened, recover from a bad run and add extensions on top.
+Ravine is an open-source Mac app and CLI for running AI agents with approval prompts off inside isolated Linux computers you can rewind and fork across your Mac and your own Linux servers.
+
+Set [network rules](/product/network-and-rules) outside the computer and attach [API keys](/product/secrets-and-signin) without putting their values inside it. Before a risky refactor or database migration, [take a checkpoint](/product/checkpoints-and-forks): if it goes wrong, restore the entire disk and inspect the [outside record](/product/record-and-receipts) of what changed and where the computer connected, or fork the checkpoint to run two versions in parallel on port `3000`.
 
 :::warning[Early preview]
 Ravine is in early development and has not had an outside security audit. Expect breaking changes without migrations between versions, and push anything you care about to Git or back it up outside Ravine.

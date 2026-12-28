@@ -17,7 +17,7 @@ const filmSources = [
 
 const HEADLINE = 'Isolated computers for agents, built on deterministic primitives.';
 const DESCRIPTION =
-  'Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, giving you reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch.';
+  'Ravine handles isolation, boundary enforcement, and an untamperable record outside the VM, so agents work with approval prompts off in reproducible computers you can rewind, fork, and share across Macs and Linux servers. On top of that core, its API and isolated extensions let teams build custom workflows without starting from scratch.';
 
 const parse = (source: string) => new DOMParser().parseFromString(source, 'text/html');
 const doc = parse(html);
@@ -84,7 +84,7 @@ describe('the home page', () => {
   it('frames why inside controls fail without repeating the primitives summary or eyebrow badges', () => {
     expect(text('#premise-title')).toEqual(['Stop asking agents to police themselves']);
     expect(text('#model .premise-body')).toEqual([
-      'Prompt instructions rely on self-policing. Auto-mode classifiers guess what to allow, interrupt work and can still be tricked. Hooks, allowlists, logs and keys live in the system the agent controls, so it can read, tamper with or bypass them.',
+      'Prompt instructions rely on self-policing. Auto-mode classifiers guess what to allow, interrupt work and can still be tricked. Hooks, allowlists, logs and keys live in the system the agent controls, so it can read, tamper with or bypass them. Ravine moves the agent into a computer of its own, with nothing of yours inside unless you put it there. You turn approval prompts off and write rules only for what leaves that computer.',
     ]);
     expect(text('#model .premise-body b')).toEqual(['self-policing', 'guess', 'tricked', 'read, tamper with or bypass']);
     expect(doc.querySelector('#model a, .position-tag')).toBeNull();

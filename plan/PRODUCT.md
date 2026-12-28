@@ -8,7 +8,7 @@ This page defines the **intended product** and is owned by the project owner. An
 
 Running AI agents directly on your machine encourages bad habits. You get bombarded with approval prompts, stop reading them, and eventually turn on full access while hoping nothing breaks. In Anthropic's [Claude Code study](https://claude.com/blog/auto-mode-default-in-claude-code) of 1,053 testers, human review caught only **13.6%** of planted dangerous commands, and Anthropic's auto-mode classifier still missed **11%**.
 
-Prompt instructions rely on self-policing. Classifiers guess what to allow and can still be tricked. Same-machine hooks, allowlists, logs and keys live inside the system the agent controls, where it can read, alter or bypass them. Plain VM tools isolate a shell and hide keys, yet they still leave you trusting an agent's summary of its work and give teams no way to share the burden of auditing what ran.
+Prompt instructions rely on self-policing. Classifiers guess what to allow and can still be tricked. Same-machine hooks, allowlists, logs and keys live inside the system the agent controls, where it can read, alter or bypass them. Host-process tools enforce kernel rules outside the agent, and some inject credentials or roll back a project folder, yet the agent still shares your kernel, ports and local databases with you and with every other agent, rules still have to list which of your files and commands it may use, and rolling back a folder leaves installed packages and system configuration behind. Plain VM tools isolate a shell, yet they still leave keys on disk or leave you trusting an agent's summary of its work and give teams no way to share the burden of auditing what happened.
 
 | | Probabilistic (guesses) | Deterministic (rules and facts) |
 |---|---|---|
@@ -21,11 +21,11 @@ Solo developers, open-source maintainers and small teams who want to give AI age
 
 ## The base layer and what sits on top
 
-Isolated virtual machines, off-computer secrets and outside network rules form the base layer. They let an agent run inside a computer with full access (`sudo`, packages, local databases, build tools, browsers) and every approval prompt turned off, while keeping your host files, host ports and local network out of reach.
+Isolated virtual machines, off-computer secrets and outside network rules form the base layer. They let an agent run inside a computer with full access (`sudo`, packages, local databases, build tools, browsers) and every approval prompt turned off, while keeping your host files, host ports and local network out of reach. Nothing of yours is inside a computer unless you put it there, so the only rules you write are for what crosses the boundary, regardless of which command or script sends the request.
 
 The product sits on top of that base:
 
-- **Solo daily work:** Spin up a Linux (and later macOS) computer from a plain-text recipe, connect your usual terminal, editor or coding agent over SSH, let it work without approval prompts, fork the whole machine for parallel or risky tries, rewind the entire computer when something breaks, and push a branch or open a PR under your boundary rules.
+- **Solo daily work:** Spin up a Linux (and later macOS) computer from a plain-text recipe, connect your usual terminal, editor or coding agent over SSH, let it work without approval prompts, fork the whole machine for parallel or risky tries (each with its own ports, local databases and display so runs never collide), rewind the entire computer when something breaks, and push a branch or open a PR under your boundary rules.
 - **Across your own machines:** Manage computers on your Mac and on your own Linux servers from the same Mac app and `ravine` CLI, using the same rules, secrets and outside record with no vendor cloud in between.
 - **Teams and reviews:** Share plain-text recipes so everyone starts from the same environment, share whole-computer checkpoints or forks, and export outside-recorded receipts showing what actually ran and changed on disk and over the network.
 - **Extensions on top of the record:** Ravine puts only the core primitives into the engine and leaves domain checks and guardrails to extensions that anyone can write and share (e.g. spend budgets, package-age checks, prompt-injection guards, claim-vs-reality audits or dry-running deploys in an offline fork). Because extensions can never widen access beyond what you confirmed at install or erase state, you can inspect and run someone else's extension without trusting it.
@@ -38,7 +38,7 @@ Peer virtual machines managed from one Mac app and CLI across your Mac and your 
 ### Outside record and receipts
 Ravine logs disk writes and network calls (including model calls on the wire) from outside the virtual machine as untamperable, hash-chained facts. It also collects process and command context from inside to help explain what happened, kept strictly separate and marked unverified since anything inside can be altered or spoofed.
 
-A receipt compares two checkpoints on a computer (or across a fork) and packages the outside-recorded facts, file changes and gaps so you, a teammate or another tool can verify what ran without relying on the agent's summary.
+A receipt compares two checkpoints on a computer (or across a fork) and packages the outside-recorded facts, file changes and gaps so you, a teammate or another tool can verify what changed on disk and over the network without relying on the agent's summary. Restoring a checkpoint leaves the outside record intact, so you can rewind a broken attempt and still investigate what happened.
 
 ### Rules and off-computer secrets
 Network modes (`open`, `limited`, `closed`) and boundary rules (`allow`, `hold`, `deny`, where deny beats hold and hold beats allow) run outside the computer. A held call pauses at the boundary until you approve or deny it, or until its hold window times out and denies the call while keeping the ask open.
