@@ -198,7 +198,15 @@ copy_fast() {
 }
 
 work=""
+stage_hdr_tmp=""
+stage_lib_tmp=""
 cleanup_tmp() {
+  if [[ -n "$stage_hdr_tmp" ]]; then
+    rm -f -- "$stage_hdr_tmp"
+  fi
+  if [[ -n "$stage_lib_tmp" ]]; then
+    rm -f -- "$stage_lib_tmp"
+  fi
   if [[ -n "$work" ]]; then
     rm -rf -- "$work"
   fi
@@ -380,10 +388,15 @@ fi
 # Blood keeps the results of tests that link no input over 16 MiB: with its debug symbols the library is larger.
 library_max=$((16 * 1024 * 1024))
 mkdir -p "$here/lib"
-copy_fast "$zig_out/include/ravine_client.h" "$here/lib/ravine_client.h"
-copy_fast "$zig_out/lib/libravine_client.a" "$here/lib/libravine_client.a.new"
-strip -S "$here/lib/libravine_client.a.new"
-mv -f -- "$here/lib/libravine_client.a.new" "$here/lib/libravine_client.a"
+stage_hdr_tmp="$(mktemp "$here/lib/.ravine_client.h.XXXXXX")"
+stage_lib_tmp="$(mktemp "$here/lib/.libravine_client.a.XXXXXX")"
+copy_fast "$zig_out/include/ravine_client.h" "$stage_hdr_tmp"
+mv -f -- "$stage_hdr_tmp" "$here/lib/ravine_client.h"
+stage_hdr_tmp=""
+copy_fast "$zig_out/lib/libravine_client.a" "$stage_lib_tmp"
+strip -S "$stage_lib_tmp"
+mv -f -- "$stage_lib_tmp" "$here/lib/libravine_client.a"
+stage_lib_tmp=""
 library_size="$(stat -f %z "$here/lib/libravine_client.a")"
 [[ "$library_size" -lt "$library_max" ]] || die "ui-blood/lib/libravine_client.a is $library_size bytes, and Blood caches no test over $library_max"
 echo "staged ui-blood/lib/libravine_client.a ($library_size bytes)"
