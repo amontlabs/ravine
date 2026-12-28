@@ -718,7 +718,7 @@ test "spine: real api.FilesImported decoding, decimal sizes, out-of-range needle
     fleet.hosts[0].computers[last_c].state = .Running
     sh.drafts.settle(0, .Some(HIST_A.clone()), 7, fleet.hosts[0].computers, [old_fail, new_fail])
     assert sh.drafts.forked_computer == .Some((0, 99, "api-refactor-3"))
-    sh.model = ravine.spine.build_model(sh.s, sh.host, sh.computer, sh.checkpoints, cp_rows, "parent-box", [imp_row.clone()], .Some(ssh_info_val), .Off, "/Users/me/.local/share/ravine/ssh_config", "/Users/me/.local/share/ravine", sh.drafts)
+    sh.model = ravine.spine.build_model(sh.s, sh.host, sh.computer, sh.checkpoints, cp_rows, "parent-box", [imp_row.clone()], .Some(ssh_info_val), .Off, "/Users/me/.local/share/ravine/ssh_config", "/Users/me/.local/share/ravine", sh.drafts, "Include \"/Users/me/.local/share/ravine/ssh/ravine.conf\"")
     assert sh.model.open_fork_label == "Open api-refactor-3"
     assert sh.model.ssh_command == "ssh -F \"/Users/me/.local/share/ravine/ssh_config\" api-refactor"
 
@@ -768,7 +768,18 @@ test "spine: real api.FilesImported decoding, decimal sizes, out-of-range needle
     sh.ssh_link = .Blocked
     scene.invalidate()
     let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_spine_harness)
-    assert spoken(scene, ssh_body.child("ssh_setup").child("include_box").child("line")) == "Include \"/Users/me/.local/share/ravine/ssh_config\""
+    assert spoken(scene, ssh_body.child("ssh_setup").child("include_box").child("line")) == "Include \"/Users/me/.local/share/ravine/ssh/ravine.conf\""
+    let copied = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .Blocked, sh.model, .CopySshInclude)
+    assert copied.msgs.len() == 1 && copied.msgs[0] is .Copy(line) && line == sh.model.ssh_include_line
+
+    // A path the engine refuses leaves no line to show or to copy, and says so.
+    sh.model.ssh_include_line = ""
+    scene.invalidate()
+    let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_spine_harness)
+    assert scene.rect_of(ssh_body.child("ssh_setup").child("include_box")) is .None
+    assert spoken(scene, ssh_body.child("ssh_setup").child("manual_why")) == ravine.copy.ONBOARDING_SSH_BAD_PATH
+    let refused = sh.drafts.apply(sh.s, 0, .Some(HIST_A.clone()), sh.computer, fleet.hosts[0].computers, [], sh.checkpoints, .None, .Blocked, sh.model, .CopySshInclude)
+    assert refused.msgs.is_empty()
 
     // History change AFTER fork appeared clears "Open api-refactor-3" immediately!
     let copy_drafts = sh.drafts.clone()
@@ -1210,6 +1221,13 @@ test "a computer is asked for with the server, the network and the copy picked, 
     assert spoken(scene, detail.child("sum")) == "ubuntu-26.04 · 1 package" && spoken(scene, detail.child("pkgs").child("v")) == "git 2.49.0"
     assert spoken(scene, detail.child("hosts").child("v")) == "api.github.com" && spoken(scene, detail.child("secrets").child("v")) == "GITHUB_TOKEN"
     assert scene.rect_of(form.child("server_pick")) is .Some(_)
+    // What each line says starts under the one above, and every section has its name over it in the same hand.
+    for line in ["pkgs", "hosts", "secrets"] {
+        let (key, value) = (scene.rect_of(detail.child(line).child("k")) ?? ui.Rect.zero(), scene.rect_of(detail.child(line).child("v")) ?? ui.Rect.zero())
+        assert key.w == 104.0 && value.x == key.right() + 8.0
+    }
+    assert spoken(scene, form.child("name").child("caption")) == "NAME" && spoken(scene, form.child("recipes").child("label")) == "STARTS FROM"
+    assert (scene.rect_of(form.child("name").child("caption")) ?? ui.Rect.zero()).h == (scene.rect_of(form.child("recipes").child("label")) ?? ui.Rect.zero()).h
     for i in 1..nh.fleet.hosts.len() { nh.fleet.hosts[i].is_followed = false }
     scene.invalidate()
     let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
@@ -1292,7 +1310,9 @@ test "new computer panel: dest control-byte check, CopyIn waits until copy finis
     nh.drafts.recipe_made = true
     assert nh.drafts.resolve_auto_open(nh.fleet, [], []) == .Some((0, 57)) && nh.drafts.name == ""
 
-    // The Linux image is said first while it is fetched; then why the recipe failed, and the 4th recipe on a second row.
+    // The Linux image is said while a set-up waits on it, and once that ended why it failed, whether or not the image still
+    // comes. The 4th recipe is on a second row.
+    nh.drafts.pending_open_host = .Some(0)
     let scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, 800.0)
     scene.prefer(.Instant)
     let shell = ui.FakeShell {}
@@ -1300,11 +1320,12 @@ test "new computer panel: dest control-byte check, CopyIn waits until copy finis
     let nc_card = ui.key("win").child("new_computer").child("middle").child("card")
     assert spoken(scene, nc_card.child("image").child("words").child("label")) == "Preparing Linux image"
     assert scene.rect_of(nc_card.child("failure")) is .None && strict_findings(scene) == ""
-    nh.image_label = ""
+    nh.drafts.pending_open_host = .None
     scene.invalidate()
     let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
     let rec_box = nc_card.child("form").child("scroll").child("recipes")
     assert spoken(scene, nc_card.child("failure").child("scroll").child("text")) == "exit 1: package foo not found"
+    assert scene.rect_of(nc_card.child("image")) is .None
     assert spoken(scene, rec_box.child("choices_wrap").index(1).index(3).child("r").child("action")) == "go-dev"
     assert strict_findings(scene) == ""
 }

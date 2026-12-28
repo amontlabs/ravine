@@ -399,18 +399,13 @@ pub fn brand_mark_18<Msg>(mut v: ui.View<Msg>, key: str, look: Look) {
 /// room, in the middle of the control: a rounded key keeps as much surface at each side of it.
 pub fn unseen_font() -> ui.Font { ui.Font.aligned(0.0, ui.FACE_REGULAR, .Center) }
 
-/// A raised key that shows `shown`, such as a shortcut, and that VoiceOver reads as `label`.
-pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, move msg: Msg, look: Look) {
-    optical_key_id(mut v, key, shown, label, 0u8, "", "", move msg, look)
-}
-
-/// Like `optical_key`, with extra VoiceOver `flags` (such as `ui.CHECKED`), optional `value`, and
-/// an optional explicit macOS `AXIdentifier` (`ax_id`).
+/// A raised key that shows `shown`, such as a shortcut, and that VoiceOver reads as `label`, with extra `flags` (such as
+/// `ui.CHECKED`), an optional `value`, and an optional `AXIdentifier` (`ax_id`).
 pub fn optical_key_id<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
     optical_key_with(mut v, key, shown, label, flags, value, ax_id, move msg, .None, look)
 }
 
-/// Like `optical_key`, for a card where Return does something else: while the keyboard is on the key, Return presses it.
+/// Like `optical_key_id`, for a card where Return does something else: while the keyboard is on the key, Return presses it.
 pub fn optical_key_first<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, shown: str, label: str, move msg: Msg, look: Look) {
     optical_key_with(mut v, key, shown, label, 0u8, "", "", msg.clone(), .Some(move msg), look)
 }
@@ -492,17 +487,12 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
     }
 }
 
-/// How wide `optical_pill` is for `text`.
+/// How wide `optical_pill_id` is for `text`.
 pub fn pill_width<Msg>(mut v: ui.View<Msg>, text: str, look: Look) -> f32 {
     control_width(mut v, text, ui.Font.aligned(ravine.theme.FONT_SIZE_CAPTION, look.mono_face, .Center))
 }
 
-/// A recessed capsule in mono that copies or opens what it names, such as `ssh atlas`.
-pub fn optical_pill<Msg>(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg, look: Look) {
-    optical_pill_id(mut v, key, text, "", move msg, look)
-}
-
-/// Like `optical_pill`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
+/// A recessed capsule in mono that copies or opens what it names, such as `ssh atlas`, and is `ax_id` on the Mac.
 pub fn optical_pill_id<Msg>(mut v: ui.View<Msg>, key: str, text: str, ax_id: str, move msg: Msg, look: Look) {
     let radius = CONTROL_HEIGHT / 2.0
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_CAPTION, look.mono_face, .Center)
@@ -1656,6 +1646,8 @@ pub struct Lane {
     pub checkpoint_names: Vec<str> = []
     /// Record gap moments along the shared axis (`0.0..=1.0`), from `Query.GrainGaps`.
     pub gap_ats: Vec<f32> = []
+    /// What is said of a computer that is still being made: its lane is a dashed outline. None once it is there.
+    pub coming: Option<str> = .None
 }
 
 /// Where a computer left the one it was forked from, which is lane number `parent`. A fork from itself or from a
@@ -1769,6 +1761,7 @@ pub fn overview_ridge<Msg>(
         for i in 0..lanes.len() {
             let fork = fork_of(lanes, i)
             has_forks = has_forks || fork is .Some(_)
+            if lanes[i].coming is .Some(_) { continue }
             let start = if fork is .Some(fork) { lanes[i].landing(fork, width) } else { lanes[i].from * width }
             let rail = ravine.geometry.OVERVIEW_TIMELINE_RAIL_STROKE_WIDTH
             fill(mut v, start, rail_y(i) - rail / 2.0, lanes[i].to * width - start, rail, look.palette.ink2)
@@ -1893,6 +1886,7 @@ pub fn overview_ridge<Msg>(
             }
         }
         if has_forks { draw_forks(mut v, width, lanes, hover, look) }
+        if lanes.any({ lane => lane.coming is .Some(_) }) { draw_coming(mut v, width, lanes, look) }
         let has_cp = lanes.any { lane => !lane.checkpoints.is_empty() }
         if has_cp && width >= 80.0 {
             let cp_font = ui.Font.sized(9.0, look.mono_face)
@@ -1994,6 +1988,7 @@ priv const LANES_PER_CANVAS: u64 = 42
 priv fn draw_forks<Msg>(mut v: ui.View<Msg>, width: f32, lanes: [Lane], hover: Option<Place>, look: Look) {
     let pitch = ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT
     let line = ui.canvas.StrokeStyle { width: ravine.geometry.OVERVIEW_TIMELINE_FORK_STROKE_WIDTH, ink: look.palette.ink2 }
+    let dashed = ui.canvas.StrokeStyle { dash_period: DASH, dash_duty: 0.5, caps: ui.CAP_DASH, ink: look.palette.ink3, ..line }
     let halo = ui.canvas.StrokeStyle { width: ravine.geometry.OVERVIEW_TIMELINE_FORK_HALO_WIDTH, ink: look.palette.e1 }
     let lit = ui.canvas.StrokeStyle { ink: look.palette.e2, ..halo }
     v.stack("forks", ui.Box.fill()) { mut v =>
@@ -2013,7 +2008,37 @@ priv fn draw_forks<Msg>(mut v: ui.View<Msg>, width: f32, lanes: [Lane], hover: O
                             c.clear_clip()
                         }
                     }
-                    draw_fork(mut c, start, end, line)
+                    draw_fork(mut c, start, end, if lanes[i].coming is .Some(_) { dashed } else { line })
+                }
+            }
+        }
+    }
+}
+
+/// A dash of a lane to come and the room after it.
+priv const DASH: f32 = 6.0
+/// Where the outline of a lane to come starts under the top of the lane, and how short it is at least.
+priv const COMING_TOP: f32 = 11.5
+priv const COMING_LEAST: f32 = 4.0
+
+/// The lanes of the computers still being made: a dashed outline that stands on a dashed rail.
+priv fn draw_coming<Msg>(mut v: ui.View<Msg>, width: f32, lanes: [Lane], look: Look) {
+    let pitch = ravine.geometry.OVERVIEW_TIMELINE_LANE_HEIGHT
+    let line = ui.canvas.StrokeStyle { ink: look.palette.ink3, dash_period: DASH, dash_duty: 0.5, caps: ui.CAP_DASH }
+    v.stack("coming", ui.Box.fill()) { mut v =>
+        v.decorative()
+        for page in 0..(lanes.len() + LANES_PER_CANVAS - 1) / LANES_PER_CANVAS {
+            v.canvas_static("$page", ui.Size { w: width, h: lanes.len().to_f32() * pitch }) { mut c =>
+                let from = page * LANES_PER_CANVAS
+                for i in from..std.num.min(from + LANES_PER_CANVAS, lanes.len()) {
+                    if lanes[i].coming is .None { continue }
+                    let right = std.num.max<f32>(lanes[i].to * width, COMING_LEAST + 1.0) - 0.5
+                    let left = std.num.min<f32>(lanes[i].from * width + 0.5, right - COMING_LEAST)
+                    let (top, bottom) = (i.to_f32() * pitch + COMING_TOP, rail_y(i))
+                    c.line(ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(right, top), line)
+                    c.line(ui.canvas.Pt.new(right, top), ui.canvas.Pt.new(right, bottom), line)
+                    c.line(ui.canvas.Pt.new(left, bottom), ui.canvas.Pt.new(right, bottom), line)
+                    c.line(ui.canvas.Pt.new(left, top), ui.canvas.Pt.new(left, bottom), line)
                 }
             }
         }
@@ -2415,17 +2440,32 @@ pub fn field_with<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, 
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
         v.text_box("caption", caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
         v.decorative()
-        let recess = v.style(ui.Style {
-            pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
-            border: .Some(p.line_on_e0)
-            color: .Some(if value.is_empty() || !is_enabled { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
-            font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
-        })
-        v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
-        if !is_enabled { v.describe(ui.DISABLED, "") }
-        if !ax_id.is_empty() { v.identify(ax_id) }
-        if move enter is .Some(msg) { if is_enabled { v.on_key(.Enter, ui.Mods {}, move msg) } }
+        field_box(mut v, caption, value, is_enabled, move enter, look, ax_id) { move text => send(move text) }
     }
+}
+
+/// Like `field_with`, with its caption written as the title of a section, as the other sections of its form are.
+pub fn field_under<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, is_enabled: bool, move enter: Option<Msg>, look: Look, ax_id: str, send: |move str| -> Msg) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        small_caps_label(mut v, "caption", caption, look)
+        v.decorative()
+        field_box(mut v, caption, value, is_enabled, move enter, look, ax_id) { move text => send(move text) }
+    }
+}
+
+/// The recess one types in, under its caption.
+priv fn field_box<Msg>(mut v: ui.View<Msg>, caption: str, value: str, is_enabled: bool, move enter: Option<Msg>, look: Look, ax_id: str, send: |move str| -> Msg) {
+    let p = look.palette
+    let recess = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
+        border: .Some(p.line_on_e0)
+        color: .Some(if value.is_empty() || !is_enabled { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
+        font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+    })
+    v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
+    if !is_enabled { v.describe(ui.DISABLED, "") }
+    if !ax_id.is_empty() { v.identify(ax_id) }
+    if move enter is .Some(msg) { if is_enabled { v.on_key(.Enter, ui.Mods {}, move msg) } }
 }
 
 priv const CHECK_BOX: f32 = 16.0
@@ -2513,7 +2553,8 @@ priv const SCRIM_LIGHT: f32 = 0.3
 
 /// The least room a card leaves to the window's edges, above and below.
 priv const CARD_MARGIN: f32 = 24.0
-priv const CARD_PAD: f32 = 16.0
+/// The room between a card's edge and what it holds.
+pub const CARD_PAD: f32 = 16.0
 /// The least of a card's body that shows, however low the window.
 priv const CARD_BODY_LEAST: f32 = 96.0
 
@@ -2612,15 +2653,18 @@ pub fn aperture_of(host: ravine.presenter.FleetHost, computer: ravine.presenter.
 }
 
 /// A computer's state in the words of `ravine.copy`.
-pub fn state_word(computer: ravine.presenter.FleetComputer) -> str {
-    match computer.state {
+pub fn state_word(computer: ravine.presenter.FleetComputer) -> str { state_words(computer.state, computer.pause_cause) }
+
+/// `state` in words, and why a computer nobody asked to pause is paused.
+pub fn state_words(state: ravine.presenter.ComputerState, pause_cause: Option<ravine.presenter.PauseCause>) -> str {
+    match state {
         .SettingUp => ravine.copy.STATE_WORDS_SETTING_UP
         .Stopped => ravine.copy.STATE_WORDS_STOPPED
         .Starting => ravine.copy.STATE_WORDS_STARTING
         .Running => ravine.copy.STATE_WORDS_RUNNING
         .Stopping => ravine.copy.STATE_WORDS_STOPPING
         .Pausing => ravine.copy.PROGRESS_PAUSE
-        .Paused => match computer.pause_cause {
+        .Paused => match pause_cause {
             .Some(.DiskFull) => ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
             .Some(.DiskFailed) => ravine.copy.STATE_WORDS_PAUSED_DISK_FAILED
             .None => ravine.copy.STATE_WORDS_PAUSED

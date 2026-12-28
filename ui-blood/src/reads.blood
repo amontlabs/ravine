@@ -91,7 +91,8 @@ priv const MINUTE: i64 = 60_000_000_000
 /// How many columns the ridge of a lane is counted in.
 priv const LANE_COLUMNS: u64 = 256
 
-/// The lanes of Overview, one for each computer of the fleet in its order, on an axis that ends now.
+/// The lanes of Overview, one for each computer of the fleet in its order and then one for each still being made, on an
+/// axis that ends now.
 pub struct Lanes {
     pub lanes: Vec<ravine.parts.Lane> = []
     pub counts: Vec<ravine.presenter.StratumCounts> = []
@@ -165,7 +166,6 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
             true
         }
     }
-    if lives.is_empty() { return Lanes { from_ns: now - MINUTE, to_ns: now } }
     let earliest = now
     for life in lives { earliest = std.num.min(earliest, life.from_ns) }
     let out = Lanes { from_ns: axis_start(earliest, now), to_ns: now }
@@ -213,8 +213,29 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
             true
         }
     }
+    for host in fleet.hosts {
+        let .Some(engine) = ravine.presenter.engine_of(engines, host.index) else { continue }
+        for action in engine.actions.under_way {
+            if !engine.awaits(action) { continue }
+            let from = share(now.saturating_sub(COMING_NS), out.from_ns, now)
+            let says: str = ravine.copy.STATE_WORDS_SETTING_UP
+            let fork: Option<ravine.parts.Fork> = .None
+            if action.forks() is .Some((source, checkpoint)) {
+                let name: view str = if engine.projection.computer(source) is .Some(row) { row.name } else { "" }
+                says = if name.is_empty() { "$says · fork of #$source #$checkpoint" } else { "$says · fork of $name #$checkpoint" }
+                if lives.find_index({ life => life.host == host.index && life.id == source }) is .Some(parent) {
+                    fork = .Some(ravine.parts.Fork { parent, at: from })
+                }
+            }
+            out.counts.push(ravine.presenter.StratumCounts {})
+            out.lanes.push(ravine.parts.Lane { name: action.key.name.clone(), from, to: 1.0, lifecycle: .Changing, fork, coming: .Some(says) })
+        }
+    }
     out
 }
+
+/// How far back the lane of a computer still being made starts: its record has no start yet.
+priv const COMING_NS: i64 = 30_000_000_000
 
 /// What a checkpoint is called: its label, or what made it.
 priv fn checkpoint_name(row: ravine.presenter.CheckpointRow) -> str {
@@ -891,7 +912,7 @@ priv fn build_spine_cache(mut app: App) {
     app.spine_model = ravine.spine.build_model(
         app.s, fhost, row, app.shown.bench.checkpoints, cp_rows, parent_name,
         engine.actions.imports, ssh_view, to_spine_ssh_link(app.links.ssh),
-        app.links.ssh_conf_path, app.data, app.spine_draft,
+        app.links.ssh_conf_path, app.data, app.spine_draft, include_line_of(app.links.ssh_include_line, app.links.ssh_error, app.data),
     )
     app.spine_model.live_detail = if row.state == .Running && app.shown.meta.lines > 0 {
         "${ravine.parts.grouped(app.shown.meta.lines.to_u64())} lines"
@@ -927,16 +948,11 @@ priv fn build_servers_cache(mut app: App) needs { ravine.presenter.MacShellApi }
             computers_count: h.computers.len(), is_updating, is_newer_than_mac: is_newer
         }))
     }
-    let inc = if app.links.ssh_conf_path.is_empty() {
-        "Include \"${app.data}/ssh/ravine.conf\""
-    } else {
-        "Include \"${app.links.ssh_conf_path}\""
-    }
     app.servers_model = ravine.servers_panel.ServersModel {
         servers: summaries
         ssh_link: to_servers_mac_link(app.links.ssh)
         cli_link: to_servers_mac_link(app.links.cli)
-        ssh_include_line: inc
+        ssh_include_line: include_line_of(app.links.ssh_include_line, app.links.ssh_error, app.data)
         local_version: local_ver
         list_problem: if app.links.list_problem is .Some(problem) { problem.title() } else { "" }
         list_fix: if app.links.list_problem is .Some(problem) { problem.fix("${app.data}/hosts.json") } else { "" }
@@ -993,6 +1009,43 @@ pub fn valid_conf_path(path: str) -> bool {
     }
     if path.len() - seg_start == 2 && path.byte(seg_start) == '.' && path.byte(seg_start + 1) == '.' { return false }
     true
+}
+
+/// The longest path the engine writes in an SSH configuration (`engine/src/ssh/names.zig:path_max`).
+priv const INCLUDE_PATH_MAX: u64 = 512
+
+/// Whether the engine would write `path` in an `Include` line (`engine/src/ssh/names.zig:validPath`): an absolute path of
+/// plain names, `.`, `_`, `-`, `+`, `@`, `,` and single spaces inside a name. OpenSSH expands wildcards, `~`, `%` and `$`
+/// there, and a quote or a line break would end the line.
+pub fn valid_include_path(path: str) -> bool {
+    if path.len() < 2 || path.len() > INCLUDE_PATH_MAX || path.byte(0) != '/' { return false }
+    let start: u64 = 1
+    for i in 1..=path.len() {
+        if i < path.len() && path.byte(i) != '/' {
+            let b = path.byte(i)
+            if b == ' ' {
+                if i == start || i + 1 == path.len() || path.byte(i + 1) is '/' | ' ' { return false }
+                continue
+            }
+            let is_plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+                || b == '.' || b == '_' || b == '-' || b == '+' || b == '@' || b == ','
+            if !is_plain { return false }
+            continue
+        }
+        let part = path[start..i]
+        if part.is_empty() || part == "." || part == ".." { return false }
+        start = i + 1
+    }
+    true
+}
+
+/// The line that includes Ravine's hosts in `~/.ssh/config`, for the person to copy: `said`, which the engine checked,
+/// or before it answered the one for `data_dir`. Empty when `error` says the engine gave none, or the path is refused.
+pub fn include_line_of(said: str, error: str, data_dir: str) -> str {
+    if !said.is_empty() { return said.clone() }
+    if !error.is_empty() || data_dir.is_empty() { return "" }
+    let path = "$data_dir/ssh/ravine.conf"
+    if valid_include_path(path) { "Include \"$path\"" } else { "" }
 }
 
 /// Builds the SSH command safely from validated `ssh_alias`, host name, and this Mac's SSH link state.
@@ -1302,7 +1355,9 @@ pub fn jump_items_from(
             let detail = if host.name is .Some(hname) { "$status · $mode · $hname" } else { "$status · $mode" }
             let is_damaged = c.integrity() == .Damaged
             let is_waiting = c.waiting_links > 0 || c.waiting_asks > 0
-            let spoken = if is_damaged { "$detail, record damaged" } else { detail.clone() }
+            let spoken = detail.clone()
+            if is_waiting { spoken.push(", waiting for you") }
+            if is_damaged { spoken.push(", record damaged") }
             let aperture = ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {})
             offered.push(Candidate {
                 item: ravine.panels.JumpItem {

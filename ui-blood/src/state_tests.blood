@@ -1221,7 +1221,8 @@ priv fn mac(history: str, is_live: bool, move computers: Vec<ComputerSeen>) -> H
 }
 
 priv fn server() -> HostSeen {
-    HostSeen { host: 1, history: .Some(SERVER), is_local: false, is_live: true, computers: [computer(1, 3, "docs-site", .Stopped)] }
+    let named = ComputerSeen { full_name: "docs-site on build-box", ..computer(1, 3, "docs-site", .Stopped) }
+    HostSeen { host: 1, history: .Some(SERVER), is_local: false, is_live: true, computers: [named] }
 }
 
 /// The Mac, in `history`, with running computer 7 and its paused fork 8, and a server with stopped computer 3.
@@ -2733,9 +2734,17 @@ test "five notices stand at once: the oldest that only says what happened makes 
     let held = Toasts.new()
     for i in 0..6u64 { let _ = held.push(Toast { paused: .Some((0, i)), ..note(.Warning, "p$i") }, 0) }
     assert said(held) == ["p1", "p2", "p3", "p4", "p5"]
+    // One that would go on its own takes the place of none of them, and one that stays does.
+    let brief = held.push(note(.Success, "copied"), 0)
+    assert said(held) == ["p1", "p2", "p3", "p4", "p5"] && held.due_ns() is .None
+    let failed = held.push(note(.Error, "failed"), 0)
+    assert failed > brief && said(held) == ["p2", "p3", "p4", "p5", "failed"]
+    held.close(failed)
+    let _ = held.push(Toast { paused: .Some((0, 6)), ..note(.Warning, "p6") }, 0)
+    assert said(held) == ["p2", "p3", "p4", "p5", "p6"]
     // A newer one about the same pause takes the place of the older.
     let _ = held.push(Toast { paused: .Some((0, 3)), ..note(.Warning, "again") }, 0)
-    assert said(held) == ["p1", "p2", "p4", "p5", "again"]
+    assert said(held) == ["p2", "p4", "p5", "p6", "again"]
 }
 
 test "a computer paused for its disk is told once, by the machine whose disk it is, until the pause is over" {

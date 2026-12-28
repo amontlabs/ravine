@@ -243,7 +243,7 @@ priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
                 ravine_version: "0.1.0", computers_count: 2
             })
         ]
-        ssh_link: .On, cli_link: .On, ssh_include_line: "Include ~/.ravine/ssh/ravine.conf", local_version: "0.1.0"
+        ssh_link: .On, cli_link: .On, ssh_include_line: "Include \"/Users/me/.ravine/ssh/ravine.conf\"", local_version: "0.1.0"
     }
     let recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = [
         ravine.new_computer_panel.RecipeItem { name: "claude-code", system: "ubuntu-26.04", summary: "ubuntu-26.04 · 2 packages" }
@@ -587,7 +587,7 @@ test "Exp 8b-1: HoverLayoutShift (tol_pt: 0.0) across Overview, Workspace lenses
         assert shifts == ""
         total_controls += n
     }
-    assert total_controls == 267u64
+    assert total_controls == 278u64
 }
 
 test "Exp 8b-2: TestText.default_fractional() (7.375pt / 16.25pt) passes strict lint_layout + lint_contrast across all screens" {

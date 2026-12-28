@@ -1,5 +1,4 @@
-/// What floats over the window, one at a time, on a card in its middle: Jump to, the computer switcher, New
-/// computer, Servers, Extensions and Import.
+/// What floats over the window, one at a time, on a card in its middle: Jump to, the computer switcher and Import.
 ///
 /// What is typed and picked in a panel is the caller's, in `Drafts`: a panel draws it, and sends each change of
 /// it as an `Event`. A row sends what it names and no text: `Event.msgs` makes it the messages the window's
@@ -84,6 +83,8 @@ pub struct Drafts {
     pub confirming: Option<ravine.state.Confirm> = .None
     /// The row of the switcher the arrows were put on. Until they were, it is the computer shown.
     pub switcher_cursor: Option<SwitcherCursor> = .None
+    /// What the switcher says in full of each computer it lists, made as it opens and as they change.
+    pub peers: Vec<PeerWords> = []
     /// The title of Import, which names the computer.
     pub import_title: str = ""
     /// What Import copies from this Mac, where it lands in the computer's home, and what goes with it: nothing
@@ -95,6 +96,9 @@ pub struct Drafts {
     pub include_env: bool = false
     pub https_remotes: bool = false
 }
+
+/// `words` say of a computer of the switcher its state, its network, what of it needs the person, and its server.
+pub struct PeerWords { pub host: u32, pub computer: u64, pub words: str }
 
 /// Nothing typed and nothing picked.
 pub fn Drafts.new() -> Drafts { Drafts {} }
@@ -324,7 +328,13 @@ pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State, fleet: ravine.present
         d.jump_bar.reset()
     }
     if d.confirming is .Some(asked) && !still_asks(asked, s, fleet, engines) { d.confirming = .None }
-    if s.overlay != .Some(.Switcher) { d.switcher_cursor = .None }
+    d.peers.clear()
+    if s.overlay != .Some(.Switcher) { d.switcher_cursor = .None } else {
+        for host in fleet.hosts {
+            if !host.is_followed { continue }
+            for c in host.computers { d.peers.push(PeerWords { host: host.index, computer: c.id, words: joined_state(host, c) }) }
+        }
+    }
     if s.overlay != .Some(.Import) {
         d.include_ignored = false
         d.include_env = false
@@ -565,7 +575,9 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
             send(.State(.Search(move text)))
         }
         v.identify("ravine.panel.jumpTo.field")
-        ravine.parts.optical_key_first(mut v, "esc", "esc", "Close Jump to", send(.State(.Escape)), look)
+        // It does what the key it names does: takes back what is asked, and only then closes the panel.
+        let back: Event = if data.drafts.confirming is .Some(_) { .Unasked } else { .State(.Escape) }
+        ravine.parts.optical_key_first(mut v, "esc", "esc", "Close Jump to", send(move back), look)
     }
     ravine.parts.rule(mut v, "sep", p.line_on_e2)
     if data.drafts.confirming is .Some(asked) {
@@ -595,6 +607,7 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
             let detail_ink = v.style(ui.Style { color: .Some(p.ink2), font: mono_font })
             let key_ink = v.style(ui.Style { color: .Some(p.ink2), font: key_font })
             let damaged_w = jump_badge_width(mut v, "damaged", look)
+            let waiting_w = jump_badge_width(mut v, "waiting", look)
             let items = items_of(mut v, look)
             let row_inner = JUMP_INNER - 20.0
             for i in 0..data.jump.len() {
@@ -610,7 +623,8 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
                 let flags: u8 = if it.is_disabled { ui.DISABLED } else if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
                 let left_w: f32 = if it.computer is .Some(_) { 28.0 } else { 0.0 }
                 let has_damaged = it.computer is .Some(comp) && comp.is_damaged
-                let dmg_w: f32 = if has_damaged { damaged_w + 10.0 } else { 0.0 }
+                let has_waiting = it.computer is .Some(comp) && comp.is_waiting
+                let dmg_w: f32 = (if has_damaged { damaged_w + 10.0 } else { 0.0f32 }) + (if has_waiting { waiting_w + 10.0 } else { 0.0f32 })
                 let key_w: f32 = if !it.shortcut.is_empty() { std.f32.ceil(v.measure_text(it.shortcut, key_font)) + 12.0 } else { 0.0 }
                 let raw_detail: f32 = if !it.detail.is_empty() { std.f32.ceil(v.measure_text(it.detail, mono_font)) + 2.0 } else { 0.0 }
                 let detail_w = std.num.min<f32>(raw_detail, 220.0)
@@ -627,6 +641,7 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
                         }
                         ravine.parts.cut_text(mut v, "title", it.title, title_w, if it.is_disabled { muted_ink } else { name_ink })
                         v.spacer("room", .Fill, .Fixed(0.0))
+                        if has_waiting { ravine.parts.optical_badge(mut v, "waiting", "waiting", .Waiting, look) }
                         if has_damaged { ravine.parts.optical_badge(mut v, "damaged", "damaged", .Damaged, look) }
                         if !it.detail.is_empty() { ravine.parts.cut_text(mut v, "detail", it.detail, detail_w, detail_ink) }
                         if !it.shortcut.is_empty() { v.text("shortcut", it.shortcut, key_ink) }
@@ -676,14 +691,16 @@ pub const SWITCHER_ROW: f32 = ROW
 /// The weight an SF Symbol is drawn at beside words.
 priv const SYMBOL_MEDIUM: u8 = 5
 
-/// What the row of a computer says of it in full: its state, its network, and what of it needs the person.
-priv fn joined_state(c: ravine.presenter.FleetComputer, status: str) -> str {
+/// What the row of a computer says of it in full: its state, its network, what of it needs the person, and its server.
+priv fn joined_state(host: ravine.presenter.FleetHost, c: ravine.presenter.FleetComputer) -> str {
+    let status = if host.phase == .Live { ravine.parts.state_word(c) } else { ravine.copy.STATE_WORDS_NOT_OBSERVED }
     let mode = match c.network_mode { .Closed => "closed", .Limited => "limited", .Open => "open" }
     let out = "$status, $mode"
     if c.waiting_asks > 0 { out.push(if c.waiting_asks == 1 { ", 1 held request" } else { ", ${c.waiting_asks} held requests" }) }
     if c.waiting_links > 0 { out.push(if c.waiting_links == 1 { ", 1 link" } else { ", ${c.waiting_links} links" }) }
     if c.has_gap ?? false { out.push(", Record gap near the end") }
     if c.integrity() == .Damaged { out.push(", Record damaged") }
+    if host.name is .Some(server) { out.push(", on $server") }
     out
 }
 
@@ -766,7 +783,7 @@ priv fn draw_switcher<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State
                     for c in host.computers {
                         if is_flagged(c) != flagged { continue }
                         let row = SwitcherCursor.Computer { host: host.index, computer: c.id }
-                        draw_peer(mut v, host, c, rows.at == .Some(row), shown == .Some(row), items, look, send)
+                        draw_peer(mut v, data.drafts, host, c, rows.at == .Some(row), shown == .Some(row), items, look, send)
                     }
                 }
             }
@@ -798,8 +815,12 @@ priv fn draw_switcher<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State
 /// What a row of a list has across inside its margins, past the mark that leads it.
 priv const PEER_ROOM: f32 = INNER - 16.0 - 18.0 - 8.0
 
-/// The row of a computer: its aperture, its name, the state and network it is in, and what of it needs the person.
-priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, host: ravine.presenter.FleetHost, c: ravine.presenter.FleetComputer, is_on: bool, is_shown: bool, items: Items, look: ravine.parts.Look, send: |move Event| -> Msg) {
+/// The most of a row of the switcher that the name of a server takes.
+priv const PEER_SERVER: f32 = 110.0
+
+/// The row of a computer: its aperture, its name, the state and network it is in, its server when it is not of this Mac,
+/// and what of it needs the person.
+priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, drafts: Drafts, host: ravine.presenter.FleetHost, c: ravine.presenter.FleetComputer, is_on: bool, is_shown: bool, items: Items, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     let is_live = host.phase == .Live
     let status = if is_live { ravine.parts.state_word(c) } else { ravine.copy.STATE_WORDS_NOT_OBSERVED }
@@ -816,7 +837,10 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, host: ravine.presenter.Fl
     let (has_gap, is_damaged) = (c.has_gap ?? false, c.integrity() == .Damaged)
     let at = (host.index.to_u64() << 32) | c.id
     let go = ravine.state.Place.Workspace { host: host.index, computer: c.id }
-    item(mut v, "computer", at, c.name, status, is_on, items, send(.State(.Open(go)))) { mut v =>
+    let kept: Option<u64> = drafts.peers.find_index { peer => peer.host == host.index && peer.computer == c.id }
+    let made = if kept is .Some(_) { "" } else { joined_state(host, c) }
+    let full: view str = if kept is .Some(i) { drafts.peers[i].words } else { made }
+    item(mut v, "computer", at, c.name, full, is_on, items, send(.State(.Open(go)))) { mut v =>
         let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, if is_shown { look.label_face } else { look.text_face })
         let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
         let marks: f32 = 0.0
@@ -824,7 +848,10 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, host: ravine.presenter.Fl
         if has_gap { marks += jump_badge_width(mut v, "gap", look) + 8.0 }
         if is_damaged { marks += jump_badge_width(mut v, "!", look) + 8.0 }
         let small = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
-        let says = std.f32.ceil(v.measure_text(short, small)) + std.f32.ceil(v.measure_text(mode, small)) + 2.0
+        let server: view str = if host.name is .Some(name) { name } else { "" }
+        let server_w: f32 = if server.is_empty() { 0.0 } else { std.num.min<f32>(std.f32.ceil(v.measure_text(server, small)) + 2.0, PEER_SERVER) }
+        let dot_w: f32 = if server.is_empty() { 0.0 } else { std.f32.ceil(v.measure_text(" · ", small)) }
+        let says = std.f32.ceil(v.measure_text(short, small)) + std.f32.ceil(v.measure_text(mode, small)) + server_w + dot_w + 2.0
         let face = v.lookup_style(name).font
         let name_w = std.num.min<f32>(std.f32.ceil(v.measure_text(c.name, face)) + 2.0, ui.nonneg_f32(PEER_ROOM - marks - says - 16.0))
         ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
@@ -832,6 +859,10 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, host: ravine.presenter.Fl
         v.row("says", ui.Box { w: .Hug, align: .Center }) { mut v =>
             v.text("state", short, quiet)
             v.text("mode", mode, quiet)
+            if !server.is_empty() {
+                v.text("dot", " · ", quiet)
+                ravine.parts.cut_text(mut v, "server", server, server_w, quiet)
+            }
         }
         v.spacer("room", .Fill, .Fixed(0.0))
         if waiting > 0 { ravine.parts.optical_badge(mut v, "waiting", "$waiting", .Waiting, look) }
@@ -839,7 +870,7 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, host: ravine.presenter.Fl
         if is_damaged { ravine.parts.optical_badge(mut v, "damaged", "!", .Damaged, look) }
     }
     let row = v.scope_id().child("computer").index(at)
-    if v.hover_within(row) { ravine.parts.tip_of(mut v, row, joined_state(c, status), look) }
+    if v.hover_within(row) { ravine.parts.tip_of(mut v, row, full, look) }
 }
 
 /// A computer that is not there yet: its outline is dashed until the engine has made it. A fork names what it is made from.

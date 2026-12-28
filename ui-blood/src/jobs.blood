@@ -42,6 +42,10 @@ pub struct Links {
     pub ssh: ravine.panels.Link = .Off
     pub cli: ravine.panels.Link = .Off
     pub ssh_conf_path: str = ""
+    /// The line that includes Ravine's hosts in `~/.ssh/config`, as the engine last answered it, and why it could not
+    /// be read or written. Both are empty before the first answer.
+    pub ssh_include_line: str = ""
+    pub ssh_error: str = ""
     pub uninstalling: Option<u32> = .None
     /// What keeps the list of servers from being read or saved. Servers shows it until that ends.
     pub list_problem: Option<ravine.servers_panel.ListProblem> = .None
@@ -67,7 +71,10 @@ priv struct CliArgs { app_ravine_path: str, include_macos_standard_dirs: bool = 
 @derive(std.Json)
 priv struct SshState {
     state: str, is_symlink: bool = false
+    /// `Include "<path>"` as the engine checked it, and empty when it refuses the path.
+    include_line: str = ""
     ravine_conf_path: str = "", local_config_path: str = "", remote_config_path: str = ""
+    error: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -694,6 +701,8 @@ priv fn finish(mut app: App, job_id: u64, move what: Purpose, code: i32, result:
         .SshLink => if answered<SshState>(code, result) is .Some(found) {
             app.links.ssh = if found.state == "first" { .On } else if found.is_symlink { .Blocked } else { .Off }
             if !found.ravine_conf_path.is_empty() { app.links.ssh_conf_path = found.ravine_conf_path.clone() }
+            app.links.ssh_include_line = found.include_line.clone()
+            app.links.ssh_error = if found.error is .Some(why) { why.clone() } else { "" }
             recompute_ssh_command(mut app)
             build_servers_cache(mut app)
             build_spine_cache(mut app)
@@ -1220,6 +1229,26 @@ pub fn open_previews_meta(app: App) -> Vec<ravine.hot.OpenPreviewMeta> {
         ravine.hot.OpenPreviewMeta { id: p.id, host: p.host, computer: p.computer, history: p.history.clone() }
         for p in app.links.open_previews
     ]
+}
+
+/// Lets go of every preview that has not opened yet, and says which proxy ports are up for them: a proxy is up from before
+/// its key is asked for.
+pub fn take_coming_previews_meta(mut app: App) -> Vec<ravine.hot.OpenPreviewMeta> {
+    let coming: Vec<ravine.hot.OpenPreviewMeta> = []
+    for of in move std.mem.take(mut app.links.asked_previews) {
+        let .Some(engine) = ravine.presenter.engine_of(app.engines, of.host) else { continue }
+        if of.history.is_empty() || engine.projection.history != of.history { continue }
+        let .Some(proxy) = open_port(engine.projection, of.computer, .Preview, 0) else { continue }
+        coming.push(ravine.hot.OpenPreviewMeta { id: proxy.id, host: of.host, computer: of.computer, history: of.history.clone() })
+    }
+    let kept: Vec<Waited> = []
+    for job in move std.mem.take(mut app.links.waited) {
+        if job.what is .PreviewKey { of } {
+            coming.push(ravine.hot.OpenPreviewMeta { id: of.proxy, host: of.host, computer: of.computer, history: of.history.clone() })
+        } else { kept.push(move job) }
+    }
+    app.links.waited = move kept
+    coming
 }
 
 /// Restores non-secret `OpenPreview` tracking metadata across a live hot reload so S1 proxy close

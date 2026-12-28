@@ -1098,7 +1098,8 @@ priv fn apply_materials_reload(
 }
 
 /// Safety Bug S1 on cold-restart `.Checkpoint`: closes every open preview window and its engine
-/// proxy port via the exact 3-guard `Ports.Close` path (`ravine.app.update(.State(.Act(...)))`,
+/// proxy port, and that of every preview still on its way, via the exact 3-guard `Ports.Close` path
+/// (`ravine.app.update(.State(.Act(...)))`,
 /// keeping `presenter.act` strictly confined to `app`/`jobs` per `refusals/check.sh`) before
 /// exiting for a host rebuild, so no open proxy port is abandoned on the engine.
 priv fn close_open_previews_for_checkpoint(
@@ -1106,6 +1107,9 @@ priv fn close_open_previews_for_checkpoint(
 ) needs { ravine.Outside } {
     let previews = ravine.app.open_previews_meta(app)
     ravine.app.restore_open_previews_meta(mut app, [])
+    for coming in move ravine.app.take_coming_previews_meta(mut app) {
+        if !(previews.any { open => open.id == coming.id && open.host == coming.host }) { previews.push(move coming) }
+    }
     let cmds = ui.Cmds.new<ravine.app.Msg>()
     for preview in previews {
         let host_live = app.fleet.hosts.any { h =>

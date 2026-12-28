@@ -1096,6 +1096,56 @@ test "open_previews_meta survives live hot reload for S1 proxy close and clears 
     }
 }
 
+test "checkpoint closes the proxy port of a preview that is still on its way, and opens nothing of it later" {
+    let forward = r#"{"id":2,"computer":7,"guest_port":3000,"host_port":3000,"kind":"forward","state":"open","expires_awake_ns":0,"granted_by":"you"}"#
+    let proxy = r#"{"id":9,"computer":7,"guest_port":0,"host_port":49152,"kind":"preview","state":"open","expires_awake_ns":0,"granted_by":"you"}"#
+    // Its key was asked for, or it still waits for the port it shows.
+    for asks_key in [true, false] {
+        provide {
+            ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+            ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+        } {
+            provide { HotFakePresenter, FaultHotHost } {
+                ravine.presenter.PresenterApi.FakeControl.set_preview_ports(.Some(
+                    if asks_key { "[$forward,$proxy]" } else { "[$proxy]" }
+                ), false)
+                ravine.presenter.PresenterApi.FakeControl.hold_preview_key(true)
+                let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+                r.set_idle_wait_ms(0)
+                let sess = ravine.hot.start_session(mut r)?
+                for _ in 0..2 { assert ravine.turn(mut r, mut sess.w) }
+                send_msg(mut r, mut sess.w, .State(.Open(.Workspace { host: 0u32, computer: 7u64 })))
+                send_msg(mut r, mut sess.w, .State(.ToggleBoundary))
+                send_msg(mut r, mut sess.w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(sess.w.app.s, 0u32), guest_port: 3000u16 }))
+                send_msg(mut r, mut sess.w, .Woken)
+                let asked = ravine.presenter.PresenterApi.FakeControl.acts()
+                assert asked.any({ a => a.contains("preview_key") }) == asks_key && ravine.app.open_previews_meta(sess.w.app).is_empty()
+                if asks_key { assert ravine.presenter.PresenterApi.FakeControl.has_job(asked.len()) }
+                ravine.presenter.PresenterApi.FakeControl.clear_acts()
+
+                // The state is not saved: the preview stays on its way.
+                FaultHotControl.set_fail_put_handoff(true)
+                ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+                assert ravine.hot.poll_hot(mut r, mut sess) is .None
+                assert ravine.presenter.PresenterApi.FakeControl.acts().is_empty()
+                FaultHotControl.set_fail_put_handoff(false)
+
+                ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+                assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_CHECKPOINT)
+                let acts = ravine.presenter.PresenterApi.FakeControl.acts()
+                assert acts.len() == 1 && acts[0].contains("\"port\":9") && acts[0].contains("\"close\"")
+                assert ravine.app.take_coming_previews_meta(mut sess.w.app).is_empty()
+                assert ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
+
+                for info in ravine.presenter.HotHostApi.take_detached() {
+                    if info.handle != 0u64 { let _ = ui.WindowHost.close(info.handle) }
+                }
+                let _ = try ravine.presenter.PresenterApi.close(.Detach, 0u32)
+            }
+        }
+    }
+}
+
 test "checkpoint closes every open preview proxy port via S1 Ports.Close while reload preserves live windows and zero secrets" {
     provide {
         ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake

@@ -114,7 +114,7 @@ priv struct FakeJob { id: u64, what: JobWhat, answer: str = "", state: JobState 
 /// What the fake's Mac answers to a `Do.Local`: SSH knows its computers, and its command and its servers are none.
 priv fn fake_local(op: str) -> str {
     match op {
-        "ssh_include_state" => "{\"v\":10,\"state\":\"first\",\"is_symlink\":false,\"ravine_conf_path\":\"/fake/data/ssh/ravine.conf\"}"
+        "ssh_include_state" => "{\"v\":10,\"state\":\"first\",\"is_symlink\":false,\"include_line\":\"Include \\\"/fake/data/ssh/ravine.conf\\\"\",\"ravine_conf_path\":\"/fake/data/ssh/ravine.conf\"}"
         "cli_link_state" => "{\"v\":10,\"status\":\"absent\"}"
         "hosts_read" => "{\"v\":10,\"whole\":true,\"hosts\":[],\"error\":null}"
         "recipes_list" => "{\"v\":10,\"recipes\":[{\"name\":\"web\",\"system\":\"ubuntu-26.04\",\"packages\":[{\"name\":\"git\",\"version\":\"2.49.0\"}],\"allowed_hosts\":[\"api.github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]}],\"earlier_ravine\":[],\"error\":null}"
@@ -154,6 +154,8 @@ priv struct FakePresenter {
     priv one_more_computer: Option<str> = .None
     priv image: str = ""
     priv one_more_ended: Option<str> = .None
+    /// Rows of actions under way on the Mac, over those it has.
+    priv more_under_way: str = ""
     /// Preview test controls: custom ports JSON on host 0, whether those ports persist across rebuild,
     /// auto-opening a preview proxy port on `Do.Preview`, stopped sequence code, raw `PreviewKey` result override,
     /// and holding `PreviewKey` jobs in `UnderWay` until released.
@@ -580,6 +582,8 @@ pub service PresenterApi.FakeControl {
     fn set_image(raw: str)
     /// Adds one action that ended to the Mac's, as `Actions` writes one, and raises `TOPIC_ACTIONS`.
     fn set_one_more_ended(raw: Option<str>)
+    /// Adds `rows`, as JSON with commas between them, to the actions under way on the Mac, or takes them away when empty.
+    fn set_more_under_way(rows: str)
     /// Raises `TOPIC_RECORD` without adding any new lines (for redundant-read skip tests).
     fn bump_record()
     /// Clears recorded `acts` for clean assertions.
@@ -682,6 +686,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     }
     fn set_one_more_ended(raw: Option<str>) {
         state.with_mutex { s => s.one_more_ended = raw.clone(); s.moved(TOPIC_ACTIONS) }
+    }
+    fn set_more_under_way(rows: str) {
+        state.with_mutex { s => s.more_under_way = rows.clone(); s.moved(TOPIC_ACTIONS) }
     }
     fn bump_record() {
         state.with_mutex { s => s.moved(TOPIC_RECORD) }
@@ -875,7 +882,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             )
         }
         let answer = fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?
-        let (computer, image, ended, is_disk_full) = state.with_mutex { s => (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone(), s.is_disk_full) }
+        let (computer, image, ended, under_way, is_disk_full) = state.with_mutex { s =>
+            (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone(), s.more_under_way.clone(), s.is_disk_full)
+        }
         if is_disk_full {
             let runs = "\"name\":\"api-refactor\",\"state\":\"running\""
             let paused = "\"name\":\"api-refactor\",\"state\":\"paused\",\"pause_cause\":\"disk_full\""
@@ -890,6 +899,9 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             if !image.is_empty() { answer = std.text.replace(answer, "{\"v\":10,\"hosts\":", "{\"v\":10,\"image\":$image,\"hosts\":") }
         }
         if q is .Actions(of) && of.host == 0 && ended is .Some(raw) { answer = std.text.replace(answer, "\"ended\":[", "\"ended\":[$raw,") }
+        if q is .Actions(of) && of.host == 0 && !under_way.is_empty() {
+            answer = std.text.replace(answer, "\"under_way\":[", "\"under_way\":[$under_way,")
+        }
         out.push_str(answer)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {

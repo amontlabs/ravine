@@ -349,6 +349,7 @@ pub fn build_model(
     ssh_conf_path: str,
     data_dir: str,
     drafts: Drafts,
+    ssh_include_line: str = "",
 ) -> SpineModel {
     let ends_label = match s.span {
         .Live => ""
@@ -363,11 +364,6 @@ pub fn build_model(
         .Some((fh, _, name)) if fh == host.index && drafts.fork_for_computer == .Some((host.index, computer.id)) && !name.is_empty() =>
             "${ravine.copy.SPINE_OPEN_FORK}$name"
         _ => ""
-    }
-    let ssh_include_line = if ssh_conf_path.is_empty() {
-        "Include \"~/Library/Application Support/Ravine/ssh/ravine.conf\""
-    } else {
-        "Include \"$ssh_conf_path\""
     }
     let ssh_command = if ssh_info is .Some(info) {
         ravine.app.safe_ssh_command(host, info, to_panel_link(ssh_link), ssh_conf_path, data_dir)
@@ -415,7 +411,7 @@ pub fn build_model(
         restore_label
         fork_title
         open_fork_label
-        ssh_include_line
+        ssh_include_line: ssh_include_line.clone()
         ssh_command
         ssh_note
         recorder_lag_label
@@ -530,6 +526,9 @@ pub struct SpineData {
     pub ssh_link: SshLinkState = .On
     /// Caller-checked receipt validity (handles dropped-parent cross-fork `is_on_way` and `NotOnTheWay`).
     pub receipt_valid: bool = true
+    /// Whether something this window asked of the computer is under way, and whether it is a pause or a resume.
+    pub is_held: bool = false
+    pub is_turning: bool = false
     pub model: view SpineModel
     pub drafts: view Drafts
 }
@@ -540,6 +539,7 @@ pub enum Event {
     Bench(ravine.parts.Caliper)
     PickStart(u64)
     PickEnd(u64)
+    Power { pin: ravine.state.Pin, to: ravine.chrome.Power }
     TakeCheckpoint { pin: ravine.state.Pin }
     NameCheckpoint { pin: ravine.state.Pin }
     CopyReceipt { pin: ravine.state.Pin }
@@ -611,6 +611,10 @@ pub fn Drafts.apply(
             }
             Applied { msgs: [.Popover(.None), .Span(.Receipt { from: next_from, to })] }
         }
+        .Power { pin, to } => {
+            let .Some(action) = pin.action(s, host, .Call(.Computers(to.call(computer.id)))) else { return Applied {} }
+            Applied { msgs: [ravine.state.confirm_msg(s, move action, .Window)] }
+        }
         .TakeCheckpoint { pin } => {
             let call = ravine.presenter.Call.Checkpoints(.Create(ravine.presenter.CheckpointCreate { computer: computer.id }))
             let .Some(action) = pin.action(s, host, .Call(call)) else { return Applied {} }
@@ -680,7 +684,10 @@ pub fn Drafts.apply(
             }
             Applied {}
         }
-        .CopySshInclude => Applied { msgs: [.Copy(model.ssh_include_line.clone())] }
+        .CopySshInclude => {
+            if model.ssh_include_line.is_empty() { return Applied {} }
+            Applied { msgs: [.Copy(model.ssh_include_line.clone())] }
+        }
         .EnableSsh => Applied { enable_ssh: true }
         .DismissImport { host: imp_host, computer: imp_computer } => {
             let action = ravine.presenter.Action { host: imp_host, do: .DismissImport(ravine.presenter.OfComputer { computer: imp_computer }) }
@@ -734,13 +741,28 @@ pub fn draw_spine<Msg>(
         .Limited => "Boundary · Limited"
         .Closed => "Boundary · Closed"
     }
+    let is_live = data.host_phase == .Live
+    let is_free = is_live && data.computer.op is .None && !data.is_held
+    let state = data.computer.state
+    let is_busy = state.is_changing()
+    let is_up = !is_receipt && !is_busy && state != .Stopped
+    // The one that turns the computer from the state it is in. A receipt is of what is over, and turns nothing.
+    let power: Option<ravine.chrome.Power> = if is_receipt || is_busy { .None } else {
+        match state { .Stopped => .Some(.Start), .Paused => .Some(.Resume), _ => .Some(.Pause) }
+    }
+    let busy_word = ravine.parts.state_words(state, .None)
+    let busy_ink = v.style(ui.Style { color: .Some(p.ink2), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face) })
+    let busy_w: f32 = if is_busy { std.f32.ceil(v.measure_text(busy_word, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face))) } else { 0.0 }
     let right_w: f32 = 16.0
+    if is_busy { right_w += busy_w + 6.0 }
     if has_fork_pill { right_w += ravine.parts.pill_width(mut v, data.model.open_fork_label, look) + 6.0 }
     if show_copy_receipt { right_w += ravine.parts.button_width(mut v, "Copy receipt", look) + 6.0 }
-    right_w += ravine.parts.button_width(mut v, if is_receipt { "Export" } else { "Checkpoint" }, look) + 6.0
+    if power is .Some(to) { right_w += ravine.parts.button_width(mut v, power_label(to), look) + 6.0 }
+    if is_receipt { right_w += ravine.parts.button_width(mut v, "Export", look) + 6.0 }
+    if is_up { right_w += ravine.parts.button_width(mut v, "Checkpoint", look) + 6.0 }
     right_w += ravine.parts.button_width(mut v, "Fork…", look) + 6.0
     if show_restore { right_w += ravine.parts.button_width(mut v, data.model.restore_label, look) + 6.0 }
-    right_w += ravine.parts.button_width(mut v, boundary_label, look) + 6.0
+    if !is_receipt { right_w += ravine.parts.button_width(mut v, boundary_label, look) + 6.0 }
     right_w += ravine.parts.button_width(mut v, "SSH", look) + 6.0
     right_w += ravine.parts.button_width(mut v, "…", look)
     let bench_w = ui.nonneg_f32(data.frame.w - left_w - now_w - right_w)
@@ -754,8 +776,6 @@ pub fn draw_spine<Msg>(
         }
     }
     let receipt = ravine.parts.Receipt { held: held_span, preview: data.drafts.preview_span }
-    let is_live = data.host_phase == .Live
-    let is_free = is_live && data.computer.op is .None
     let latest_cp = data.computer.last_checkpoint
     let chamber = ravine.state.Popover.Aperture { host: data.host, computer: data.computer.id }
     let receipt_clay = ui.Color.over_srgb(p.clay, p.ink, 0.2)
@@ -834,7 +854,7 @@ pub fn draw_spine<Msg>(
             if s.span == .Live {
                 v.text("now", "NOW", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_MICRO, look.mono_face))
             } else {
-                ravine.parts.flat_button(mut v, "live_btn", "Live", .Off, send(.State(.Span(.Live))), look)
+                ravine.parts.flat_button_id(mut v, "live_btn", "Live", .Off, "ravine.spine.live", send(.State(.Span(.Live))), look)
                 ravine.parts.tip(mut v, "live_btn", "Back to Live (R)", look)
             }
             if behind {
@@ -849,13 +869,15 @@ pub fn draw_spine<Msg>(
             }
         }
         v.on_input { move _ => .Pass }
-        // Right cap: optional "Open <fork>" pill, Copy receipt (wide receipt), Checkpoint/Export, Fork…, Restore, Boundary, SSH, More (…).
+        // Right cap: the state while it changes, "Open <fork>" once made, Start or Checkpoint with Pause or Resume and
+        // Boundary while live, Copy receipt (when wide) and Export of a receipt, then Fork…, Restore, SSH and More.
         v.row("right", ui.Box {
             w: .Fixed(right_w), h: .Fill, gap: 6.0, align: .Center, justify: .End, pad: ui.Insets.xy(8.0, 0.0)
         }) { mut v =>
+            if is_busy { v.text_box("busy", busy_word, .Fixed(busy_w), .Hug, busy_ink) }
             if has_fork_pill {
                 ravine.parts.optical_pill_id(
-                    mut v, "open_fork", data.model.open_fork_label, "ravine.spine.openFork",
+                    mut v, "open_fork", data.model.open_fork_label, "ravine.spine.forked",
                     send(.OpenForkedComputer), look,
                 )
                 ravine.parts.tip(mut v, "open_fork", "Open the fork just made", look)
@@ -874,13 +896,19 @@ pub fn draw_spine<Msg>(
                     "ravine.spine.export",
                     send(.State(.Popover(if exp_open { .None } else { .Some(.Menu(ravine.workspace.MENU_EXPORT)) }))), look,
                 )
-                ravine.parts.tip(mut v, "export", "Export receipt (⌘⇧E)", look)
-            } else {
+                ravine.parts.tip(mut v, "export", "Export (⌘⇧E)", look)
+            }
+            if is_up {
                 ravine.parts.optical_button_id(
                     mut v, "checkpoint", "Checkpoint", .Raised, if is_free { .Ready } else { .Disabled },
                     "ravine.spine.checkpoint", send(.NameCheckpoint { pin }), look,
                 )
                 ravine.parts.tip(mut v, "checkpoint", "Take checkpoint (T)", look)
+            }
+            if power is .Some(to) {
+                let ready: ravine.parts.ButtonState = if to != .Start && data.is_turning { .InFlight } else if is_free && state != .NotObserved { .Ready } else { .Disabled }
+                ravine.parts.optical_button_id(mut v, "power", power_label(to), .Raised, ready, power_id(to), send(.Power { pin, to }), look)
+                ravine.parts.tip(mut v, "power", power_label(to), look)
             }
             let receipt_cp: Option<u64> = match s.span {
                 .Receipt { to, .. } if to > 0 => .Some(to)
@@ -904,12 +932,14 @@ pub fn draw_spine<Msg>(
                 )
                 ravine.parts.tip(mut v, "restore", "Restore to checkpoint", look)
             }
-            let b_flags: u8 = if s.dock == .Some(.Boundary) { ui.CHECKED } else { 0u8 }
-            ravine.parts.optical_button_described(
-                mut v, "boundary", boundary_label, .Raised, .Ready, b_flags, "",
-                send(.State(.ToggleBoundary)), look,
-            )
-            ravine.parts.tip(mut v, "boundary", "Boundary (B)", look)
+            if !is_receipt {
+                let b_flags: u8 = if s.dock == .Some(.Boundary) { ui.CHECKED } else { 0u8 }
+                ravine.parts.optical_button_described_id(
+                    mut v, "boundary", boundary_label, .Raised, .Ready, b_flags, "",
+                    "ravine.spine.boundary", send(.State(.ToggleBoundary)), look,
+                )
+                ravine.parts.tip(mut v, "boundary", "Boundary (B)", look)
+            }
             let ssh_open = s.popover == .Some(.Menu(MENU_SSH))
             ravine.parts.flat_button_id(
                 mut v, "ssh", "SSH", if ssh_open { .Open } else { .Off },
@@ -918,13 +948,21 @@ pub fn draw_spine<Msg>(
             )
             ravine.parts.tip(mut v, "ssh", ravine.copy.ONBOARDING_SSH_DETAILS, look)
             let more_open = s.popover == .Some(.Menu(ravine.workspace.MENU_MORE))
-            ravine.parts.optical_key(
-                mut v, "more", "…", "More actions",
+            ravine.parts.optical_key_id(
+                mut v, "more", "…", "More", if more_open { ui.EXPANDED } else { 0u8 }, "", "ravine.spine.more",
                 send(.State(.Popover(if more_open { .None } else { .Some(.Menu(ravine.workspace.MENU_MORE)) }))), look,
             )
-            ravine.parts.tip(mut v, "more", "More actions", look)
+            ravine.parts.tip(mut v, "more", "More", look)
         }
     }
+}
+
+priv fn power_label(to: ravine.chrome.Power) -> str {
+    match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
+}
+
+priv fn power_id(to: ravine.chrome.Power) -> str {
+    match to { .Start => "ravine.spine.start", .Pause => "ravine.spine.pause", .Resume => "ravine.spine.resume", .Stop => "" }
 }
 
 /// Draws the Clay needle (single selected row) or bracket (multi-row selection) over the Grain Bench.
@@ -1093,6 +1131,7 @@ priv fn draw_fork_popover<Msg: std.Clone>(
     let x = ui.nonneg_f32(data.frame.right() - POPOVER_W - 12.0)
     let at = ui.Rect.new(x, data.frame.y + SPINE_H + 4.0, POPOVER_W, 0.0)
     ravine.parts.popover(mut v, "fork_popover", "Fork computer", at, send(.State(.Popover(.None))), look) { mut v =>
+        v.identify("ravine.spine.card")
         draw_fork_popover_body(mut v, s, data, look, send)
     }
 }
@@ -1146,6 +1185,7 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     ravine.parts.popover(mut v, "ssh_popover", ravine.copy.ONBOARDING_SSH_DETAILS, at, send(.State(.Popover(.None))), look) { mut v =>
+        v.identify("ravine.spine.card")
         v.col("body", ui.Box { gap: 8.0, pad: ui.Insets.all(6.0) }) { mut v =>
             ravine.parts.heading(
                 mut v, "title", ravine.copy.ONBOARDING_SSH_DETAILS, 3,
@@ -1187,23 +1227,28 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
             if data.ssh_link != .On {
                 ravine.parts.rule(mut v, "setup_rule", p.line_on_e2)
                 v.col("ssh_setup", ui.Box { gap: 6.0 }) { mut v =>
+                    v.landmark("ravine.topBar.sshPopover", ravine.copy.ONBOARDING_SSH_TITLE)
                     if data.ssh_link == .Blocked {
                         v.text("manual_title", ravine.copy.ONBOARDING_SSH_MANUAL_TITLE, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.label_face))
-                        v.text_box("manual_why", ravine.copy.ONBOARDING_SSH_MANUAL_WHY, .Fill, .Hug, quiet)
-                        v.row("include_box", ui.Box {
-                            gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0)
-                            style: v.style(ui.Style { bg: .Some(p.e0), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line_on_e0) })
-                        }) { mut v =>
-                            ravine.parts.copyable(mut v, "line", data.model.ssh_include_line, mono_font, p.ink, look, .Fill, .None)
-                            ravine.parts.flat_button(mut v, "copy_inc", ravine.copy.ONBOARDING_COPY, .Off, send(.CopySshInclude), look)
-                            ravine.parts.tip(mut v, "copy_inc", "Copy the line for your SSH configuration", look)
+                        let has_line = !data.model.ssh_include_line.is_empty()
+                        let why = if has_line { ravine.copy.ONBOARDING_SSH_MANUAL_WHY } else { ravine.copy.ONBOARDING_SSH_BAD_PATH }
+                        v.text_box("manual_why", why, .Fill, .Hug, quiet)
+                        if has_line {
+                            v.row("include_box", ui.Box {
+                                gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0)
+                                style: v.style(ui.Style { bg: .Some(p.e0), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line_on_e0) })
+                            }) { mut v =>
+                                ravine.parts.copyable(mut v, "line", data.model.ssh_include_line, mono_font, p.ink, look, .Fill, .None)
+                                ravine.parts.flat_button(mut v, "copy_inc", ravine.copy.ONBOARDING_COPY, .Off, send(.CopySshInclude), look)
+                                ravine.parts.tip(mut v, "copy_inc", "Copy the line for your SSH configuration", look)
+                            }
                         }
                     } else {
                         v.text_box("enable_why", ravine.copy.ONBOARDING_ENABLE_SSH_WHY, .Fill, .Hug, quiet)
                         v.row("enable_row", ui.Box { justify: .End }) { mut v =>
                             ravine.parts.optical_button_id(
                                 mut v, "enable_ssh", ravine.copy.ONBOARDING_ENABLE_SSH, .Primary, .Ready,
-                                "ravine.spine.ssh.enable", send(.EnableSsh), look,
+                                "ravine.spine.enableSsh", send(.EnableSsh), look,
                             )
                         }
                     }

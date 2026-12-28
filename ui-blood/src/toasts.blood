@@ -45,7 +45,8 @@ pub const LIFETIME_NS: u64 = 6_000_000_000
 pub const MOST: u64 = 5
 
 /// Shows `toast` from `now_ns` on, and gives its id. It takes the place of one about the same pause. Past `MOST` the
-/// oldest that only says what happened goes; one that stands for something that still holds goes when there is no other.
+/// oldest that only says what happened goes. When all the others tell of a pause that still holds, `toast` itself goes if
+/// it would not stay, and the oldest pause if it would.
 pub fn Toasts.push(mut t: Toasts, move toast: Toast, now_ns: u64) -> u64 {
     if toast.paused is .Some(of) { t.shown.retain { other => other.paused != .Some(of) } }
     let id = t.next
@@ -54,8 +55,9 @@ pub fn Toasts.push(mut t: Toasts, move toast: Toast, now_ns: u64) -> u64 {
     toast.goes_ns = if toast.is_brief() { now_ns.saturating_add(LIFETIME_NS) } else { std.u64.MAX }
     t.shown.push(move toast)
     if t.shown.len() > MOST {
-        let goes: u64 = 0
-        for i in 0..t.shown.len() - 1 {
+        let newest = t.shown.len() - 1
+        let goes: u64 = if t.shown[newest].is_brief() { newest } else { 0 }
+        for i in 0..newest {
             if t.shown[i].paused is .None {
                 goes = i
                 break

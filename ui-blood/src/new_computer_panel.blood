@@ -485,8 +485,9 @@ priv const NOT_CONNECTED: str = "Ravine's engine is not connected. The app conne
 priv fn said_of(data: NewComputerData) -> Said {
     let d = data.drafts
     let is_local = host_is_local(data.fleet, d.server)
-    if is_local && !data.image_label.is_empty() { return .Image }
-    if data.recipe_busy && (d.is_busy() || d.recipe is .Some(_)) { return .RecipeBusy }
+    let is_recipe_run = data.recipe_busy && (d.is_busy() || d.recipe is .Some(_))
+    if is_local && (d.is_busy() || is_recipe_run) && !data.image_label.is_empty() { return .Image }
+    if is_recipe_run { return .RecipeBusy }
     if !data.recipe_failure.is_empty() { return .Failure { text: data.recipe_failure, is_recipe: true } }
     if !d.error.is_empty() { return .Failure { text: d.error, is_recipe: false } }
     if !d.is_busy() && !host_is_live(data.fleet, d.server) { return .NotConnected }
@@ -510,6 +511,8 @@ priv const KEYS: f32 = 28.0
 priv const SAID_PAD: f32 = 10.0
 priv const IMAGE_CARD: f32 = 74.0
 priv const NOTE_LINE: f32 = 18.0
+/// How wide the names of what a recipe adds are, so that what it adds starts on one line.
+priv const SUMMARY_KEY: f32 = 104.0
 /// The most of a failure that shows before it scrolls.
 priv const FAILURE_MOST: f32 = 132.0
 
@@ -650,7 +653,7 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
             }
         }
     }
-    ravine.parts.field_with(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, is_open, enter.clone(), look, "ravine.panel.newComputer.nameField") { move text =>
+    ravine.parts.field_under(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, is_open, enter.clone(), look, "ravine.panel.newComputer.nameField") { move text =>
         send(.Name(text))
     }
     if !data.recipes.is_empty() || !data.recipes_error.is_empty() || !data.earlier_recipes_notice.is_empty() {
@@ -692,16 +695,16 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
                         }
                         // All of what it adds and needs shows before anything is made from it.
                         let whole = v.style(ui.Style { color: .Some(p.ink2), font: mono })
-                        v.row("pkgs", ui.Box { gap: 6.0 }) { mut v =>
-                            v.text("k", "Packages", quiet)
+                        v.row("pkgs", ui.Box { gap: 8.0 }) { mut v =>
+                            v.text_box("k", "Packages", .Fixed(SUMMARY_KEY), .Hug, quiet)
                             v.text_box("v", rec.packages_text, .Fill, .Hug, whole)
                         }
-                        v.row("hosts", ui.Box { gap: 6.0 }) { mut v =>
-                            v.text("k", "Hosts", quiet)
+                        v.row("hosts", ui.Box { gap: 8.0 }) { mut v =>
+                            v.text_box("k", "Hosts", .Fixed(SUMMARY_KEY), .Hug, quiet)
                             v.text_box("v", rec.hosts_text, .Fill, .Hug, whole)
                         }
-                        v.row("secrets", ui.Box { gap: 6.0 }) { mut v =>
-                            v.text("k", "Secrets", quiet)
+                        v.row("secrets", ui.Box { gap: 8.0 }) { mut v =>
+                            v.text_box("k", "Secrets", .Fixed(SUMMARY_KEY), .Hug, quiet)
                             v.text_box("v", rec.secrets_text, .Fill, .Hug, whole)
                         }
                     }

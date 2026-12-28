@@ -439,7 +439,12 @@ priv fn check_naive_order_parent_before_child(gc: GraphCase) -> bool {
 // Tests
 // ===========================================================================
 
-test "Wave-B Suite 2A: 12,000 adversarial fork graphs prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+/// The graphs of suite 2A are drawn from the seeds `1..=12000`, `GRAPHS_PER_TEST` to a test: a test that draws all of
+/// them runs for longer than the runner's timeout when several suites share the processor.
+priv const GRAPHS_PER_TEST: u64 = 2000u64
+
+/// Draws and verifies the graphs of the seeds of `part`, and that each kind of graph came up among them.
+priv fn verify_graphs_of_part(part: u64) needs { std.test.Asserts } {
     let rt = verify.ReachTracker.new()
     rt.expect(.Always, "fork_tree_invariants")
     rt.expect(.Sometimes, "saw_cycle")
@@ -448,7 +453,7 @@ test "Wave-B Suite 2A: 12,000 adversarial fork graphs prove termination, permuta
     rt.expect(.Sometimes, "saw_cross_host_parent")
     rt.expect(.Sometimes, "saw_self_loop")
 
-    for trial in 1u64..=12000u64 {
+    for trial in (part * GRAPHS_PER_TEST + 1u64)..=((part + 1u64) * GRAPHS_PER_TEST) {
         let t = std.tape.fresh(trial.wrapping_mul(0x9e3779b97f4a7c15u64) ^ 0xd1b54a32d192ed03u64)
         let gc = draw_adversarial_graph(mut t)
         let n = gc.host.computers.len()
@@ -471,6 +476,30 @@ test "Wave-B Suite 2A: 12,000 adversarial fork graphs prove termination, permuta
         let _ = rt.sometimes("saw_self_loop", has_self)
     }
     rt.assert_all()
+}
+
+test "Wave-B Suite 2A.1: adversarial fork graphs 1..=2000 of 12,000 prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+    verify_graphs_of_part(0u64)
+}
+
+test "Wave-B Suite 2A.2: adversarial fork graphs 2001..=4000 of 12,000 prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+    verify_graphs_of_part(1u64)
+}
+
+test "Wave-B Suite 2A.3: adversarial fork graphs 4001..=6000 of 12,000 prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+    verify_graphs_of_part(2u64)
+}
+
+test "Wave-B Suite 2A.4: adversarial fork graphs 6001..=8000 of 12,000 prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+    verify_graphs_of_part(3u64)
+}
+
+test "Wave-B Suite 2A.5: adversarial fork graphs 8001..=10000 of 12,000 prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+    verify_graphs_of_part(4u64)
+}
+
+test "Wave-B Suite 2A.6: adversarial fork graphs 10001..=12000 of 12,000 prove termination, permutation, parent-before-child, contiguous subtree, and early-stop" {
+    verify_graphs_of_part(5u64)
 }
 
 test "Wave-B Suite 2B: @budget(max_heap_allocs: 0) proves visit_host_computers allocates zero heap memory across cycles, deep 32-chains, and fanout" {

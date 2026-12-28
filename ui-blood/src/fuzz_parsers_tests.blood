@@ -187,6 +187,21 @@ priv fn oracle_valid_conf_path(path: str) -> bool {
     true
 }
 
+priv const NAME_BYTES: str = " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+@,"
+
+/// What `engine/src/ssh/names.zig:validPath` answers, part by part as the engine reads it.
+priv fn oracle_valid_include_path(path: str) -> bool {
+    if path.len() < 2 || path.len() > 512 || !path.starts_with("/") || path.ends_with(" ") || path.ends_with("/") { return false }
+    let names = path[1..].clone()
+    for part in names.split("/") {
+        if part.is_empty() || part == "." || part == ".." || part.starts_with(" ") || part.ends_with(" ") || part.contains("  ") { return false }
+        for i in 0..part.len() {
+            if part.byte(i) >= 0x80 || !NAME_BYTES.contains(part[i..i + 1]) { return false }
+        }
+    }
+    true
+}
+
 /// Independent reference oracle for `ravine.app.helpers_ravine_path`.
 priv fn oracle_helpers_ravine_path(programs: str) -> str {
     if !programs.starts_with("/") { return "/Helpers/ravine" }
@@ -441,6 +456,13 @@ test "Exp 5C: differential oracles (verify.compare) for contains_ci, host_takes_
         |p: str| -> bool { oracle_valid_conf_path(p) },
     )
 
+    verify.compare<str, bool>(
+        .{ name: "valid_include_path_oracle", seed: 506u64, trials: 400u64, shrink_replays: 256u64 },
+        |mut t: std.Tape| -> str { draw_path_candidate(mut t) },
+        |p: str| -> bool { ravine.app.valid_include_path(p) },
+        |p: str| -> bool { oracle_valid_include_path(p) },
+    )
+
     // 5. helpers_ravine_path vs independent slash-splitting oracle.
     verify.compare<str, str>(
         .{ name: "helpers_ravine_path_oracle", seed: 505u64, trials: 300u64, shrink_replays: 256u64 },
@@ -465,6 +487,10 @@ test "Exp 5D: fuzz sanitizers (contains_ci, host_takes_rule, valid_conf_path, se
     let path = draw_path_candidate(mut t)
     let path_ok = ravine.app.valid_conf_path(path)
     assert path_ok == oracle_valid_conf_path(path)
+    // An engine that has not answered leaves the path to this check, and one that refuses it is believed.
+    let line = ravine.app.include_line_of("", "", path)
+    assert line == (if oracle_valid_include_path("$path/ssh/ravine.conf") { "Include \"$path/ssh/ravine.conf\"" } else { "" })
+    assert ravine.app.include_line_of("", "bad_path", path) == ""
     let fhost = ravine.presenter.FleetHost { index: 0, is_followed: true, phase: .Live, reason: .None, code: 0 }
     let ssh = ravine.presenter.SshInfo { ssh_alias: "atlas", config_installed: false, ssh_command: "ssh evil; rm -rf /" }
     let cmd = ravine.app.safe_ssh_command(fhost, ssh, .Off, path, "")

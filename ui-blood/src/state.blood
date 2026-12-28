@@ -156,9 +156,13 @@ pub enum QuitFailure {
     Refused(i32)
 }
 
-/// A computer as the fleet last told it.
+/// A computer as the fleet last told it. `full_name` adds the name of its server, for what lists the computers of more
+/// than one, and is empty for one of this Mac.
 @derive(Eq, Show)
-pub struct ComputerSeen { pub host: u32, pub id: u64, pub name: str, pub state: ravine.presenter.ComputerState }
+pub struct ComputerSeen {
+    pub host: u32, pub id: u64, pub name: str, pub state: ravine.presenter.ComputerState
+    pub full_name: str = ""
+}
 
 /// A host the window follows, as the fleet last told it. `history` is none while its engine has shown
 /// no state, `is_local` says it is the engine of this Mac, which a quit stops, and `operations` are
@@ -324,7 +328,7 @@ pub enum Msg {
     /// ⌘Q.
     Quit
     QuitChoice(QuitChoice)
-    /// The quit question's Remember my choice was ticked, or cleared.
+    /// The quit question's Don't ask again was ticked, or cleared.
     QuitRemember(bool)
     QuitPolicy(QuitPolicy)
     /// A stop that a quit asked for was refused or failed, with the engine's code.
@@ -393,6 +397,14 @@ pub fn State.computer_name(s: State, host: u32, computer: u64) -> view str {
     ""
 }
 
+/// The name the window last read for a computer with that of its server, or its own alone on this Mac.
+pub fn State.full_name(s: State, host: u32, computer: u64) -> view str {
+    for seen in s.computers {
+        if seen.host == host && seen.id == computer { return if seen.full_name.is_empty() { seen.name } else { seen.full_name } }
+    }
+    ""
+}
+
 /// The words a stop, a drop or a restore asks with, by the name of its computer. None for an action that
 /// asks nothing first.
 pub fn confirm_title(s: State, action: ravine.presenter.Action) -> Option<str> {
@@ -454,7 +466,10 @@ pub fn seen(fleet: ravine.presenter.Fleet) -> Vec<HostSeen> {
             host: host.index, history: host.history.clone(), is_local: host.name is .None
             is_live: host.phase == .Live
             computers: [
-                ComputerSeen { host: host.index, id: computer.id, name: computer.name.clone(), state: computer.state }
+                ComputerSeen {
+                    host: host.index, id: computer.id, name: computer.name.clone(), state: computer.state
+                    full_name: if host.name is .Some(server) { "${computer.name} on $server" } else { "" }
+                }
                 for computer in host.computers
             ]
         }

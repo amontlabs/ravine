@@ -637,7 +637,10 @@ pub fn Drafts.apply(
         }
         .SetSsh(on) => Applied { command: .Some(.SetSsh(on)) }
         .SetCli(on) => Applied { command: .Some(.SetCli(on)) }
-        .CopySshInclude => Applied { msgs: [.Copy(model.ssh_include_line.clone())] }
+        .CopySshInclude => {
+            if model.ssh_include_line.is_empty() { return Applied {} }
+            Applied { msgs: [.Copy(model.ssh_include_line.clone())] }
+        }
         .Target(text) => {
             d.target = text.clone()
             d.inferred_name = infer_server_name(text)
@@ -897,7 +900,7 @@ priv fn draw_list<Msg>(mut v: ui.View<Msg>, data: ServersData, look: ravine.part
                 match data.model.ssh_link {
                     .On => ravine.copy.ONBOARDING_SSH_ENABLED
                     .Off => ravine.copy.ONBOARDING_ENABLE_SSH_WHY
-                    .Blocked => ravine.copy.ONBOARDING_SSH_MANUAL_WHY
+                    .Blocked => if data.model.ssh_include_line.is_empty() { ravine.copy.ONBOARDING_SSH_BAD_PATH } else { ravine.copy.ONBOARDING_SSH_MANUAL_WHY }
                 },
                 ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face), p.ink2, .End,
             )

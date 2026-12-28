@@ -376,6 +376,7 @@ pub fn App.spine_data(app: App) -> Option<ravine.spine.SpineData> {
                 damage: app.shown.bench.damage, scale, selected_line_span: app.selected_spine_span()
                 ssh_info: if app.shown.ssh is .Some(info) { .Some(info) } else { .None }
                 ssh_link: to_spine_ssh_link(app.links.ssh), receipt_valid
+                is_held: engine.actions.is_under_way(.Computer, id, 0), is_turning: engine.actions.is_turning(id)
                 model: app.spine_model, drafts: app.spine_draft
             })
         }
@@ -1192,7 +1193,11 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     }
     if dirty & ravine.presenter.TOPIC_JOBS != 0 { finish_jobs(mut app) }
     if app.s.place == .Overview {
-        if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_RECORD | ravine.presenter.TOPIC_HISTORY | ravine.presenter.TOPIC_AUX) != 0 {
+        let is_making = dirty & ravine.presenter.TOPIC_ACTIONS != 0 && (
+            app.lanes.lanes.any({ lane => lane.coming is .Some(_) })
+                || app.engines.any({ engine => engine.actions.under_way.any({ action => engine.awaits(action) }) })
+        )
+        if is_making || dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_RECORD | ravine.presenter.TOPIC_HISTORY | ravine.presenter.TOPIC_AUX) != 0 {
             look_at_lanes(mut app)
             if app.overview.preview_target() is .Some((host, computer)) {
                 app.overview_chamber = .Some(read_chamber(host, computer, .Live, app.clock.now_ns))

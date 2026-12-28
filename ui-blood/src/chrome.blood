@@ -699,6 +699,19 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
             }
             v.spacer("room", .Fill, .Fixed(0.0))
             if s.place == .Overview {
+                // The spine says it of the computer shown: here nothing else does.
+                if host_of(data.fleet, s.overview_host) is .Some(h) && h.phase == .Live && h.recorder_state == .Some(.Behind) && !h.computers.is_empty() {
+                    let lag = h.recorder_lag ?? 0
+                    v.stack("recorder", ui.Box { w: .Hug }) { mut v =>
+                        v.row("shown", ui.Box { w: .Hug, align: .Center }) { mut v =>
+                            ravine.parts.optical_badge(mut v, "behind", ravine.copy.SPINE_RECORDER_BEHIND, .Waiting, look)
+                            if lag > 0 && s.breakpoint > .ExtraNarrow {
+                                v.text("lag", if lag == 1 { " 1 event" } else { " ${ravine.parts.grouped(lag)} events" }, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_MICRO, look.label_face))
+                            }
+                        }
+                        ravine.parts.tip_area(mut v, "over", "Recorder behind: newest events not yet written", look)
+                    }
+                }
                 ravine.parts.optical_button_id(mut v, "new", "New computer", .Raised, .Ready, "ravine.topBar.newComputer", send(.State(.Toggle(.NewComputer))), look)
                 ravine.parts.tip(mut v, "new", "New computer (⌘N)", look)
             }
@@ -740,8 +753,14 @@ priv fn others_waiting(data: ChromeData, host: u32, computer: u64) -> u64 {
 priv const STRIP_HEIGHT: f32 = 28.0
 priv const CONFIRM_HEIGHT: f32 = 40.0
 priv const ASK_HEIGHT: f32 = 36.0
-/// How much taller the row of an ask is while it is open to be read whole.
+/// How much taller the row of an ask is at most while it is open to be read whole: what needs more room scrolls.
 priv const READ_HEIGHT: f32 = 76.0
+/// The room of one line of what an ask says, the room between two, and the room under the last.
+priv const READ_LINE: f32 = 16.0
+priv const READ_GAP: f32 = 4.0
+priv const READ_FOOT: f32 = 8.0
+/// How many bytes of a text surely stand on one line of the strip. A longer one may take several.
+priv const READ_BYTES: u64 = 88
 priv const MORE_HEIGHT: f32 = 28.0
 /// The asks the strip shows at first, and the most it shows once asked for all. The others come up as these
 /// are answered: programs choose how many wait, and the screen under the strip keeps its room.
@@ -802,9 +821,29 @@ pub fn strip_asks(s: ravine.state.State, data: ChromeData, mut rows: Vec<ravine.
     list_asks(s, data, listed(s), top, strip_most(s), ASK_HEIGHT, mut rows)
 }
 
-/// How tall the row of `key` is: taller while it is open to be read whole.
-priv fn row_height(s: ravine.state.State, key: ravine.state.AskKey, rest: f32) -> f32 {
-    rest + (if s.ask_read == .Some(key) { READ_HEIGHT } else { 0.0 })
+/// How tall the row of `line` is: taller while it is open to be read whole, by what `draw_whole` draws of it.
+priv fn row_height(s: ravine.state.State, host: u32, line: ravine.presenter.AskLineRow, rest: f32) -> f32 {
+    if s.ask_read != .Some(line_key(host, line)) { return rest }
+    let lines = lines_of(line.host) + (if line.path.is_empty() { 0 } else { lines_of(line.path) })
+        + (if line.tool.is_empty() { 0 } else { lines_of(line.tool) })
+        + (if line.is_service_call() { 2 } else if line.is_answered_once() { 1 } else { 0 })
+        + (if line.rule.is_empty() { 0 } else { lines_of(line.rule) + 1 })
+        + (if line.status == .NotAnswered { 1 } else { 0 })
+    rest + read_height(lines)
+}
+
+/// How much taller a row is that shows `lines` lines of what it asks.
+priv fn read_height(lines: u64) -> f32 {
+    std.num.min<f32>(lines.to_f32() * (READ_LINE + READ_GAP) - READ_GAP + READ_FOOT, READ_HEIGHT)
+}
+
+/// How many lines `text` stands on: one, or as many as the open row has room for when it may be more.
+priv fn lines_of(text: str) -> u64 { if text.len() <= READ_BYTES { 1 } else { 4 } }
+
+/// How much taller the row of `link` is while its whole address shows.
+priv fn link_read_height(data: ChromeData, host: u32, link: ravine.presenter.LinkRow) -> f32 {
+    if query_byte_len(link.url) is .Some(_) || needs_escape(link.url) { return READ_HEIGHT }
+    read_height(lines_of(link.url) + (if is_local(data.fleet, host) { 0 } else { 1 }))
 }
 
 /// Maximum height for auto-expanded non-plain link rows (1/3 of window height, minimum 120pt).
@@ -820,7 +859,7 @@ priv fn non_plain_cap(data: ChromeData) -> f32 {
 priv fn link_shows_whole_at(s: ravine.state.State, data: ChromeData, host: u32, link: ravine.presenter.LinkRow, used_h: f32) -> bool {
     if s.ask_read == .Some(link_key(host, link)) { return true }
     if link_is_plain(data, host, link) { return false }
-    used_h == 0.0 || used_h + ASK_HEIGHT + READ_HEIGHT <= non_plain_cap(data)
+    used_h == 0.0 || used_h + ASK_HEIGHT + link_read_height(data, host, link) <= non_plain_cap(data)
 }
 
 priv fn link_auto_expanded_key(s: ravine.state.State, data: ChromeData, ask: ravine.state.AskKey) -> bool {
@@ -834,7 +873,7 @@ priv fn link_auto_expanded_key(s: ravine.state.State, data: ChromeData, ask: rav
             let key = link_key(engine.host, link)
             let expands = link_shows_whole_at(s, data, engine.host, link, used_h)
             if key == ask { return expands }
-            used_h += ASK_HEIGHT + (if expands { READ_HEIGHT } else { 0.0 })
+            used_h += ASK_HEIGHT + (if expands { link_read_height(data, engine.host, link) } else { 0.0 })
             n += 1
         }
     }
@@ -859,7 +898,7 @@ priv fn list_asks(s: ravine.state.State, data: ChromeData, of: Listed, top: f32,
             let key = link_key(engine.host, link)
             rows.push(ravine.state.AskRow { key, y })
             let expands = link_shows_whole_at(s, data, engine.host, link, used_h)
-            let h = rest + (if expands { READ_HEIGHT } else { 0.0 })
+            let h = rest + (if expands { link_read_height(data, engine.host, link) } else { 0.0 })
             y += h
             used_h += h
         }
@@ -869,7 +908,7 @@ priv fn list_asks(s: ravine.state.State, data: ChromeData, of: Listed, top: f32,
             if !of.holds(engine.host, line.computer) || rows.len() - from >= most { continue }
             let key = line_key(engine.host, line)
             rows.push(ravine.state.AskRow { key, y })
-            y += row_height(s, key, rest)
+            y += row_height(s, engine.host, line, rest)
         }
     }
 }
@@ -881,14 +920,14 @@ priv fn asks_height(s: ravine.state.State, data: ChromeData, of: Listed, most: u
         for link in engine.projection.links {
             if !of.holds(engine.host, link.computer) || n >= most { continue }
             let expands = link_shows_whole_at(s, data, engine.host, link, height)
-            height += ASK_HEIGHT + (if expands { READ_HEIGHT } else { 0.0 })
+            height += ASK_HEIGHT + (if expands { link_read_height(data, engine.host, link) } else { 0.0 })
             n += 1
         }
     }
     for engine in data.engines {
         for line in engine.projection.ask_lines {
             if !of.holds(engine.host, line.computer) || n >= most { continue }
-            height += row_height(s, line_key(engine.host, line), ASK_HEIGHT)
+            height += row_height(s, engine.host, line, ASK_HEIGHT)
             n += 1
         }
     }
@@ -1198,7 +1237,7 @@ priv fn draw_asks<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeD
             let expands = link_shows_whole_at(s, data, engine.host, link, used_h)
             n += 1
             draw_link(mut v, s, data, engine, link, surface, pin, width, expands, inks, look, send)
-            used_h += ASK_HEIGHT + (if expands { READ_HEIGHT } else { 0.0 })
+            used_h += ASK_HEIGHT + (if expands { link_read_height(data, engine.host, link) } else { 0.0 })
         }
     }
     for engine in data.engines {
@@ -1226,31 +1265,18 @@ priv const WHO_MAX: f32 = 150.0
 priv const WHAT_MAX: f32 = 240.0
 
 /// The room of all that an ask or a link says, under its line.
-priv const WHOLE: ui.Box = ui.Box { h: .Fixed(READ_HEIGHT - 8.0), gap: 4.0, pad: ui.Insets { left: 14.0, right: 10.0 } }
+priv const WHOLE: ui.Box = ui.Box { h: .Fill, gap: READ_GAP, pad: ui.Insets { left: 14.0, right: 10.0 } }
 
 /// A row of the strip: who asks and for what on one line, with the keys that answer at its right. What does
 /// not fit its line is cut, and then the row offers no yes: Read all opens it, with all it asks for under the
 /// line, and shut it is refused or left to wait.
 @inline
-priv fn ask_row_height<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, height: f32, show_whole: bool, inks: AskInks, look: ravine.parts.Look, line: |mut ui.View<Msg>| -> (), whole: |mut ui.View<Msg>| -> ()) {
+priv fn ask_row<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, height: f32, show_whole: bool, inks: AskInks, look: ravine.parts.Look, line: |mut ui.View<Msg>| -> (), whole: |mut ui.View<Msg>| -> ()) {
     v.col_at(name, ix, ui.Box { h: .Fixed(height), style: inks.wash }) { mut v =>
         edge(mut v, height, look.palette.amber)
         line(mut v)
         if show_whole {
-            v.stack("whole", ui.Box { h: .Fixed(READ_HEIGHT - 8.0) }) { mut v => whole(mut v) }
-        }
-    }
-}
-
-@inline
-priv fn ask_row<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, s: ravine.state.State, key: ravine.state.AskKey, rest: f32, inks: AskInks, look: ravine.parts.Look, line: |mut ui.View<Msg>| -> (), whole: |mut ui.View<Msg>| -> ()) {
-    let is_open = s.ask_read == .Some(key)
-    let height = row_height(s, key, rest)
-    v.col_at(name, ix, ui.Box { h: .Fixed(height), style: inks.wash }) { mut v =>
-        edge(mut v, height, look.palette.amber)
-        line(mut v)
-        if is_open {
-            v.stack("whole", ui.Box { h: .Fixed(READ_HEIGHT - 8.0) }) { mut v => whole(mut v) }
+            v.stack("whole", ui.Box { h: .Fixed(height - ASK_HEIGHT - READ_FOOT) }) { mut v => whole(mut v) }
         }
     }
 }
@@ -1293,8 +1319,8 @@ priv fn draw_link_shown<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
     let name_w = std.num.min<f32>(std.num.min<f32>(raw_name, WHO_MAX), ui.nonneg_f32(avail - title) * 0.4)
     let room = ui.nonneg_f32(avail - name_w - title)
     let is_whole = plain && link.reads_whole() && ravine.parts.fits(mut v, safe_url, room, inks.mono)
-    let height = ASK_HEIGHT + (if show_whole { READ_HEIGHT } else { 0.0 })
-    ask_row_height(mut v, "link", link_ix(engine.host, link.id), height, show_whole, inks, look, { mut v =>
+    let height = ASK_HEIGHT + (if show_whole { link_read_height(data, engine.host, link) } else { 0.0 })
+    ask_row(mut v, "link", link_ix(engine.host, link.id), height, show_whole, inks, look, { mut v =>
         v.row("line", ui.Box { h: .Fixed(ASK_HEIGHT), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v =>
             v.text_box("who", who, .Fixed(name_w), .Hug, v.style(ui.Style { color: .Some(p.ink), font: who_font, text_cut: .End }))
             v.text("what", "Sign-in", inks.what)
@@ -1401,7 +1427,7 @@ priv fn draw_line<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeD
         && ravine.parts.fits(mut v, detail, room, inks.mono)
         && line.tool.is_empty() && line.rule.is_empty() && !line.is_service_call() && (line.port == 443 || line.port == 0)
     let reads = is_whole || is_open
-    ask_row(mut v, "ask", row_ix(engine.host, line.computer, line.line), s, ask, ASK_HEIGHT, inks, look, { mut v =>
+    ask_row(mut v, "ask", row_ix(engine.host, line.computer, line.line), row_height(s, engine.host, line, ASK_HEIGHT), is_open, inks, look, { mut v =>
         v.row("line", ui.Box { h: .Fixed(ASK_HEIGHT), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v =>
             v.text_box("who", who, .Fixed(name), .Hug, v.style(ui.Style { color: .Some(p.ink), font: who_font, text_cut: .End }))
             v.text_box("what", line.host, .Fixed(host), .Hug, v.style(ui.Style { color: .Some(p.ink), font: what_font, text_cut: .End }))
@@ -1536,42 +1562,53 @@ priv fn draw_host_sidebar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
     let waiting = fleet_waiting_count(data)
     v.stack("hosts", ui.Box { w: .Fixed(width), h: .Fill, style: v.style(ui.Style { bg: .Some(p.e0) }) }) { mut v =>
         v.landmark("ravine.hosts.sidebar", ravine.copy.ONBOARDING_HOSTS_TITLE)
-        v.scroll("scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 10.0) }) { mut v => draw_hosts(mut v, data, waiting, look, send) }
+        v.scroll("scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 10.0) }) { mut v => draw_hosts(mut v, s, data, waiting, look, send) }
         ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
     }
 }
 
-priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, data: ChromeData, waiting: u64, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, waiting: u64, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    let is_one = data.fleet.hosts.len() < 2
     {
         let heading_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.label_face)
         let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
-        let lane = v.style(ui.Style {
+        let plain = ui.Style {
             pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), hover_bg: .Some(p.e2)
             font: ravine.parts.unseen_font()
-        })
+        }
+        let (lane, held) = (v.style(plain), v.style(ui.Style { bg: .Some(p.e3), hover_bg: .Some(p.e3), ..plain }))
         for host in data.fleet.hosts {
             if !host.is_followed { continue }
             let host_label: view str = if host.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
-            v.row_at("host", host.index.to_u64(), ui.Box { h: .Fixed(STRIP_HEIGHT), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-                ravine.parts.heading(mut v, "name", host_label, 3, heading_font, p.ink3, .End)
-                if host.phase != .Live { ravine.parts.optical_badge(mut v, "phase", "offline", .Quiet, look) }
+            // The server Overview shows, of which it makes a new computer and lists the secrets.
+            let is_on = host.index == s.overview_host
+            let is_live = host.phase == .Live
+            v.stack_at("host", host.index.to_u64(), ui.Box { h: .Fixed(STRIP_HEIGHT) }) { mut v =>
+                v.button_box("open", host_label, .Fill, .Fill, if is_on { held } else { lane }, send(.State(.OpenHost(host.index))))
+                v.first_click(.Acts)
+                v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if is_live { "" } else { "offline" })
+                v.row("shown", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    ravine.parts.text_line(mut v, "name", host_label, heading_font, if is_on { p.ink } else { p.ink2 }, .End)
+                    if !is_live { ravine.parts.optical_badge(mut v, "phase", "offline", .Quiet, look) }
+                }
+                ravine.parts.tip(mut v, "open", host_label, look)
             }
             for c in host.computers {
                 let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
                 v.stack_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(STRIP_HEIGHT) }) { mut v =>
                     v.button_box("open", c.name, .Fill, .Fill, lane, send(.State(.Open(place))))
                     v.first_click(.Acts)
-                    v.describe(0u8, if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) })
+                    let status: str = if is_live { ravine.parts.state_word(c) } else { ravine.copy.STATE_WORDS_NOT_OBSERVED }
+                    let waits = c.waiting_asks + c.waiting_links
+                    v.describe(0u8, if waits > 0 { "$status, $waits waiting" } else { status })
                     v.row("shown", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                         v.decorative()
                         ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
-                        ravine.parts.text_line(mut v, "name", c.name, name_font, p.ink, .End)
+                        ravine.parts.text_line(mut v, "name", c.name, name_font, if is_live { p.ink } else { p.ink3 }, .End)
+                        if waits > 0 { ravine.parts.optical_badge(mut v, "waiting", "$waits", .Waiting, look) }
                     }
-                    if v.hover_within(v.scope_id().child("open")) {
-                        ravine.parts.tip(mut v, "open", if is_one { c.name.clone() } else { "${c.name} on $host_label" }, look)
-                    }
+                    if v.hover_within(v.scope_id().child("open")) { ravine.parts.tip(mut v, "open", "${c.name} on $host_label", look) }
                 }
             }
         }
@@ -1594,17 +1631,25 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, data: ChromeData, waiting: u64, loo
 
 /// How far the notices stand from the right and the foot of a window of `size`. The Mac draws its own fields over all
 /// the window draws, so notices that take `height` and would reach under one stand beside it, or over it where that is too
-/// narrow.
+/// narrow. Making way for one field can bring them under another, so each is looked at again until none is over them. They
+/// never leave the window, even where that leaves no place clear of every field.
 pub fn toasts_inset(size: ui.Size, height: f32, natives: [Option<ui.Rect>]) -> ui.Insets {
     let (right, bottom) = (TOAST_INSET, TOAST_INSET)
     let width = toast_width(size.w)
-    for native in natives {
-        let .Some(at) = native else { continue }
-        let is_under = at.right() > size.w - right - width && at.x < size.w - right
-            && at.bottom() > size.h - bottom - height && at.y < size.h - bottom
-        if !is_under { continue }
-        if at.x >= width + 2.0 * TOAST_INSET { right = size.w - at.x + TOAST_INSET } else { bottom = size.h - at.y + TOAST_INSET }
+    // Both insets only grow, and a field that moved the notices is no longer over them, so each moves them once.
+    for _ in natives {
+        let has_moved = false
+        for native in natives {
+            let .Some(at) = native else { continue }
+            let is_under = at.right() > size.w - right - width && at.x < size.w - right
+                && at.bottom() > size.h - bottom - height && at.y < size.h - bottom
+            if !is_under { continue }
+            if at.x >= width + 2.0 * TOAST_INSET { right = size.w - at.x + TOAST_INSET } else { bottom = size.h - at.y + TOAST_INSET }
+            has_moved = true
+        }
+        if !has_moved { break }
     }
+    bottom = std.num.min(bottom, std.num.max(TOAST_INSET, size.h - TOAST_INSET - height))
     ui.Insets { left: TOAST_INSET, top: TOAST_INSET, right, bottom }
 }
 
@@ -1807,22 +1852,33 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
                         }
                         let has_stop = c.state is .Running | .Paused | .NotObserved
                         let name_w = std.num.min<f32>(std.f32.ceil(v.measure_text(c.name, named)), 96.0)
+                        let full = s.full_name(host.index, c.id)
+                        let server: view str = if host.name is .Some(n) { n } else { "" }
+                        let who_w = std.num.max<f32>(name_w, std.num.min<f32>(std.f32.ceil(v.measure_text(server, word_font)), 96.0))
                         v.row_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(ASK_HEIGHT), gap: 8.0, align: .Center }) { mut v =>
                             ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
-                            v.text_box("name", c.name, .Fixed(name_w), .Hug, v.style(ui.Style { color: .Some(p.ink), font: named, text_cut: .End }))
+                            let name_style = v.style(ui.Style { color: .Some(p.ink), font: named, text_cut: .End })
+                            let server_style = v.style(ui.Style { color: .Some(p.ink2), font: word_font, text_cut: .End })
+                            if !server.is_empty() {
+                                // Two servers can each have a computer of this name: the row says whose this one is.
+                                v.col("who", ui.Box { w: .Fixed(who_w) }) { mut v =>
+                                    v.text_box("name", c.name, .Fill, .Hug, name_style)
+                                    v.text_box("server", server, .Fill, .Hug, server_style)
+                                }
+                            } else { v.text_box("name", c.name, .Fixed(name_w), .Hug, name_style) }
                             ravine.parts.text_line(mut v, "state", status, word_font, p.ink2, .End)
                             if asking_stop {
-                                ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, c.name, send(.State(.Confirm(.None))), look)
-                                ravine.parts.optical_button_described(mut v, "stop", "Stop", .Danger, .Ready, 0u8, c.name, send(.State(.Confirmed)), look)
+                                ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, full, send(.State(.Confirm(.None))), look)
+                                ravine.parts.optical_button_described(mut v, "stop", "Stop", .Danger, .Ready, 0u8, full, send(.State(.Confirmed)), look)
                             } else {
                                 if first is .Some(to) {
                                     let label = match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
-                                    ravine.parts.optical_button_described(mut v, "first", label, .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
-                                    if v.hover_within(v.scope_id().child("first")) { ravine.parts.tip(mut v, "first", "$label ${c.name}", look) }
+                                    ravine.parts.optical_button_described(mut v, "first", label, .Raised, ready, 0u8, full, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
+                                    if v.hover_within(v.scope_id().child("first")) { ravine.parts.tip(mut v, "first", "$label $full", look) }
                                 }
                                 if has_stop {
-                                    ravine.parts.optical_button_described(mut v, "stop", "Stop", .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
-                                    if v.hover_within(v.scope_id().child("stop")) { ravine.parts.tip(mut v, "stop", "Stop ${c.name}", look) }
+                                    ravine.parts.optical_button_described(mut v, "stop", "Stop", .Raised, ready, 0u8, full, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
+                                    if v.hover_within(v.scope_id().child("stop")) { ravine.parts.tip(mut v, "stop", "Stop $full", look) }
                                 }
                             }
                         }
@@ -2038,12 +2094,20 @@ pub fn draw_settings_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, loo
     }
 }
 
+/// How wide the quit question is at least.
+priv const QUIT_WIDTH: f32 = 440.0
+priv const QUIT_KEEP: str = "Keep Running in Background"
+priv const QUIT_STOP: str = "Stop Computers and Quit"
+
 /// The question a quit asks while computers are active, and once told to stop them, the wait for it. Escape
 /// calls the quit off, and a second ⌘Q leaves without waiting. Nothing while no quit is asked.
 priv fn draw_quit_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, look: ravine.parts.Look, send: |move Event| -> Msg) {
     if s.overlay != .Some(.QuitConfirm) { return }
     let title = if s.quit_phase == .Stopping { "Stopping computers" } else { "Quit Ravine" }
-    ravine.parts.floating(mut v, "quit", title, 440.0, look, send(.State(.Escape))) { mut v =>
+    // The three answers stand on one line, however wide their words are.
+    let keys = ravine.parts.button_width(mut v, "Cancel", look) + ravine.parts.button_width(mut v, QUIT_KEEP, look) + ravine.parts.button_width(mut v, QUIT_STOP, look)
+    let width = std.num.max<f32>(QUIT_WIDTH, keys + 2.0 * 8.0 + 2.0 * ravine.parts.CARD_PAD)
+    ravine.parts.floating(mut v, "quit", title, width, look, send(.State(.Escape))) { mut v =>
         if s.quit_phase == .Stopping { quit_wait(mut v, look, send) } else { quit_question(mut v, s, look, send) }
     }
 }
@@ -2094,11 +2158,11 @@ priv fn quit_question<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: rav
             if why is .Refused(code) { v.text_box("more", refusal_words(code), .Fill, .Hug, said) }
         }
     }
-    ravine.parts.optical_check(mut v, "remember", "Remember my choice", s.quit_remember, send(.State(.QuitRemember(!s.quit_remember))), look)
+    ravine.parts.optical_check(mut v, "remember", "Don't ask again (make this the default)", s.quit_remember, send(.State(.QuitRemember(!s.quit_remember))), look)
     v.row("keys", ui.Box { gap: 8.0, justify: .End }) { mut v =>
         let remember = s.quit_remember
         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.QuitChoice(.Cancel))), look)
-        ravine.parts.optical_button(mut v, "keep", "Keep Running", .Raised, .Ready, send(.State(.QuitChoice(.KeepRunning { remember }))), look)
-        ravine.parts.optical_button(mut v, "stop", "Stop Computers", .Danger, .Ready, send(.State(.QuitChoice(.StopComputers { remember }))), look)
+        ravine.parts.optical_button(mut v, "keep", QUIT_KEEP, .Raised, .Ready, send(.State(.QuitChoice(.KeepRunning { remember }))), look)
+        ravine.parts.optical_button(mut v, "stop", QUIT_STOP, .Danger, .Ready, send(.State(.QuitChoice(.StopComputers { remember }))), look)
     }
 }

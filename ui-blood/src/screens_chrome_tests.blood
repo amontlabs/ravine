@@ -23,6 +23,10 @@ priv struct Page {
     ssh_command: str = "ssh api-refactor"
     ssh_enabled: bool = true
     toasts: Vec<ravine.toasts.Toast> = []
+    /// Where the Mac draws fields of its own over the window.
+    natives: [Option<ui.Rect>; 2] = [Option.None, Option.None]
+    /// The notice the pointer was said to be on, each time it was said.
+    held_toasts: Vec<Option<u64>> = []
     /// What the docks read beside: the hosts computer 7 reached and was refused, and the secrets.
     lists: Option<ravine.presenter.HostLists> = .None
     remote_host: Option<str> = .None
@@ -144,6 +148,7 @@ priv fn dressed(move page: Page, appearance: ravine.theme.Appearance) -> Page {
 priv fn Page.chrome(page: Page) -> ravine.chrome.ChromeData {
     ravine.chrome.ChromeData {
         fleet: page.fleet, engines: page.engines, ssh_command: page.ssh_command, ssh_enabled: page.ssh_enabled, toasts: page.toasts
+        natives: page.natives
     }
 }
 
@@ -341,6 +346,7 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     provide { ravine.presenter.MacShellApi.Fake } {
         match move msg {
             .Chrome(e) => {
+                if e is .HoldToast(id) { page.held_toasts.push(id) }
                 let msgs = e.msgs(page.s, page.chrome())
                 take(mut page, move msgs)
             }
@@ -448,7 +454,12 @@ priv fn unreadable(b: Bench, appearance: ravine.theme.Appearance) -> str {
 
 priv fn rect(b: Bench, node: ui.Id) -> ui.Rect { b.w.rect_of(node) ?? ui.Rect.zero() }
 
+priv fn overlaps(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
+
 priv fn is_drawn(b: Bench, node: ui.Id) -> bool { b.w.rect_of(node) is .Some(_) }
+
+/// Whether VoiceOver hears `flag` of `node`.
+priv fn has_flag(b: Bench, node: ui.Id, flag: u8) -> bool { b.w.a11y.node(node) is .Some(found) && (found.flags & flag) != 0 }
 
 priv fn click(at: ui.Rect) -> Vec<ui.Input> {
     let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0)
@@ -507,6 +518,69 @@ test "the chrome passes the strict layout lint and can be read, on every surface
             assert unreadable(b, appearance) == ""
         }
     }
+}
+
+test "a computer of a server is named with its server wherever computers of several are listed" {
+    let page = floating(in_computer(), .Switcher)
+    let b = open(page)
+    assert spoken(b, peer(1, 3).child("words").child("says").child("server")) == "build-box"
+    assert !is_drawn(b, peer(0, 7).child("words").child("says").child("server"))
+    assert tip_over(mut b, mut page, rect(b, peer(1, 3))) == "Stopped, open, on build-box"
+
+    let menu = deck()
+    let d = open(menu)
+    let who = deck_row(1, 3).child("who")
+    assert spoken(d, who.child("name")) == "docs-site" && spoken(d, who.child("server")) == "build-box"
+    assert !is_drawn(d, deck_row(0, 7).child("who")) && spoken(d, deck_row(0, 7).child("name")) == "api-refactor"
+
+    // The secrets listed are of one server, which the head of their dock names.
+    let title = dock("secrets").child("head").child("title")
+    let mac = secrets_dock()
+    assert spoken(open(mac), title) == "Secrets"
+    let server = secrets_dock()
+    server.remote_host = .Some("build-box")
+    server.sync_docks()
+    assert spoken(open(server), title) == "Secrets · build-box"
+}
+
+test "the server that Overview shows is lit beside it, picked there or once it was added, and each computer counts what waits" {
+    let page = fake()
+    let b = open(page)
+    let rows = ui.key("window").child("page").child("body").child("hosts").child("scroll")
+    let (mac, server) = (rows.child("host").index(0).child("open"), rows.child("host").index(1).child("open"))
+    assert has_flag(b, mac, ui.SELECTED) && !has_flag(b, server, ui.SELECTED)
+    b.play(mut page, click(rect(b, server)))
+    assert page.s.overview_host == 1 && page.s.place == .Overview
+    assert has_flag(b, server, ui.SELECTED) && !has_flag(b, mac, ui.SELECTED)
+    take(mut page, [ravine.state.Msg.OpenHost(0)])
+    b.show(page)
+    assert has_flag(b, mac, ui.SELECTED) && !has_flag(b, server, ui.SELECTED)
+
+    let (busy, idle) = (rows.child("computer").index(7), rows.child("computer").index((1 << 32) | 3))
+    assert spoken(b, busy.child("shown").child("waiting").child("text")) == "2" && mark_value(b, busy.child("open")) == "Running, 2 waiting"
+    assert !is_drawn(b, idle.child("shown").child("waiting"))
+}
+
+test "Overview says in the titlebar that the recorder is behind, and a computer leaves that to its spine" {
+    let page = fake()
+    assert !is_drawn(open(page), bar("recorder"))
+    page.fleet.hosts[0].recorder_state = .Some(.Behind)
+    page.fleet.hosts[0].recorder_lag = .Some(1200)
+    let b = open(page)
+    assert spoken(b, bar("recorder").child("shown").child("behind").child("text")) == ravine.copy.SPINE_RECORDER_BEHIND
+    assert spoken(b, bar("recorder").child("shown").child("lag")) == " 1,200 events" && findings(b) == ""
+    assert tip_over(mut b, mut page, rect(b, bar("recorder"))) == "Recorder behind: newest events not yet written"
+    // Another server's recorder is not that of the one shown, and one not reached is behind nothing.
+    take(mut page, [ravine.state.Msg.OpenHost(1)])
+    b.show(page)
+    assert !is_drawn(b, bar("recorder"))
+    take(mut page, [ravine.state.Msg.OpenHost(0)])
+    page.fleet.hosts[0].phase = .Disconnected
+    b.show(page)
+    assert !is_drawn(b, bar("recorder"))
+    let inside = in_computer()
+    inside.fleet.hosts[0].recorder_state = .Some(.Behind)
+    assert !is_drawn(open(inside), bar("recorder"))
 }
 
 test "a warm frame of the chrome allocates nothing on the heap" {
@@ -806,6 +880,52 @@ test "toasts keep clear of the fields the Mac draws over the window" {
     assert ravine.chrome.toasts_inset(size, 80.0, [Option.None, .Some(ui.Rect.new(970.0, 120.0, 280.0, 30.0))]).right == 16.0
 }
 
+test "toasts keep clear of both fields the Mac draws at once, and stay in a window that has no clear place" {
+    // The secret of the dock pushes them under the raw line beside it, whichever is looked at first.
+    let size = ui.Size { w: 1440.0, h: 900.0 }
+    let (pane, secret) = (ui.Rect.new(760.0, 500.0, 300.0, 384.0), ui.Rect.new(1112.0, 820.0, 296.0, 28.0))
+    for natives in [[Option.Some(pane), .Some(secret)], [.Some(secret), .Some(pane)]] {
+        let page = sized(in_computer(), size)
+        page.toasts = notices(["Copied", "Saved"])
+        page.natives = natives
+        let b = open(page)
+        let toasts = ui.key("window").child("toasts")
+        for id in 0..2u64 {
+            let at = rect(b, toasts.index(id))
+            assert at.w == 360.0 && !overlaps(at, pane) && !overlaps(at, secret)
+            assert at.x >= 16.0 && at.y >= 16.0 && at.right() <= size.w - 16.0 && at.bottom() <= size.h - 16.0
+        }
+    }
+    // Fields over the whole height of a narrow window leave no clear place: the notices stay in the window.
+    let narrow = sized(in_computer(), ui.Size { w: 700.0, h: 620.0 })
+    narrow.toasts = notices(["Copied"])
+    narrow.natives = [.Some(ui.Rect.new(300.0, 40.0, 380.0, 560.0)), .Some(ui.Rect.new(340.0, 560.0, 340.0, 28.0))]
+    let b = open(narrow)
+    let at = rect(b, ui.key("window").child("toasts").index(0))
+    assert at.x >= 0.0 && at.y >= 0.0 && at.right() <= 700.0 && at.bottom() <= 620.0
+}
+
+test "the pointer on a notice that goes on its own holds it, and leaving it lets it go" {
+    let page = in_computer()
+    page.toasts = [ravine.toasts.Toast { id: 4, kind: .Info, words: "Copied", goes_ns: 6_000_000_000 }, ravine.toasts.Toast { id: 5, kind: .Error, words: "Failed" }]
+    let b = open(page)
+    let toasts = ui.key("window").child("toasts")
+    let brief = rect(b, toasts.index(4))
+    b.play(mut page, [.Move { x: brief.x + 20.0, y: brief.y + 12.0 }])
+    assert page.held_toasts == [.Some(4)]
+    // The held one is not said again while the pointer moves on it.
+    page.toasts[0].goes_ns = std.u64.MAX
+    b.show(page)
+    b.play(mut page, [.Move { x: brief.x + 40.0, y: brief.y + 12.0 }])
+    assert page.held_toasts == [.Some(4)]
+    b.play(mut page, [.Move { x: 20.0, y: 300.0 }])
+    assert page.held_toasts == [.Some(4), .None]
+    // One that stays has no time to hold.
+    let stays = rect(b, toasts.index(5))
+    b.play(mut page, [.Move { x: stays.x + 20.0, y: stays.y + 12.0 }, .Move { x: 20.0, y: 300.0 }])
+    assert page.held_toasts == [.Some(4), .None]
+}
+
 priv fn deck_row(host: u64, computer: u64) -> ui.Id { ui.key("deck").child("computers").child("scroll").child("computer").index((host << 32) | computer) }
 
 test "the deck answers asks under the same guard, Deny first, from rows of its own" {
@@ -875,7 +995,8 @@ test "the quit question keeps running, stops or cancels, and says why a stop fai
     assert spoken(b, quit_card().child("names")) == page.s.active_names
     assert spoken(b, quit_card().child("head").child("title")) == "Quit Ravine?" && spoken(b, quit_card().child("active").child("count")) == "2 active"
     assert !is_drawn(b, quit_card().child("failure"))
-    assert rect(b, quit_card()).w == 440.0 && rect(b, quit_card()).x == (WIDTH - 440.0) / 2.0
+    let at = rect(b, quit_card())
+    assert at.w >= 440.0 && at.x == (WIDTH - at.w) / 2.0
     b.play(mut page, click(rect(b, quit_card().child("keys").child("keep"))))
     assert page.effects == [ravine.state.Effect.Quit(.Detach)] && !is_drawn(b, quit_card())
 
@@ -1350,6 +1471,20 @@ test "Jump to asks before it stops a computer: a second Return confirms, and one
     assert calm.effects == [asked(.Call(.Computers(.Pause(ravine.presenter.OfComputer { computer: 7 }))))] && calm.s.overlay is .None
 }
 
+test "the esc key of Jump to does what Escape does: it takes back the question, then shuts the panel" {
+    let page = stopping()
+    page.panel.cursor = 3
+    page.panel.cursor_moved = true
+    let b = open(page)
+    let esc = card("jump").child("search").child("esc")
+    b.play(mut page, [.Key { key: .Enter }])
+    assert page.panel.confirming is .Some(_)
+    b.play(mut page, click(rect(b, esc)))
+    assert page.panel.confirming is .None && page.s.overlay == .Some(.JumpTo) && page.effects.is_empty()
+    b.play(mut page, click(rect(b, esc)))
+    assert page.s.overlay is .None && page.effects.is_empty()
+}
+
 test "Jump to takes its question back on Escape and on Cancel, and typing goes back to the list" {
     let page = stopping()
     page.panel.cursor = 3
@@ -1604,6 +1739,29 @@ test "a request too long to read in its row is not allowed there: Read all opens
     assert page.s.ask_read is .None && !is_drawn(b, whole)
 }
 
+test "a held request that is open is as tall as what it says, and no taller" {
+    for (tool, rule, lines) in [("", "", 2u64), ("bash", "", 3), ("bash", "api.github.com", 5)] {
+        let page = fake()
+        page.engines[0].projection.links = []
+        page.engines[0].projection.ask_lines.truncate(1)
+        page.engines[0].projection.ask_lines[0].tool = tool.clone()
+        page.engines[0].projection.ask_lines[0].rule = rule.clone()
+        let shut = rect(open(page), strips()).h
+        page.s.ask_read = .Some(ask_of(6))
+        let b = open(page)
+        let row = strips().child("ask").index((7 << 32) | 6)
+        let whole = row.child("whole")
+        let last = if !rule.is_empty() { "why" } else if !tool.is_empty() { "tool" } else { "path" }
+        let foot = rect(b, whole.child("scroll").child(last)).bottom()
+        // The last line stands whole over the foot of the row, unless there is more than the row has room for.
+        if lines <= 3 {
+            assert foot <= rect(b, whole).bottom() && rect(b, row).bottom() - foot <= 14.0
+        } else { assert rect(b, whole).h == 68.0 && foot > rect(b, whole).bottom() }
+        assert rect(b, strips()).h - shut == rect(b, whole).h + 8.0
+        assert ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h && findings(b) == ""
+    }
+}
+
 test "the strip lists three asks until asked for more, and never more than its most" {
     let page = crowded()
     let b = open(page)
@@ -1750,10 +1908,13 @@ test "the quit question has a tick that makes the answer the policy, and the wai
     let _ = ravine.state.reduce(mut page.s, .Quit)
     let b = open(page)
     let remember = quit_card().child("remember")
-    assert spoken(b, remember.child("action")) == "Remember my choice" && !page.s.quit_remember
+    assert spoken(b, remember.child("action")) == "Don't ask again (make this the default)" && !page.s.quit_remember
     let .Some(box) = b.w.a11y.node(remember.child("action")) else { assert false; return }
     assert box.role is .Switch && (box.flags & ui.CHECKED) == 0
     assert !is_drawn(b, quit_card().child("settings"))
+    // The three answers stand on one line inside the card.
+    let keys = quit_card().child("keys")
+    assert rect(b, keys.child("cancel")).x >= rect(b, quit_card().child("remember")).x && rect(b, keys.child("stop")).right() <= rect(b, keys).right()
     b.play(mut page, click(rect(b, remember)))
     assert page.s.quit_remember
     b.play(mut page, click(rect(b, quit_card().child("keys").child("keep"))))
@@ -2389,8 +2550,9 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
 
     let sw = floating(in_computer(), .Switcher)
     let swb = open(sw)
-    assert mark_value(swb, card("switcher").child("list").child("scroll").child("computer").index(7).child("pick")) == "Running"
-    assert mark_value(swb, card("switcher").child("list").child("scroll").child("computer").index(8).child("pick")) == "Paused"
+    assert mark_value(swb, card("switcher").child("list").child("scroll").child("computer").index(7).child("pick")) == "Running, limited, 1 held request, 1 link, Record gap near the end"
+    assert mark_value(swb, card("switcher").child("list").child("scroll").child("computer").index(8).child("pick")) == "Paused, limited, Record gap near the end, Record damaged"
+    assert mark_value(swb, peer(1, 3).child("pick")) == "Stopped, open, on build-box"
 
     // 4. Scoped target names on repeated row buttons: Boundary dock, Secrets dock, Deck, and Servers links.
     let bd = boundary()
@@ -2407,7 +2569,7 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
     assert mark_value(dkb, deck_row(0, 7).child("first").child("action")) == "api-refactor"
     assert mark_value(dkb, deck_row(0, 7).child("stop").child("action")) == "api-refactor"
     assert mark_value(dkb, deck_row(0, 8).child("first").child("action")) == "api-refactor-try"
-    assert mark_value(dkb, deck_row(1, 3).child("first").child("action")) == "docs-site"
+    assert mark_value(dkb, deck_row(1, 3).child("first").child("action")) == "docs-site on build-box"
 }
 
 test "HIGH 1: Jump to resolves multi-host #A #B receipts by causal ancestry from Overview and Workspace" {

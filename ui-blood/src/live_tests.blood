@@ -244,6 +244,39 @@ priv fn fake_windows(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>) -> ravine
     w
 }
 
+test "a computer on its way has a dashed lane under the others until the engine lists it" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        let setup = r#"{"id":30,"key":{"what":"new_computer","computer":0,"id":0,"name":"blank"},"call":{"kind":"computers","data":{"kind":"setup","data":{"name":"blank","network_mode":"limited"}}},"phase":"sending"}"#
+        let fork = r#"{"id":31,"key":{"what":"new_computer","computer":0,"id":0,"name":"try-two"},"call":{"kind":"checkpoints","data":{"kind":"fork","data":{"computer":7,"checkpoint":3,"name":"try-two"}}},"phase":"accepted","op":90,"accepted":{"kind":"computer","data":{"op":90,"computer":12}}}"#
+        ravine.presenter.PresenterApi.FakeControl.set_more_under_way("$setup,$fork")
+        send(mut r, mut w, .Woken)
+        let lanes = w.app.lanes.lanes
+        assert lanes.len() == 5 && w.app.lanes.counts.len() == 5 && lanes[2].coming is .None
+        assert lanes[3].name == "blank" && lanes[3].coming == .Some("Setting up…") && lanes[3].fork is .None
+        assert lanes[4].name == "try-two" && lanes[4].coming == .Some("Setting up… · fork of api-refactor #3")
+        assert lanes[4].fork is .Some(from) && from.parent == 0 && from.at == lanes[4].from
+        assert lanes[3].from < 1.0 && lanes[3].to == 1.0
+        // There is nothing to open on it yet.
+        send(mut r, mut w, .Overview(.Point(.Open { at: ravine.parts.Place { lane: 3, at: 0.9 } })))
+        assert w.app.s.place == .Overview
+
+        // The engine lists the computer it makes: its own lane says the rest.
+        let made = fork.replace("\"computer\":12", "\"computer\":8")
+        ravine.presenter.PresenterApi.FakeControl.set_more_under_way(made)
+        send(mut r, mut w, .Woken)
+        assert w.app.lanes.lanes.len() == 3
+        ravine.presenter.PresenterApi.FakeControl.set_more_under_way(setup)
+        send(mut r, mut w, .Woken)
+        assert w.app.lanes.lanes.len() == 4
+        ravine.presenter.PresenterApi.FakeControl.set_more_under_way("")
+        send(mut r, mut w, .Woken)
+        assert w.app.lanes.lanes.len() == 3
+    }
+}
+
 test "what is read is made ready once, by what is looked at, and the Mac is told of it" {
     provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
         let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
@@ -256,8 +289,10 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
         assert calls.contains("set_menus 0:api-refactor,1:api-refactor-try,2:docs-site") && calls.contains("set_status_item 2 true")
         assert w.app.look.materials && w.app.look.label_face == ui.FACE_USER + 1
         assert w.app.links.ssh == .On && w.app.links.cli == .Off && w.app.toasts.shown.is_empty()
+        assert w.app.links.ssh_include_line == "Include \"/fake/data/ssh/ravine.conf\"" && w.app.links.ssh_error == ""
 
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        assert w.app.spine_model.ssh_include_line == w.app.links.ssh_include_line
         let shown = w.app.shown
         assert shown.window.count == 8
         assert shown.window.words.len() == 8 && shown.window.has_gap
