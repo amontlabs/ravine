@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Headless 2x Retina Metal visual regression suite for RavineBlood.
 #
-# Renders all 10 flagship screens in both Dark and Light (20 Metal offscreen PNGs) using
+# Renders all 18 flagship screens in both Dark and Light (36 Metal offscreen PNGs) using
 # bundled IBM Plex Sans/Mono fonts and custom Metal materials (`rv_raised`, `rv_recess`,
 # `rv_ridge`), asserts strict layout & contrast lints (0 findings), verifies decoded PNG
 # pixel invariants (2x Retina dimensions, non-blank variance, Dark < 60 / Light > 190 mean
-# luminance, 0 magenta fallback pixels), and writes `<out-dir>/manifest.json`.
+# luminance, 0 magenta fallback pixels), compares every frame's 16x10 spatial RGB + edge-density
+# grid and 16-bin luminance histogram against `ui-blood/e2e/visual_baseline.json` (or updates
+# it with `--update-baseline`), and writes `<out-dir>/manifest.json`.
 #
-#   ui-blood/Scripts/visual-regression.sh --out-dir <dir> [--blood <path>]
+#   ui-blood/Scripts/visual-regression.sh [--out-dir <dir>] [--blood <path>] [--update-baseline] [--baseline <path>]
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -20,12 +22,14 @@ die() {
 }
 
 usage() {
-  echo "usage: ui-blood/Scripts/visual-regression.sh --out-dir <dir> [--blood <path>]" >&2
+  echo "usage: ui-blood/Scripts/visual-regression.sh [--out-dir <dir>] [--blood <path>] [--update-baseline] [--baseline <path>]" >&2
   exit 2
 }
 
 out_dir=""
 blood_opt="${BLOOD:-}"
+update_baseline=0
+baseline_path="$ui_blood/e2e/visual_baseline.json"
 while [ $# -gt 0 ]; do
   case "$1" in
     --out-dir)
@@ -38,6 +42,15 @@ while [ $# -gt 0 ]; do
       blood_opt=$2
       shift 2
       ;;
+    --update-baseline)
+      update_baseline=1
+      shift
+      ;;
+    --baseline)
+      [ $# -ge 2 ] || usage
+      baseline_path=$2
+      shift 2
+      ;;
     -h | --help)
       usage
       ;;
@@ -48,8 +61,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$out_dir" ] || die "--out-dir is required"
 [ "$(uname -s)" = "Darwin" ] || die "headless Metal visual regression requires macOS (Darwin)"
+
+if [ -z "$out_dir" ]; then
+  out_dir="$(mktemp -d "${TMPDIR:-/tmp}/ravine-visual-regression.XXXXXX")"
+fi
+
+common_git="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+main_root=""
+if [ -n "$common_git" ]; then
+  main_root="$(dirname "$common_git")"
+fi
 
 # Verify pinned Blood manifest and resolve the pinned Blood compiler.
 "$ui_blood/bump.sh" --check >/dev/null
@@ -61,11 +83,12 @@ if [ -n "$blood_opt" ]; then
 elif blood_found="$("$root/tools/ci/install-blood.sh" --verify --compiler-only --print-blood 2>/dev/null)"; then
   blood="$blood_found"
 else
-  # Fallback to worktree-local pinned toolchain cache beside Linked worktrees if present.
-  common_git="$(git -C "$root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
-  main_root="$(dirname "$common_git")"
-  wt_blood="$main_root/.worktrees/toolchain/blood-${pinned_ver}/blood"
-  if [ -x "$wt_blood" ]; then
+  # Fallback to worktree-local pinned toolchain cache beside linked worktrees if present.
+  wt_blood=""
+  if [ -n "$main_root" ]; then
+    wt_blood="$main_root/.worktrees/toolchain/blood-${pinned_ver}/blood"
+  fi
+  if [ -n "$wt_blood" ] && [ -x "$wt_blood" ]; then
     blood="$("$root/tools/ci/install-blood.sh" --verify --compiler-only --blood "$wt_blood" --print-blood)"
   else
     die "Blood ${pinned_ver} compiler not found; pass --blood <path> or set BLOOD"
@@ -85,14 +108,24 @@ elif [ -n "$(find "$root/engine" \( -name '.zig-cache' -o -name 'zig-out' \) -pr
   need_stage=1
 fi
 if [ "$need_stage" -eq 1 ]; then
-  RAVINE_SKIP_HELPER_CODESIGN=1 "$root/app/Scripts/build-engine-lib.sh" safe
-  "$ui_blood/Scripts/build-blood-app.sh" --stage-only
+  zig_bin="${ZIG:-}"
+  if [ -z "$zig_bin" ] && ! command -v zig >/dev/null 2>&1 && [ -x "$HOME/.zvm/bin/zig" ]; then
+    zig_bin="$HOME/.zvm/bin/zig"
+  fi
+  if [ -n "$zig_bin" ]; then
+    RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig_bin" "$root/app/Scripts/build-engine-lib.sh" safe
+    ZIG="$zig_bin" "$ui_blood/Scripts/build-blood-app.sh" --stage-only
+  else
+    RAVINE_SKIP_HELPER_CODESIGN=1 "$root/app/Scripts/build-engine-lib.sh" safe
+    "$ui_blood/Scripts/build-blood-app.sh" --stage-only
+  fi
 fi
 [ -f "$ui_blood/lib/libravine_client.a" ] || die "missing staged $ui_blood/lib/libravine_client.a"
 [ -f "$ui_blood/lib/ravine_client.h" ] || die "missing staged $ui_blood/lib/ravine_client.h"
 
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd -P)"
+echo "out_dir=$out_dir"
 
 # Clear any stale manifest or numbered screen PNGs from a previous run so a failed build or
 # partial render never leaves a stale `"verdict": "pass"` behind.
@@ -181,8 +214,14 @@ if [ -n "${BLOOD_FORK_SRC:-}" ]; then
   fork_src="$BLOOD_FORK_SRC"
 else
   cached_fork="${RUNNER_TOOL_CACHE:-$HOME/.cache/ravine-tools}/blood-fork-${fork_commit}"
+  wt_fork=""
+  if [ -n "$main_root" ]; then
+    wt_fork="$main_root/.worktrees/blood-fork"
+  fi
   if [ -d "$cached_fork" ]; then
     fork_src="$cached_fork"
+  elif [ -n "$wt_fork" ] && [ -d "$wt_fork" ]; then
+    fork_src="$wt_fork"
   fi
 fi
 if [ -n "$fork_src" ]; then
@@ -210,23 +249,51 @@ fi
 (cd "$pkg" && env BLOOD_DAEMON=0 ${build_env[@]+"${build_env[@]}"} "$blood" --db "$work/db" --color never build ravine.visual_golden_entry --release -o "$bin")
 
 report_jsonl="$work/blood-frames.jsonl"
-echo "visual-regression: rendering 22 2x Retina frames (11 screens x Dark/Light) -> $out_dir"
+echo "visual-regression: rendering 36 2x Retina frames (18 screens x Dark/Light) -> $out_dir"
 RAVINE_VISUAL_OUT_DIR="$out_dir" \
 RAVINE_VISUAL_FONTS_DIR="$fonts_dir" \
 RAVINE_VISUAL_REPORT_PATH="$report_jsonl" \
   "$bin"
 
-echo "visual-regression: verifying decoded PNG invariants & writing manifest.json..."
-node - "$out_dir" "$report_jsonl" <<'EOF'
+node_bin="$(command -v node || true)"
+if [ -z "$node_bin" ] && [ -x "$HOME/.local/bin/node" ]; then
+  node_bin="$HOME/.local/bin/node"
+fi
+[ -n "$node_bin" ] || die "node not found on PATH or $HOME/.local/bin/node"
+
+echo "visual-regression: verifying decoded PNG invariants, golden baseline & writing manifest.json..."
+"$node_bin" - "$out_dir" "$report_jsonl" "$baseline_path" "$update_baseline" <<'EOF'
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 
-const [outDir, reportPath] = process.argv.slice(2);
+const [outDir, reportPath, baselinePath, updateBaselineArg] = process.argv.slice(2);
+const updateBaseline = updateBaselineArg === '1';
+const EXPECTED_SCREENS = 18;
+const EXPECTED_FRAMES = EXPECTED_SCREENS * 2;
+const GRID_COLS = 16;
+const GRID_ROWS = 10;
+const GRID_CELLS = GRID_COLS * GRID_ROWS;
+const HIST_BINS = 16;
+const EDGE_GRADIENT_THRESHOLD = 16;
+
+// Deterministic perceptual tolerances against visual_baseline.json.
+const TOL = {
+  meanLum: 2.5,
+  stdLum: 2.5,
+  cellRgbBad: 8,
+  cellRgbMax: 18,
+  cellRgbMean: 2.5,
+  maxBadCells: 4,
+  edgeMean: 15,
+  edgeMax: 80,
+  histL1: 60,
+};
+
 const lines = readFileSync(reportPath, 'utf8').trim().split('\n').filter(Boolean);
-if (lines.length !== 22) {
-  throw new Error(`expected 22 rendered frames in report, got ${lines.length}`);
+if (lines.length !== EXPECTED_FRAMES) {
+  throw new Error(`expected ${EXPECTED_FRAMES} rendered frames in report, got ${lines.length}`);
 }
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -241,7 +308,7 @@ function paeth(a, b, c) {
   return c;
 }
 
-function decodePngRgba(buf) {
+function decodePngSignature(buf) {
   if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) {
     throw new Error('invalid PNG signature');
   }
@@ -296,10 +363,26 @@ function decodePngRgba(buf) {
 
   const prev = new Uint8Array(stride);
   const curr = new Uint8Array(stride);
+  const prevLumRow = new Float32Array(width);
+  const currLumRow = new Float32Array(width);
+
+  const cellR = new Float64Array(GRID_CELLS);
+  const cellG = new Float64Array(GRID_CELLS);
+  const cellB = new Float64Array(GRID_CELLS);
+  const cellEdge = new Float64Array(GRID_CELLS);
+  const cellCount = new Uint32Array(GRID_CELLS);
+  const histCounts = new Uint32Array(HIST_BINS);
+
+  const gxOf = new Uint16Array(width);
+  for (let x = 0; x < width; x += 1) {
+    gxOf[x] = Math.min(GRID_COLS - 1, Math.floor((x * GRID_COLS) / width));
+  }
+
   let sum = 0;
   let sumSq = 0;
   let magentaPixels = 0;
   let transparentPixels = 0;
+  let totalEdgePixels = 0;
 
   for (let y = 0; y < height; y += 1) {
     const rowOff = y * (stride + 1);
@@ -318,7 +401,10 @@ function decodePngRgba(buf) {
       else throw new Error(`unknown PNG filter ${filter} at row ${y}`);
       curr[x] = val;
     }
-    for (let p = 0; p < stride; p += 4) {
+
+    const gy = Math.min(GRID_ROWS - 1, Math.floor((y * GRID_ROWS) / height));
+    const gyBase = gy * GRID_COLS;
+    for (let x = 0, p = 0; x < width; x += 1, p += 4) {
       const r = curr[p];
       const g = curr[p + 1];
       const b = curr[p + 2];
@@ -326,20 +412,161 @@ function decodePngRgba(buf) {
       if (a === 0) transparentPixels += 1;
       if (r >= 250 && g <= 5 && b >= 250) magentaPixels += 1;
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      currLumRow[x] = lum;
       sum += lum;
       sumSq += lum * lum;
+      const bin = Math.min(HIST_BINS - 1, Math.floor(lum / 16));
+      histCounts[bin] += 1;
+
+      const cellIdx = gyBase + gxOf[x];
+      cellR[cellIdx] += r;
+      cellG[cellIdx] += g;
+      cellB[cellIdx] += b;
+      cellCount[cellIdx] += 1;
+
+      let grad = 0;
+      if (x > 0) grad += Math.abs(lum - currLumRow[x - 1]);
+      if (y > 0) grad += Math.abs(lum - prevLumRow[x]);
+      if (grad >= EDGE_GRADIENT_THRESHOLD) {
+        cellEdge[cellIdx] += 1;
+        totalEdgePixels += 1;
+      }
     }
     prev.set(curr);
+    prevLumRow.set(currLumRow);
   }
 
   const n = width * height;
   const meanLuminance = sum / n;
   const variance = Math.max(0, sumSq / n - meanLuminance * meanLuminance);
   const stdLuminance = Math.sqrt(variance);
-  return { width, height, meanLuminance, stdLuminance, magentaPixels, transparentPixels };
+
+  const gridR = new Array(GRID_CELLS);
+  const gridG = new Array(GRID_CELLS);
+  const gridB = new Array(GRID_CELLS);
+  const gridEdge = new Array(GRID_CELLS);
+  for (let i = 0; i < GRID_CELLS; i += 1) {
+    const cnt = cellCount[i] || 1;
+    gridR[i] = Math.round(cellR[i] / cnt);
+    gridG[i] = Math.round(cellG[i] / cnt);
+    gridB[i] = Math.round(cellB[i] / cnt);
+    gridEdge[i] = Math.round((cellEdge[i] * 1000) / cnt);
+  }
+  const lumHist = new Array(HIST_BINS);
+  for (let b = 0; b < HIST_BINS; b += 1) {
+    lumHist[b] = Math.round((histCounts[b] * 1000) / n);
+  }
+  const edgeDensity = Math.round((totalEdgePixels * 1000) / n);
+
+  return {
+    width,
+    height,
+    meanLuminance,
+    stdLuminance,
+    magentaPixels,
+    transparentPixels,
+    edgeDensity,
+    lumHist,
+    gridR,
+    gridG,
+    gridB,
+    gridEdge,
+  };
+}
+
+function compareAgainstBaseline(frame, sig, base) {
+  const diffs = [];
+  if (frame.pixel_width !== base.pixel_width || frame.pixel_height !== base.pixel_height) {
+    diffs.push(`dims ${frame.pixel_width}x${frame.pixel_height} != baseline ${base.pixel_width}x${base.pixel_height}`);
+  }
+  const lumDelta = Math.abs(frame.mean_luminance - base.mean_luminance);
+  if (lumDelta > TOL.meanLum) {
+    diffs.push(`mean_lum ${frame.mean_luminance} vs ${base.mean_luminance} (delta=${lumDelta.toFixed(2)} > ${TOL.meanLum})`);
+  }
+  const stdDelta = Math.abs(frame.std_luminance - base.std_luminance);
+  if (stdDelta > TOL.stdLum) {
+    diffs.push(`std_lum ${frame.std_luminance} vs ${base.std_luminance} (delta=${stdDelta.toFixed(2)} > ${TOL.stdLum})`);
+  }
+
+  let sumRgb = 0;
+  let maxRgb = 0;
+  let maxRgbCell = -1;
+  let badCells = 0;
+  let sumEdge = 0;
+  let maxEdge = 0;
+  let maxEdgeCell = -1;
+  for (let i = 0; i < GRID_CELLS; i += 1) {
+    const dr = Math.abs(sig.gridR[i] - base.grid_r[i]);
+    const dg = Math.abs(sig.gridG[i] - base.grid_g[i]);
+    const db = Math.abs(sig.gridB[i] - base.grid_b[i]);
+    const cellDelta = Math.max(dr, dg, db);
+    sumRgb += (dr + dg + db) / 3;
+    if (cellDelta > maxRgb) {
+      maxRgb = cellDelta;
+      maxRgbCell = i;
+    }
+    if (cellDelta > TOL.cellRgbBad) badCells += 1;
+
+    const de = Math.abs(sig.gridEdge[i] - base.grid_edge[i]);
+    sumEdge += de;
+    if (de > maxEdge) {
+      maxEdge = de;
+      maxEdgeCell = i;
+    }
+  }
+  const meanRgb = sumRgb / GRID_CELLS;
+  const meanEdge = sumEdge / GRID_CELLS;
+  if (meanRgb > TOL.cellRgbMean) {
+    diffs.push(`grid_rgb_mean=${meanRgb.toFixed(2)} > ${TOL.cellRgbMean}`);
+  }
+  if (maxRgb > TOL.cellRgbMax) {
+    const cx = maxRgbCell % GRID_COLS;
+    const cy = Math.floor(maxRgbCell / GRID_COLS);
+    diffs.push(`grid_rgb_max=${maxRgb}@(${cx},${cy}) > ${TOL.cellRgbMax}`);
+  }
+  if (badCells > TOL.maxBadCells) {
+    diffs.push(`grid_bad_cells=${badCells} > ${TOL.maxBadCells}`);
+  }
+  if (meanEdge > TOL.edgeMean) {
+    diffs.push(`grid_edge_mean=${meanEdge.toFixed(1)} > ${TOL.edgeMean}`);
+  }
+  if (maxEdge > TOL.edgeMax) {
+    const cx = maxEdgeCell % GRID_COLS;
+    const cy = Math.floor(maxEdgeCell / GRID_COLS);
+    diffs.push(`grid_edge_max=${maxEdge}@(${cx},${cy}) > ${TOL.edgeMax}`);
+  }
+
+  let histL1 = 0;
+  for (let b = 0; b < HIST_BINS; b += 1) {
+    histL1 += Math.abs(sig.lumHist[b] - base.lum_hist[b]);
+  }
+  if (histL1 > TOL.histL1) {
+    diffs.push(`lum_hist_l1=${histL1} > ${TOL.histL1}`);
+  }
+
+  return {
+    diffs,
+    metrics: {
+      mean_rgb_delta: Number(meanRgb.toFixed(2)),
+      max_rgb_delta: maxRgb,
+      bad_cells: badCells,
+      mean_edge_delta: Number(meanEdge.toFixed(2)),
+      max_edge_delta: maxEdge,
+      hist_l1: histL1,
+    },
+  };
+}
+
+function formatBaselineJson(obj) {
+  // Compact single-line arrays for grid_* / lum_hist while keeping object keys readable & diff-friendly.
+  return JSON.stringify(obj, null, 2).replace(
+    /\[\n\s+((?:-?\d+,\n\s+)*-?\d+)\n\s+\]/g,
+    (_, inner) => `[${inner.replace(/\s+/g, '')}]`,
+  ) + '\n';
 }
 
 const frames = [];
+const signatures = new Map();
 const errors = [];
 
 for (const line of lines) {
@@ -348,7 +575,7 @@ for (const line of lines) {
   const rawBytes = readFileSync(fullPath);
   const sha256 = createHash('sha256').update(rawBytes).digest('hex');
   const fileBytes = statSync(fullPath).size;
-  const decoded = decodePngRgba(rawBytes);
+  const decoded = decodePngSignature(rawBytes);
 
   const wantW = rec.logical_w * 2;
   const wantH = rec.logical_h * 2;
@@ -379,7 +606,7 @@ for (const line of lines) {
   const verdict = checks.length === 0 ? 'pass' : 'fail';
   if (checks.length > 0) errors.push(`${rec.id}: ${checks.join(', ')}`);
 
-  frames.push({
+  const frameObj = {
     id: rec.id,
     screen: rec.screen,
     theme: rec.theme,
@@ -397,10 +624,13 @@ for (const line of lines) {
     contrast_findings: rec.contrast_findings,
     mean_luminance: Number(decoded.meanLuminance.toFixed(2)),
     std_luminance: Number(decoded.stdLuminance.toFixed(2)),
+    edge_density: decoded.edgeDensity,
     magenta_pixels: decoded.magentaPixels,
     transparent_pixels: decoded.transparentPixels,
     verdict,
-  });
+  };
+  frames.push(frameObj);
+  signatures.set(rec.id, decoded);
 }
 
 // Verify distinct Dark vs Light contrast per screen.
@@ -410,7 +640,9 @@ for (const f of frames) {
   pair[f.theme] = f;
   byScreen.set(f.screen, pair);
 }
-if (byScreen.size !== 11) errors.push(`expected 11 distinct screens, got ${byScreen.size}`);
+if (byScreen.size !== EXPECTED_SCREENS) {
+  errors.push(`expected ${EXPECTED_SCREENS} distinct screens, got ${byScreen.size}`);
+}
 for (const [screen, pair] of byScreen) {
   if (!pair.dark || !pair.light) {
     errors.push(`${screen}: missing dark or light frame`);
@@ -421,9 +653,85 @@ for (const [screen, pair] of byScreen) {
   }
 }
 
+let baselineMode = updateBaseline ? 'updated' : 'compared';
+if (updateBaseline) {
+  if (errors.length === 0) {
+    const baseline = {
+      schema_version: 2,
+      renderer: 'blood-metal-headless-2x',
+      grid_cols: GRID_COLS,
+      grid_rows: GRID_ROWS,
+      hist_bins: HIST_BINS,
+      edge_threshold: EDGE_GRADIENT_THRESHOLD,
+      screens: byScreen.size,
+      frames_total: frames.length,
+      frames: frames
+        .slice()
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((f) => {
+          const sig = signatures.get(f.id);
+          return {
+            id: f.id,
+            screen: f.screen,
+            theme: f.theme,
+            logical_width: f.logical_width,
+            logical_height: f.logical_height,
+            pixel_width: f.pixel_width,
+            pixel_height: f.pixel_height,
+            layout_findings: f.layout_findings,
+            contrast_findings: f.contrast_findings,
+            mean_luminance: f.mean_luminance,
+            std_luminance: f.std_luminance,
+            edge_density: sig.edgeDensity,
+            lum_hist: sig.lumHist,
+            grid_r: sig.gridR,
+            grid_g: sig.gridG,
+            grid_b: sig.gridB,
+            grid_edge: sig.gridEdge,
+          };
+        }),
+    };
+    const tmpPath = `${baselinePath}.tmp.${process.pid}`;
+    writeFileSync(tmpPath, formatBaselineJson(baseline), 'utf8');
+    renameSync(tmpPath, baselinePath);
+    process.stdout.write(`visual-regression: updated baseline (${frames.length} frames) -> ${baselinePath}\n`);
+  }
+} else {
+  if (!existsSync(baselinePath)) {
+    errors.push(`missing golden baseline ${baselinePath} (run with --update-baseline to generate)`);
+  } else {
+    const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+    if (baseline.schema_version !== 2 || baseline.grid_cols !== GRID_COLS || baseline.grid_rows !== GRID_ROWS) {
+      errors.push(`incompatible baseline schema in ${baselinePath}`);
+    } else {
+      const baseById = new Map((baseline.frames || []).map((b) => [b.id, b]));
+      for (const f of frames) {
+        const base = baseById.get(f.id);
+        if (!base) {
+          f.verdict = 'fail';
+          errors.push(`${f.id}: missing from baseline ${baselinePath}`);
+          continue;
+        }
+        baseById.delete(f.id);
+        const cmp = compareAgainstBaseline(f, signatures.get(f.id), base);
+        f.baseline = cmp.metrics;
+        if (cmp.diffs.length > 0) {
+          f.verdict = 'fail';
+          errors.push(`${f.id} [baseline mismatch]: ${cmp.diffs.join(', ')}`);
+        }
+      }
+      for (const leftoverId of baseById.keys()) {
+        errors.push(`baseline frame ${leftoverId} was not rendered`);
+      }
+    }
+  }
+}
+
 const manifest = {
-  schema_version: 1,
+  schema_version: 2,
   renderer: 'blood-metal-headless-2x',
+  baseline_mode: baselineMode,
+  baseline_path: baselinePath,
   screens: byScreen.size,
   frames_total: frames.length,
   frames_passed: frames.filter((f) => f.verdict === 'pass').length,
@@ -440,6 +748,6 @@ if (errors.length > 0) {
 }
 process.stdout.write(
   `visual-regression: ${manifest.frames_passed}/${manifest.frames_total} frames passed `
-  + `(${manifest.screens} screens x Dark/Light, 0 layout lint, 0 contrast lint) -> ${join(outDir, 'manifest.json')}\n`,
+  + `(${manifest.screens} screens x Dark/Light, 0 layout lint, 0 contrast lint, baseline ${baselineMode}) -> ${join(outDir, 'manifest.json')}\n`,
 );
 EOF

@@ -1095,3 +1095,107 @@ test "open_previews_meta survives live hot reload for S1 proxy close and clears 
         assert ravine.app.open_previews_meta(sess.w.app).is_empty()
     }
 }
+
+test "checkpoint closes every open preview proxy port via S1 Ports.Close while reload preserves live windows and zero secrets" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter, FaultHotHost } {
+            let live_history = "000000000000000000000000000000a1"
+            let stale_history = "000000000000000000000000000000a9"
+            ravine.presenter.PresenterApi.FakeControl.set_preview_ports(.Some(
+                r#"[{"id":2,"computer":7,"guest_port":3000,"host_port":3000,"kind":"forward","state":"open","expires_awake_ns":0,"granted_by":"you"},{"id":9,"computer":7,"guest_port":0,"host_port":49152,"kind":"preview","state":"open","expires_awake_ns":0,"granted_by":"you"},{"id":10,"computer":7,"guest_port":0,"host_port":49153,"kind":"preview","state":"open","expires_awake_ns":0,"granted_by":"you"}]"#
+            ), false)
+
+            let r1 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r1.set_idle_wait_ms(0)
+            let sess1 = ravine.hot.start_session(mut r1)?
+            for _ in 0..2 { assert ravine.turn(mut r1, mut sess1.w) }
+
+            send_msg(mut r1, mut sess1.w, .State(.Open(.Workspace { host: 0u32, computer: 7u64 })))
+            send_msg(mut r1, mut sess1.w, .State(.Lens(.Network)))
+            send_msg(mut r1, mut sess1.w, .State(.ToggleSecrets))
+            send_msg(mut r1, mut sess1.w, .State(.Form(.Some(.AddSecret))))
+            // Type a secret in the native Mac field and verify it never enters BUI1 handoff bytes.
+            ravine.presenter.MacShellApi.FakeControl.type_secret("TOP_SECRET_DO_NOT_SERIALIZE")
+            ravine.app.restore_open_previews_meta(mut sess1.w.app, [
+                ravine.hot.OpenPreviewMeta { id: 9u64, host: 0u32, computer: 7u64, history: live_history.clone() }
+                ravine.hot.OpenPreviewMeta { id: 10u64, host: 0u32, computer: 7u64, history: live_history.clone() }
+                // Stale history preview must NEVER trigger Ports.Close on checkpoint (S1 3-guard contract).
+                ravine.hot.OpenPreviewMeta { id: 11u64, host: 0u32, computer: 7u64, history: stale_history.clone() }
+            ])
+            let main_handle_1 = r1.window_handle(.Main)
+            assert main_handle_1 != 0u64
+
+            ravine.presenter.PresenterApi.FakeControl.clear_acts()
+            let preview_close_all_before = ravine.presenter.MacShellApi.FakeControl.calls().filter({ c => c == "preview_close_all" }).len()
+
+            // 1. Live `.Reload` preserves live windows, open_previews_meta, and emits ZERO Ports.Close / preview_close_all.
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r1, mut sess1) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+            assert ravine.presenter.PresenterApi.FakeControl.acts().is_empty()
+            let preview_close_all_after_reload = ravine.presenter.MacShellApi.FakeControl.calls().filter({ c => c == "preview_close_all" }).len()
+            assert preview_close_all_after_reload == preview_close_all_before
+            let .Some(reload_handoff) = ravine.presenter.HotHostApi.FakeControl.handoff() else { assert false; return }
+            assert !std.text.from_utf8_lossy(reload_handoff.view_of()).contains("TOP_SECRET_DO_NOT_SERIALIZE")
+
+            // 2. Gen 2 adopts the live main window, retains the 2 live open previews (9, 10),
+            //    and settle_previews evicts stale-history preview 11 without emitting Ports.Close.
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r2.close()
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            assert sess2.is_reload
+            assert ravine.turn(mut r2, mut sess2.w)
+            assert r2.window_handle(.Main) == main_handle_1
+            assert ravine.app.open_previews_meta(sess2.w.app).len() == 2
+            assert !ravine.presenter.PresenterApi.FakeControl.acts().any { a => a.contains("\"ports\"") && a.contains("\"close\"") }
+            ravine.presenter.PresenterApi.FakeControl.clear_acts()
+
+            // Re-add stale-history preview 11 directly before Checkpoint to prove Checkpoint's own S1 guard skips it.
+            ravine.app.restore_open_previews_meta(mut sess2.w.app, [
+                ravine.hot.OpenPreviewMeta { id: 9u64, host: 0u32, computer: 7u64, history: live_history.clone() }
+                ravine.hot.OpenPreviewMeta { id: 10u64, host: 0u32, computer: 7u64, history: live_history.clone() }
+                ravine.hot.OpenPreviewMeta { id: 11u64, host: 0u32, computer: 7u64, history: stale_history }
+            ])
+
+            // 3. Aborted `.Checkpoint` (`put_handoff` fails) must NOT close open previews or issue Ports.Close.
+            FaultHotControl.set_fail_put_handoff(true)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+            assert ravine.hot.poll_hot(mut r2, mut sess2) is .None
+            assert ravine.presenter.PresenterApi.FakeControl.acts().is_empty()
+            assert ravine.app.open_previews_meta(sess2.w.app).len() == 3
+            assert ravine.presenter.MacShellApi.FakeControl.calls().filter({ c => c == "preview_close_all" }).len() == preview_close_all_before
+
+            // 4. Successful `.Checkpoint` closes EVERY live open preview proxy port via pinned Ports.Close,
+            //    skips stale-history preview 11, closes native preview windows, and keeps zero secrets in BUI1.
+            FaultHotControl.set_fail_put_handoff(false)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
+            assert ravine.hot.poll_hot(mut r2, mut sess2) == .Some(ravine.presenter.HOT_EXIT_CHECKPOINT)
+
+            let acts = ravine.presenter.PresenterApi.FakeControl.acts()
+            assert acts.len() == 2
+            assert acts.any { a => a.contains("\"port\":9") && a.contains("\"close\"") && a.contains(live_history) }
+            assert acts.any { a => a.contains("\"port\":10") && a.contains("\"close\"") && a.contains(live_history) }
+            assert !acts.any { a => a.contains("\"port\":11") }
+            let preview_close_all_after_ckpt = ravine.presenter.MacShellApi.FakeControl.calls().filter({ c => c == "preview_close_all" }).len()
+            assert preview_close_all_after_ckpt == preview_close_all_before + 1
+            assert ravine.app.open_previews_meta(sess2.w.app).is_empty()
+
+            let .Some(ckpt_handoff) = ravine.presenter.HotHostApi.FakeControl.handoff() else { assert false; return }
+            assert !std.text.from_utf8_lossy(ckpt_handoff.view_of()).contains("TOP_SECRET_DO_NOT_SERIALIZE")
+            let decoded = ravine.app.App.new()
+            assert ravine.hot.decode_handoff(ui.handoff.Buf { bytes: ckpt_handoff }, mut decoded)
+            assert decoded.s.place == .Workspace { host: 0u32, computer: 7u64 }
+            assert decoded.s.lens == .Network
+            assert ravine.app.open_previews_meta(decoded).is_empty()
+
+            // Close detached handles & resident presenter cleanly so the test leaks nothing.
+            for info in ravine.presenter.HotHostApi.take_detached() {
+                if info.handle != 0u64 { let _ = ui.WindowHost.close(info.handle) }
+            }
+            let _ = try ravine.presenter.PresenterApi.close(.Detach, 0u32)
+        }
+    }
+}

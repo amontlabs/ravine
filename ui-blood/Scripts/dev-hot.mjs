@@ -127,9 +127,12 @@ function usage() {
 
 Options:
   --engine mock|local|none   Engine to start alongside the dev app (default: none)
+  --seed                     Seed sample computers into --engine mock (default for mock)
+  --empty                    Start --engine mock empty without sample computers
   --data <dir>               Isolated RAVINE_DATA directory (socket path <= 103 bytes)
   --live-data                Use owner's RAVINE_DATA (incompatible with --engine mock)
   --trace <mode>             RAVINE_TRACE mode (default: debug; e.g. full, off, input,focus)
+  --keep-logs                Keep the per-session /private/tmp/ravine-dev-hot-* log dir on clean exit
   --no-daemon                Disable BLOOD_DAEMON=1 for incremental dylib builds
   --clean                    Remove ui-blood/.blood-dev and RavineBloodDev.app before starting
   -h, --help                 Show this help
@@ -145,9 +148,13 @@ Interactive hotkeys (when attached to a TTY):
 function parseArgs(argv) {
   const opts = {
     engine: 'none',
+    seed: false,
+    empty: false,
+    shouldSeed: false,
     dataDir: '',
     liveData: false,
     trace: 'debug',
+    keepLogs: false,
     noDaemon: false,
     clean: false,
   };
@@ -164,6 +171,12 @@ function parseArgs(argv) {
           fail(`--engine must be mock, local, or none (got ${opts.engine})`, 2);
         }
         break;
+      case '--seed':
+        opts.seed = true;
+        break;
+      case '--empty':
+        opts.empty = true;
+        break;
       case '--data':
         opts.dataDir = needVal();
         break;
@@ -172,6 +185,9 @@ function parseArgs(argv) {
         break;
       case '--trace':
         opts.trace = needVal();
+        break;
+      case '--keep-logs':
+        opts.keepLogs = true;
         break;
       case '--no-daemon':
         opts.noDaemon = true;
@@ -194,6 +210,13 @@ function parseArgs(argv) {
   if (opts.engine === 'mock' && opts.liveData) {
     fail('--engine mock never runs on --live-data', 2);
   }
+  if (opts.seed && opts.empty) {
+    fail('--seed and --empty cannot be combined', 2);
+  }
+  if ((opts.seed || opts.empty) && opts.engine !== 'mock') {
+    fail('--seed and --empty only apply with --engine mock', 2);
+  }
+  opts.shouldSeed = opts.engine === 'mock' && !opts.empty;
   return opts;
 }
 
@@ -450,6 +473,18 @@ function resolveForkCheckout(pin) {
   return '';
 }
 
+function resolveZig() {
+  const candidates = [
+    process.env.ZIG || '',
+    which('zig'),
+    path.join(os.homedir(), '.zvm', 'bin', 'zig'),
+  ].filter(Boolean);
+  for (const bin of candidates) {
+    if (isExecutable(bin)) return bin;
+  }
+  return 'zig';
+}
+
 function stageClientLibIfNeeded() {
   const stagedLib = path.join(UI_BLOOD, 'lib', 'libravine_client.a');
   const stagedHdr = path.join(UI_BLOOD, 'lib', 'ravine_client.h');
@@ -463,7 +498,8 @@ function stageClientLibIfNeeded() {
   }
   if (needStage) {
     log('stage', 'staging ui-blood/lib/libravine_client.a via build-blood-app.sh --stage-only...');
-    runSyncOrFail(path.join(SCRIPT_DIR, 'build-blood-app.sh'), ['--stage-only'], { cwd: REPO });
+    const stageEnv = { ...process.env, ZIG: resolveZig() };
+    runSyncOrFail(path.join(SCRIPT_DIR, 'build-blood-app.sh'), ['--stage-only'], { cwd: REPO, env: stageEnv });
   }
 }
 
@@ -1142,11 +1178,130 @@ function findEngineProgram(name) {
 
 function buildMockEngine() {
   log('engine', 'building ravine-e2e-engine...');
-  const zig = process.env.ZIG || 'zig';
+  const zig = resolveZig();
   runSyncOrFail(zig, ['build', 'e2e-engine', '--prefix', '../app/.zig-out'], { cwd: ENGINE_DIR });
 }
 
-async function startEngine(kind, dataDir, liveData, runDir, state) {
+function ensureRavineCli() {
+  let cli = findEngineProgram('ravine');
+  if (cli) return cli;
+  log('seed', 'building ravine CLI (zig build server-bins)...');
+  const zig = resolveZig();
+  runSyncOrFail(zig, ['build', 'server-bins', '--prefix', '../app/.zig-out'], { cwd: ENGINE_DIR });
+  cli = findEngineProgram('ravine');
+  if (!cli) fail('ravine CLI not found after zig build server-bins');
+  return cli;
+}
+
+function runRavineCli(cliBin, dataDir, args, stdinText = null) {
+  const env = { ...process.env };
+  delete env.RAVINE_DATA;
+  const fullArgs = ['--data', dataDir, ...args];
+  const res = spawnSync(cliBin, fullArgs, {
+    encoding: 'utf8',
+    input: stdinText ?? undefined,
+    stdio: [stdinText !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    env,
+    timeout: 15_000,
+  });
+  if (res.error) fail(`ravine ${args.join(' ')} failed to spawn: ${res.error.message}`);
+  if (res.status !== 0) {
+    fail(`ravine ${args.join(' ')} failed (exit ${res.status}): ${(res.stderr || res.stdout || '').trim()}`);
+  }
+  return res.stdout || '';
+}
+
+async function seedMockEngine(engineObj, dataDir) {
+  const cli = ensureRavineCli();
+
+  // Skip seeding if --data already contains computers (e.g. reused --data directory).
+  const existingOut = runRavineCli(cli, dataDir, ['--json', 'computers', 'list']).trim();
+  if (existingOut.length > 0) {
+    log('seed', 'data directory already contains computers; skipping mock seed');
+    return;
+  }
+
+  log('seed', 'seeding realistic sample fleet into ravine-e2e-engine...');
+  const cliStep = (args, stdinText = null) => runRavineCli(cli, dataDir, args, stdinText);
+
+  // 1. Two active computers: `api` (limited) and `web` (open).
+  cliStep(['computers', 'setup', 'api', 'limited']);
+  cliStep(['computers', 'start', 'api']);
+  cliStep(['network', 'allow-host', 'api', 'api.anthropic.com']);
+  cliStep(['network', 'read-host', 'api', 'api.anthropic.com']);
+  cliStep(['network', 'allow-host', 'api', 'api.github.com']);
+  cliStep(['network', 'allow-host', 'api', 'pypi.org']);
+  cliStep(['network', 'ask-unlisted', 'api', 'on']);
+  cliStep(['network', 'grant-service', 'api', '11434', '--name', 'ollama']);
+  cliStep(['ports', 'open', 'api', '3000', 'forward']);
+  cliStep(['checkpoints', 'create', 'api', '--label', 'initial']);
+
+  cliStep(['computers', 'setup', 'web', 'open']);
+  cliStep(['computers', 'start', 'web']);
+  cliStep(['network', 'allow-host', 'web', 'registry.npmjs.org']);
+  cliStep(['checkpoints', 'create', 'web', '--label', 'scaffold']);
+
+  // Resolve exact numeric computer IDs from live engine projection.
+  const listed = cliStep(['--json', 'computers', 'list'])
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const idOf = (name) => {
+    const row = listed.find((c) => c.name === name);
+    if (!row || !row.id) fail(`seeded computer '${name}' not found in computers list`);
+    return row.id;
+  };
+  const apiId = idOf('api');
+  const webId = idOf('web');
+
+  // 2. Sample secrets (clearly synthetic placeholder values) + attach to `api`.
+  cliStep(['secrets', 'add', 'ANTHROPIC_API_KEY', '--host', 'api.anthropic.com', '--value-stdin'], 'mock-dev-anthropic-placeholder\n');
+  cliStep(['secrets', 'add', 'GITHUB_TOKEN', '--host', 'api.github.com', '--value-stdin'], 'mock-dev-github-placeholder\n');
+  const secrets = cliStep(['--json', 'secrets', 'list'])
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  const anthropicSec = secrets.find((s) => s.name === 'ANTHROPIC_API_KEY');
+  if (anthropicSec && anthropicSec.id) {
+    cliStep(['secrets', 'attach', String(anthropicSec.id), 'api', 'ANTHROPIC_API_KEY']);
+  }
+
+  // 3. Inject realistic outside facts (model_call, tool_call, file_change, host_reached, gap)
+  //    and inside reports via ravine-e2e-engine stdin protocol.
+  await engineObj.sendCmd(`record ${apiId} fact model_call {"model":"claude-opus-4-6","status":200,"ms":1420,"bytes_out":18240,"bytes_in":6420,"tokens_in":3120,"tokens_out":840,"conversation":"c1","request":1}`);
+  await engineObj.sendCmd(`record ${apiId} fact tool_call {"tool":"bash","command":"pytest -q tests/test_auth.py","ms":640,"conversation":"c1","request":1}`);
+  await engineObj.sendCmd(`record ${apiId} fact file_change {"op":"write","path":"/home/ravine/src/app/auth/oauth.py","bytes":3210}`);
+  await engineObj.sendCmd(`record ${apiId} fact host_reached {"host":"api.anthropic.com","bytes_out":18240,"bytes_in":6420}`);
+  await engineObj.sendCmd(`record ${apiId} fact host_reached {"host":"api.github.com","bytes_out":1240,"bytes_in":9820}`);
+  await engineObj.sendCmd(`record ${apiId} fact host_reached {"host":"telemetry.example.com","denied":true}`);
+  await engineObj.sendCmd(`record ${apiId} report agent_note {"text":"Updated OAuth token verification and added unit tests"}`);
+
+  // Second checkpoint on `api` (creates a rich receipt span) + stopped forked history computer `api-fork`.
+  cliStep(['checkpoints', 'create', 'api', '--label', 'auth-tests']);
+  cliStep(['checkpoints', 'fork', 'api', '1', 'api-fork']);
+
+  // Post-checkpoint activity on `api` (shows in Record, Diff "since checkpoint", Network, Traffic).
+  await engineObj.sendCmd(`record ${apiId} fact file_change {"op":"write","path":"/home/ravine/src/app/server/routes.py","bytes":4820}`);
+  await engineObj.sendCmd(`record ${apiId} fact model_call {"model":"claude-opus-4-6","status":200,"ms":1180,"bytes_out":14100,"bytes_in":5120,"tokens_in":2480,"tokens_out":690,"conversation":"c1","request":2}`);
+  await engineObj.sendCmd(`record ${apiId} fact tool_call {"tool":"read","path":"/home/ravine/src/app/server/routes.py","ms":38,"conversation":"c1","request":2}`);
+  await engineObj.sendCmd(`record ${apiId} fact gap {"missing":2}`);
+
+  // Waiting permission ask + pending sign-in link on `api`.
+  await engineObj.sendCmd(`held ${apiId} api.openai.com 443 POST /v1/responses`);
+  await engineObj.sendCmd(`link ${apiId} https://github.com/login/device?user_code=DEV-4242`);
+
+  // Activity on `web`.
+  await engineObj.sendCmd(`record ${webId} fact model_call {"model":"claude-sonnet-4-6","status":200,"ms":890,"bytes_out":9600,"bytes_in":3400,"tokens_in":1820,"tokens_out":510,"conversation":"w1","request":1}`);
+  await engineObj.sendCmd(`record ${webId} fact file_change {"op":"write","path":"/home/ravine/web/src/App.tsx","bytes":2140}`);
+  await engineObj.sendCmd(`record ${webId} fact host_reached {"host":"registry.npmjs.org","bytes_out":640,"bytes_in":412000}`);
+  await engineObj.sendCmd(`record ${webId} report agent_note {"text":"Built responsive overview layout"}`);
+
+  log('seed', 'seeded mock engine: api (running + waiting ask/link), web (running), api-fork (stopped fork), 2 secrets', ANSI.green);
+}
+
+async function startEngine(kind, dataDir, liveData, runDir, state, shouldSeed = false) {
   if (kind === 'none') return null;
 
   let exe = '';
@@ -1173,22 +1328,82 @@ async function startEngine(kind, dataDir, liveData, runDir, state) {
   const env = { ...process.env };
   delete env.RAVINE_DATA;
 
-  const child = spawn(exe, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
+  const isMock = kind === 'mock';
+  const child = spawn(exe, args, { stdio: [isMock ? 'pipe' : 'ignore', 'pipe', 'pipe'], env });
   let spawnErr = null;
   child.on('error', (err) => { spawnErr = err; });
-  state.engine = { child, logStream, logPath };
+  if (child.stdin) child.stdin.on('error', () => {});
+
+  // Line-buffered reply reader for ravine-e2e-engine stdout (`ok` / `err <reason>`).
+  const replyQueue = [];
+  const replyWaiters = [];
+  let stdoutLineBuf = '';
+  const pushReply = (line) => {
+    if (replyWaiters.length > 0) {
+      const waiter = replyWaiters.shift();
+      waiter.resolve(line);
+    } else {
+      replyQueue.push(line);
+    }
+  };
+  child.on('exit', () => {
+    while (replyWaiters.length > 0) {
+      const waiter = replyWaiters.shift();
+      waiter.reject(new Error('ravine-e2e-engine exited before answering command'));
+    }
+  });
+
+  const sendCmd = async (line, timeoutMs = 5000) => {
+    if (!isMock || !child.stdin || child.stdin.destroyed) {
+      fail(`cannot send command to ${path.basename(exe)}: stdin unavailable`);
+    }
+    const replyPromise = replyQueue.length > 0
+      ? Promise.resolve(replyQueue.shift())
+      : new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            const idx = replyWaiters.findIndex((w) => w.resolve === wrappedResolve);
+            if (idx >= 0) replyWaiters.splice(idx, 1);
+            reject(new Error(`timed out waiting for ravine-e2e-engine reply to: ${line}`));
+          }, timeoutMs);
+          const wrappedResolve = (val) => { clearTimeout(timer); resolve(val); };
+          const wrappedReject = (err) => { clearTimeout(timer); reject(err); };
+          replyWaiters.push({ resolve: wrappedResolve, reject: wrappedReject });
+        });
+    child.stdin.write(`${line}\n`);
+    const reply = (await replyPromise).trim();
+    if (reply !== 'ok') {
+      fail(`ravine-e2e-engine rejected '${line}' with '${reply}'`);
+    }
+  };
+
+  state.engine = { child, logStream, logPath, sendCmd };
 
   let ready = false;
   let buf = '';
-  const onData = (d) => {
+  const onStderrData = (d) => {
     logStream.write(d);
     if (!ready) {
       buf += d.toString('utf8');
       if (buf.length > 64 * 1024) buf = buf.slice(-16 * 1024);
     }
   };
-  child.stdout.on('data', onData);
-  child.stderr.on('data', onData);
+  const onStdoutData = (d) => {
+    logStream.write(d);
+    if (isMock) {
+      stdoutLineBuf += d.toString('utf8');
+      let nl;
+      while ((nl = stdoutLineBuf.indexOf('\n')) >= 0) {
+        const line = stdoutLineBuf.slice(0, nl);
+        stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+        pushReply(line);
+      }
+    } else if (!ready) {
+      buf += d.toString('utf8');
+      if (buf.length > 64 * 1024) buf = buf.slice(-16 * 1024);
+    }
+  };
+  child.stdout.on('data', onStdoutData);
+  child.stderr.on('data', onStderrData);
 
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
@@ -1199,6 +1414,9 @@ async function startEngine(kind, dataDir, liveData, runDir, state) {
       ready = true;
       buf = '';
       log('engine', `${path.basename(exe)} ready (pid ${child.pid}, log ${logPath})`, ANSI.green);
+      if (isMock && shouldSeed) {
+        await seedMockEngine(state.engine, dataDir);
+      }
       return state.engine;
     }
     if (child.exitCode !== null || child.signalCode !== null) {
@@ -1207,6 +1425,44 @@ async function startEngine(kind, dataDir, liveData, runDir, state) {
     await new Promise((r) => setTimeout(r, 80));
   }
   fail(`${path.basename(exe)} did not become ready within 10s; see ${logPath}`);
+}
+
+async function stopBloodDaemon(bloodBin, dbDir, env, timeoutMs = 3000) {
+  if (!bloodBin || !dbDir) return;
+  const cwd = fs.existsSync(DYLIB_PKG_DIR) ? DYLIB_PKG_DIR : UI_BLOOD;
+  return new Promise((resolve) => {
+    let settled = false;
+    let killTimer = null;
+    const child = spawn(bloodBin, ['--db', dbDir, 'daemon', 'stop'], {
+      cwd,
+      env: env || process.env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const finish = (ok, note) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ ok, note });
+    };
+    const timer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGTERM'); } catch {}
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch {}
+          }
+          finish(false, 'timed out');
+        }, 500);
+        killTimer.unref();
+      } else {
+        finish(true, '');
+      }
+    }, timeoutMs);
+    timer.unref();
+    child.on('error', (err) => finish(false, err.message));
+    child.on('close', (code) => finish(code === 0, code === 0 ? '' : `exit ${code}`));
+  });
 }
 
 // MARK: Main session
@@ -1229,6 +1485,13 @@ async function main() {
     ctlClient: null,
     ctlSock: '',
     runDir: '',
+    keepLogs: false,
+    hadAbnormalExit: false,
+    daemonActive: false,
+    bloodBin: '',
+    daemonEnv: null,
+    pendingSwap: null,
+    pendingMaterialsSwap: null,
     appProc: null,
     engine: null,
     intentionalStop: false,
@@ -1312,6 +1575,16 @@ async function main() {
     await stopAppGracefully(false);
     await stopActiveBuildChildren();
 
+    if (state.daemonActive && state.bloodBin) {
+      state.daemonActive = false;
+      const stopRes = await stopBloodDaemon(state.bloodBin, DB_DIR, state.daemonEnv, 3000);
+      if (stopRes?.ok) {
+        log('daemon', `stopped blood daemon (${DB_DIR})`);
+      } else if (stopRes?.note) {
+        log('daemon', `blood daemon stop: ${stopRes.note}`, ANSI.yellow);
+      }
+    }
+
     if (state.ctlClient && !state.ctlClient.destroyed) state.ctlClient.destroy();
     if (state.ctlServer) {
       await new Promise((resolve) => state.ctlServer.close(() => resolve()));
@@ -1326,6 +1599,9 @@ async function main() {
 
     const eng = state.engine;
     if (eng && eng.child && eng.child.exitCode === null && eng.child.signalCode === null) {
+      if (eng.child.stdin && !eng.child.stdin.destroyed) {
+        try { eng.child.stdin.end(); } catch {}
+      }
       try { eng.child.kill('SIGTERM'); } catch {}
       await new Promise((resolve) => {
         const t = setTimeout(() => {
@@ -1347,10 +1623,9 @@ async function main() {
     }
 
     if (state.runDir && fs.existsSync(state.runDir)) {
-      const hasLogs = fs.existsSync(path.join(state.runDir, 'trace.jsonl'))
-        || fs.existsSync(path.join(state.runDir, 'engine.log'));
-      if (hasLogs) {
-        log('logs', `preserved session logs in ${state.runDir}`);
+      const keepBecauseError = code !== 0 || state.hadAbnormalExit;
+      if (state.keepLogs || keepBecauseError) {
+        log('logs', `preserved session logs in ${state.runDir}`, keepBecauseError ? ANSI.yellow : ANSI.cyan);
       } else {
         fs.rmSync(state.runDir, { recursive: true, force: true });
       }
@@ -1364,6 +1639,7 @@ async function main() {
 
   try {
     const opts = parseArgs(process.argv.slice(2));
+    state.keepLogs = opts.keepLogs;
 
     if (opts.clean) {
       // Acquire lock first if .blood-dev exists so `--clean` never deletes a live sibling session.
@@ -1387,7 +1663,7 @@ async function main() {
     fs.rmSync(STATE_FILE, { force: true });
 
     // Short run directory under /private/tmp so Unix socket paths stay well under 104 bytes.
-    state.runDir = fs.mkdtempSync('/private/tmp/ravine-hot-');
+    state.runDir = fs.mkdtempSync('/private/tmp/ravine-dev-hot-');
     fs.chmodSync(state.runDir, 0o700);
 
     let dataDir = '';
@@ -1497,6 +1773,9 @@ async function main() {
     }
     const daemonEnv = makeDaemonEnv(stdStorePath, useDaemon, localFileUrls);
     if (useDaemon) {
+      state.bloodBin = bloodBin;
+      state.daemonEnv = daemonEnv;
+      state.daemonActive = true;
       const startRes = await runAsync(bloodBin, ['--db', DB_DIR, 'daemon', 'start'], { cwd: DYLIB_PKG_DIR, env: daemonEnv });
       if (startRes.code === 0) {
         log('daemon', `blood daemon warm (${DB_DIR})`, ANSI.green);
@@ -1544,12 +1823,12 @@ async function main() {
     }
     log('build', `gen ${gen} built in ${gen1.ms} ms`, ANSI.green);
 
-    // Start optional engine.
-    await startEngine(opts.engine, dataDir, opts.liveData, state.runDir, state);
+    // Start optional engine (and seed realistic sample data by default for --engine mock).
+    await startEngine(opts.engine, dataDir, opts.liveData, state.runDir, state, opts.shouldSeed);
 
     // Pre-connect control queue: if a build finishes before the app connects on UDS, flush on connect.
-    let queuedReload = '';
-    let queuedMaterials = '';
+    let queuedReload = null;
+    let queuedMaterials = null;
 
     // Start Unix domain socket control server.
     state.ctlServer = net.createServer((socket) => {
@@ -1561,13 +1840,19 @@ async function main() {
       });
       if (queuedMaterials) {
         const m = queuedMaterials;
-        queuedMaterials = '';
-        sendCtl(`materials ${m}`);
+        queuedMaterials = null;
+        if (sendCtl(`materials ${m.path}`)) {
+          state.pendingMaterialsSwap = { gen: m.gen, sentAt: performance.now() };
+          log('metal', `materials sent (gen ${m.gen})`, ANSI.cyan);
+        }
       }
       if (queuedReload) {
         const r = queuedReload;
-        queuedReload = '';
-        sendCtl(`reload ${r}`);
+        queuedReload = null;
+        if (sendCtl(`reload ${r.path}`)) {
+          state.pendingSwap = { gen: r.gen, sentAt: performance.now() };
+          log('reload', `swap sent (gen ${r.gen})`, ANSI.cyan);
+        }
       }
     });
     await new Promise((resolve, reject) => {
@@ -1580,14 +1865,52 @@ async function main() {
     let lastLaunchAt = 0;
     let launchedWithStateFile = false;
 
+    function handleAppStderrLine(line) {
+      if (!line.startsWith('[ravine-hot] ')) return;
+      const swapMatch = line.match(/^\[ravine-hot\] swap_confirmed gen=(\d+)\b/);
+      if (swapMatch) {
+        const confirmedGen = Number.parseInt(swapMatch[1], 10);
+        if (state.pendingSwap && state.pendingSwap.gen === confirmedGen) {
+          const elapsedMs = Math.round(performance.now() - state.pendingSwap.sentAt);
+          state.pendingSwap = null;
+          log('reload', `live swap confirmed (gen ${confirmedGen}, ${elapsedMs}ms)`, ANSI.green);
+        } else {
+          if (state.pendingSwap && state.pendingSwap.gen <= confirmedGen) state.pendingSwap = null;
+          log('reload', `live swap confirmed (gen ${confirmedGen})`, ANSI.green);
+        }
+        return;
+      }
+      if (line.startsWith('[ravine-hot] swap_failed ')) {
+        state.pendingSwap = null;
+        logErr('reload', `live swap failed (${line.slice('[ravine-hot] '.length)})`);
+        return;
+      }
+      if (line.startsWith('[ravine-hot] materials_confirmed')) {
+        if (state.pendingMaterialsSwap) {
+          const elapsedMs = Math.round(performance.now() - state.pendingMaterialsSwap.sentAt);
+          state.pendingMaterialsSwap = null;
+          log('metal', `materials reload confirmed (${elapsedMs}ms)`, ANSI.green);
+        } else {
+          log('metal', 'materials reload confirmed', ANSI.green);
+        }
+        return;
+      }
+      if (line.startsWith('[ravine-hot] materials_failed')) {
+        state.pendingMaterialsSwap = null;
+        logErr('metal', `materials reload failed (${line.slice('[ravine-hot] '.length)})`);
+      }
+    }
+
     function launchApp(initialDylib) {
       if (state.shuttingDown || state.appProc) return;
       lastLaunchAt = Date.now();
       launchedWithStateFile = fs.existsSync(STATE_FILE);
       awaitingRecovery = false;
       state.intentionalStop = false;
-      queuedReload = '';
-      queuedMaterials = '';
+      state.pendingSwap = null;
+      state.pendingMaterialsSwap = null;
+      queuedReload = null;
+      queuedMaterials = null;
 
       const appEnv = {
         ...process.env,
@@ -1603,24 +1926,46 @@ async function main() {
       };
       delete appEnv.RAVINE_HOT_CTL_FD;
 
-      const child = spawn(DEV_APP_EXE, [], { stdio: ['ignore', 'inherit', 'inherit'], env: appEnv });
+      const child = spawn(DEV_APP_EXE, [], { stdio: ['ignore', 'inherit', 'pipe'], env: appEnv });
       state.appProc = child;
       log('app', `launched RavineBloodDev (pid ${child.pid}, data ${dataDir}, trace ${opts.trace})`, ANSI.green);
 
+      let stderrLineBuf = '';
+      child.stderr.on('data', (chunk) => {
+        process.stderr.write(chunk);
+        stderrLineBuf += chunk.toString('utf8');
+        let nl;
+        while ((nl = stderrLineBuf.indexOf('\n')) >= 0) {
+          const line = stderrLineBuf.slice(0, nl).replace(/\r$/, '');
+          stderrLineBuf = stderrLineBuf.slice(nl + 1);
+          handleAppStderrLine(line);
+        }
+      });
+
       child.on('error', (err) => {
         if (state.appProc === child) state.appProc = null;
+        state.pendingSwap = null;
+        state.pendingMaterialsSwap = null;
+        state.hadAbnormalExit = true;
         awaitingRecovery = true;
         logErr('app', `failed to launch RavineBloodDev: ${err.message}`);
       });
 
       child.on('exit', (code, signal) => {
+        if (stderrLineBuf.length > 0) {
+          handleAppStderrLine(stderrLineBuf.replace(/\r$/, ''));
+          stderrLineBuf = '';
+        }
         if (state.appProc === child) state.appProc = null;
+        state.pendingSwap = null;
+        state.pendingMaterialsSwap = null;
         if (state.shuttingDown || state.intentionalStop) return;
         if (code === 0) {
           log('app', 'exited cleanly (0); shutting down dev-hot.');
           void shutdown(0, true);
           return;
         }
+        state.hadAbnormalExit = true;
         awaitingRecovery = true;
         const lifetimeMs = Date.now() - lastLaunchAt;
         logErr('app', `exited abnormally (code=${code ?? 'null'}, signal=${signal ?? 'none'}, uptime=${lifetimeMs} ms).`);
@@ -1710,9 +2055,10 @@ async function main() {
               copyFast(nextMat, path.join(DEV_BUNDLE, 'Contents', 'Resources', 'ravine_materials.metallib'));
             } catch {}
             if (sendCtl(`materials ${nextMat}`)) {
-              log('metal', `swapped materials shader in ${res.ms} ms`, ANSI.green);
+              state.pendingMaterialsSwap = { gen: matGen, sentAt: performance.now() };
+              log('metal', `materials sent (gen ${matGen}, compiled in ${res.ms} ms)`, ANSI.cyan);
             } else if (state.appProc) {
-              queuedMaterials = nextMat;
+              queuedMaterials = { gen: matGen, path: nextMat };
               log('metal', `compiled materials shader in ${res.ms} ms (queued until app connects)`);
             } else {
               log('metal', `compiled materials shader in ${res.ms} ms (app stopped)`);
@@ -1730,9 +2076,10 @@ async function main() {
 
             if (state.appProc) {
               if (sendCtl(`reload ${built}`)) {
-                log('reload', `dispatched gen ${gen} -> live swap`, ANSI.green);
+                state.pendingSwap = { gen, sentAt: performance.now() };
+                log('reload', `swap sent (gen ${gen})`, ANSI.cyan);
               } else {
-                queuedReload = built;
+                queuedReload = { gen, path: built };
                 log('reload', `gen ${gen} queued (waiting for app control socket connection)`);
               }
             } else if (!hostBuildFailed) {

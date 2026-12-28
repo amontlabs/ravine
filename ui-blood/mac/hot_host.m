@@ -104,6 +104,24 @@ static bool has_suffix(const char *path, const char *suffix) {
     return plen >= slen && memcmp(path + (plen - slen), suffix, slen) == 0;
 }
 
+static uint64_t parse_gen_number(const char *path, uint64_t fallback_gen) {
+    if (!path || path[0] == '\0') return fallback_gen;
+    const char *base = strrchr(path, '/');
+    base = base ? base + 1 : path;
+    if (strncmp(base, "ui_gen", 6) != 0) return fallback_gen;
+    const char *p = base + 6;
+    if (*p < '0' || *p > '9') return fallback_gen;
+    uint64_t val = 0;
+    while (*p >= '0' && *p <= '9') {
+        uint64_t digit = (uint64_t)(*p - '0');
+        if (val > (UINT64_MAX - digit) / 10uLL) return fallback_gen;
+        val = val * 10uLL + digit;
+        p++;
+    }
+    if (strcmp(p, ".dylib") != 0 || val == 0) return fallback_gen;
+    return val;
+}
+
 static bool has_dotdot_segment(const char *path) {
     const char *p = path;
     while (*p) {
@@ -641,15 +659,25 @@ uint32_t ravine_mac_hot_reload_materials(uint64_t host) {
         os_unfair_lock_unlock(&g_hot_lock);
 
         char resolved[PATH_MAX];
-        if (!validate_gen_artifact_path(path, ".metallib", resolved)) return 0;
+        if (!validate_gen_artifact_path(path, ".metallib", resolved)) {
+            fprintf(stderr, "[ravine-hot] materials_failed path=%s\n", path[0] != '\0' ? path : "<empty>");
+            fflush(stderr);
+            return 0;
+        }
 
         int fd = open(resolved, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) return 0;
+        if (fd < 0) {
+            fprintf(stderr, "[ravine-hot] materials_failed path=%s\n", resolved);
+            fflush(stderr);
+            return 0;
+        }
 
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()
             || st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)RAVINE_HOT_MAX_METALLIB_BYTES) {
             close(fd);
+            fprintf(stderr, "[ravine-hot] materials_failed path=%s\n", resolved);
+            fflush(stderr);
             return 0;
         }
 
@@ -657,6 +685,8 @@ uint32_t ravine_mac_hot_reload_materials(uint64_t host) {
         uint8_t *buf = malloc(want);
         if (!buf) {
             close(fd);
+            fprintf(stderr, "[ravine-hot] materials_failed path=%s\n", resolved);
+            fflush(stderr);
             return 0;
         }
 
@@ -677,6 +707,8 @@ uint32_t ravine_mac_hot_reload_materials(uint64_t host) {
 
         if (!ok || got != want) {
             free(buf);
+            fprintf(stderr, "[ravine-hot] materials_failed path=%s\n", resolved);
+            fflush(stderr);
             return 0;
         }
 
@@ -687,8 +719,12 @@ uint32_t ravine_mac_hot_reload_materials(uint64_t host) {
             os_unfair_lock_lock(&g_hot_lock);
             g_hot_materials_ready = 1u;
             os_unfair_lock_unlock(&g_hot_lock);
+            fprintf(stderr, "[ravine-hot] materials_confirmed path=%s\n", resolved);
+            fflush(stderr);
             return 1u;
         }
+        fprintf(stderr, "[ravine-hot] materials_failed path=%s\n", resolved);
+        fflush(stderr);
         return 0u;
     }
 }
@@ -948,6 +984,8 @@ int32_t ravine_mac_hot_host_main(void) {
 
     void *active_img = NULL;
     HotRunFn active_fn = NULL;
+    uint64_t loaded_gen_seq = 0;
+    uint64_t active_gen = 0;
     char active_path[PATH_MAX];
     active_path[0] = '\0';
     char last_failed_path[PATH_MAX];
@@ -978,6 +1016,9 @@ int32_t ravine_mac_hot_host_main(void) {
             }
 
             if (next_fn) {
+                bool was_swap = (active_fn != NULL);
+                loaded_gen_seq++;
+                uint64_t next_gen = parse_gen_number(current_path, loaded_gen_seq);
                 if (active_img && active_img != next_img) {
                     if (do_dlclose) (void)dlclose(active_img);
                     if (active_path[0] != '\0' && strcmp(active_path, current_path) != 0) {
@@ -986,19 +1027,31 @@ int32_t ravine_mac_hot_host_main(void) {
                 }
                 active_img = next_img;
                 active_fn = next_fn;
+                active_gen = next_gen;
                 strlcpy(active_path, current_path, sizeof active_path);
                 os_unfair_lock_lock(&g_hot_lock);
                 strlcpy(g_loaded_dylib, active_path, sizeof g_loaded_dylib);
                 os_unfair_lock_unlock(&g_hot_lock);
                 last_failed_path[0] = '\0';
                 last_attempt_missing = false;
+                if (was_swap) {
+                    fprintf(stderr, "[ravine-hot] swap_confirmed gen=%llu path=%s\n",
+                        (unsigned long long)active_gen, active_path);
+                } else {
+                    fprintf(stderr, "[ravine-hot] started gen=%llu path=%s\n",
+                        (unsigned long long)active_gen, active_path);
+                }
+                fflush(stderr);
             } else if (active_fn && strcmp(current_path, last_failed_path) != 0) {
                 // `active_img` is only `dlclose`d after a replacement loads, so fallback works
                 // regardless of `RAVINE_HOT_DLCLOSE` and across distinct consecutive bad builds.
                 strlcpy(last_failed_path, current_path, sizeof last_failed_path);
                 last_attempt_missing = false;
                 set_fallback_toast("Hot reload failed to load dylib; restored previous generation");
+                fprintf(stderr, "[ravine-hot] swap_failed path=%s fallback_gen=%llu\n",
+                    current_path, (unsigned long long)active_gen);
                 fprintf(stderr, "ravine hot host: falling back to previous generation %s\n", active_path);
+                fflush(stderr);
             } else {
                 exit_code = 1;
                 break;
@@ -1036,7 +1089,10 @@ int32_t ravine_mac_hot_host_main(void) {
                     last_attempt_missing = true;
                     skip_dlopen = true;
                     set_fallback_toast("Hot reload dylib missing or invalid; restored previous generation");
+                    fprintf(stderr, "[ravine-hot] swap_failed path=%s fallback_gen=%llu\n",
+                        pending_raw[0] != '\0' ? pending_raw : "<empty>", (unsigned long long)active_gen);
                     fprintf(stderr, "ravine hot host: falling back to previous generation %s\n", active_path);
+                    fflush(stderr);
                     continue;
                 }
                 exit_code = 1;

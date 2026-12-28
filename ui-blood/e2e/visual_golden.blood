@@ -1,4 +1,4 @@
-/// Headless 2x Retina Metal visual regression renderer for Ravine's 10 flagship screens in Dark and Light.
+/// Headless 2x Retina Metal visual regression renderer for Ravine's 18 flagship screens in Dark and Light.
 ///
 /// Kept under `unloaded: ["refusals/*.blood", "e2e/*.blood"]` in `ui-blood/package.blood` so 0 bytes are added
 /// to `RavineBlood.app`, while still scanned by `ui-blood/refusals/check.sh`. Driven by
@@ -15,6 +15,8 @@ priv const WINDOW_W: f32 = 1280.0
 priv const WINDOW_H: f32 = 800.0
 priv const DECK_W: f32 = ravine.chrome.DECK_WIDTH
 priv const DECK_H: f32 = 460.0
+priv const SETTINGS_W: f32 = ravine.chrome.SETTINGS_SIZE.w
+priv const SETTINGS_H: f32 = ravine.chrome.SETTINGS_SIZE.h
 
 priv const FACE_TEXT: u8 = ui.FACE_USER
 priv const FACE_LABEL: u8 = ui.FACE_USER + 1
@@ -29,6 +31,7 @@ priv enum Msg {
     BoundaryDock(ravine.boundary_dock.Event)
     SecretsDock(ravine.secrets_dock.Event)
     ExtensionsPanel(ravine.extensions_panel.Event)
+    ServersPanel(ravine.servers_panel.Event)
     NewComputerPanel(ravine.new_computer_panel.Event)
     Panels(ravine.panels.Event)
 }
@@ -46,6 +49,13 @@ priv enum ScreenId {
     NewComputer
     Deck
     ExtensionsInspector
+    ServersWizard
+    Settings
+    QuitConfirm
+    Switcher
+    ImportPanel
+    DisconnectedEmpty
+    ErrorWaitingAsk
 }
 
 priv fn ScreenId.slug(id: ScreenId) -> str {
@@ -61,18 +71,27 @@ priv fn ScreenId.slug(id: ScreenId) -> str {
         .NewComputer => "09-new-computer"
         .Deck => "10-deck"
         .ExtensionsInspector => "11-extensions-inspector"
+        .ServersWizard => "12-servers-wizard"
+        .Settings => "13-settings"
+        .QuitConfirm => "14-quit-confirm"
+        .Switcher => "15-switcher"
+        .ImportPanel => "16-import-panel"
+        .DisconnectedEmpty => "17-disconnected-empty"
+        .ErrorWaitingAsk => "18-error-waiting-ask"
     }
 }
 
 priv fn ScreenId.dims(id: ScreenId) -> (f32, f32) {
     match id {
         .Deck => (DECK_W, DECK_H)
+        .Settings => (SETTINGS_W, SETTINGS_H)
         _ => (WINDOW_W, WINDOW_H)
     }
 }
 
 priv struct Harness {
     is_deck: bool = false
+    is_settings: bool = false
     look: ravine.parts.Look
     size: ui.Size = ui.Size { w: WINDOW_W, h: WINDOW_H }
     s: ravine.state.State = ravine.state.State.new()
@@ -123,12 +142,15 @@ priv struct Harness {
     ext_rows: Vec<ravine.boundary_reads.ExtensionCatalogItem> = []
     ext_computers: Vec<ravine.extensions_panel.ComputerChoice> = []
     ext_inspect: Option<ravine.boundary_reads.InspectDisplay> = .None
+    servers_model: ravine.servers_panel.ServersModel = ravine.servers_panel.ServersModel {}
+    servers_draft: ravine.servers_panel.Drafts = ravine.servers_panel.Drafts {}
     new_comp: ravine.new_computer_panel.Drafts = ravine.new_computer_panel.Drafts {}
     recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = []
     jump: Vec<ravine.panels.JumpItem> = []
     recipes: Vec<ravine.panels.Recipe> = []
     catalog: Vec<ravine.panels.Entry> = []
     panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
+    empty_actions: ravine.presenter.Actions = no_actions()
     ssh: str = "ssh api"
     toasts: Vec<str> = []
 }
@@ -434,9 +456,17 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
 
     let h_app = Harness {
         is_deck: screen == .Deck
+        is_settings: screen == .Settings
         look, size: ui.Size { w, h }, fleet, hosts, chamber, bench, window: rec_window, diff, diff_gaps, since
         host_rows, rule_rows, seen, ports, services, secrets: sample_secrets, attachments, installed_extensions
         secrets_model, ext_rows, ext_computers, ext_inspect: .Some(ext_inspect), recipe_items
+        servers_model: ravine.servers_panel.ServersModel {
+            servers: [ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+                host: 1, name: "build-box", ssh_target: "dev@build-box.internal"
+                is_live: true, is_linux: true, ravine_version: "0.1.0", computers_count: 1
+            })]
+            ssh_link: .On, cli_link: .On, local_version: "0.1.0"
+        }
         recipes: [
             ravine.panels.Recipe {
                 name: "python-ml", system: "ubuntu-26.04", says: "ubuntu-26.04 · 3 packages · 2 hosts"
@@ -587,11 +617,79 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
             let _ = ravine.state.reduce(mut h_app.s, .SelectExtension(.Some("claude-code")))
             h_app.ext_draft.selected_id = .Some("claude-code")
         }
+        .ServersWizard => {
+            let _ = ravine.state.reduce(mut h_app.s, .Toggle(.Servers))
+            h_app.servers_draft.page = .Add
+            h_app.servers_draft.step = .Check
+            h_app.servers_draft.target = "dev@build-box.internal"
+            h_app.servers_draft.inferred_name = "build-box"
+            h_app.servers_draft.show_checked = true
+            h_app.servers_draft.show_files = true
+            h_app.servers_draft.plan_title = "Ready to install Ravine on build-box"
+            h_app.servers_draft.plan_detail = "Installs Ravine 0.1.0 on build-box and adds it to your servers."
+            h_app.servers_draft.check_outcome = .PlanReady {
+                local_version: "0.1.0", platform: "Linux x86_64 (Ubuntu 26.04)"
+                kvm_ok: true, cow_ok: true, linger_ok: true
+                lib_dir: "~/.local/lib/ravine", bin_link: "~/.local/bin/ravine"
+                service_unit: "~/.config/systemd/user/ravine.service"
+            }
+        }
+        .Settings => {
+            h_app.s.settings_open = true
+            h_app.s.look = if appearance.is_dark() { .Dark } else { .Light }
+            h_app.s.quit_policy = .Ask
+        }
+        .QuitConfirm => {
+            let _ = ravine.state.reduce(mut h_app.s, .Quit)
+        }
+        .Switcher => {
+            let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
+            let _ = ravine.state.reduce(mut h_app.s, .Toggle(.Switcher))
+            h_app.panel.switcher_cursor = .Some(1)
+        }
+        .ImportPanel => {
+            let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
+            let _ = ravine.state.reduce(mut h_app.s, .Toggle(.Import))
+            h_app.panel.source = "/Users/dev/repos/payments-api"
+            h_app.panel.dest = "payments-api"
+            h_app.panel.https_remotes = true
+        }
+        .DisconnectedEmpty => {
+            h_app.fleet = ravine.presenter.Fleet { hosts: [
+                ravine.presenter.FleetHost {
+                    index: 0, is_followed: true, phase: .Disconnected, reason: .None, code: 0
+                    history: .None, computers: []
+                },
+            ] }
+            h_app.hosts = []
+            h_app.lanes = []
+            h_app.counts = []
+            h_app.entries = []
+            h_app.s.is_connected = false
+            let _ = ravine.state.reduce(mut h_app.s, .Fleet(ravine.state.seen(h_app.fleet)))
+        }
+        .ErrorWaitingAsk => {
+            h_app.fleet.hosts[0].recorder_state = .Some(.Stopped)
+            h_app.fleet.hosts[0].computers[0].state = .Paused
+            h_app.fleet.hosts[0].computers[0].pause_cause = .Some(.DiskFull)
+            h_app.fleet.hosts[0].computers[0].check = .Some(ravine.presenter.RecordCheck {
+                is_unchecked: false, bad_seq: .Some(141)
+            })
+            h_app.hosts[0].projection.computers[0].state = .Paused
+            h_app.hosts[0].projection.computers[0].pause_cause = .Some(.DiskFull)
+            let _ = ravine.state.reduce(mut h_app.s, .Fleet(ravine.state.seen(h_app.fleet)))
+            let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
+            let _ = ravine.state.reduce(mut h_app.s, .Lens(.Record))
+            h_app.s.ask_read = .Some(ravine.state.AskKey { host: 0, kind: .Line, id: 1, line: 6 })
+            h_app.toasts = ["Engine refused to start api: disk full."]
+        }
     }
-    h_app.spine_model = ravine.spine.build_model(
-        h_app.s, h_app.fleet.hosts[0], h_app.hosts[0].projection.computers[0], h_app.bench.checkpoints,
-        [], "", h_app.hosts[0].actions.imports, .None, .On, "", "", h_app.spine_draft,
-    )
+    if !h_app.fleet.hosts.is_empty() && !h_app.hosts.is_empty() && !h_app.hosts[0].projection.computers.is_empty() {
+        h_app.spine_model = ravine.spine.build_model(
+            h_app.s, h_app.fleet.hosts[0], h_app.hosts[0].projection.computers[0], h_app.bench.checkpoints,
+            [], "", h_app.hosts[0].actions.imports, .None, .On, "", "", h_app.spine_draft,
+        )
+    }
     h_app
 }
 
@@ -684,7 +782,7 @@ priv fn Harness.ext_data(h: Harness) -> ravine.extensions_panel.Data {
 
 priv fn Harness.panels_data(h: Harness) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
-        fleet: h.fleet, host: 0, actions: h.hosts[0].actions, jump: h.jump
+        fleet: h.fleet, host: 0, actions: if h.hosts.is_empty() { h.empty_actions } else { h.hosts[0].actions }, jump: h.jump
         recipes: h.recipes, recipe_busy: false, recipes_error: "", earlier_recipes_notice: ""
         image: .None
         computer: match h.s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None }
@@ -708,6 +806,10 @@ priv fn draw_harness_extensions(h: Harness, mut v: ui.View<Msg>) {
 priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
     if h.is_deck {
         ravine.chrome.draw_deck_window(mut v, h.s, h.chrome_data(), h.look) { move e => .Chrome(e) }
+        return
+    }
+    if h.is_settings {
+        ravine.chrome.draw_settings_window(mut v, h.s, h.look) { move e => .Chrome(e) }
         return
     }
     let is_overview = h.s.place == .Overview
@@ -739,6 +841,11 @@ priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
             }
             match h.s.overlay {
                 .Some(.Extensions) => draw_harness_extensions(h, mut v)
+                .Some(.Servers) => ravine.servers_panel.draw_servers_panel(
+                    mut v, h.s,
+                    ravine.servers_panel.ServersData { model: h.servers_model, drafts: h.servers_draft },
+                    h.look,
+                ) { move e => .ServersPanel(e) }
                 .Some(.NewComputer) => ravine.new_computer_panel.draw_new_computer_panel(mut v, h.s, ravine.new_computer_panel.NewComputerData { fleet: h.fleet, recipes: h.recipe_items, recipes_error: "", earlier_recipes_notice: "", recipe_failure: "", recipe_busy: false, image_label: "", image_fraction: 0.0, drafts: h.new_comp }, h.look) { move e => .NewComputerPanel(e) }
                 _ => ravine.panels.draw_overlay(mut v, h.s, h.panels_data(), h.look) { move e => .Panels(e) }
             }
@@ -887,9 +994,11 @@ pub fn run() -> u8 needs { ui.WindowHost, ravine.presenter.MacShellApi, std.sys.
         return 1u8
     }
 
-    let screens: [ScreenId; 11] = [
+    let screens: [ScreenId; 18] = [
         .Overview, .WorkspaceRecord, .WorkspaceDiff, .WorkspaceNetwork, .WorkspaceTraffic
         .JumpTo, .BoundaryDock, .SecretsDock, .NewComputer, .Deck, .ExtensionsInspector
+        .ServersWizard, .Settings, .QuitConfirm, .Switcher, .ImportPanel
+        .DisconnectedEmpty, .ErrorWaitingAsk
     ]
     let appearances: [ravine.theme.Appearance; 2] = [.Dark, .Light]
     let lines = ""

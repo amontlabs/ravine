@@ -608,6 +608,10 @@ priv struct PendingRestore {
 /// Serializes all non-secret UI state from `app` into a versioned `BUI1` handoff buffer.
 /// Sensitive field values live solely in the adopted macOS window and never enter this buffer.
 pub fn encode_handoff(app: ravine.app.App) -> ui.handoff.Buf {
+    encode_handoff_for(app, true)
+}
+
+priv fn encode_handoff_for(app: ravine.app.App, include_previews: bool) -> ui.handoff.Buf {
     let s = app.s
     let w = ui.handoff.Writer.new(HANDOFF_SCHEMA_VER)
 
@@ -726,7 +730,11 @@ pub fn encode_handoff(app: ravine.app.App) -> ui.handoff.Buf {
             let _ = w.put(TAG_HAS_UNINSTALLING_HOST, .Bool(false))
         }
     }
-    let preview_bytes = encode_open_previews(ravine.app.open_previews_meta(app))
+    let preview_bytes = if include_previews {
+        encode_open_previews(ravine.app.open_previews_meta(app))
+    } else {
+        std.bytes.Bytes.new()
+    }
     let _ = w.put(TAG_OPEN_PREVIEWS, .Bytes(move preview_bytes))
 
     ui.handoff.Writer.finish(move w)
@@ -1091,16 +1099,54 @@ priv fn apply_materials_reload(
     r.invalidate_all()
 }
 
+/// Safety Bug S1 on cold-restart `.Checkpoint`: closes every open preview window and its engine
+/// proxy port via the exact 3-guard `Ports.Close` path (`ravine.app.update(.State(.Act(...)))`,
+/// keeping `presenter.act` strictly confined to `app`/`jobs` per `refusals/check.sh`) before
+/// exiting for a host rebuild, so no open proxy port is abandoned on the engine.
+priv fn close_open_previews_for_checkpoint(
+    mut app: ravine.app.App,
+) needs { ravine.Outside } {
+    let previews = ravine.app.open_previews_meta(app)
+    ravine.app.restore_open_previews_meta(mut app, [])
+    let cmds = ui.Cmds.new<ravine.app.Msg>()
+    for preview in previews {
+        let host_live = app.fleet.hosts.any { h =>
+            h.index == preview.host && h.is_followed && h.phase == .Live && h.history == .Some(preview.history.clone())
+        }
+        if !host_live { continue }
+        let .Some(engine) = ravine.presenter.engine_of(app.engines, preview.host) else { continue }
+        if engine.projection.history != preview.history { continue }
+        let port_open = engine.projection.ports.any { p =>
+            p.id == preview.id && p.computer == preview.computer && p.kind == .Preview && p.state == .Open
+        }
+        if !port_open { continue }
+        let action = ravine.presenter.Action {
+            host: preview.host
+            history: .Some(preview.history.clone())
+            do: .Call(.Ports(.Close(ravine.presenter.PortRef { port: preview.id })))
+        }
+        ravine.app.update(mut app, .State(.Act(action)), mut cmds)
+    }
+    ravine.presenter.MacShellApi.preview_close_all()
+}
+
 /// Saves `BUI1` state and detaches live windows without closing the resident presenter.
+/// On `.Checkpoint` (host cold-restart), closes every open preview window and its engine proxy
+/// port via S1 `Ports.Close` once handoff succeeds so no preview proxy is orphaned on the engine.
 /// Returns `false` (leaving the current generation running undisturbed) if `put_handoff` fails.
 priv fn handoff_and_detach(
     mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
     mut sess: Session,
-) -> bool needs { ui.WindowHost, ravine.presenter.MacShellApi, ravine.presenter.HotHostApi } {
-    let buf = encode_handoff(sess.w.app)
+    exit_code: i32,
+) -> bool needs { ravine.Outside, ravine.presenter.HotHostApi } {
+    let is_checkpoint = exit_code == ravine.presenter.HOT_EXIT_CHECKPOINT
+    let buf = if is_checkpoint { encode_handoff_for(sess.w.app, false) } else { encode_handoff(sess.w.app) }
     if !ravine.presenter.HotHostApi.put_handoff(buf.bytes.view_of()) {
         show_notice(mut r, mut sess, "Hot reload aborted: failed to save session state")
         return false
+    }
+    if is_checkpoint {
+        close_open_previews_for_checkpoint(mut sess.w.app)
     }
     if sess.w.asked_materials {
         ravine.presenter.HotHostApi.set_materials_ready(sess.w.app.look.materials)
@@ -1339,7 +1385,7 @@ pub fn poll_hot(
     }
     sess.deferred_cmd = .None
     if wanted is .Some(code) {
-        if handoff_and_detach(mut r, mut sess) { return .Some(code) }
+        if handoff_and_detach(mut r, mut sess, code) { return .Some(code) }
     }
     .None
 }

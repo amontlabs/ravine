@@ -769,6 +769,180 @@ static void test_real_dylib_reload_loop_and_fallback(const char *tmp_dir) {
     clear_hot_env();
 }
 
+typedef struct {
+    int saved_stderr;
+    int read_fd;
+} StderrCapture;
+
+static bool stderr_capture_begin(StderrCapture *cap) {
+    fflush(stderr);
+    int fds[2];
+    if (pipe(fds) != 0) return false;
+    int flags = fcntl(fds[0], F_GETFL);
+    if (flags >= 0) (void)fcntl(fds[0], F_SETFL, flags | O_NONBLOCK);
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (dup2(fds[1], STDERR_FILENO) < 0) {
+        close(saved);
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    close(fds[1]);
+    cap->saved_stderr = saved;
+    cap->read_fd = fds[0];
+    return true;
+}
+
+static size_t stderr_capture_end(StderrCapture *cap, char *buf, size_t buf_cap) {
+    fflush(stderr);
+    (void)dup2(cap->saved_stderr, STDERR_FILENO);
+    close(cap->saved_stderr);
+    size_t len = 0;
+    while (len + 1 < buf_cap) {
+        ssize_t n = read(cap->read_fd, buf + len, buf_cap - 1 - len);
+        if (n > 0) len += (size_t)n;
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    buf[len] = '\0';
+    close(cap->read_fd);
+    return len;
+}
+
+static void test_structured_confirmation_logs(const char *tmp_dir) {
+    clear_hot_env();
+    ravine_mac_hot_reset();
+
+    char gen_dir[PATH_MAX];
+    snprintf(gen_dir, sizeof gen_dir, "%s/gen_logs", tmp_dir);
+    CHECK(mkdir(gen_dir, 0700) == 0);
+
+    // 1. Materials reload emits `[ravine-hot] materials_confirmed` on success and `materials_failed` on failure.
+    char mat_path[PATH_MAX];
+    snprintf(mat_path, sizeof mat_path, "%s/ravine_materials_1.metallib", gen_dir);
+    const uint8_t dummy_mat[] = { 'M', 'T', 'L', 'B', 7, 8, 9, 10 };
+    CHECK(write_file_bytes(mat_path, dummy_mat, sizeof dummy_mat, 0600));
+
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0);
+    char cmd_line[PATH_MAX + 64], fd_str[32];
+    snprintf(fd_str, sizeof fd_str, "%d", pipe_fds[0]);
+    setenv("RAVINE_HOT_CTL_FD", fd_str, 1);
+    setenv("RAVINE_HOT_GEN_DIR", gen_dir, 1);
+
+    snprintf(cmd_line, sizeof cmd_line, "materials %s\n", mat_path);
+    write_str_fd(pipe_fds[1], cmd_line);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_MATERIALS);
+
+    StderrCapture cap;
+    char captured[8192];
+    g_stub_mat_ret = 1;
+    CHECK(stderr_capture_begin(&cap));
+    uint32_t ok_mat = ravine_mac_hot_reload_materials(0x1234uLL);
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(ok_mat == 1);
+    CHECK(strstr(captured, "[ravine-hot] materials_confirmed path=") != NULL);
+    CHECK(strstr(captured, "[ravine-hot] materials_failed") == NULL);
+
+    g_stub_mat_ret = 0;
+    CHECK(stderr_capture_begin(&cap));
+    uint32_t bad_mat = ravine_mac_hot_reload_materials(0x1234uLL);
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(bad_mat == 0);
+    CHECK(strstr(captured, "[ravine-hot] materials_failed path=") != NULL);
+    CHECK(strstr(captured, "[ravine-hot] materials_confirmed") == NULL);
+    g_stub_mat_ret = 1;
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+
+    // 2. Real dylib swap emits `[ravine-hot] started gen=1` and `[ravine-hot] swap_confirmed gen=2`.
+    ravine_mac_hot_reset();
+    char src1[PATH_MAX], dylib1[PATH_MAX], src2[PATH_MAX], dylib2[PATH_MAX], bad_dylib[PATH_MAX];
+    snprintf(src1, sizeof src1, "%s/log_gen1.c", tmp_dir);
+    snprintf(dylib1, sizeof dylib1, "%s/ui_gen1.dylib", gen_dir);
+    snprintf(src2, sizeof src2, "%s/log_gen2.c", tmp_dir);
+    snprintf(dylib2, sizeof dylib2, "%s/ui_gen2.dylib", gen_dir);
+    snprintf(bad_dylib, sizeof bad_dylib, "%s/ui_gen9.dylib", gen_dir);
+
+    const char *g1 =
+        "#include <stdint.h>\n"
+        "extern uint32_t ravine_mac_hot_poll_cmd(void);\n"
+        "int32_t ravine_mac_hot_run(void) {\n"
+        "    if (ravine_mac_hot_poll_cmd() != 1u) return 31;\n"
+        "    return 10;\n"
+        "}\n";
+    const char *g2 =
+        "#include <stdint.h>\n"
+        "int32_t ravine_mac_hot_run(void) { return 0; }\n";
+    CHECK(compile_test_dylib(src1, dylib1, g1));
+    CHECK(compile_test_dylib(src2, dylib2, g2));
+
+    CHECK(pipe(pipe_fds) == 0);
+    snprintf(cmd_line, sizeof cmd_line, "reload %s\n", dylib2);
+    write_str_fd(pipe_fds[1], cmd_line);
+    snprintf(fd_str, sizeof fd_str, "%d", pipe_fds[0]);
+    setenv("RAVINE_HOT_CTL_FD", fd_str, 1);
+    setenv("RAVINE_HOT_GEN_DIR", gen_dir, 1);
+    setenv("RAVINE_HOT_INITIAL_DYLIB", dylib1, 1);
+
+    CHECK(stderr_capture_begin(&cap));
+    int32_t rc_swap = ravine_mac_hot_host_main();
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(rc_swap == 0);
+    CHECK(strstr(captured, "[ravine-hot] started gen=1 path=") != NULL);
+    CHECK(strstr(captured, "[ravine-hot] swap_confirmed gen=2 path=") != NULL);
+    CHECK(strstr(captured, "[ravine-hot] swap_failed") == NULL);
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+
+    // 3. Failed dylib swap emits `[ravine-hot] swap_failed` and NEVER emits `swap_confirmed`.
+    ravine_mac_hot_reset();
+    char src_fb[PATH_MAX], dylib_fb[PATH_MAX];
+    snprintf(src_fb, sizeof src_fb, "%s/log_fb.c", tmp_dir);
+    snprintf(dylib_fb, sizeof dylib_fb, "%s/ui_gen5.dylib", gen_dir);
+    const char *gfb =
+        "#include <stdint.h>\n"
+        "extern uint32_t ravine_mac_hot_poll_cmd(void);\n"
+        "static int runs = 0;\n"
+        "int32_t ravine_mac_hot_run(void) {\n"
+        "    runs++;\n"
+        "    if (runs == 1) {\n"
+        "        if (ravine_mac_hot_poll_cmd() != 1u) return 32;\n"
+        "        return 10;\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n";
+    CHECK(compile_test_dylib(src_fb, dylib_fb, gfb));
+    const uint8_t garbage[] = "corrupt mach-o";
+    CHECK(write_file_bytes(bad_dylib, garbage, sizeof garbage, 0600));
+
+    CHECK(pipe(pipe_fds) == 0);
+    snprintf(cmd_line, sizeof cmd_line, "reload %s\n", bad_dylib);
+    write_str_fd(pipe_fds[1], cmd_line);
+    snprintf(fd_str, sizeof fd_str, "%d", pipe_fds[0]);
+    setenv("RAVINE_HOT_CTL_FD", fd_str, 1);
+    setenv("RAVINE_HOT_INITIAL_DYLIB", dylib_fb, 1);
+
+    CHECK(stderr_capture_begin(&cap));
+    int32_t rc_fb = ravine_mac_hot_host_main();
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(rc_fb == 0);
+    CHECK(strstr(captured, "[ravine-hot] started gen=5 path=") != NULL);
+    CHECK(strstr(captured, "[ravine-hot] swap_failed path=") != NULL);
+    CHECK(strstr(captured, "fallback_gen=5") != NULL);
+    CHECK(strstr(captured, "[ravine-hot] swap_confirmed") == NULL);
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+
+    ravine_mac_hot_reset();
+    clear_hot_env();
+}
+
 int main(void) {
     @autoreleasepool {
         char tmpl[] = "/private/tmp/ravine-hot-test-XXXXXX";
@@ -783,6 +957,7 @@ int main(void) {
         test_handoff_ram_and_atomic_disk_checkpoint(tmp_dir);
         test_detached_windows_table();
         test_real_dylib_reload_loop_and_fallback(tmp_dir);
+        test_structured_confirmation_logs(tmp_dir);
 
         NSString *nsTmp = [NSString stringWithUTF8String:tmp_dir];
         [[NSFileManager defaultManager] removeItemAtPath:nsTmp error:nil];
