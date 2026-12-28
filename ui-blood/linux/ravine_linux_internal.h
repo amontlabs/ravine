@@ -23,6 +23,7 @@ void     rv_linux_wake_signal_async_safe(void);
 uint32_t rv_linux_event_count_locked(void);
 int      rv_linux_start_detached(void *(*fn)(void *), void *arg);
 void     rv_linux_refuse_threads_for_test(uint32_t count, int error);
+void     rv_linux_set_after_preview_poll_hook_for_test(void (*fn)(void *), void *ctx);
 
 /* Whether the desktop asks for more contrast, as the settings portal last said (main thread). */
 bool     rv_linux_more_contrast(void);

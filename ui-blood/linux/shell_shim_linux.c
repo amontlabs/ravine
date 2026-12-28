@@ -343,6 +343,15 @@ bool rv_linux_json_append_str(char *buf, size_t cap, size_t *pos, const char *s,
 
 static _Atomic uint32_t g_refused_threads = 0;
 static _Atomic int      g_refused_thread_error = 0;
+static void           (*g_after_preview_poll_hook)(void *) = NULL;
+static void            *g_after_preview_poll_ctx = NULL;
+
+void rv_linux_set_after_preview_poll_hook_for_test(void (*fn)(void *), void *ctx) {
+    rv_linux_lock();
+    g_after_preview_poll_hook = fn;
+    g_after_preview_poll_ctx = ctx;
+    rv_linux_unlock();
+}
 
 /* For tests: the next `count` calls of rv_linux_start_detached start nothing and return `error`, as
  * pthread_create does with EAGAIN when the system has no room for one more thread. */
@@ -507,9 +516,8 @@ bool ravine_linux_push_event(uint32_t kind, uint64_t arg) {
 }
 
 uint32_t ravine_linux_poll_event(uint64_t *arg) {
-    (void)ravine_linux_service_sigusr1();
-    rv_linux_preview_poll_exits();
-
+    /* Drain the wake descriptor BEFORE polling SIGUSR1 and preview exits so a helper exiting
+     * or a SIGUSR1 arriving after the check can never have its wakeup swallowed. */
     rv_linux_lock();
     if (g_waited_on >= 0) {
         if (g_wake_is_eventfd) {
@@ -520,16 +528,27 @@ uint32_t ravine_linux_poll_event(uint64_t *arg) {
             while (read(g_waited_on, drain_buf, sizeof drain_buf) > 0) {}
         }
     }
+    rv_linux_unlock();
+
+    (void)ravine_linux_service_sigusr1();
+    rv_linux_preview_poll_exits();
+
+    rv_linux_lock();
+    void (*hook)(void *) = g_after_preview_poll_hook;
+    void *hook_ctx = g_after_preview_poll_ctx;
+    rv_linux_unlock();
+    if (hook) hook(hook_ctx);
+
+    rv_linux_lock();
     uint32_t kind = g_count > 0 ? g_events[g_first].kind : RAVINE_LINUX_NONE;
     if (arg) *arg = g_count > 0 ? g_events[g_first].arg : 0u;
     if (g_count > 0) {
         g_first = (g_first + 1u) % EVENT_CAP;
         g_count--;
+        if (g_count > 0) wake_locked();
     }
     rv_linux_unlock();
 
-    /* Re-check after draining g_waited_on so a SIGUSR1 arriving mid-poll never loses its wakeup. */
-    (void)ravine_linux_service_sigusr1();
     return kind;
 }
 

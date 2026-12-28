@@ -3509,6 +3509,22 @@ static void test_recipe_stop(void) {
  * (run on the pipe the host gave install_menus, and again on the descriptor open_events made)
  * -------------------------------------------------------------------------- */
 
+typedef struct {
+    pid_t pid;
+    int   wake_r;
+    bool  fired;
+} MidPollKillCtx;
+
+static void kill_helper_mid_poll(void *raw) {
+    MidPollKillCtx *ctx = (MidPollKillCtx *)raw;
+    if (ctx->fired) return;
+    ctx->fired = true;
+    if (ctx->pid > 1) (void)kill(ctx->pid, SIGKILL);
+    /* Wait until the exit watcher has noticed the exit and signaled the wake descriptor. */
+    struct pollfd pfd = { .fd = ctx->wake_r, .events = POLLIN, .revents = 0 };
+    (void)poll(&pfd, 1, 5000);
+}
+
 static uint32_t open_test_preview(uint64_t preview, const uint8_t store[36]) {
     static const char key[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     static const char url[] = "http://3000.c7.localhost:49152/";
@@ -3586,6 +3602,29 @@ static void test_preview_exit_wakes(int wake_r) {
     CHECK(open_test_preview(24, store) == 1);
     CHECK(poll(&woken, 1, 5000) == 1);
     CHECK(next_event_is(RAVINE_LINUX_PREVIEW_CLOSED, 24));
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+    CHECK(ravine_linux_preview_count() == 0 && no_child_left());
+    drain_wake(wake_r);
+
+    /* Exact race window: helper exits AFTER rv_linux_preview_poll_exits() returns and BEFORE
+     * ravine_linux_poll_event finishes. Its wakeup on wake_r MUST NOT be swallowed. */
+    snprintf(hbody, sizeof hbody,
+        "#!/bin/sh\nexec '%s' --preview-helper '%s' '%s' 0\n", g_self_exe, log_file, pid_file);
+    CHECK(write_file_mode(helper_sh, hbody, 0700));
+    (void)unlink(pid_file);
+    drain_events();
+    drain_wake(wake_r);
+    CHECK(open_test_preview(25, store) == 1);
+    pid_t mid_helper = wait_for_pid_file(pid_file, 0, 5000);
+    CHECK(mid_helper > 1 && kill(mid_helper, 0) == 0);
+    MidPollKillCtx mid_ctx = { .pid = mid_helper, .wake_r = wake_r, .fired = false };
+    rv_linux_set_after_preview_poll_hook_for_test(kill_helper_mid_poll, &mid_ctx);
+    CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+    rv_linux_set_after_preview_poll_hook_for_test(NULL, NULL);
+    CHECK(mid_ctx.fired);
+    /* The wake descriptor must still be readable so a sleeping caller immediately polls event 9! */
+    CHECK(poll(&woken, 1, 500) == 1);
+    CHECK(next_event_is(RAVINE_LINUX_PREVIEW_CLOSED, 25));
     CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
     CHECK(ravine_linux_preview_count() == 0 && no_child_left());
     drain_wake(wake_r);
