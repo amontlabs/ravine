@@ -113,6 +113,7 @@ export const BLOOD_LINUX_PREFIXES = Object.freeze([
 ]);
 
 export const BLOOD_LINUX_EXACT = Object.freeze([
+  'ui-blood/mac/ravine_mac.h',
   'engine/include/ravine_client.h',
   '.github/workflows/ci.yml',
   '.nvmrc',

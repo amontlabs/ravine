@@ -569,6 +569,7 @@ test('ui-blood/ runs blood-macos on PR/dispatch/schedule without triggering Swif
     'ui-blood/linux/preview_linux.c',
     'ui-blood/linux/materials.wgsl',
     'ui-blood/linux/linux_shim_tests.c',
+    'ui-blood/mac/ravine_mac.h',
   ];
   for (const file of bloodLinuxFiles) {
     assert.equal(matchesBloodMacos(file), true, `expected blood-macos match for ${file}`);

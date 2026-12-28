@@ -95,7 +95,7 @@ export const SCOPES = Object.freeze({
     toolchain: () => ['platform'],
   },
   'blood-linux-shim-tests': {
-    paths: ['ui-blood/linux', 'engine/include/ravine_client.h', ...CI_INPUTS],
+    paths: ['ui-blood/linux', 'ui-blood/mac/ravine_mac.h', 'engine/include/ravine_client.h', ...CI_INPUTS],
     toolchain: () => ['platform', 'os', 'cc', 'zig'],
   },
   'ci-checks-tests': {
