@@ -71,10 +71,6 @@
 #  define RV_SANITIZED 0
 #endif
 
-/* Defined in shell_shim_linux.c: the next `count` detached threads the shim starts are refused with
- * `error`, as pthread_create refuses one when the system has no room for it. */
-void rv_linux_refuse_threads_for_test(uint32_t count, int error);
-
 static int g_checks = 0;
 static int g_failed = 0;
 static char g_self_exe[PATH_MAX];

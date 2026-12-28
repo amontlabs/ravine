@@ -53,10 +53,6 @@
 
 extern char **environ;
 
-/* Defined in shell_shim_linux.c. */
-void rv_linux_wake_locked(void);
-int  rv_linux_start_detached(void *(*fn)(void *), void *arg);
-
 enum {
     PREVIEW_MAX_OPEN = 32,
     PREVIEW_STOP_MS = 250,

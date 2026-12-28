@@ -346,14 +346,12 @@ static _Atomic int      g_refused_thread_error = 0;
 
 /* For tests: the next `count` calls of rv_linux_start_detached start nothing and return `error`, as
  * pthread_create does with EAGAIN when the system has no room for one more thread. */
-void rv_linux_refuse_threads_for_test(uint32_t count, int error);
 void rv_linux_refuse_threads_for_test(uint32_t count, int error) {
     atomic_store_explicit(&g_refused_thread_error, error != 0 ? error : EAGAIN, memory_order_release);
     atomic_store_explicit(&g_refused_threads, count, memory_order_release);
 }
 
 /* Starts `fn(arg)` on a detached thread. Returns 0, or the error pthread gave when it started none. */
-int rv_linux_start_detached(void *(*fn)(void *), void *arg);
 int rv_linux_start_detached(void *(*fn)(void *), void *arg) {
     uint32_t left = atomic_load_explicit(&g_refused_threads, memory_order_acquire);
     while (left > 0) {
@@ -429,7 +427,6 @@ static void wake_locked(void) {
 /* Makes the wake descriptor readable with no event queued, for a thread that has seen something the
  * main thread reports from its next poll_event. Called with rv_linux_lock held, so that it never
  * writes to a descriptor install_menus has replaced. */
-void rv_linux_wake_locked(void);
 void rv_linux_wake_locked(void) {
     wake_locked();
 }
