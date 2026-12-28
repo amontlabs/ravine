@@ -1,0 +1,153 @@
+/// The notices at the foot of the window: what was done, what was not, and what still holds.
+///
+/// One that only informs goes on its own after a while, but not under the pointer. One that warns, tells of a failure
+/// or has a text to copy stays until it is closed. One about a computer that paused by itself offers to resume it, and
+/// goes once the pause is over. Times are on the window's own clock.
+namespace ravine.toasts
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Info, Success, Warning, Error }
+
+/// A text to copy from a notice, such as a secret's placeholder, and what its button says. Never a secret's value.
+@derive(Eq, Show)
+pub struct Detail { pub copy: str, pub text: str }
+
+pub struct Toast {
+    /// Given by `Toasts.push`: no other notice of the window ever has it.
+    pub id: u64 = 0
+    pub kind: Kind
+    pub words: str
+    pub detail: Option<Detail> = .None
+    /// The computer whose pause this tells of, after its host.
+    pub paused: Option<(u32, u64)> = .None
+    /// When it goes on its own. Never for one that stays, or while the pointer is on it.
+    pub goes_ns: u64 = std.u64.MAX
+}
+
+/// Whether the notice goes on its own.
+pub fn Toast.is_brief(t: Toast) -> bool { t.kind is .Info | .Success && t.detail is .None }
+
+/// A pause that was told: it is not told again while it lasts.
+priv struct Told { host: u32, history: str, computer: u64, cause: ravine.presenter.PauseCause }
+
+/// The notices shown, newest last.
+pub struct Toasts {
+    pub shown: Vec<Toast> = []
+    priv next: u64 = 0
+    priv told: Vec<Told> = []
+}
+
+pub fn Toasts.new() -> Toasts { Toasts {} }
+
+/// How long a notice that only informs stays.
+pub const LIFETIME_NS: u64 = 6_000_000_000
+/// How many notices stand at once.
+pub const MOST: u64 = 5
+
+/// Shows `toast` from `now_ns` on, and gives its id. It takes the place of one about the same pause. Past `MOST` the
+/// oldest that only says what happened goes; one that stands for something that still holds goes when there is no other.
+pub fn Toasts.push(mut t: Toasts, move toast: Toast, now_ns: u64) -> u64 {
+    if toast.paused is .Some(of) { t.shown.retain { other => other.paused != .Some(of) } }
+    let id = t.next
+    t.next += 1
+    toast.id = id
+    toast.goes_ns = if toast.is_brief() { now_ns.saturating_add(LIFETIME_NS) } else { std.u64.MAX }
+    t.shown.push(move toast)
+    if t.shown.len() > MOST {
+        let goes: u64 = 0
+        for i in 0..t.shown.len() - 1 {
+            if t.shown[i].paused is .None {
+                goes = i
+                break
+            }
+        }
+        let gone = t.shown[goes].id
+        t.close(gone)
+    }
+    id
+}
+
+pub fn Toasts.close(mut t: Toasts, id: u64) { t.shown.retain { toast => toast.id != id } }
+
+/// The pointer is on the notice `id`, or on none. The one it is on does not go, and the one it left has its whole time
+/// again.
+pub fn Toasts.hold(mut t: Toasts, id: Option<u64>, now_ns: u64) {
+    for i in 0..t.shown.len() {
+        if !t.shown[i].is_brief() { continue }
+        if id == .Some(t.shown[i].id) {
+            t.shown[i].goes_ns = std.u64.MAX
+        } else if t.shown[i].goes_ns == std.u64.MAX {
+            t.shown[i].goes_ns = now_ns.saturating_add(LIFETIME_NS)
+        }
+    }
+}
+
+/// When the next notice goes on its own. None while each one stays.
+pub fn Toasts.due_ns(t: Toasts) -> Option<u64> {
+    let due = std.u64.MAX
+    for toast in t.shown { due = std.num.min(due, toast.goes_ns) }
+    if due == std.u64.MAX { .None } else { .Some(due) }
+}
+
+/// Takes away what has had its time at `now_ns`. Whether anything went.
+pub fn Toasts.expire(mut t: Toasts, now_ns: u64) -> bool {
+    let before = t.shown.len()
+    t.shown.retain { toast => toast.goes_ns > now_ns }
+    t.shown.len() != before
+}
+
+/// Tells of each computer that paused for its disk, once, and takes the notice away when the pause is over. Gives what
+/// it said. A host whose engine does not answer keeps what was told of it: nothing says that the pause is over.
+pub fn Toasts.follow_pauses(mut t: Toasts, fleet: ravine.presenter.Fleet, now_ns: u64) -> Vec<str> {
+    t.told.retain { told => still_paused(fleet, told) }
+    let told = t.told
+    t.shown.retain { toast => if toast.paused is .Some((host, computer)) { told.any({ of => of.host == host && of.computer == computer }) } else { true } }
+    let said: Vec<str> = []
+    for host in fleet.hosts {
+        if !host.is_followed || host.phase != .Live { continue }
+        let .Some(history) = host.history else { continue }
+        for c in host.computers {
+            if c.state != .Paused { continue }
+            let .Some(cause) = c.pause_cause else { continue }
+            if t.told.any({ of => of.host == host.index && of.computer == c.id }) { continue }
+            t.told.push(Told { host: host.index, history: history.clone(), computer: c.id, cause })
+            let words = pause_words(c.name, cause, host.name)
+            let _ = t.push(Toast { kind: .Warning, words: words.clone(), paused: .Some((host.index, c.id)) }, now_ns)
+            said.push(move words)
+        }
+    }
+    said
+}
+
+/// Whether the pause `told` lasts, as far as its engine says.
+priv fn still_paused(fleet: ravine.presenter.Fleet, told: Told) -> bool {
+    for host in fleet.hosts {
+        if host.index != told.host || !host.is_followed { continue }
+        if host.history is .Some(history) && history != told.history { return false }
+        if host.phase != .Live { return true }
+        return host.computers.any { c => c.id == told.computer && c.state == .Paused && c.pause_cause == .Some(told.cause) }
+    }
+    false
+}
+
+/// A computer paused by itself, for the disk of the machine that runs it: nothing frees that disk or resumes the
+/// computer but the person. `server` is the name of that machine when it is not this Mac.
+priv fn pause_words(name: str, cause: ravine.presenter.PauseCause, server: Option<str>) -> str {
+    let disk = if server is .Some(of) { "the disk of $of" } else { "this Mac's disk" }
+    match cause {
+        .DiskFull => "$name was paused: $disk was full. Resume it once there is room."
+        .DiskFailed => "$name was paused: $disk gave an error. Resume it to try again."
+    }
+}
+
+/// What a notice of an action says when the engine's answer never came.
+pub const UNKNOWN_OUTCOME: str = "The app could not tell whether this was done. The state shown is the engine's."
+
+/// A secret was attached: what the computer sees in its place, to copy. `name` is the secret's, when the engine gave it.
+pub fn placeholder_toast(name: Option<str>, placeholder: str) -> Toast {
+    let subject = if name is .Some(of) { "Secret $of" } else { "The secret" }
+    Toast {
+        kind: .Success, words: "$subject is ready. A computer sees only its placeholder, never its value."
+        detail: .Some(Detail { copy: "Copy placeholder", text: placeholder.clone() })
+    }
+}

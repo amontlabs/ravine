@@ -73,9 +73,6 @@ pub struct App {
     pub shown: Shown
     pub overview: ravine.overview.Screen = ravine.overview.Screen {}
     pub workspace: ravine.workspace.Screen = ravine.workspace.Screen.new()
-    /// Always empty: `PanelsData` names them, and the panels that show recipes and extensions read their own.
-    no_recipes: Vec<ravine.panels.Recipe> = []
-    no_entries: Vec<ravine.panels.Entry> = []
     pub panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
     /// P1: Full-parity Boundary dock & Extensions inspector state and pre-formatted read caches.
     pub boundary_draft: ravine.boundary_dock.Draft = ravine.boundary_dock.Draft.new()
@@ -116,7 +113,7 @@ pub struct App {
     pub image: ravine.new_computer_panel.ImageWords = ravine.new_computer_panel.ImageWords {}
     /// What was asked of this Mac and of its servers, and what came of it.
     pub links: Links = Links {}
-    pub toasts: Vec<str> = []
+    pub toasts: ravine.toasts.Toasts = ravine.toasts.Toasts.new()
     /// VoiceOver announcements queued by pure helpers (`say`, server checks) and flushed via `MacShellApi.a11y_announce` in `settle`.
     priv pending_announcements: Vec<str> = []
     /// What the keys that pick a lens type, by `ravine.state.KEY_LENS_*`.
@@ -142,7 +139,6 @@ pub struct App {
     priv clock: ravine.presenter.Clock = ravine.presenter.Clock { now_ns: 0, utc_offset_s: 0 }
     /// The window's own clock when `clock` was read.
     priv host_ns: u64 = 0
-    priv toasts_until_ns: i64 = std.i64.MAX
     /// A field of the Mac's own came, went or moved while notices are shown: they stand elsewhere in the next frame.
     pub natives_moved: bool = false
     priv engine_asked_ns: i64 = std.i64.MIN
@@ -170,9 +166,6 @@ pub struct App {
 
 /// How large the main window opens the first time.
 pub const MAIN_SIZE: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
-/// How long a line stays at the foot of the window, and how many stand there at once.
-priv const TOAST_NS: i64 = 6_000_000_000
-priv const TOASTS_MOST: u64 = 3
 /// An engine that goes away is not started again sooner than this.
 priv const ENGINE_AGAIN_NS: i64 = 5_000_000_000
 /// How long closing waits for the engine to stop.
@@ -271,7 +264,7 @@ priv fn App.row(app: App) -> Option<view ravine.presenter.ComputerRow> {
 pub fn App.chrome(app: App) -> ravine.chrome.ChromeData {
     ravine.chrome.ChromeData {
         fleet: app.fleet, engines: app.engines, ssh_command: app.shown.ssh_command
-        ssh_enabled: app.links.ssh == .On, toasts: app.toasts
+        ssh_enabled: app.links.ssh == .On, toasts: app.toasts.shown
         now_ns: app.clock.now_ns, awake_ns: app.host_ns, utc_offset_s: app.clock.utc_offset_s
         link_plain_checks: .Some(app.link_plain_checks), tools_unnamed: .Some(app.tools_unnamed), window_h: app.size.h
         natives: [app.natives.pane, app.natives.secret]
@@ -530,12 +523,8 @@ pub fn App.new_computer_data(app: App) -> ravine.new_computer_panel.NewComputerD
 /// Data for `ravine.panels.draw_overlay` (`JumpTo`, `Switcher`, `Import`).
 pub fn App.panels_data(app: App) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
-        fleet: app.fleet, host: app.host(), computer: app.computer(), actions: app.actions(), jump: app.jump
+        fleet: app.fleet, engines: app.engines, host: app.host(), computer: app.computer(), jump: app.jump
         drafts: app.panel, now_ns: app.host_ns
-        recipes: app.no_recipes, recipe_busy: app.recipe_busy, recipes_error: app.recipes_error
-        earlier_recipes_notice: app.earlier_recipes_notice
-        image: .None, ssh: app.links.ssh, cli: app.links.cli, adding: .Idle, add_says: ""
-        uninstalling: app.links.uninstalling, catalog: app.no_entries, detail: .None
     }
 }
 
@@ -543,7 +532,7 @@ pub fn App.panels_data(app: App) -> ravine.panels.PanelsData {
 /// instead of spinning Metal at 1 kHz.
 priv const AGING_FLOOR_NS: i64 = 2_000_000_000
 /// Minimum cadence for toast expiry checks so an overdue toast never spins at 1 ms.
-priv const TOAST_FLOOR_NS: i64 = 50_000_000
+priv const TOAST_FLOOR_NS: u64 = 50_000_000
 
 /// Whether any followed live computer is actively advancing timeline time.
 priv fn has_active_computer(fleet: ravine.presenter.Fleet) -> bool {
@@ -564,10 +553,7 @@ priv fn has_active_computer(fleet: ravine.presenter.Fleet) -> bool {
 /// Returns `std.u64.MAX` when idle.
 pub fn App.due_ns(app: App) -> u64 {
     let due = std.u64.MAX
-    if app.toasts_until_ns < std.i64.MAX {
-        let delta = std.num.max<i64>(app.toasts_until_ns.saturating_sub(app.clock.now_ns), TOAST_FLOOR_NS)
-        due = std.num.min(due, app.host_ns.saturating_add(delta.to_u64()))
-    }
+    if app.toasts.due_ns() is .Some(goes) { due = std.num.min(due, std.num.max(goes, app.host_ns.saturating_add(TOAST_FLOOR_NS))) }
     let aging = if app.s.place == .Overview { app.lanes.next_change_ns } else { app.shown.next_change_ns }
     if aging < std.i64.MAX {
         let delta = std.num.max<i64>(aging.saturating_sub(app.clock.now_ns), AGING_FLOOR_NS)
@@ -649,10 +635,8 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
         }
         .Chrome(event) => {
             if event is .Bar(did) { app.look.bars.apply(did) }
-            if event is .CloseToast(at) && at < app.toasts.len() {
-                app.toasts = [app.toasts[i].clone() for i in 0..app.toasts.len() if i != at]
-                if app.toasts.is_empty() { app.toasts_until_ns = std.i64.MAX }
-            }
+            if event is .CloseToast(id) { app.toasts.close(id) }
+            if event is .HoldToast(id) { app.toasts.hold(id, app.host_ns) }
             let damaged_seq: Option<u64> = if event is .ShowDamagedLine { seq, .. } { .Some(seq) } else { .None }
             let msgs = event.msgs(app.s, app.chrome())
             let moved = !msgs.is_empty()
@@ -700,7 +684,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if outcome.open_url is .Some(url) {
                 try { ui.desktop.Host.open_url(url)? } catch {
                     ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } =>
-                        say(mut app, "Could not open the browser link.")
+                        say(mut app, .Error, "Could not open the browser link.")
                 }
             }
             if outcome.jump_network_host is .Some(host) { app.workspace.selected_host = .Some(host) }
@@ -763,15 +747,19 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
         }
         .Panels(event) => {
             let cursor_to: Option<u64> = if event is .Cursor(at) { .Some(at) } else { .None }
+            let asks = event.asks(app.s, app.panels_data())
             let msgs = event.msgs(app.s, app.panels_data())
             let sent = !msgs.is_empty()
             for told in move msgs { tell(mut app, move told) }
             if event is .Bar(did) { app.look.bars.apply(did) }
-            if event is .SwitcherCursor(at) {
+            if event is .SwitcherCursor(to) && ravine.panels.switcher_row(app.fleet, to) is .Some(at) {
                 app.look.bars.reveal(ravine.panels.switcher_list(floats()), at.to_f32() * ravine.panels.SWITCHER_ROW, ravine.panels.SWITCHER_ROW)
             }
             if event is .ChooseSource { choose_import_source(mut app) }
-            app.panel.apply(event, sent)
+            // A key pressed takes the keyboard: what is asked and what comes after it are answered in the field again.
+            let refocuses = asks is .Some(_) || event is .Unasked
+            app.panel.apply(event, sent, move asks)
+            if refocuses { app.focus = .Some(jump_field()) }
             if cursor_to is .Some(at) {
                 app.panel.scroll_jump_to(app.jump, at)
                 app.panel.jump_bar.on_scroll(app.host_ns)
@@ -783,11 +771,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             while ravine.presenter.MacShellApi.poll_event() is .Some(event) { tell_mac(mut app, event) }
         }
         .Due => {
-            let toast_went = app.toasts_until_ns <= app.clock.now_ns
-            if toast_went {
-                app.toasts.clear()
-                app.toasts_until_ns = std.i64.MAX
-            }
+            let toast_went = app.toasts.expire(app.host_ns)
             let scroller_active = (app.s.place == .Overview && app.overview.history_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_))
                 || (app.s.dock == .Some(.Boundary) && app.boundary_draft.scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_))
                 || (app.s.overlay == .Some(.Extensions) && (
@@ -838,6 +822,12 @@ priv fn handle_escape(mut app: App) needs { Outside } {
             build_extensions_cache(mut app)
             return
         }
+        // Escape takes back what Jump to asks before it closes it.
+        if app.s.overlay == .Some(.JumpTo) && app.panel.confirming is .Some(_) {
+            app.panel.confirming = .None
+            app.focus = .Some(jump_field())
+            return
+        }
         tell(mut app, .Escape)
         return
     }
@@ -867,8 +857,10 @@ priv fn handle_escape(mut app: App) needs { Outside } {
 
 /// The field of Jump to has the keyboard as it opens.
 priv fn focus_jump(mut app: App) {
-    if app.s.overlay == .Some(.JumpTo) && app.searched is .None { app.focus = .Some(floats().child("jump").child("middle").child("card").child("search").child("field")) }
+    if app.s.overlay == .Some(.JumpTo) && app.searched is .None { app.focus = .Some(jump_field()) }
 }
+
+priv fn jump_field() -> ui.Id { floats().child("jump").child("middle").child("card").child("search").child("field") }
 
 priv fn tell_spine(mut app: App, move event: ravine.spine.Event) needs { Outside } {
     let .Workspace { host, computer } = app.s.place else { return }
@@ -950,7 +942,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
         .SecretKey(.Tab | .BackTab) | .PaneKey(.Tab | .BackTab) => ravine.presenter.MacShellApi.secret_resign(app.window)
         .SecretLines => {
             app.secrets_draft.secret_lines_notice = true
-            say(mut app, ravine.copy.HOSTS_SECRET_LINES)
+            say(mut app, .Warning, ravine.copy.HOSTS_SECRET_LINES)
         }
         .PreviewClosed(id) => close_preview_by_user(mut app, id)
         .RecipeDone { ok } => {
@@ -968,7 +960,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
                     app.recipe_failure = msg.clone()
                     app.pending_announcements.push(msg)
                 } else {
-                    say(mut app, msg)
+                    say(mut app, .Error, msg)
                 }
             }
             // Fall through so `tell(mut app, .Mac(event))` clears `s.active_recipe` and advances quit stopping.
@@ -1038,7 +1030,7 @@ priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outsid
 
 priv fn copy(mut app: App, text: str) needs { ravine.presenter.MacShellApi } {
     ravine.presenter.MacShellApi.copy_to_clipboard(app.window, text)
-    say(mut app, ravine.copy.ONBOARDING_COPIED)
+    say(mut app, .Success, ravine.copy.ONBOARDING_COPIED)
 }
 
 /// What ⌘C copies of the row picked, which is `line`: the text of a line as the inspector shows it, and of a row
@@ -1068,12 +1060,18 @@ priv fn picked_text(app: App, line: ravine.state.LineSelection) -> str {
     ""
 }
 
-/// Says `words` at the foot of the window for a while, and queues a polite VoiceOver announcement.
-priv fn say(mut app: App, words: str) {
-    if app.toasts.len() >= TOASTS_MOST { app.toasts.drop_front(1) }
-    app.toasts.push(words.clone())
-    app.toasts_until_ns = app.clock.now_ns.saturating_add(TOAST_NS)
-    app.pending_announcements.push(words.clone())
+/// Says `words` at the foot of the window, and queues a polite VoiceOver announcement.
+priv fn say(mut app: App, kind: ravine.toasts.Kind, words: str) { show(mut app, ravine.toasts.Toast { kind, words: words.clone() }) }
+
+/// Says why something asked for was not done. An engine that is away or was rebuilt, or whose answer was lost, refused
+/// nothing: that is no error.
+priv fn say_refusal(mut app: App, code: i32) {
+    say(mut app, if code == 1 || code == 11 || code == 1011 { .Warning } else { .Error }, refusal(code))
+}
+
+priv fn show(mut app: App, move toast: ravine.toasts.Toast) {
+    app.pending_announcements.push(toast.words.clone())
+    let _ = app.toasts.push(move toast, app.host_ns)
 }
 
 /// Starts `action`, which comes with no secret. Whether the presenter took it.
@@ -1102,7 +1100,7 @@ priv fn started(mut app: App, action: ravine.presenter.Action, sent: Result<u64,
                 if action.do is .Call(.Computers(.Setup(_))) && app.new_comp.is_busy() && app.new_comp.sent is .None {
                     fail_new_computer(mut app, msg)
                 } else {
-                    say(mut app, msg)
+                    say_refusal(mut app, error.code)
                 }
             }
             false
@@ -1134,7 +1132,7 @@ priv fn open_new_computer(mut app: App) needs { Outside } {
 /// the engine. With nothing typed there nothing is asked, and the form closes only once the engine was asked.
 priv fn add_secret_action(mut app: App, action: ravine.presenter.Action) needs { Outside } {
     let .Some(value) = ravine.secret.SecretBytes.take_from_mac(app.window) else {
-        say(mut app, "A secret's value is 1 to 4096 bytes long. Type it again.")
+        say(mut app, .Warning, "A secret's value is 1 to 4096 bytes long. Type it again.")
         ravine.presenter.MacShellApi.secret_focus(app.window)
         return
     }
@@ -1176,6 +1174,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION) != 0 {
         let hosts = hosts_seen(app.fleet, app.engines)
         tell(mut app, .Fleet(move hosts))
+        for words in move app.toasts.follow_pauses(app.fleet, app.host_ns) { app.pending_announcements.push(move words) }
         build_link_plain_checks(mut app)
         find_tools_unnamed(mut app)
         follow_previews(mut app)
@@ -1222,9 +1221,11 @@ priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi } {
     app.lanes = read_lanes(app.fleet, app.engines, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch)
 }
 
-/// Says of each action that was refused or failed since the last time why it was, once.
+/// Says of each action that ended since the last time what the person has to know, once: why it was refused or failed, that
+/// its end is unknown, or what a computer sees in place of a secret.
 priv fn tell_ends(mut app: App) needs { Outside } {
     let told: Vec<(i32, bool)> = []
+    let notices: Vec<ravine.toasts.Toast> = []
     let unmade: Option<str> = .None
     for engine in app.engines {
         // What ended before the window was there is not told.
@@ -1241,15 +1242,21 @@ priv fn tell_ends(mut app: App) needs { Outside } {
                 } else { refusal(row.code) })
                 continue
             }
-            if row.id <= last || is_first || row.is_past || !(row.end is .Some(.Refused) | .Some(.Failed)) { continue }
-            told.push((row.code, row.sends("stop")))
+            if row.id <= last || is_first || row.is_past { continue }
+            match row.end {
+                .Some(.Refused) | .Some(.Failed) => told.push((row.code, row.sends("stop")))
+                .Some(.Unknown) => notices.push(ravine.toasts.Toast { kind: .Warning, words: ravine.toasts.UNKNOWN_OUTCOME })
+                .Some(.Done) => if row.placeholder() is .Some((name, placeholder)) { notices.push(ravine.toasts.placeholder_toast(name, placeholder)) }
+                .None => {}
+            }
         }
         app.ended.insert(engine.host, newest)
     }
     if unmade is .Some(why) { fail_new_computer(mut app, why) }
     for (code, stops) in told {
-        if stops && app.s.quit_phase == .Stopping { tell(mut app, .StopFailed(code)) } else { say(mut app, refusal(code)) }
+        if stops && app.s.quit_phase == .Stopping { tell(mut app, .StopFailed(code)) } else { say_refusal(mut app, code) }
     }
+    for notice in move notices { show(mut app, move notice) }
 }
 
 /// Reads the updated record window on `TOPIC_RECORD`, computes exact folded-entry arrival delta using
@@ -1669,7 +1676,7 @@ priv fn settle(mut app: App) needs { Outside } {
         let shist: Option<str> = if app.s.histories.get_view(shost) is .Some(h) { .Some(h.to_owned()) } else { .None }
         app.spine_draft.settle(shost, shist, computer, host_computers, failed)
     }
-    app.panel.settle(app.s)
+    app.panel.settle(app.s, app.fleet, app.engines)
     look_again(mut app)
     if app.scroll_to_line is .Some(target) {
         if app.s.place == .Overview || app.s.lens != .Record || app.s.rows[0].selected != .Some(target) {
@@ -1878,7 +1885,7 @@ priv fn place_natives(mut app: App) needs { Outside } {
     if pane != app.natives.pane || text != app.natives.text || wrap != app.natives.wrap || (has_turned && pane is .Some(_)) {
         if pane is .Some(rect) { ravine.presenter.MacShellApi.text_pane_show(app.window, rect, text, wrap, app.s.dark) } else { ravine.presenter.MacShellApi.text_pane_hide(app.window) }
     }
-    if !app.toasts.is_empty() && (secret != app.natives.secret || pane != app.natives.pane) { app.natives_moved = true }
+    if !app.toasts.shown.is_empty() && (secret != app.natives.secret || pane != app.natives.pane) { app.natives_moved = true }
     app.natives = Natives { secret, pane, text, wrap, dark: app.s.dark }
 }
 

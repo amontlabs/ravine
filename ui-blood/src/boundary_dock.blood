@@ -1033,6 +1033,14 @@ priv fn draw_mode_and_hosts<Msg>(
                 ravine.parts.flat_button(mut v, "presets_btn", ravine.copy.PRESETS_PICK, held, send(.TogglePresetPicker), look)
                 ravine.parts.tip(mut v, "presets_btn", ravine.copy.PRESETS_PICK_WHY, look)
             }
+            if !data.host_rows.is_empty() {
+                // It ends where the switches do: a row has its edge and the key that revokes the host after them.
+                let keys = ravine.parts.control_width(mut v, "Revoke", ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center))
+                v.row("read_column", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: keys + 6.0 + 4.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    ravine.parts.small_caps_label(mut v, "text", ravine.copy.HOSTS_READ_COLUMN, look)
+                }
+            }
         }
 
         // Host Presets picker list

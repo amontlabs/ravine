@@ -558,7 +558,7 @@ test "multi-generation hot reload preserves handles, BUI1 state, materials, acti
             assert sess2.w.app.s.active_recipe
             assert HotPresenterSpy.open_calls() == 2 && HotPresenterSpy.close_calls() == 0
             assert ravine.hot.poll_hot(mut r2, mut sess2) is .None
-            assert sess2.w.app.toasts.any { t => t.contains("restored previous generation") }
+            assert sess2.w.app.toasts.shown.any { t => t.words.contains("restored previous generation") }
             assert ravine.turn(mut r2, mut sess2.w)
             ravine.hot.after_turn(mut r2, mut sess2)
 
@@ -783,7 +783,7 @@ test "failed Materials before initial registration leaves asked_materials false 
         ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
         assert ravine.hot.poll_hot(mut r, mut sess) is .None
         assert !sess.w.asked_materials
-        assert sess.w.app.toasts.any { t => t.contains("reload failed") }
+        assert sess.w.app.toasts.shown.any { t => t.words.contains("reload failed") }
 
         // Next turn runs `ready()` which STILL calls built-in `MacShellApi.register_materials`!
         assert ravine.turn(mut r, mut sess.w)
@@ -811,7 +811,7 @@ test "failed Materials before initial registration leaves asked_materials false 
             r2.set_idle_wait_ms(0)
             let sess2 = ravine.hot.start_session(mut r2)?
             assert sess2.is_reload
-            assert sess2.w.app.toasts.any { t => t.contains("could not be restored") }
+            assert sess2.w.app.toasts.shown.any { t => t.words.contains("could not be restored") }
             let calls = ravine.presenter.MacShellApi.FakeControl.calls()
             assert calls.contains("secret_hide")
             assert calls.contains("text_pane_hide")
@@ -866,7 +866,7 @@ test "put_handoff failure aborts reload, put_detached retries without morph and 
             ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
             assert ravine.hot.poll_hot(mut r, mut sess) is .None
             assert r.window_handle(.Main) == live_main
-            assert sess.w.app.toasts.any { t => t.contains("Hot reload aborted") }
+            assert sess.w.app.toasts.shown.any { t => t.words.contains("Hot reload aborted") }
 
             ravine.presenter.HotHostApi.FakeControl.push_cmd(.Checkpoint)
             assert ravine.hot.poll_hot(mut r, mut sess) is .None

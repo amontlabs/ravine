@@ -42,7 +42,7 @@ priv struct App {
     panels: Vec<ravine.workspace.Panel> = []
     /// What reaches atlas over SSH.
     ssh: str = "ssh atlas"
-    toasts: Vec<str> = []
+    toasts: Vec<ravine.toasts.Toast> = []
     /// The receipts to write to a file, by their format and their checkpoints.
     files: Vec<(ravine.presenter.ExportFormat, u64, u64)> = []
     /// What `reduce` left to do, in order.
@@ -2355,7 +2355,7 @@ test "workspace diff and network selection uses exact string equality and surviv
     }
 }
 
-test "workspace More menu shows Import only for local computers, disabled when not running" {
+test "workspace More menu always shows Import, and says why a computer takes no files" {
     let app = App.at(.Dark, .Record)
     app.told(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
     let w = open(app)
@@ -2371,15 +2371,26 @@ test "workspace More menu shows Import only for local computers, disabled when n
     let sw = open(stopped)
     assert sw.rect_of(more.child("import")) is .Some(_)
     let .Some(node) = sw.a11y.node(more.child("import")) else { assert false; return }
-    assert (node.flags & ui.DISABLED) != 0
+    assert (node.flags & ui.DISABLED) != 0 && draws(sw, ravine.copy.IMPORTS_OPEN_NOT_RUNNING)
 
-    // Remote server workspace: Import row is NEVER rendered.
+    // One that runs but is busy takes files again in a moment: the row is disabled and gives no reason.
+    let busy = App.at(.Dark, .Record)
+    busy.hosts[0].projection.computers[0].op = .Some(4)
+    busy.told(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
+    let bw = open(busy)
+    let .Some(held) = bw.a11y.node(more.child("import")) else { assert false; return }
+    assert (held.flags & ui.DISABLED) != 0 && bw.rect_of(more.child("import-why")) is .None
+
+    // A server's computer: the row is there, and says that files go only to a computer on this Mac.
     let remote = App.new(.Dark)
     remote.fleet.hosts[1].phase = .Live
     remote.told(.Open(.Workspace { host: 1, computer: 1 }))
     remote.told(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
     let rw = open(remote)
-    assert rw.rect_of(more.child("import")) is .None
+    let .Some(far) = rw.a11y.node(more.child("import")) else { assert false; return }
+    assert (far.flags & ui.DISABLED) != 0 && draws(rw, "Only for computers on this Mac")
+    press(mut rw, mut remote, ravine.copy.IMPORTS_OPEN)
+    assert remote.state.overlay is .None
 }
 
 test "Overview hover_card Escape takes priority over inline History restore confirmation" {

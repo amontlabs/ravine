@@ -1436,6 +1436,20 @@ priv fn dock_tip(mut w: ui.Scene<HarnessMsg>, mut h: DockHarness, id: ui.Id) -> 
     h.look.tips.said()
 }
 
+test "the column of switches that read traffic is named over them, while a host is listed" {
+    let h = build_dock_harness(.Dark, 420.0)
+    let w = dock_scene(h)
+    let title = dock_part(["hosts_sec", "hosts_head_row", "read_column"]).child("text")
+    let (at, switch) = (w.rect_of(title) ?? ui.Rect.zero(), w.rect_of(dock_part(["hosts_sec", "host", "0", "line", "read"])) ?? ui.Rect.zero())
+    assert at.w > 0.0 && std.f32.abs(at.right() - switch.right()) <= 1.0 && at.bottom() <= switch.y
+    let d = w.slab.v.decl
+    let .Some(node) = d.find(title) else { assert false; return }
+    let from = d.text_at[node.to_u64()].to_u64()
+    assert std.text.from_utf8_lossy(d.bytes[from..from + d.text_len[node.to_u64()].to_u64()]) == "READ TRAFFIC"
+    h.host_rows.clear()
+    assert dock_scene(h).rect_of(title) is .None
+}
+
 test "the controls of the boundary say what they do, and why they do nothing" {
     let h = build_dock_harness(.Dark, 420.0)
     let w = dock_scene(h)

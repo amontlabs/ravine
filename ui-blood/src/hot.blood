@@ -15,7 +15,6 @@ priv const MAX_OPEN_PREVIEWS: u64 = 64u64
 priv const MAX_PREVIEW_HISTORY_BYTES: u64 = 64u64
 priv const MAX_ROWS_TOP: u64 = 1_000_000_000u64
 priv const FILTER_SEARCH_MAX_BYTES: u64 = 256u64
-priv const HOT_TOASTS_MOST: u64 = 3u64
 priv const HOT_NOTICE_NS: u64 = 6_000_000_000u64
 priv const I64_SIGN_BIT: u64 = 0x8000_0000_0000_0000u64
 
@@ -1062,7 +1061,7 @@ pub struct Session {
     priv synced_materials: bool = false
     priv deferred_cmd: Option<i32> = .None
     priv pending_restore: Option<PendingRestore> = .None
-    priv active_notices: Vec<str> = []
+    priv active_notices: Vec<u64> = []
 }
 
 priv fn show_notice(
@@ -1071,9 +1070,8 @@ priv fn show_notice(
     text: str,
 ) needs { ui.WindowHost, ravine.presenter.MacShellApi } {
     if text.is_empty() { return }
-    if sess.w.app.toasts.len() >= HOT_TOASTS_MOST { sess.w.app.toasts.drop_front(1) }
-    sess.w.app.toasts.push(text.clone())
-    sess.active_notices.push(text.clone())
+    let id = sess.w.app.toasts.push(ravine.toasts.Toast { kind: .Warning, words: text.clone() }, ui.WindowHost.now_ns())
+    sess.active_notices.push(id)
     sess.w.hot_notice_until_ns = ui.WindowHost.now_ns().saturating_add(HOT_NOTICE_NS)
     sess.w.app.has_moved = true
     if sess.w.app.window != 0u64 {
@@ -1455,7 +1453,7 @@ pub fn after_turn(
     }
     if sess.w.hot_notice_until_ns < std.u64.MAX && ui.WindowHost.now_ns() >= sess.w.hot_notice_until_ns {
         let notices = std.mem.take(mut sess.active_notices)
-        sess.w.app.toasts.retain { toast => !notices.contains(toast) }
+        for id in notices { sess.w.app.toasts.close(id) }
         sess.w.hot_notice_until_ns = std.u64.MAX
         r.invalidate(.Main)
     }

@@ -147,12 +147,9 @@ priv struct Harness {
     new_comp: ravine.new_computer_panel.Drafts = ravine.new_computer_panel.Drafts {}
     recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = []
     jump: Vec<ravine.panels.JumpItem> = []
-    recipes: Vec<ravine.panels.Recipe> = []
-    catalog: Vec<ravine.panels.Entry> = []
     panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
-    empty_actions: ravine.presenter.Actions = no_actions()
     ssh: str = "ssh api"
-    toasts: Vec<str> = []
+    toasts: Vec<ravine.toasts.Toast> = []
 }
 
 @derive(std.Json)
@@ -467,16 +464,6 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
             })]
             ssh_link: .On, cli_link: .On, local_version: "0.1.0"
         }
-        recipes: [
-            ravine.panels.Recipe {
-                name: "python-ml", system: "ubuntu-26.04", says: "ubuntu-26.04 · 3 packages · 2 hosts"
-                packages_text: "python3, uv, pytest", hosts_text: "pypi.org, files.pythonhosted.org", secrets_text: "None"
-            },
-            ravine.panels.Recipe {
-                name: "rust-dev", system: "ubuntu-26.04", says: "ubuntu-26.04 · 2 packages · 1 host"
-                packages_text: "rustc, cargo", hosts_text: "crates.io", secrets_text: "None"
-            },
-        ]
     }
 
     let burst_api: Vec<u64> = [if i % 6 == 0 { (i * 7) % 38 + 4 } else { 0 } for i in 0..421u64]
@@ -645,7 +632,7 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
         .Switcher => {
             let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
             let _ = ravine.state.reduce(mut h_app.s, .Toggle(.Switcher))
-            h_app.panel.switcher_cursor = .Some(1)
+            h_app.panel.switcher_cursor = .Some(.Computer { host: 0, computer: 2 })
         }
         .ImportPanel => {
             let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
@@ -653,6 +640,7 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
             h_app.panel.source = "/Users/dev/repos/payments-api"
             h_app.panel.dest = "payments-api"
             h_app.panel.https_remotes = true
+            h_app.panel.settle(h_app.s, h_app.fleet, h_app.hosts)
         }
         .DisconnectedEmpty => {
             h_app.fleet = ravine.presenter.Fleet { hosts: [
@@ -681,7 +669,7 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
             let _ = ravine.state.reduce(mut h_app.s, .Open(.Workspace { host: 0, computer: 1 }))
             let _ = ravine.state.reduce(mut h_app.s, .Lens(.Record))
             h_app.s.ask_read = .Some(ravine.state.AskKey { host: 0, kind: .Line, id: 1, line: 6 })
-            h_app.toasts = ["Engine refused to start api: disk full."]
+            h_app.toasts = [ravine.toasts.Toast { kind: .Error, words: "Engine refused to start api: disk full." }]
         }
     }
     if !h_app.fleet.hosts.is_empty() && !h_app.hosts.is_empty() && !h_app.hosts[0].projection.computers.is_empty() {
@@ -782,12 +770,8 @@ priv fn Harness.ext_data(h: Harness) -> ravine.extensions_panel.Data {
 
 priv fn Harness.panels_data(h: Harness) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
-        fleet: h.fleet, host: 0, actions: if h.hosts.is_empty() { h.empty_actions } else { h.hosts[0].actions }, jump: h.jump
-        recipes: h.recipes, recipe_busy: false, recipes_error: "", earlier_recipes_notice: ""
-        image: .None
+        fleet: h.fleet, engines: h.hosts, host: 0, jump: h.jump, drafts: h.panel
         computer: match h.s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None }
-        ssh: .On, cli: .On, adding: .Idle, add_says: "", uninstalling: .None
-        catalog: h.catalog, detail: .None, drafts: h.panel
     }
 }
 
@@ -843,7 +827,7 @@ priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
                 .Some(.Extensions) => draw_harness_extensions(h, mut v)
                 .Some(.Servers) => ravine.servers_panel.draw_servers_panel(
                     mut v, h.s,
-                    ravine.servers_panel.ServersData { model: h.servers_model, drafts: h.servers_draft },
+                    ravine.servers_panel.ServersData { model: h.servers_model, drafts: h.servers_draft, window_h: h.size.h },
                     h.look,
                 ) { move e => .ServersPanel(e) }
                 .Some(.NewComputer) => ravine.new_computer_panel.draw_new_computer_panel(mut v, h.s, ravine.new_computer_panel.NewComputerData { fleet: h.fleet, recipes: h.recipe_items, recipes_error: "", earlier_recipes_notice: "", recipe_failure: "", recipe_busy: false, image_label: "", image_fraction: 0.0, drafts: h.new_comp }, h.look) { move e => .NewComputerPanel(e) }

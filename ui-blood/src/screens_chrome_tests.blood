@@ -22,7 +22,7 @@ priv struct Page {
     engines: Vec<ravine.presenter.Engine>
     ssh_command: str = "ssh api-refactor"
     ssh_enabled: bool = true
-    toasts: Vec<str> = []
+    toasts: Vec<ravine.toasts.Toast> = []
     /// What the docks read beside: the hosts computer 7 reached and was refused, and the secrets.
     lists: Option<ravine.presenter.HostLists> = .None
     remote_host: Option<str> = .None
@@ -51,8 +51,6 @@ priv struct Page {
     typed_secret: bool = true
     /// What the panels read beside, and what is typed in them.
     jump: Vec<ravine.panels.JumpItem> = []
-    no_recipes: Vec<ravine.panels.Recipe> = []
-    no_entries: Vec<ravine.panels.Entry> = []
     panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
     /// How often Import asked the caller for a file or folder.
     chosen: u64 = 0
@@ -276,17 +274,15 @@ priv fn Page.secrets_data(page: Page) -> ravine.secrets_dock.SecretsData {
 }
 
 priv fn Page.panels(page: Page) -> ravine.panels.PanelsData {
-    ravine.panels.PanelsData {
-        fleet: page.fleet, host: 0, actions: page.engines[0].actions, jump: page.jump
-        recipes: page.no_recipes, recipe_busy: false, recipes_error: page.empty_str, earlier_recipes_notice: page.empty_str, image: .None
-        computer: match page.s.place {
-            .Workspace { computer, .. } => .Some(computer)
-            .Overview => .None
-        }
-        ssh: .Off, cli: .Off, adding: .Idle, add_says: page.empty_str, uninstalling: .None
-        catalog: page.no_entries, detail: .None, drafts: page.panel
+    let (host, computer): (u32, Option<u64>) = match page.s.place {
+        .Workspace { host, computer } => (host, .Some(computer))
+        .Overview => (0, .None)
     }
+    ravine.panels.PanelsData { fleet: page.fleet, engines: page.engines, host, computer, jump: page.jump, drafts: page.panel }
 }
+
+/// Notices that say `words`, each only to inform, under the ids 0, 1 and so on.
+priv fn notices(words: [str]) -> Vec<ravine.toasts.Toast> { [ravine.toasts.Toast { id: i, kind: .Info, words: words[i].clone() } for i in 0..words.len()] }
 
 /// The main window as the app lays it out, with nothing of a screen's own in its spine and its stage.
 priv fn draw(page: Page, mut v: ui.View<Msg>) {
@@ -337,7 +333,7 @@ priv fn Page.settle(mut page: Page) {
         page.s, 0, hist, page.secrets_model,
         page.engines[0].projection.computers, page.engines[0].projection.attachments, page.engines[0].projection.rules,
     )
-    page.panel.settle(page.s)
+    page.panel.settle(page.s, page.fleet, page.engines)
     page.sync_docks()
 }
 
@@ -371,9 +367,10 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
                 let cursor_to: Option<u64> = if e is .Cursor(at) { .Some(at) } else { .None }
                 if e is .ChooseSource { page.chosen += 1 }
                 let msgs = e.msgs(page.s, page.panels())
+                let asks = e.asks(page.s, page.panels())
                 let sent = !msgs.is_empty()
                 take(mut page, move msgs)
-                page.panel.apply(e, sent)
+                page.panel.apply(e, sent, move asks)
                 if cursor_to is .Some(at) { page.panel.scroll_jump_to(page.jump, at) }
                 page.settle()
             }
@@ -479,7 +476,7 @@ priv fn chrome_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     busy.fleet.hosts[1].phase = .Disconnected
     busy.fleet.hosts[0].recorder_state = .Some(.Stopped)
     busy.fleet.hosts[0].computers[1].pause_cause = .Some(.DiskFull)
-    busy.toasts = ["Copied", "Checkpoint 4 taken"]
+    busy.toasts = notices(["Copied", "Checkpoint 4 taken"])
     take(mut busy, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(busy.s, 0), to: .Stop, origin: .Window }.msgs(busy.s, busy.chrome()))
     let asking = fake()
     asking.s.active = 2
@@ -735,7 +732,7 @@ test "the hosts stand beside Overview only when there are several, and open a co
 
 test "toasts stand at the bottom right, wrap what is long, and take a click on their close button alone" {
     let page = in_computer()
-    page.toasts = ["Copied", "This computer can already reach that port on your Mac. Revoke it first to grant it again."]
+    page.toasts = notices(["Copied", "This computer can already reach that port on your Mac. Revoke it first to grant it again."])
     let b = open(page)
     let toasts = ui.key("window").child("toasts")
     let toast = rect(b, toasts.index(1))
@@ -747,18 +744,66 @@ test "toasts stand at the bottom right, wrap what is long, and take a click on t
     assert spoken(b, toasts.index(1).child("close").child("action")) == "Close"
 }
 
+test "a notice shows the mark of its kind, a text to copy and the key that resumes a paused computer" {
+    let page = in_computer()
+    page.toasts = [
+        ravine.toasts.Toast { id: 0, kind: .Info, words: "Updating" }
+        ravine.toasts.Toast { id: 1, kind: .Success, words: "Done" }
+        ravine.toasts.Toast { id: 2, kind: .Error, words: "Failed" }
+        ravine.toasts.Toast { id: 3, ..ravine.toasts.placeholder_toast(.None, "ravine-secret-0000000000000001") }
+        ravine.toasts.Toast { id: 4, kind: .Warning, words: "Paused", paused: .Some((0, 8)) }
+    ]
+    let b = open(page)
+    let toasts = ui.key("window").child("toasts")
+    for (id, symbol) in [(0u64, "info.circle"), (1, "checkmark.circle.fill"), (2, "xmark.octagon.fill"), (3, "checkmark.circle.fill"), (4, "exclamationmark.triangle")] {
+        assert spoken(b, toasts.index(id).child("sign").child("mark")) == symbol
+        assert is_drawn(b, toasts.index(id).child("said").child("detail")) == (id == 3) && is_drawn(b, toasts.index(id).child("said").child("keys")) == (id == 4)
+    }
+    let detail = toasts.index(3).child("said").child("detail")
+    assert spoken(b, detail.child("text")) == "ravine-secret-0000000000000001" && spoken(b, detail.child("copy").child("action")) == "Copy placeholder"
+    b.play(mut page, click(rect(b, detail.child("copy"))))
+    assert page.effects == [.Copy("ravine-secret-0000000000000001")]
+    page.effects.clear()
+    let resume = toasts.index(4).child("said").child("keys").child("resume")
+    b.play(mut page, click(rect(b, resume)))
+    assert page.effects == [asked(.Call(.Computers(.Resume(ravine.presenter.OfComputer { computer: 8 }))))]
+    // It cannot be asked again while the computer resumes, nor of an engine that does not answer.
+    page.effects.clear()
+    page.fleet.hosts[0].computers[1].state = .Resuming
+    b.show(page)
+    b.play(mut page, click(rect(b, resume)))
+    page.fleet.hosts[0].computers[1].state = .Paused
+    page.fleet.hosts[0].phase = .Disconnected
+    b.show(page)
+    b.play(mut page, click(rect(b, resume)))
+    assert page.effects.is_empty() && findings(b) == ""
+}
+
+test "the notices can be read and pass the strict layout lint in every appearance" {
+    for appearance in APPEARANCES {
+        let page = dressed(in_computer(), appearance)
+        page.toasts = [
+            ravine.toasts.Toast { id: 0, ..ravine.toasts.placeholder_toast(.Some("GITHUB_TOKEN"), "ravine-secret-0000000000000001") }
+            ravine.toasts.Toast { id: 1, kind: .Warning, words: "api-refactor-try was paused: this Mac's disk was full. Resume it once there is room.", paused: .Some((0, 8)) }
+            ravine.toasts.Toast { id: 2, kind: .Error, words: "There is not enough disk space. Free some space, then try again." }
+        ]
+        let b = open(page)
+        assert findings(b) == "" && unreadable(b, appearance) == ""
+    }
+}
+
 test "toasts keep clear of the fields the Mac draws over the window" {
     let size = ui.Size { w: 1280.0, h: 800.0 }
     let corner = ui.Rect.new(970.0, 600.0, 280.0, 170.0)
-    assert ravine.chrome.toasts_inset(size, 3, []).right == 16.0
+    assert ravine.chrome.toasts_inset(size, 240.0, []).right == 16.0
     // Beside the pane of a raw line, which is in the same corner.
-    let beside = ravine.chrome.toasts_inset(size, 1, [.Some(corner)])
+    let beside = ravine.chrome.toasts_inset(size, 80.0, [.Some(corner)])
     assert beside.right == 1280.0 - 970.0 + 16.0 && beside.bottom == 16.0
     // Over it in a window too narrow for both.
-    let narrow = ravine.chrome.toasts_inset(ui.Size { w: 640.0, h: 620.0 }, 1, [.Some(ui.Rect.new(330.0, 420.0, 280.0, 170.0))])
+    let narrow = ravine.chrome.toasts_inset(ui.Size { w: 640.0, h: 620.0 }, 80.0, [.Some(ui.Rect.new(330.0, 420.0, 280.0, 170.0))])
     assert narrow.right == 16.0 && narrow.bottom == 620.0 - 420.0 + 16.0
     // One that is nowhere near moves nothing.
-    assert ravine.chrome.toasts_inset(size, 1, [Option.None, .Some(ui.Rect.new(970.0, 120.0, 280.0, 30.0))]).right == 16.0
+    assert ravine.chrome.toasts_inset(size, 80.0, [Option.None, .Some(ui.Rect.new(970.0, 120.0, 280.0, 30.0))]).right == 16.0
 }
 
 priv fn deck_row(host: u64, computer: u64) -> ui.Id { ui.key("deck").child("computers").child("scroll").child("computer").index((host << 32) | computer) }
@@ -1092,7 +1137,14 @@ priv fn card(panel: str) -> ui.Id { ui.key("window").child(panel).child("middle"
 priv fn panel_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     let setting_up = floating(in_computer(), .Switcher)
     setting_up.engines[0].actions.under_way = [under_way(.NewComputer, 0, "")]
-    let pages: Vec<Page> = [floating(fake(), .JumpTo), floating(fake(), .Switcher), setting_up]
+    let marked = floating(in_computer(), .Switcher)
+    marked.engines[0].actions.under_way = [forking(10, "try-two")]
+    marked.fleet.hosts[0].computers[1].waiting_asks = 3
+    marked.fleet.hosts[0].computers[1].has_gap = .Some(true)
+    marked.panel.switcher_cursor = .Some(.NewComputer)
+    let asking = stopping()
+    asking.panel.confirming = ravine.panels.Event.Go(3).asks(asking.s, asking.panels())
+    let pages: Vec<Page> = [floating(fake(), .JumpTo), floating(fake(), .Switcher), setting_up, marked, asking]
     for dest in ["", "work/site"] {
         let page = floating(in_computer(), .Import)
         if !dest.is_empty() { page.panel.source = "/Users/me/site" }
@@ -1155,16 +1207,200 @@ test "Jump to stands in the middle, the arrows move down its rows, and Return op
     assert ravine.panels.Event.Go(9).msgs(page.s, page.panels()).is_empty()
 }
 
-test "the switcher lists every computer, opens the one pressed, and shows one being set up dashed" {
+/// The row of a computer in the switcher.
+priv fn peer(host: u64, computer: u64) -> ui.Id { card("switcher").child("list").child("scroll").child("computer").index((host << 32) | computer) }
+
+/// Nothing of any computer needs the person.
+priv fn calm(mut fleet: ravine.presenter.Fleet) {
+    for h in 0..fleet.hosts.len() {
+        for i in 0..fleet.hosts[h].computers.len() {
+            fleet.hosts[h].computers[i].waiting_asks = 0
+            fleet.hosts[h].computers[i].waiting_links = 0
+            fleet.hosts[h].computers[i].has_gap = .None
+            fleet.hosts[h].computers[i].check = .None
+            fleet.hosts[h].computers[i].damaged_above = .None
+        }
+    }
+}
+
+/// A fork of computer 7 at its checkpoint 3, under way.
+priv fn forking(id: u64, name: str) -> ravine.presenter.ActionRow {
+    let call = "{\"kind\":\"checkpoints\",\"data\":{\"kind\":\"fork\",\"data\":{\"computer\":7,\"checkpoint\":3,\"name\":\"$name\"}}}"
+    ravine.presenter.ActionRow { id, call, ..under_way(.NewComputer, 0, name) }
+}
+
+test "the switcher counts the computers, opens the one pressed, and shows the ones being made dashed" {
     let page = floating(in_computer(), .Switcher)
-    page.engines[0].actions.under_way = [under_way(.NewComputer, 0, "")]
+    page.engines[0].actions.under_way = [under_way(.NewComputer, 0, "blank"), forking(10, "try-two")]
     let b = open(page)
-    let list = card("switcher").child("list").child("scroll")
-    assert spoken(b, list.child("computer").index(8).child("words").child("state")) == "Paused" && is_drawn(b, list.child("setting-up"))
-    b.play(mut page, click(rect(b, list.child("computer").index((1 << 32) | 3))))
+    let (head, list) = (card("switcher").child("head"), card("switcher").child("list").child("scroll"))
+    assert spoken(b, head.child("title")) == "Computers" && spoken(b, head.child("count")) == "3"
+    assert spoken(b, peer(0, 8).child("words").child("says").child("state")) == "Paused"
+    assert spoken(b, peer(0, 8).child("words").child("says").child("mode")) == " · limited"
+    let made = list.child("made")
+    assert spoken(b, made.index(9).child("words").child("name")) == "blank" && spoken(b, made.index(9).child("words").child("from")) == "new"
+    assert spoken(b, made.index(9).child("words").child("progress")) == "Setting up computer…"
+    let from = made.index(10).child("words").child("from")
+    assert spoken(b, from.child("source")) == "api-refactor" && spoken(b, from.child("at")) == " #3"
+    assert spoken(b, made.index(10).child("words").child("progress")) == "Forking…"
+    b.play(mut page, click(rect(b, peer(1, 3))))
     assert page.s.place == .Workspace { host: 1, computer: 3 } && page.s.overlay is .None
     let calm = floating(fake(), .Switcher)
-    assert !is_drawn(open(calm), list.child("setting-up"))
+    assert !is_drawn(open(calm), made.index(9))
+}
+
+test "the switcher puts the computers that need the person first, and marks why" {
+    let page = floating(in_computer(), .Switcher)
+    calm(mut page.fleet)
+    let b = open(page)
+    // Nothing needs the person: they stand as their hosts list them.
+    assert rect(b, peer(0, 7)).y < rect(b, peer(0, 8)).y && rect(b, peer(0, 8)).y < rect(b, peer(1, 3)).y
+    for (what, mark, says) in [(0u8, "waiting", "2"), (1, "waiting", "1"), (2, "gap", "gap"), (3, "damaged", "!")] {
+        let odd = floating(in_computer(), .Switcher)
+        odd.fleet.hosts[0].computers = [c.clone() for c in page.fleet.hosts[0].computers]
+        match what {
+            0 => odd.fleet.hosts[1].computers[0].waiting_asks = 2
+            1 => odd.fleet.hosts[1].computers[0].waiting_links = 1
+            2 => odd.fleet.hosts[1].computers[0].has_gap = .Some(true)
+            _ => odd.fleet.hosts[1].computers[0].check = .Some(ravine.presenter.RecordCheck { is_unchecked: false, bad_seq: .Some(5) })
+        }
+        let ob = open(odd)
+        assert rect(ob, peer(1, 3)).y < rect(ob, peer(0, 7)).y && rect(ob, peer(0, 7)).y < rect(ob, peer(0, 8)).y
+        assert is_drawn(ob, peer(1, 3).child("words").child(mark)) && !is_drawn(ob, peer(0, 7).child("words").child(mark))
+        assert ob.w.slab.v.decl.bytes.len() > 0 && drawn_words(ob).contains(says)
+        assert ravine.panels.switcher_row(odd.fleet, .Computer { host: 1, computer: 3 }) == .Some(0)
+        assert ravine.panels.switcher_row(odd.fleet, .Computer { host: 0, computer: 8 }) == .Some(2)
+    }
+}
+
+/// Every text of the frame, in order.
+priv fn drawn_words(b: Bench) -> Vec<str> { [spoken(b, id) for id in b.w.slab.v.decl.id] }
+
+test "the arrows of the switcher end on New computer, which Return opens" {
+    let page = floating(in_computer(), .Switcher)
+    let b = open(page)
+    assert spoken(b, card("switcher").child("new").child("pick")) == "New computer"
+    b.play(mut page, [.Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }])
+    assert page.panel.switcher_cursor == .Some(.NewComputer)
+    b.play(mut page, [.Key { key: .Enter }])
+    assert page.s.overlay == .Some(.NewComputer)
+    // The pointer opens it too.
+    let other = floating(in_computer(), .Switcher)
+    let ob = open(other)
+    ob.play(mut other, click(rect(ob, card("switcher").child("new").child("pick"))))
+    assert other.s.overlay == .Some(.NewComputer)
+}
+
+test "the switcher stays on its computer when others move, and opens nothing for one that is gone" {
+    let page = floating(in_computer(), .Switcher)
+    calm(mut page.fleet)
+    let b = open(page)
+    b.play(mut page, [.Key { key: .Down }])
+    assert page.panel.switcher_cursor == .Some(.Computer { host: 0, computer: 8 })
+    // Another one needs the person now and stands first: the arrows are where they were.
+    page.fleet.hosts[1].computers[0].waiting_asks = 1
+    b.show(page)
+    b.play(mut page, [.Key { key: .Up }])
+    assert page.panel.switcher_cursor == .Some(.Computer { host: 0, computer: 7 })
+    b.play(mut page, [.Key { key: .Up }])
+    assert page.panel.switcher_cursor == .Some(.Computer { host: 1, computer: 3 })
+    // The one they are on is dropped: Return opens nothing, Down starts at the first and Up at the last.
+    page.fleet.hosts[1].computers = []
+    b.show(page)
+    let place = page.s.place
+    b.play(mut page, [.Key { key: .Enter }])
+    assert page.s.place == place && page.s.overlay == .Some(.Switcher)
+    b.play(mut page, [.Key { key: .Down }])
+    assert page.panel.switcher_cursor == .Some(.Computer { host: 0, computer: 7 })
+    page.panel.switcher_cursor = .Some(.Computer { host: 1, computer: 3 })
+    b.show(page)
+    b.play(mut page, [.Key { key: .Up }])
+    assert page.panel.switcher_cursor == .Some(.NewComputer)
+}
+
+/// Jump to in computer 7, with a row that stops it.
+priv fn stopping() -> Page {
+    let page = floating(in_computer(), .JumpTo)
+    page.jump.push(ravine.panels.JumpItem { title: "Stop", detail: "api-refactor", section: .Actions, go: .Power { host: 0, computer: 7, to: .Stop } })
+    page.jump.push(ravine.panels.JumpItem { title: "Pause", detail: "api-refactor", section: .Actions, go: .Power { host: 0, computer: 7, to: .Pause } })
+    page
+}
+
+test "Jump to asks before it stops a computer: a second Return confirms, and one held down does not" {
+    let page = stopping()
+    page.panel.cursor = 3
+    page.panel.cursor_moved = true
+    let b = open(page)
+    let (jump, ask) = (card("jump"), card("jump").child("confirm"))
+    b.play(mut page, [.Key { key: .Enter }])
+    assert page.effects.is_empty() && page.s.overlay == .Some(.JumpTo)
+    assert spoken(b, ask.child("title")) == "Stop api-refactor?" && spoken(b, ask.child("why")) == ravine.copy.CONSEQUENCES_STOP
+    assert is_drawn(b, jump.child("search").child("field")) && !is_drawn(b, jump.child("place"))
+    b.play(mut page, [.Key { key: .Enter, is_repeat: true }, .Key { key: .Down }, .Key { key: .Up }])
+    assert page.effects.is_empty() && page.panel.confirming is .Some(_) && page.panel.cursor == 3
+    b.play(mut page, [.Key { key: .Enter }])
+    assert page.effects == [asked(.Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: 7 }))))]
+    assert page.s.overlay is .None && page.panel.confirming is .None
+    // What ends nothing is done at once.
+    let calm = stopping()
+    calm.panel.cursor = 4
+    calm.panel.cursor_moved = true
+    let cb = open(calm)
+    cb.play(mut calm, [.Key { key: .Enter }])
+    assert calm.effects == [asked(.Call(.Computers(.Pause(ravine.presenter.OfComputer { computer: 7 }))))] && calm.s.overlay is .None
+}
+
+test "Jump to takes its question back on Escape and on Cancel, and typing goes back to the list" {
+    let page = stopping()
+    page.panel.cursor = 3
+    page.panel.cursor_moved = true
+    let b = open(page)
+    let ask = card("jump").child("confirm")
+    b.play(mut page, [.Key { key: .Enter }, .Key { key: .Escape }])
+    assert page.s.overlay == .Some(.JumpTo) && page.panel.confirming is .None && page.panel.cursor == 3 && !is_drawn(b, ask)
+    // With the keyboard on Cancel, Return cancels.
+    let cancel = ask.child("answers").child("cancel").child("action")
+    b.play(mut page, [.Key { key: .Enter }, .Focus { id: cancel }, .Key { key: .Enter }])
+    assert page.effects.is_empty() && page.panel.confirming is .None && page.s.overlay == .Some(.JumpTo)
+    b.play(mut page, [.Key { key: .Enter }])
+    b.play(mut page, typing(card("jump").child("search"), "st"))
+    assert page.panel.confirming is .None && page.panel.cursor == 0 && page.s.search == "st" && is_drawn(b, card("jump").child("place"))
+    page.panel.cursor = 3
+    page.panel.cursor_moved = true
+    b.show(page)
+    b.play(mut page, [.Key { key: .Enter }])
+    b.play(mut page, click(rect(b, ask.child("answers").child("yes"))))
+    assert page.effects.len() == 1 && page.s.overlay is .None
+    // Escape closes Jump to when nothing is asked.
+    let bare = stopping()
+    let bb = open(bare)
+    bb.play(mut bare, [.Key { key: .Escape }])
+    assert bare.s.overlay is .None
+}
+
+test "Jump to drops its question for good once the computer cannot be stopped" {
+    for why in 0u8..5 {
+        let page = stopping()
+        page.panel.cursor = 3
+        page.panel.cursor_moved = true
+        let b = open(page)
+        b.play(mut page, [.Key { key: .Enter }])
+        assert page.panel.confirming is .Some(_)
+        match why {
+            0 => page.fleet.hosts[0].computers[0].state = .Stopping
+            1 => page.fleet.hosts[0].phase = .Disconnected
+            2 => page.engines[0].projection.computers[0].op = .Some(4)
+            3 => page.engines[0].actions.under_way = [under_way(.Computer, 0, "")]
+            _ => page.fleet.hosts[0].computers = [c.clone() for c in page.fleet.hosts[0].computers if c.id != 7]
+        }
+        page.settle()
+        assert page.panel.confirming is .None
+        // It is not asked again by itself when the computer can be stopped again.
+        page.fleet = fake().fleet
+        page.engines = fake().engines
+        page.settle()
+        assert page.panel.confirming is .None && page.effects.is_empty()
+    }
 }
 
 test "Import copies what was chosen to a place in the home that holds, and Escape closes it alone" {
@@ -1172,6 +1408,7 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     take(mut page, [ravine.state.Msg.Toggle(.Import)])
     let b = open(page)
     let import = card("import")
+    assert spoken(b, import.child("head").child("title")) == "Import from your Mac · api-refactor" && spoken(b, import.child("to").child("home")) == "~/"
     // Nothing is asked about files before some are chosen.
     assert !is_drawn(b, import.child("problem")) && !is_drawn(b, import.child("env")) && !is_drawn(b, import.child("from").child("remove"))
     b.play(mut page, click(rect(b, import.child("from").child("choose"))))
@@ -1183,7 +1420,7 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
         ("/etc", ravine.copy.IMPORTS_DEST_ABSOLUTE), (".ravine/x", ravine.copy.IMPORTS_DEST_RESERVED),
         ("a/../b", ravine.copy.IMPORTS_DEST_BAD_NAME), ("-rf", ravine.copy.IMPORTS_DEST_BAD_NAME), ("work/site", ""),
     ] { assert ravine.panels.dest_problem(dest) == problem }
-    b.play(mut page, typing(import.child("dest"), "/etc"))
+    b.play(mut page, typing(import.child("to").child("dest"), "/etc"))
     b.play(mut page, click(rect(b, import.child("keys").child("import"))))
     assert page.effects.is_empty() && spoken(b, import.child("problem")) == ravine.copy.IMPORTS_DEST_ABSOLUTE
     page.panel.dest = "work/site"
@@ -1223,13 +1460,32 @@ test "Return in Import's own field copies what is ready to go, and nothing else"
     let page = in_computer()
     take(mut page, [ravine.state.Msg.Toggle(.Import)])
     let b = open(page)
-    let dest = card("import").child("dest").child("field")
+    let dest = card("import").child("to").child("dest").child("field")
     page.panel.source = "/Users/me/site"
     b.show(page)
     b.play(mut page, [.Focus { id: dest }, .Key { key: .Enter }])
     assert page.effects.is_empty() && page.s.overlay == .Some(.Import)
     b.play(mut page, [.Commit { text: "site" }, .Key { key: .Enter }])
     assert page.effects.len() == 1 && page.s.overlay is .None
+}
+
+test "Import sends nothing while its computer takes no files" {
+    for why in 0u8..4 {
+        let page = in_computer()
+        take(mut page, [ravine.state.Msg.Toggle(.Import)])
+        page.panel.source = "/Users/me/site"
+        page.panel.dest = "site"
+        match why {
+            0 => page.fleet.hosts[0].computers[0].state = .Stopped
+            1 => page.fleet.hosts[0].phase = .Disconnected
+            2 => page.engines[0].projection.computers[0].op = .Some(4)
+            _ => page.engines[0].actions.under_way = [under_way(.Computer, 0, "")]
+        }
+        let b = open(page)
+        b.play(mut page, [.Focus { id: card("import").child("to").child("dest").child("field") }, .Key { key: .Enter }])
+        b.play(mut page, click(rect(b, card("import").child("keys").child("import"))))
+        assert page.effects.is_empty() && page.s.overlay == .Some(.Import)
+    }
 }
 
 // What the window holds at the sizes it really has
@@ -1904,10 +2160,10 @@ test "Switcher supports Up/Down/Enter keyboard navigation and resets cursor on c
     let page = floating(in_computer(), .Switcher)
     let b = open(page)
     assert page.panel.switcher_cursor is .None
-    // Initial active computer is host 0 computer 7 (index 0); Down moves to index 1 (host 0 computer 8), Down again to index 2 (host 1 computer 3).
+    // The arrows start on the computer shown, go down past the two others to New computer, stop there, and come back.
     b.play(mut page, [.Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Up }])
-    assert page.panel.switcher_cursor == .Some(1)
-    b.play(mut page, [.Key { key: .Down }, .Key { key: .Enter }])
+    assert page.panel.switcher_cursor == .Some(.Computer { host: 1, computer: 3 })
+    b.play(mut page, [.Key { key: .Enter }])
     assert page.s.place == .Workspace { host: 1, computer: 3 } && page.s.overlay is .None && page.panel.switcher_cursor is .None
 }
 
@@ -1977,6 +2233,13 @@ priv fn mark_value(b: Bench, node: ui.Id) -> str {
     value
 }
 
+/// The rows of Jump to that start, pause, resume or stop a computer.
+priv fn powers(page: Page, clock: ravine.presenter.Clock) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in ravine.app.jump_items_from(page.s, page.fleet, page.engines, [], false, clock) { if it.go is .Power { .. } { out.push("${it.title} ${it.detail}") } }
+    out
+}
+
 test "Jump to parity: 4 sections, #12 and #12 #15 receipt span parsing, disabled-row keyboard skip, overflow footer, 4-appearance lint and zero warm allocs" {
     // 1. Receipt span parser handles spaces, arrows, dots, dashes, ordering, and rejects invalid inputs.
     assert ravine.app.parse_receipt_span("#12 #15") == .Some((12, 15))
@@ -2010,6 +2273,23 @@ test "Jump to parity: 4 sections, #12 and #12 #15 receipt span parsing, disabled
     assert rest_cps == ["#4 · branch", "#3 · routes", "#2 · auth"]
     assert rest.any({ it => it.section == .Actions && it.title == "Take checkpoint" && it.shortcut == "T" && !it.is_disabled })
     assert rest.any({ it => it.section == .Actions && it.title == "New computer" && it.shortcut == "⌘N" })
+
+    // What starts, pauses, resumes and stops the computer shown is found by search alone, as its state allows it.
+    assert powers(page, clk).is_empty()
+    let found: Vec<str> = []
+    for word in ["start", "pause", "resume", "stop"] {
+        page.s.search = word.clone()
+        // A search with no exact match lists what is spelled near it, too.
+        for row in powers(page, clk) { if std.text.lower(row).starts_with(word) { found.push(row.clone()) } }
+    }
+    assert found == ["Pause api-refactor", "Stop api-refactor"]
+    page.s.search = "stop"
+    page.engines[0].projection.computers[0].op = .Some(4)
+    assert powers(page, clk).is_empty()
+    page.engines[0].projection.computers[0].op = .None
+    page.fleet.hosts[0].phase = .Disconnected
+    assert powers(page, clk).is_empty()
+    page.fleet.hosts[0].phase = .Live
 
     // 3. Searching surfaces lenses, Extensions, Servers, single #3 checkpoint, and #2 #3 causal receipt (plus rejects off-path #3 #4!).
     page.s.search = "traffic"
@@ -2240,7 +2520,7 @@ test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree acros
 
     // 1. Overview chrome + host sidebar + toast overlay.
     let ov = fake()
-    ov.toasts = ["Saved"]
+    ov.toasts = notices(["Saved"])
     let ov_b = open(ov)
     let ov_ids = packed_ax_ids(ov_b.w)
     for want in [

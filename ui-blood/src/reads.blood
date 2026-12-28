@@ -1334,9 +1334,7 @@ pub fn jump_items_from(
             if h.index != host { continue }
             for c in h.computers {
                 if c.id != computer { continue }
-                let is_busy = if ravine.presenter.engine_of(engines, host) is .Some(e) {
-                    e.actions.is_under_way(.Computer, computer, 0)
-                } else { false }
+                let is_busy = ravine.presenter.engine_of(engines, host) is .Some(e) && e.is_at_work_on(computer)
                 let can_cp = h.phase == .Live && c.state is .Running | .Paused && !is_busy
                 offered.push(Candidate {
                     item: ravine.panels.JumpItem {
@@ -1346,6 +1344,16 @@ pub fn jump_items_from(
                         go: if can_cp { .TakeCheckpoint { host, computer } } else { .Disabled }
                     }
                 })
+                let powers: [(ravine.chrome.Power, str); 4] = [(.Start, "Start"), (.Pause, "Pause"), (.Resume, "Resume"), (.Stop, "Stop")]
+                for (to, title) in powers {
+                    if !ravine.chrome.takes_power(h, c, engines, to) { continue }
+                    offered.push(Candidate {
+                        search_only: true
+                        item: ravine.panels.JumpItem {
+                            title: title.clone(), detail: c.name.clone(), section: .Actions, go: .Power { host, computer, to }
+                        }
+                    })
+                }
             }
         }
     }
@@ -1354,11 +1362,17 @@ pub fn jump_items_from(
             title: "New computer", detail: "", shortcut: "⌘N", section: .Actions, go: .Panel(.NewComputer)
         }
     })
-    let is_local_workspace = s.place is .Workspace { host, .. } && fleet.hosts.any { h => h.index == host && h.name is .None }
-    if is_local_workspace {
-        offered.push(Candidate {
-            item: ravine.panels.JumpItem { title: ravine.copy.IMPORTS_TITLE, detail: "", section: .Actions, go: .Panel(.Import) }
-        })
+    if s.place is .Workspace { host, computer } {
+        for h in fleet.hosts {
+            if h.index != host || h.name is .Some(_) { continue }
+            let can_import = h.computers.any { c => c.id == computer && ravine.panels.takes_files(h, c, engines) }
+            offered.push(Candidate {
+                item: ravine.panels.JumpItem {
+                    title: ravine.copy.IMPORTS_TITLE, detail: "", section: .Actions, is_disabled: !can_import
+                    go: if can_import { .Panel(.Import) } else { .Disabled }
+                }
+            })
+        }
     }
     for host in fleet.hosts {
         if !host.is_followed || host.phase == .Live { continue }

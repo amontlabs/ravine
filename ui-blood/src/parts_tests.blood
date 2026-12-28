@@ -95,7 +95,6 @@ priv fn draw(page: Page, mut v: ui.View<Msg>) {
         }
         ravine.parts.small_caps_label(mut v, "heading", "Read à la carte", look)
         ravine.parts.optical_toggle_id(mut v, "reads", "Read traffic", ravine.copy.PROGRESS_READ, 336.0, page.reads, "", .Read, look)
-        ravine.parts.ghost_row(mut v, "allowing", ravine.copy.PROGRESS_ALLOW, 336.0, look)
         v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             ravine.parts.optical_button(mut v, "save", "Save", .Raised, page.save, .Save, look)
             ravine.parts.optical_button(mut v, "start", "Start", .Primary, .Ready, .Save, look)

@@ -2044,11 +2044,18 @@ priv fn draw_more<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
         if data.row.last_checkpoint is .Some(last) {
             ravine.parts.menu_row(mut v, "fork", "Fork from #$last…", if data.host.phase == .Live { .Ready } else { .Disabled }, send(naming(s, data, .Some(last))), look)
         }
-        if data.host.name is .None {
-            let imports = free == .Ready && data.computer.state == .Running
-            ravine.parts.menu_row(mut v, "import", ravine.copy.IMPORTS_OPEN, if imports { .Ready } else { .Disabled }, send(.App(.Toggle(.Import))), look)
-            v.identify("ravine.panel.import.open")
-            ravine.parts.tip(mut v, "import", if imports { ravine.copy.IMPORTS_OPEN_WHY } else if data.computer.state == .Running { "" } else { ravine.copy.IMPORTS_OPEN_NOT_RUNNING }, look)
+        let imports = data.host.name is .None && free == .Ready && data.computer.state == .Running
+        // One that is busy takes files again in a moment: nothing says so.
+        let why_not = if data.host.name is .Some(_) { "Only for computers on this Mac" } else if data.computer.state == .Running { "" } else { ravine.copy.IMPORTS_OPEN_NOT_RUNNING }
+        ravine.parts.menu_row(mut v, "import", ravine.copy.IMPORTS_OPEN, if imports { .Ready } else { .Disabled }, send(.App(.Toggle(.Import))), look)
+        v.identify("ravine.panel.import.open")
+        if imports { ravine.parts.tip(mut v, "import", ravine.copy.IMPORTS_OPEN_WHY, look) } else if !why_not.is_empty() {
+            v.describe(ui.DISABLED, why_not)
+            v.row("import-why", ui.Box { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 5.0 } }) { mut v =>
+                v.decorative()
+                let quiet = ravine.parts.ink(mut v, look.palette.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+                v.text("text", why_not, quiet)
+            }
         }
         ravine.parts.menu_rule(mut v, "rule", look)
         let stops = free == .Ready && data.computer.state is .Running | .Paused | .NotObserved

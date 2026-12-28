@@ -483,7 +483,7 @@ pub fn State.action(s: State, host: u32, move do: ravine.presenter.Do) -> Option
 }
 
 /// Whether `action` is started: one that changes a state was asked in the history its host is still in.
-priv fn holds(s: State, action: ravine.presenter.Action) -> bool {
+pub fn holds(s: State, action: ravine.presenter.Action) -> bool {
     if !action.do.changes_state() { return true }
     let .Some(asked) = action.history else { return false }
     s.histories.get_view(action.host) is .Some(now) && now == asked
@@ -730,6 +730,36 @@ priv fn forget(mut s: State, host: u32) {
 /// How many active computers the question a quit asks names before it counts the others.
 priv const QUIT_NAMES: u64 = 3
 
+/// Where a computer in `state` stands among the active ones a quit asks about: those that run, then the paused, the
+/// ones the engine cannot see, those being set up, and those between two states. None for a stopped one.
+priv fn quit_rank(state: ravine.presenter.ComputerState) -> Option<u8> {
+    match state {
+        .Stopped => .None
+        .Running => .Some(0)
+        .Paused => .Some(1)
+        .NotObserved => .Some(2)
+        .SettingUp => .Some(3)
+        .Starting | .Stopping | .Pausing | .Resuming | .Dropping | .Restoring => .Some(4)
+    }
+}
+
+/// Names the active computers of this Mac in the order of `quit_rank`: the first few, then how many more there are.
+priv fn name_active(mut s: State) {
+    let names = ""
+    let named: u64 = 0
+    for rank: u8 in 0..5 {
+        for seen in s.computers {
+            if quit_rank(seen.state) != .Some(rank) || !s.locals.contains(seen.host) { continue }
+            named += 1
+            if named > QUIT_NAMES { continue }
+            if named > 1 { names.push(", ") }
+            names.push(seen.name)
+        }
+    }
+    if named > QUIT_NAMES { names.push(" and ${named - QUIT_NAMES} more") }
+    s.active_names = move names
+}
+
 /// Takes what the fleet says now: the history of each host, its computers, and what a quit waits for.
 priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     let followed: Vec<u32> = [host.host for host in hosts]
@@ -747,8 +777,6 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     if s.ask_read is .Some(read) && !followed.contains(read.host) { s.ask_read = .None }
     let was = std.mem.take(mut s.computers)
     let active: u32 = 0
-    let named: u64 = 0
-    s.active_names = ""
     s.locals = []
     s.unreached = []
     for host in hosts {
@@ -768,17 +796,12 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
             s.locals.push(host.host)
             active += host.operations
             for i in from..s.computers.len() {
-                if s.computers[i].state == .Stopped { continue }
-                active += 1
-                named += 1
-                if named > QUIT_NAMES { continue }
-                if named > 1 { s.active_names.push(", ") }
-                s.active_names.push(s.computers[i].name)
+                if s.computers[i].state != .Stopped { active += 1 }
             }
         }
     }
-    if named > QUIT_NAMES { s.active_names.push(" and ${named - QUIT_NAMES} more") }
     s.active = active
+    name_active(mut s)
     s.is_connected = !s.locals.is_empty() && s.locals.all { host => !s.unreached.contains(host) }
     for place in s.kept.keys() { if !has(s.computers, place) { let _ = s.kept.remove(place) } }
     if s.extension_computer is .Some((h, c)) && !has(s.computers, .Workspace { host: h, computer: c }) {

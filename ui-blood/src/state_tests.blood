@@ -796,7 +796,7 @@ test "the fake Mac keeps what it was asked, tells its events oldest first, and g
         MacShellApi.secret_show(1, ui.Rect { x: 904.0, y: 56.0, w: 336.0, h: 28.0 }, true)
         MacShellApi.set_menus(Menus { computers: [MenuComputer { id: 0, name: "api-refactor" }, MenuComputer { id: 1, name: "docs-site" }], quit_stops: true })
         MacShellApi.text_pane_show(1, ui.Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, "{}", .Mono, true)
-        assert MacShellApi.register_materials(1) && MacShellApi.configure_main_window(1) && MacShellApi.open_events() == 3 && MacShellApi.configure_deck(1)
+        assert MacShellApi.register_materials(1) && MacShellApi.configure_main_window(1) && MacShellApi.open_events() == -1 && MacShellApi.configure_deck(1)
         assert MacShellApi.FakeControl.calls() == [
             "set_status_item 2 true", "secret_show 904.0 56.0 336.0 28.0", "set_menus 0:api-refactor,1:docs-site"
             "text_pane_show mono {}", "register_materials", "configure_main_window", "open_events", "configure_deck"
@@ -1719,7 +1719,25 @@ test "the computers a quit is about are named, three at most, and those of a ser
     assert s.active == 2 && s.active_names == "api-refactor, docs"
     for (id, name) in [(10u64, "web"), (11, "db"), (12, "cache")] { mac.computers.push(computer(0, id, name, .Running)) }
     let _ = reduce(mut s, .Fleet([mac.clone()]))
-    assert s.active == 5 && s.active_names == "api-refactor, docs, web and 2 more"
+    assert s.active == 5 && s.active_names == "api-refactor, web, db and 2 more"
+}
+
+test "a quit names what runs first, then what is paused, unseen, being set up and between two states" {
+    let s = State {}
+    let mac = HostSeen {
+        host: 0, history: .Some(MAC), is_local: true, is_live: true
+        computers: [computer(0, 1, "leaving", .Stopping), computer(0, 2, "making", .SettingUp), computer(0, 3, "unseen", .NotObserved)]
+    }
+    let _ = reduce(mut s, .Fleet([mac.clone()]))
+    assert s.active_names == "unseen, making, leaving"
+    mac.computers.push(computer(0, 4, "held", .Paused))
+    let _ = reduce(mut s, .Fleet([mac.clone()]))
+    assert s.active_names == "held, unseen, making and 1 more"
+    // Two of a group stand in the order the engine lists them.
+    mac.computers.push(computer(0, 5, "web", .Running))
+    mac.computers.push(computer(0, 6, "api", .Running))
+    let _ = reduce(mut s, .Fleet([mac.clone()]))
+    assert s.active_names == "web, api, held and 3 more"
 }
 
 test "operations under way count as active, and those of a server do not" {
@@ -2650,4 +2668,102 @@ test "list_realized keeps ROWS_REALIZED floor and scales up to 6K displays in St
     let at = s.list_at(Rows { top: 10, inspector: false }, 500)
     assert at.first == 6 && at.end == 97
     assert s.rows_query(500) == .Some(.RecordRows(ravine.presenter.RowsQuery { computer: 7, first: 0, count: 87 }))
+}
+
+namespace ravine.toasts
+
+priv const S: u64 = 1_000_000_000
+
+/// What the notices shown say, in order.
+priv fn said(t: Toasts) -> Vec<str> { [toast.words.clone() for toast in t.shown] }
+
+priv fn note(kind: Kind, words: str) -> Toast { Toast { kind, words: words.clone() } }
+
+/// A fleet of this Mac and a server, each with one computer in the state given.
+priv fn fleet(mac: ravine.presenter.FleetComputer, server: ravine.presenter.FleetComputer) -> ravine.presenter.Fleet {
+    ravine.presenter.Fleet { hosts: [
+        ravine.presenter.FleetHost { index: 0, is_followed: true, phase: .Live, reason: .None, code: 0, history: .Some("a1"), computers: [mac.clone()] }
+        ravine.presenter.FleetHost { index: 1, name: .Some("build-box"), is_followed: true, phase: .Live, reason: .None, code: 0, history: .Some("b1"), computers: [server.clone()] }
+    ] }
+}
+
+priv fn web(id: u64, name: str, cause: Option<ravine.presenter.PauseCause>) -> ravine.presenter.FleetComputer {
+    ravine.presenter.FleetComputer { id, name: name.clone(), state: if cause is .Some(_) { .Paused } else { .Running }, network_mode: .Limited, pause_cause: cause }
+}
+
+test "a notice that only informs goes after its time, and one that warns, fails or has a text to copy stays" {
+    let t = Toasts.new()
+    let _ = t.push(note(.Info, "info"), 0)
+    let _ = t.push(note(.Success, "done"), 2 * S)
+    let _ = t.push(note(.Warning, "warning"), 0)
+    let _ = t.push(note(.Error, "error"), 0)
+    let _ = t.push(placeholder_toast(.Some("github"), "ravine-secret-1"), 0)
+    assert t.shown[4].words == "Secret github is ready. A computer sees only its placeholder, never its value."
+    assert t.due_ns() == .Some(6 * S) && !t.expire(6 * S - 1)
+    assert t.expire(6 * S) && said(t) == ["done", "warning", "error", t.shown[3].words.clone()]
+    assert t.due_ns() == .Some(8 * S) && t.expire(100 * S) && t.due_ns() is .None && t.shown.len() == 3
+    assert !t.expire(std.u64.MAX - 1) && t.shown.len() == 3
+}
+
+test "the notice under the pointer stays, and has its whole time again once the pointer left" {
+    let t = Toasts.new()
+    let first = t.push(note(.Info, "first"), 0)
+    let _ = t.push(note(.Success, "second"), 0)
+    t.hold(.Some(first), 5 * S)
+    // Moving on it changes nothing, and the other goes on time.
+    t.hold(.Some(first), 6 * S)
+    assert t.expire(60 * S) && said(t) == ["first"] && t.due_ns() is .None
+    t.hold(.None, 60 * S)
+    assert t.due_ns() == .Some(66 * S) && !t.expire(66 * S - 1) && t.expire(66 * S) && t.shown.is_empty()
+    // The pointer gives no end to one that stays.
+    let stays = t.push(note(.Warning, "stays"), 0)
+    t.hold(.Some(stays), S)
+    t.hold(.None, 2 * S)
+    assert t.due_ns() is .None
+}
+
+test "five notices stand at once: the oldest that only says what happened makes room" {
+    let t = Toasts.new()
+    let _ = t.push(Toast { paused: .Some((0, 7)), ..note(.Warning, "paused") }, 0)
+    for i in 1..5u64 { let _ = t.push(note(.Error, "e$i"), 0) }
+    assert said(t) == ["paused", "e1", "e2", "e3", "e4"]
+    let _ = t.push(note(.Info, "new"), 0)
+    assert said(t) == ["paused", "e2", "e3", "e4", "new"]
+    // When each stands for something that still holds, the oldest goes.
+    let held = Toasts.new()
+    for i in 0..6u64 { let _ = held.push(Toast { paused: .Some((0, i)), ..note(.Warning, "p$i") }, 0) }
+    assert said(held) == ["p1", "p2", "p3", "p4", "p5"]
+    // A newer one about the same pause takes the place of the older.
+    let _ = held.push(Toast { paused: .Some((0, 3)), ..note(.Warning, "again") }, 0)
+    assert said(held) == ["p1", "p2", "p4", "p5", "again"]
+}
+
+test "a computer paused for its disk is told once, by the machine whose disk it is, until the pause is over" {
+    let t = Toasts.new()
+    let both = fleet(web(7, "web", .Some(.DiskFull)), web(3, "docs", .Some(.DiskFailed)))
+    let words = ["web was paused: this Mac's disk was full. Resume it once there is room.", "docs was paused: the disk of build-box gave an error. Resume it to try again."]
+    assert t.follow_pauses(both, 0) == words && said(t) == words
+    assert t.shown.all { toast => toast.kind == .Warning && toast.goes_ns == std.u64.MAX }
+    // Once closed it is not told again while the pause lasts.
+    let first = t.shown[0].id
+    t.close(first)
+    assert t.follow_pauses(both, S).is_empty() && t.shown.len() == 1
+    // An engine that does not answer says nothing of the end of the pause, and nothing is told twice when it is back.
+    both.hosts[1].phase = .Disconnected
+    both.hosts[1].computers = []
+    assert t.follow_pauses(both, 2 * S).is_empty() && t.shown.len() == 1
+    let back = fleet(web(7, "web", .None), web(3, "docs", .Some(.DiskFailed)))
+    assert t.follow_pauses(back, 3 * S).is_empty() && t.shown.len() == 1
+    // Over: the notice goes. Another pause, or another cause, is told anew.
+    assert t.follow_pauses(fleet(web(7, "web", .Some(.DiskFull)), web(3, "docs", .None)), 4 * S).len() == 1
+    assert t.shown.len() == 1 && t.shown[0].paused == .Some((0, 7))
+    assert t.follow_pauses(fleet(web(7, "web", .Some(.DiskFailed)), web(3, "docs", .None)), 5 * S).len() == 1 && t.shown.len() == 1
+    // In another history it is another computer.
+    let rebuilt = fleet(web(7, "web", .Some(.DiskFailed)), web(3, "docs", .None))
+    rebuilt.hosts[0].history = .Some("a2")
+    assert t.follow_pauses(rebuilt, 6 * S).len() == 1 && t.shown.len() == 1
+    // A server that is no longer followed takes its notices with it.
+    let _ = t.follow_pauses(back, 7 * S)
+    back.hosts[1].is_followed = false
+    assert t.follow_pauses(back, 8 * S).is_empty() && t.shown.is_empty()
 }

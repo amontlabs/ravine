@@ -86,11 +86,9 @@ priv struct CaliperApp {
     services_none: str = ravine.copy.HOSTS_SERVICE_NONE
     ext_counts: str = "1 shipped"
     ext_status: str = "Enabled on api-refactor"
-    catalog: Vec<ravine.panels.Entry>
     jump: Vec<ravine.panels.JumpItem>
-    recipes: Vec<ravine.panels.Recipe>
     ssh: str
-    toasts: Vec<str>
+    toasts: Vec<ravine.toasts.Toast>
 }
 
 priv fn make_look(appearance: ravine.theme.Appearance) -> ravine.parts.Look {
@@ -199,9 +197,6 @@ priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
         ravine.parts.Lane { name: "docs-site", from: 0.2, to: 0.6, lifecycle: .Stopped, crest: ravine.parts.ridge_crest([1, 1, 0, 1]) }
     ]
     let counts: Vec<ravine.presenter.StratumCounts> = [lane_counts, lane_counts, ravine.presenter.StratumCounts {}]
-    let catalog: Vec<ravine.panels.Entry> = [
-        ravine.panels.Entry { id: "ext-git", name: "Git helper", digest: "0000000000000000000000000000000000000000000000000000000000000001", is_imported: false, on: .Some(true) }
-    ]
     let jump: Vec<ravine.panels.JumpItem> = [
         ravine.panels.JumpItem { title: "api-refactor", detail: "Running", go: .Place(.Workspace { host: 0, computer: 7 }) }
         ravine.panels.JumpItem { title: "Overview", detail: "Every computer", go: .Place(.Overview) }
@@ -253,7 +248,6 @@ priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
     let recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = [
         ravine.new_computer_panel.RecipeItem { name: "claude-code", system: "ubuntu-26.04", summary: "ubuntu-26.04 · 2 packages" }
     ]
-    let recipes: Vec<ravine.panels.Recipe> = [ravine.panels.Recipe { name: "claude-code", system: "ubuntu-26.04", says: "ubuntu-26.04 · 2 packages" }]
     CaliperApp {
         surface: .Window, size: ui.Size { w: 1280.0, h: 720.0 }
         s, fleet, engines, lanes, counts, history: []
@@ -270,7 +264,7 @@ priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
         window, inspected, diff, diff_gaps: [], totals, exchanges
         panels: [ravine.workspace.Panel { title: "Tokens", value: "4,200" }]
         host_rows, rule_rows, seen, ports, services, secrets, attachments, installed_extensions
-        catalog, jump, recipes, ssh: "ssh api-refactor", toasts: ["Copied"]
+        jump, ssh: "ssh api-refactor", toasts: [ravine.toasts.Toast { kind: .Success, words: "Copied" }]
     }
 }
 
@@ -361,11 +355,8 @@ priv fn CaliperApp.ext_data(app: CaliperApp) -> ravine.extensions_panel.Data {
 
 priv fn CaliperApp.panels_data(app: CaliperApp) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
-        fleet: app.fleet, host: 0, actions: app.engines[0].actions, jump: app.jump
-        recipes: app.recipes, recipe_busy: false, recipes_error: "", earlier_recipes_notice: "", image: .None
+        fleet: app.fleet, engines: app.engines, host: 0, jump: app.jump, drafts: app.panel
         computer: if app.s.place is .Workspace { computer, .. } { .Some(computer) } else { .None }
-        ssh: .On, cli: .On, adding: .Idle, add_says: "", uninstalling: .None
-        catalog: app.catalog, detail: .None, drafts: app.panel
     }
 }
 

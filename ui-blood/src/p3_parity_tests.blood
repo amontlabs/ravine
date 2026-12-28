@@ -339,7 +339,7 @@ priv struct ChromeBench {
     s: ravine.state.State
     fleet: ravine.presenter.Fleet
     engines: Vec<ravine.presenter.Engine>
-    toasts: Vec<str> = []
+    toasts: Vec<ravine.toasts.Toast> = []
     now_ns: i64 = 0
     awake_ns: u64 = 0
     utc_offset_s: i64 = 0

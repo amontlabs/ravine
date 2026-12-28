@@ -1088,8 +1088,8 @@ priv fn model_due_delta_ns(s: DueState, fault: DueFault) -> Option<u64> {
     let best: u64 = std.u64.MAX
     match s.toast {
         .None => {}
-        .Past => best = std.num.min(best, TOAST_FLOOR_NS.to_u64())
-        .Near => best = std.num.min(best, TOAST_FLOOR_NS.to_u64())
+        .Past => best = std.num.min(best, TOAST_FLOOR_NS)
+        .Near => best = std.num.min(best, TOAST_FLOOR_NS)
         .Far => best = std.num.min(best, 6_000_000_000u64)
     }
     match s.aging {
@@ -1191,7 +1191,7 @@ impl verify.Model<DueState, DueAct> for DueSpec {
         if !due_hover_active(s) {
             if due is .Some(d) {
                 if s.toast != .None {
-                    if d < TOAST_FLOOR_NS.to_u64() {
+                    if d < TOAST_FLOOR_NS {
                         broken.push(verify.FailureId.invariant("due_ns", .Custom("toast_busy_spin")))
                     }
                 } else {
@@ -1261,7 +1261,7 @@ priv fn due_slot_of(now: i64, ts: i64, is_toast: bool) -> DueSlot {
     if ts == std.i64.MAX { return .None }
     let d = ts.saturating_sub(now)
     if d <= 0 { return .Past }
-    let floor = if is_toast { TOAST_FLOOR_NS } else { AGING_FLOOR_NS }
+    let floor = if is_toast { TOAST_FLOOR_NS.to_i64() } else { AGING_FLOOR_NS }
     if d < floor { .Near } else { .Far }
 }
 
@@ -1297,8 +1297,10 @@ priv fn configure_due_app(mut app: App, st: DueState, clock_ns: i64, host_ns: u6
     app.lanes.to_ns = if st.axis_overdue { clock_ns - 90_000_000_000 } else { clock_ns }
     app.lanes.next_change_ns = due_slot_ns(clock_ns, st.aging, false)
     app.shown.next_change_ns = due_slot_ns(clock_ns, st.aging, false)
-    app.toasts_until_ns = due_slot_ns(clock_ns, st.toast, true)
-    app.toasts = if st.toast != .None { ["notice"] } else { [] }
+    app.toasts = ravine.toasts.Toasts.new()
+    if st.toast != .None {
+        app.toasts.shown.push(ravine.toasts.Toast { kind: .Info, words: "notice", goes_ns: due_slot_ns(host_ns.to_i64(), st.toast, true).to_u64() })
+    }
     app.overview.preview = match st.hover {
         .Idle => .Idle
         .Opening => .Opening { host: 0, computer: P_COMP, y: 120.0, since_ns: host_ns }
@@ -1373,7 +1375,7 @@ impl verify.Sut<DueState, DueAct> for DueSut {
                 }
                 // Verify real post-`take(.Due)` refresh postconditions BEFORE re-anchoring clock / fields!
                 let refresh_ok = true
-                if cur.toast != .None && (sut.app.toasts_until_ns != std.i64.MAX || !sut.app.toasts.is_empty()) {
+                if cur.toast != .None && !sut.app.toasts.shown.is_empty() {
                     refresh_ok = false
                 }
                 if cur.place == .Overview && cur.aging != .None && sut.app.lanes.next_change_ns != std.i64.MAX {
@@ -1414,7 +1416,7 @@ impl verify.Sut<DueState, DueAct> for DueSut {
             active_comp: has_active_computer(sut.app.fleet)
             has_lanes: !sut.app.lanes.lanes.is_empty()
             aging: due_slot_of(sut.app.clock.now_ns, aging_ts, false)
-            toast: due_slot_of(sut.app.clock.now_ns, sut.app.toasts_until_ns, true)
+            toast: if sut.app.toasts.due_ns() is .Some(goes) { due_slot_of(sut.app.host_ns.to_i64(), goes.to_i64(), true) } else { .None }
             hover
             axis_overdue: sut.app.clock.now_ns.saturating_sub(sut.app.lanes.to_ns) >= MINUTE
         }
@@ -1454,7 +1456,7 @@ priv fn due_output_sound(post: DueState, code: DueSut) -> bool {
     }
     // 3. Zero busy-spin invariant (no hover active):
     if post.toast != .None {
-        if due < host.saturating_add(TOAST_FLOOR_NS.to_u64()) { return false }
+        if due < host.saturating_add(TOAST_FLOOR_NS) { return false }
     } else {
         if due < host.saturating_add(AGING_FLOOR_NS.to_u64()) { return false }
     }
@@ -1643,7 +1645,8 @@ test "Wave-B Suite 3B: App.due_ns() extreme i64/u64 clock arithmetic property ch
         }
         app.lanes.lanes = if has_lanes { [ravine.parts.Lane { name: "atlas", from: 0.0, to: 1.0, lifecycle: .Running }] } else { [] }
         app.lanes.to_ns = match t.pick(4) { 0 => clock_ns, 1 => std.i64.MIN, 2 => std.i64.MAX, _ => t.draw<i64>() }
-        app.toasts_until_ns = match t.pick(4) { 0 => std.i64.MAX, 1 => clock_ns.saturating_sub(500), 2 => clock_ns.saturating_add(1_000_000), _ => t.draw<i64>() }
+        let goes_ns = match t.pick(4) { 0 => std.u64.MAX, 1 => host_ns.saturating_sub(500), 2 => host_ns.saturating_add(1_000_000), _ => t.draw<u64>() }
+        app.toasts.shown.push(ravine.toasts.Toast { kind: .Info, words: "notice", goes_ns })
         let ag = match t.pick(4) { 0 => std.i64.MAX, 1 => clock_ns.saturating_sub(500), 2 => clock_ns.saturating_add(1_000_000), _ => t.draw<i64>() }
         app.lanes.next_change_ns = ag
         app.shown.next_change_ns = ag
@@ -1656,14 +1659,14 @@ test "Wave-B Suite 3B: App.due_ns() extreme i64/u64 clock arithmetic property ch
             }
         }
         let due = app.due_ns()
-        let has_toast = app.toasts_until_ns < std.i64.MAX
+        let has_toast = goes_ns < std.u64.MAX
         let has_aging = ag < std.i64.MAX
         let has_axis = is_overview && has_lanes && active
         if !hover_on {
             if !has_toast && !has_aging && !has_axis {
                 if due != std.u64.MAX { return false }
             } else if has_toast {
-                if due < host_ns.saturating_add(TOAST_FLOOR_NS.to_u64()) { return false }
+                if due < host_ns.saturating_add(TOAST_FLOOR_NS) { return false }
             } else {
                 if due < host_ns.saturating_add(AGING_FLOOR_NS.to_u64()) { return false }
             }

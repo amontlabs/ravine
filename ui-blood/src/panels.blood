@@ -39,6 +39,8 @@ pub enum Jump {
     Live
     Receipt { host: u32, computer: u64, from: u64, to: u64 }
     TakeCheckpoint { host: u32, computer: u64 }
+    /// Starts, pauses, resumes or stops a computer. A stop asks first.
+    Power { host: u32, computer: u64, to: ravine.chrome.Power }
     Reconnect { host: u32 }
     Disabled
 }
@@ -58,37 +60,15 @@ pub struct JumpItem {
     pub score: i64 = 0
 }
 
-/// A registered recipe from `recipes_list`: its name, system, pre-formatted summary, and declared needs
-/// (pre-formatted on decode so warm frames allocate nothing, `recipe-names-its-needs`).
-pub struct Recipe {
-    pub name: str
-    pub system: str = ""
-    /// Pre-formatted single-line summary (e.g., "ubuntu-26.04 · 2 packages · 1 host"), built on decode.
-    pub says: str = ""
-    /// Pre-formatted detail strings shown when selected ("None" when empty).
-    pub packages_text: str = "None"
-    pub hosts_text: str = "None"
-    pub secrets_text: str = "None"
-}
-
-/// How far something that takes a while is.
-@derive(Copy, Eq, Show)
-pub struct Progress { pub sent: u64, pub total: u64 }
-
 /// How a link of this Mac to Ravine stands: SSH's include line, or the command line's symlink. `Blocked` when
 /// a file of the person's is in the way, which Ravine leaves alone.
 @derive(Copy, Eq, Show)
 pub enum Link { Off, On, Blocked }
 
-/// How far adding a server is. `PanelsData.add_says` holds what the check found, or why a step failed.
+/// What the arrows of the switcher are on. It names the computer and not its place in the list, which another computer
+/// that comes, goes or needs the person moves.
 @derive(Copy, Eq, Show)
-pub enum Adding { Idle, Checking, Checked, Installing, Failed }
-
-/// An extension Ravine holds. `on` is how the computer shown has it: not at all, enabled or disabled.
-pub struct Entry { pub id: str, pub name: str, pub digest: str, pub is_imported: bool, pub on: Option<bool> = .None }
-
-/// What installing the extension looked at would change: the hosts it allows and reads, and how many rules it adds.
-pub struct Detail { pub allows: Vec<str>, pub reads: Vec<str>, pub rules: u32 }
+pub enum SwitcherCursor { Computer { host: u32, computer: u64 }, NewComputer }
 
 /// What is typed and picked in the panels.
 pub struct Drafts {
@@ -100,8 +80,12 @@ pub struct Drafts {
     pub jump_scroll: f32 = 0.0
     /// How the bar over that list stands.
     pub jump_bar: ui.kit.ScrollerState = ui.kit.ScrollerState {}
-    /// The row of Switcher highlighted by Up/Down, or None until keyboard navigation starts.
-    pub switcher_cursor: Option<u64> = .None
+    /// What Jump to asks before it does it: a second Return confirms, Escape takes the question back.
+    pub confirming: Option<ravine.state.Confirm> = .None
+    /// The row of the switcher the arrows were put on. Until they were, it is the computer shown.
+    pub switcher_cursor: Option<SwitcherCursor> = .None
+    /// The title of Import, which names the computer.
+    pub import_title: str = ""
     /// What Import copies from this Mac, where it lands in the computer's home, and what goes with it: nothing
     /// that Git ignores and no env file until ticked, each time Import opens.
     pub source: str = ""
@@ -115,32 +99,18 @@ pub struct Drafts {
 /// Nothing typed and nothing picked.
 pub fn Drafts.new() -> Drafts { Drafts {} }
 
-/// What the panels read, none of it their own. `jump` holds what matches the search, best first. The fields from
-/// `recipes` on are of Servers, New computer and Extensions, which each have a module of their own: none is drawn here.
+/// What the panels read, none of it their own. `jump` holds what matches the search, best first.
 pub struct PanelsData {
     pub fleet: view ravine.presenter.Fleet
+    /// What each engine last answered.
+    pub engines: [ravine.presenter.Engine]
     /// The computer shown, which files are imported into, and its host.
     pub host: u32
     pub computer: Option<u64>
-    pub actions: view ravine.presenter.Actions
     pub drafts: view Drafts
     pub jump: [JumpItem]
     /// When the frame is drawn, on the window's clock.
     pub now_ns: u64 = 0
-    pub recipes: [Recipe]
-    pub recipe_busy: bool
-    pub recipes_error: view str
-    pub earlier_recipes_notice: view str
-    /// The Linux image an engine fetches before it sets its first computer up.
-    pub image: Option<Progress>
-    pub ssh: Link
-    pub cli: Link
-    pub adding: Adding
-    pub add_says: view str
-    /// The server Ravine is being uninstalled from: Servers cannot be left until that ends.
-    pub uninstalling: Option<u32>
-    pub catalog: [Entry]
-    pub detail: Option<view Detail>
 }
 
 @derive(Copy, Eq, Show)
@@ -157,9 +127,12 @@ pub enum Event {
     JumpBar(ui.kit.ScrollerEvent)
     /// What the pointer did on the bar of another part that scrolls.
     Bar(ravine.parts.BarEvent)
-    SwitcherCursor(u64)
-    /// Go where the row of Jump to at this place goes.
+    SwitcherCursor(SwitcherCursor)
+    /// Go where the row of Jump to at this place goes, or ask first when it ends something.
     Go(u64)
+    /// The yes to what Jump to asks, and the way back from it.
+    Confirmed
+    Unasked
     /// Where what Import copies lands.
     Dest(str)
     /// Has the caller ask the person for the file or folder to import, into `Drafts.source`: no message does that.
@@ -208,6 +181,12 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
                     if pin.action(s, host, .Call(move call)) is .Some(action) { closed.push(.Act(action)) }
                     closed
                 }
+                .Power { host, computer, to } => {
+                    let .Some(action) = power_action(s, host, computer, to) else { return [] }
+                    if ravine.state.confirm_title(s, action) is .Some(_) { return [] }
+                    closed.push(.Act(action))
+                    closed
+                }
                 .Reconnect { host } => {
                     closed.push(.Act(ravine.presenter.Action { host, do: .Reconnect }))
                     closed
@@ -215,20 +194,68 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
                 .Disabled => []
             }
         }
+        .Confirmed => {
+            let .Some(asked) = data.drafts.confirming else { return [] }
+            if !still_asks(asked, s, data.fleet, data.engines) { return [] }
+            let act = ravine.state.Msg.Act(asked.action.clone())
+            if s.overlay == .Some(.JumpTo) { [.Toggle(.JumpTo), act] } else { [act] }
+        }
         .Import { pin } => {
             let .Some(call) = import_call(data) else { return [] }
             let .Some(action) = pin.action(s, data.host, .Call(move call)) else { return [] }
             // The panel closes only when it is the one open: a message never opens it again.
             if s.overlay == .Some(.Import) { [.Act(action), .Toggle(.Import)] } else { [.Act(action)] }
         }
-        .Dest(_) | .Tick(_) | .Cursor(_) | .JumpScroll { .. } | .JumpBar(_) | .Bar(_) | .SwitcherCursor(_) | .ChooseSource | .ClearSource => []
+        .Dest(_) | .Tick(_) | .Cursor(_) | .JumpScroll { .. } | .JumpBar(_) | .Bar(_) | .SwitcherCursor(_) | .Unasked | .ChooseSource | .ClearSource => []
     }
 }
 
-/// The import Import asks for, or none while something of it is not set: it copies only into a computer of this Mac.
+/// What `e` has to ask before it does anything: a row of Jump to that ends something. Read it from the same `data` as
+/// `Event.msgs`, which then gives nothing.
+pub fn Event.asks(e: Event, s: ravine.state.State, data: PanelsData) -> Option<ravine.state.Confirm> {
+    let .Go(at) = e else { return .None }
+    if at >= data.jump.len() || data.jump[at].is_disabled { return .None }
+    let .Power { host, computer, to } = data.jump[at].go else { return .None }
+    let action = power_action(s, host, computer, to)?
+    let title = ravine.state.confirm_title(s, action)?
+    .Some(ravine.state.Confirm { title, action })
+}
+
+/// `to` asked of a computer, in the history its host is in now.
+priv fn power_action(s: ravine.state.State, host: u32, computer: u64, to: ravine.chrome.Power) -> Option<ravine.presenter.Action> {
+    ravine.state.Pin.of(s, host).action(s, host, .Call(.Computers(to.call(computer))))
+}
+
+/// Whether what Jump to asks can still be done: its computer is the one shown, in the history it was asked in, and can
+/// be stopped.
+priv fn still_asks(asked: ravine.state.Confirm, s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine]) -> bool {
+    let .Call(.Computers(.Stop(of))) = asked.action.do else { return false }
+    let asked_of = ravine.state.Place.Workspace { host: asked.action.host, computer: of.computer }
+    if s.place != asked_of { return false }
+    if !ravine.state.holds(s, asked.action) { return false }
+    let .Some((host, c)) = computer_of(fleet, asked.action.host, of.computer) else { return false }
+    ravine.chrome.takes_power(host, c, engines, .Stop)
+}
+
+/// The computer `id` of the host numbered `index`, and that host.
+priv fn computer_of(fleet: ravine.presenter.Fleet, index: u32, id: u64) -> Option<(view ravine.presenter.FleetHost, view ravine.presenter.FleetComputer)> {
+    for host in fleet.hosts {
+        if host.index != index { continue }
+        for c in host.computers { if c.id == id { return .Some((host, c)) } }
+    }
+    .None
+}
+
+/// Whether files of this Mac can be copied into the computer `c` of `host` now: one of this Mac, that runs, with nothing
+/// under way on it.
+pub fn takes_files(host: ravine.presenter.FleetHost, c: ravine.presenter.FleetComputer, engines: [ravine.presenter.Engine]) -> bool {
+    host.name is .None && ravine.chrome.takes_power(host, c, engines, .Pause)
+}
+
+/// The import Import asks for, or none while something of it is not set or its computer takes no files.
 priv fn import_call(data: PanelsData) -> Option<ravine.presenter.Call> {
     let d = data.drafts
-    if server_name(data.fleet, data.host) is .Some(_) { return .None }
+    if !can_import(data) { return .None }
     if d.source.is_empty() || !dest_problem(d.dest).is_empty() { return .None }
     let spec = ravine.presenter.ImportSpec {
         source: d.source.clone(), dest: d.dest.clone(), include_ignored: d.include_ignored
@@ -237,10 +264,16 @@ priv fn import_call(data: PanelsData) -> Option<ravine.presenter.Call> {
     .Some(.Computers(.Import(ravine.presenter.ImportFiles { computer: data.computer?, spec })))
 }
 
+/// Whether the computer shown takes files now.
+priv fn can_import(data: PanelsData) -> bool {
+    let .Some(id) = data.computer else { return false }
+    computer_of(data.fleet, data.host, id) is .Some((host, c)) && takes_files(host, c, data.engines)
+}
+
 /// Takes a change of what is typed or picked, and empties Import once its request was `sent`: one that asked
-/// nothing keeps what was typed in it. Call it after `Event.msgs`, which reads the drafts as they were drawn,
-/// with whether that gave any message, then `settle`.
-pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool) {
+/// nothing keeps what was typed in it. Call it after `Event.msgs` and `Event.asks`, which read the drafts as they were
+/// drawn, with whether the first gave any message and with what the second gave, then `settle`.
+pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool, move asks: Option<ravine.state.Confirm>) {
     match e {
         .Dest(text) => { d.dest = text.clone(); d.dest_edited = !d.dest.is_empty() }
         .Tick(.IncludeIgnored) => d.include_ignored = !d.include_ignored
@@ -257,15 +290,23 @@ pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool) {
         .JumpBar(did) => if d.jump_bar.apply(did) is .Some(y) { d.jump_scroll = ui.nonneg_f32(y) }
         .SwitcherCursor(at) => d.switcher_cursor = .Some(at)
         // What is typed in Jump to lists other things: Return opens the best match of them.
-        .State(.Search(_)) | .Go(_) => {
-            d.cursor = 0
-            d.cursor_moved = false
-            d.jump_scroll = 0.0
-        }
+        .State(.Search(_)) => d.restart_jump()
+        // The list is as it was once a question is taken back.
+        .Go(_) => if asks is .Some(_) { d.confirming = move asks } else { d.restart_jump() }
+        .Confirmed => if sent { d.restart_jump() } else { d.confirming = .None }
+        .Unasked => d.confirming = .None
         .ClearSource => forget_source(mut d)
         .Import { .. } => if sent { forget_source(mut d) }
         .ChooseSource | .State(_) | .Bar(_) => {}
     }
+}
+
+/// Jump to as it is before an arrow was pressed or anything picked.
+pub fn Drafts.restart_jump(mut d: Drafts) {
+    d.cursor = 0
+    d.cursor_moved = false
+    d.jump_scroll = 0.0
+    d.confirming = .None
 }
 
 priv fn forget_source(mut d: Drafts) {
@@ -274,26 +315,24 @@ priv fn forget_source(mut d: Drafts) {
     d.dest_edited = false
 }
 
-/// Keeps the drafts true to the window: call it once the state took what an event asked. Import opens with
+/// Keeps the drafts true to the window and to the fleet: call it once the state took what an event asked, and when a
+/// computer changed. A question that can no longer be answered is not asked again once it could be. Import opens with
 /// nothing ticked that sends more than the person chose.
-pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State) {
+pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine]) {
     if s.overlay != .Some(.JumpTo) {
-        d.cursor = 0
-        d.cursor_moved = false
-        d.jump_scroll = 0.0
+        d.restart_jump()
         d.jump_bar.reset()
     }
+    if d.confirming is .Some(asked) && !still_asks(asked, s, fleet, engines) { d.confirming = .None }
     if s.overlay != .Some(.Switcher) { d.switcher_cursor = .None }
     if s.overlay != .Some(.Import) {
         d.include_ignored = false
         d.include_env = false
+        d.import_title = ""
+    } else if s.place is .Workspace { host, computer } {
+        let title = "${ravine.copy.IMPORTS_TITLE} · ${s.computer_name(host, computer)}"
+        if d.import_title != title { d.import_title = move title }
     }
-}
-
-/// The name of the server numbered `index`, when the window follows one.
-priv fn server_name(fleet: ravine.presenter.Fleet, index: u32) -> Option<view str> {
-    for host in fleet.hosts { if host.index == index { if host.name is .Some(name) { return .Some(name) } } }
-    .None
 }
 
 /// Why files cannot land at `dest` in a computer's home, in the words of `ravine.copy`. Empty when they can.
@@ -324,7 +363,11 @@ priv const JUMP_LIST_MAX: f32 = 460.0
 /// Jump to, the switcher or Import, when the window's state says it is open. Escape and a click beside the card close it.
 pub fn draw_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     match s.overlay {
-        .Some(.JumpTo) => ravine.parts.floating(mut v, "jump", "Jump to", JUMP_WIDTH, look, send(.State(.Escape))) { mut v => draw_jump(mut v, s, data, look, send) }
+        .Some(.JumpTo) => {
+            // Escape takes back what is asked before it closes the panel.
+            let back: Event = if data.drafts.confirming is .Some(_) { .Unasked } else { .State(.Escape) }
+            ravine.parts.floating(mut v, "jump", "Jump to", JUMP_WIDTH, look, send(move back)) { mut v => draw_jump(mut v, s, data, look, send) }
+        }
         .Some(.Switcher) => ravine.parts.floating(mut v, "switcher", "Computers", WIDTH, look, send(.State(.Escape))) { mut v => draw_switcher(mut v, s, data, look, send) }
         .Some(.Import) => ravine.parts.floating(mut v, "import", "Import files", WIDTH, look, send(.State(.Escape))) { mut v => draw_import(mut v, s, data, look, send) }
         .Some(.NewComputer) | .Some(.Servers) | .Some(.Extensions) | .Some(.QuitConfirm) | .None => {}
@@ -335,11 +378,17 @@ priv fn title<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts.Look) {
     v.text("title", text, ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_TITLE, look.label_face))
 }
 
-/// The title of a card and the button that closes it, which Return presses too while the keyboard is on it.
-priv fn modal_head<Msg: std.Clone>(mut v: ui.View<Msg>, text: str, move close: Msg, look: ravine.parts.Look) {
-    v.row("head", ui.Box { align: .Center }) { mut v =>
-        title(mut v, text, look)
-        v.spacer("room", .Fill, .Fixed(0.0))
+/// The title of a card, how many it lists when it lists any, and the button that closes it, which Return presses too
+/// while the keyboard is on it.
+priv fn modal_head<Msg: std.Clone>(mut v: ui.View<Msg>, text: str, count: Option<u64>, move close: Msg, look: ravine.parts.Look) {
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if count is .Some(n) {
+            title(mut v, text, look)
+            v.text("count", "$n", ravine.parts.ink(mut v, look.palette.ink3, ravine.theme.FONT_SIZE_MICRO, look.mono_face))
+            v.spacer("room", .Fill, .Fixed(0.0))
+        } else {
+            ravine.parts.text_line(mut v, "title", text, ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face), look.palette.ink, .End)
+        }
         ravine.parts.close_button_first(mut v, "close", "Close", "", move close, look)
         ravine.parts.tip(mut v, "close", "Close (esc)", look)
     }
@@ -519,6 +568,10 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
         ravine.parts.optical_key_first(mut v, "esc", "esc", "Close Jump to", send(.State(.Escape)), look)
     }
     ravine.parts.rule(mut v, "sep", p.line_on_e2)
+    if data.drafts.confirming is .Some(asked) {
+        draw_question(mut v, asked, look, send)
+        return
+    }
     v.key(.Enter, ui.Mods {}, send(.Go(cursor)))
     v.key(.Down, ui.Mods {}, send(.Cursor(jump_next(data.jump, cursor))))
     v.key(.Up, ui.Mods {}, send(.Cursor(jump_prev(data.jump, cursor))))
@@ -599,11 +652,29 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
     }
 }
 
+/// What Jump to asks in place of its list, before it ends anything: what it would do, what that costs, and both answers.
+/// The keyboard stays in the field: Return says yes there, and typing goes back to the list.
+priv fn draw_question<Msg: std.Clone>(mut v: ui.View<Msg>, asked: ravine.state.Confirm, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    v.key(.Enter, ui.Mods {}, send(.Confirmed))
+    v.col("confirm", ui.Box { gap: 10.0 }) { mut v =>
+        ravine.parts.text_line(mut v, "title", asked.title, ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face), p.ink, .Middle)
+        v.text_box("why", ravine.copy.CONSEQUENCES_STOP, .Fill, .Hug, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face))
+        v.row("answers", keys()) { mut v =>
+            ravine.parts.optical_key_first(mut v, "cancel", "Cancel", "Cancel", send(.Unasked), look)
+            ravine.parts.optical_button(mut v, "yes", "Stop", .Danger, .Ready, send(.Confirmed), look)
+        }
+    }
+}
+
 /// The part of the switcher that scrolls, in the window whose id is `window`.
 pub fn switcher_list(window: ui.Id) -> ui.Id { window.child("switcher").child("middle").child("card").child("list").child("scroll") }
 
 /// How tall each row of the switcher is.
 pub const SWITCHER_ROW: f32 = ROW
+
+/// The weight an SF Symbol is drawn at beside words.
+priv const SYMBOL_MEDIUM: u8 = 5
 
 /// What the row of a computer says of it in full: its state, its network, and what of it needs the person.
 priv fn joined_state(c: ravine.presenter.FleetComputer, status: str) -> str {
@@ -616,63 +687,187 @@ priv fn joined_state(c: ravine.presenter.FleetComputer, status: str) -> str {
     out
 }
 
-/// Every computer the window follows, and a dashed row for one that is being set up.
-priv fn draw_switcher<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    v.identify("ravine.switcher.list")
-    let p = look.palette
-    let (total, active_ix): (u64, u64) = (0, 0)
-    for host in data.fleet.hosts {
-        if !host.is_followed { continue }
-        for c in host.computers {
-            let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
-            if s.place == place { active_ix = total }
-            total += 1
-        }
-    }
-    modal_head(mut v, "Computers", send(.State(.Escape)), look)
-    if total > 0 {
-        let last = total - 1
-        let cursor = std.num.min(data.drafts.switcher_cursor ?? active_ix, last)
-        let (ix, target): (u64, Option<ravine.state.Place>) = (0, .None)
-        for host in data.fleet.hosts {
+/// Whether a computer needs the person: something waits for an answer, or its record has a gap near the end or is damaged.
+priv fn is_flagged(c: ravine.presenter.FleetComputer) -> bool {
+    c.waiting_asks > 0 || c.waiting_links > 0 || (c.has_gap ?? false) || c.integrity() == .Damaged
+}
+
+/// Where the row of a computer is in the switcher, from its top. None when it is not listed.
+pub fn switcher_row(fleet: ravine.presenter.Fleet, of: SwitcherCursor) -> Option<u64> {
+    let ix: u64 = 0
+    for flagged in [true, false] {
+        for host in fleet.hosts {
             if !host.is_followed { continue }
             for c in host.computers {
-                if ix == cursor { target = .Some(.Workspace { host: host.index, computer: c.id }) }
+                if is_flagged(c) != flagged { continue }
+                let row = SwitcherCursor.Computer { host: host.index, computer: c.id }
+                if of == row { return .Some(ix) }
                 ix += 1
             }
         }
-        v.key(.Down, ui.Mods {}, send(.SwitcherCursor(std.num.min(cursor + 1, last))))
-        v.key(.Up, ui.Mods {}, send(.SwitcherCursor(cursor.saturating_sub(1))))
-        if target is .Some(place) { v.key(.Enter, ui.Mods {}, send(.State(.Open(place)))) }
     }
+    .None
+}
+
+/// The rows of the switcher the keyboard can reach: how many computers there are, the row it is on, and the ones Up and
+/// Down go to. They stop at both ends. From no row, which is where the arrows are once their computer is gone, Down goes
+/// to the first and Up to the last.
+priv struct Reach { computers: u64 = 0, at: Option<SwitcherCursor> = .None, up: SwitcherCursor = .NewComputer, down: SwitcherCursor = .NewComputer }
+
+priv fn reach(fleet: ravine.presenter.Fleet, picked: Option<SwitcherCursor>) -> Reach {
+    let out = Reach {}
+    let (first, last): (Option<SwitcherCursor>, Option<SwitcherCursor>) = (.None, .None)
+    for flagged in [true, false] {
+        for host in fleet.hosts {
+            if !host.is_followed { continue }
+            for c in host.computers {
+                if is_flagged(c) != flagged { continue }
+                let row = SwitcherCursor.Computer { host: host.index, computer: c.id }
+                if out.at is .Some(_) && out.at == last { out.down = row }
+                if picked == .Some(row) {
+                    out.at = .Some(row)
+                    out.up = last ?? row
+                }
+                if first is .None { first = .Some(row) }
+                last = .Some(row)
+                out.computers += 1
+            }
+        }
+    }
+    if picked == .Some(.NewComputer) {
+        out.at = picked
+        out.up = last ?? .NewComputer
+    }
+    if out.at is .None { out.down = first ?? .NewComputer }
+    out
+}
+
+/// Every computer the window follows, those that need the person first, then the ones being made, then the way to a new
+/// one. The arrows move along the computers and the last row, and Return opens the one they are on.
+priv fn draw_switcher<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    v.identify("ravine.switcher.list")
+    let p = look.palette
+    let shown: Option<SwitcherCursor> = if s.place is .Workspace { host, computer } { .Some(.Computer { host, computer }) } else { .None }
+    let rows = reach(data.fleet, if data.drafts.switcher_cursor is .Some(at) { .Some(at) } else { shown })
+    modal_head(mut v, "Computers", .Some(rows.computers), send(.State(.Escape)), look)
+    v.key(.Down, ui.Mods {}, send(.SwitcherCursor(rows.down)))
+    v.key(.Up, ui.Mods {}, send(.SwitcherCursor(rows.up)))
+    match rows.at {
+        .Some(.Computer { host, computer }) => v.key(.Enter, ui.Mods {}, send(.State(.Open(.Workspace { host, computer }))))
+        .Some(.NewComputer) => v.key(.Enter, ui.Mods {}, send(.State(.Toggle(.NewComputer))))
+        .None => {}
+    }
+    let items = items_of(mut v, look)
     v.stack("list", ui.Box {}) { mut v =>
         v.scroll("scroll", ui.Box { max_h: LIST }) { mut v =>
-            let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
-            let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-            let items = items_of(mut v, look)
-            let ix: u64 = 0
-            for host in data.fleet.hosts {
-                if !host.is_followed { continue }
-                for c in host.computers {
-                    let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
-                    let is_picked = if data.drafts.switcher_cursor is .Some(cur) { ix == std.num.min(cur, total.saturating_sub(1)) } else { s.place == place }
-                    let status = if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) }
-                    let at = (host.index.to_u64() << 32) | c.id
-                    item(mut v, "computer", at, c.name, status, is_picked, items, send(.State(.Open(place)))) { mut v =>
-                        ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
-                        v.text("name", c.name, name)
-                        v.text_box("state", status, .Fill, .Hug, quiet)
+            for flagged in [true, false] {
+                for host in data.fleet.hosts {
+                    if !host.is_followed { continue }
+                    for c in host.computers {
+                        if is_flagged(c) != flagged { continue }
+                        let row = SwitcherCursor.Computer { host: host.index, computer: c.id }
+                        draw_peer(mut v, host, c, rows.at == .Some(row), shown == .Some(row), items, look, send)
                     }
-                    let row = v.scope_id().child("computer").index(at)
-                    if v.hover_within(row) { ravine.parts.tip_of(mut v, row, joined_state(c, status), look) }
-                    ix += 1
                 }
             }
-            if (data.actions.under_way.any { a => a.key.what == .NewComputer }) {
-                ravine.parts.ghost_row(mut v, "setting-up", ravine.copy.PROGRESS_SET_UP, INNER, look)
+            for host in data.fleet.hosts {
+                if !host.is_followed { continue }
+                let .Some(engine) = ravine.presenter.engine_of(data.engines, host.index) else { continue }
+                for action in engine.actions.under_way {
+                    if action.key.what == .NewComputer { draw_made(mut v, s, host.index, action, look) }
+                }
             }
         }
         ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
+    }
+    ravine.parts.rule(mut v, "sep", p.line_on_e2)
+    v.stack("new", ui.Box { h: .Fixed(ROW) }) { mut v =>
+        let is_on = rows.at == .Some(.NewComputer)
+        v.button_box("pick", "New computer", .Fill, .Fill, if is_on { items.picked } else { items.plain }, send(.State(.Toggle(.NewComputer))))
+        v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.system_symbol("plus", "plus", 18.0, 10.0, SYMBOL_MEDIUM, .Color(p.ink2))
+            v.text("name", "New computer…", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face))
+            v.spacer("room", .Fill, .Fixed(0.0))
+            v.text("keys", "⌘N", ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.mono_face))
+        }
+    }
+}
+
+/// What a row of a list has across inside its margins, past the mark that leads it.
+priv const PEER_ROOM: f32 = INNER - 16.0 - 18.0 - 8.0
+
+/// The row of a computer: its aperture, its name, the state and network it is in, and what of it needs the person.
+priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, host: ravine.presenter.FleetHost, c: ravine.presenter.FleetComputer, is_on: bool, is_shown: bool, items: Items, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let is_live = host.phase == .Live
+    let status = if is_live { ravine.parts.state_word(c) } else { ravine.copy.STATE_WORDS_NOT_OBSERVED }
+    // The aperture beside it already says that the computer is paused.
+    let short = if is_live && c.state == .Paused {
+        match c.pause_cause {
+            .Some(.DiskFull) => ravine.copy.STATE_WORDS_DISK_FULL
+            .Some(.DiskFailed) => ravine.copy.STATE_WORDS_DISK_FAILED
+            .None => status
+        }
+    } else { status }
+    let mode = match c.network_mode { .Closed => " · closed", .Limited => " · limited", .Open => " · open" }
+    let waiting = c.waiting_asks + c.waiting_links
+    let (has_gap, is_damaged) = (c.has_gap ?? false, c.integrity() == .Damaged)
+    let at = (host.index.to_u64() << 32) | c.id
+    let go = ravine.state.Place.Workspace { host: host.index, computer: c.id }
+    item(mut v, "computer", at, c.name, status, is_on, items, send(.State(.Open(go)))) { mut v =>
+        let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, if is_shown { look.label_face } else { look.text_face })
+        let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        let marks: f32 = 0.0
+        if waiting > 0 { marks += jump_badge_width(mut v, "$waiting", look) + 8.0 }
+        if has_gap { marks += jump_badge_width(mut v, "gap", look) + 8.0 }
+        if is_damaged { marks += jump_badge_width(mut v, "!", look) + 8.0 }
+        let small = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        let says = std.f32.ceil(v.measure_text(short, small)) + std.f32.ceil(v.measure_text(mode, small)) + 2.0
+        let face = v.lookup_style(name).font
+        let name_w = std.num.min<f32>(std.f32.ceil(v.measure_text(c.name, face)) + 2.0, ui.nonneg_f32(PEER_ROOM - marks - says - 16.0))
+        ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
+        ravine.parts.cut_text(mut v, "name", c.name, name_w, name)
+        v.row("says", ui.Box { w: .Hug, align: .Center }) { mut v =>
+            v.text("state", short, quiet)
+            v.text("mode", mode, quiet)
+        }
+        v.spacer("room", .Fill, .Fixed(0.0))
+        if waiting > 0 { ravine.parts.optical_badge(mut v, "waiting", "$waiting", .Waiting, look) }
+        if has_gap { ravine.parts.optical_badge(mut v, "gap", "gap", .Waiting, look) }
+        if is_damaged { ravine.parts.optical_badge(mut v, "damaged", "!", .Damaged, look) }
+    }
+    let row = v.scope_id().child("computer").index(at)
+    if v.hover_within(row) { ravine.parts.tip_of(mut v, row, joined_state(c, status), look) }
+}
+
+/// A computer that is not there yet: its outline is dashed until the engine has made it. A fork names what it is made from.
+priv fn draw_made<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, host: u32, action: ravine.presenter.ActionRow, look: ravine.parts.Look) {
+    let p = look.palette
+    let height = ravine.theme.LAYOUT_ROW_HEIGHT
+    v.stack_at("made", action.id, ui.Box { h: .Fixed(height) }) { mut v =>
+        ravine.parts.ghost_knob(mut v, "outline", ui.Rect.new(0.0, 0.0, INNER, height), ravine.theme.RADIUS_CONTROL, look)
+        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            let small = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+            ravine.parts.cut_text(mut v, "name", action.key.name, std.num.min<f32>(std.f32.ceil(v.measure_text(action.key.name, v.lookup_style(small).font)) + 2.0, 140.0), small)
+            let progress = if action.forks() is .Some((source, checkpoint)) {
+                v.row("from", ui.Box { align: .Center }) { mut v =>
+                    v.text("of", "fork of ", small)
+                    let name = s.computer_name(host, source)
+                    if name.is_empty() { v.text("source", "#$source", small) } else {
+                        ravine.parts.cut_text(mut v, "source", name, std.num.min<f32>(std.f32.ceil(v.measure_text(name, v.lookup_style(small).font)) + 2.0, 100.0), small)
+                    }
+                    v.text("at", " #$checkpoint", small)
+                    v.spacer("room", .Fill, .Fixed(0.0))
+                }
+                "Forking…"
+            } else {
+                v.text_box("from", "new", .Fill, .Hug, small)
+                "Setting up computer…"
+            }
+            v.text("progress", progress, small)
+        }
     }
 }
 
@@ -684,9 +879,10 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
     let d = data.drafts
     let (source_is_set, ignored, env, https) = (!d.source.is_empty(), d.include_ignored, d.include_env, d.https_remotes)
     let problem = if source_is_set { dest_problem(d.dest) } else { "" }
-    let is_ready = source_is_set && problem.is_empty() && data.computer is .Some(_)
+    let is_ready = source_is_set && problem.is_empty() && can_import(data)
     let submit = Event.Import { pin: ravine.state.Pin.of(s, data.host) }
-    modal_head(mut v, ravine.copy.IMPORTS_TITLE, send(.State(.Escape)), look)
+    let title: view str = if d.import_title.is_empty() { ravine.copy.IMPORTS_TITLE } else { d.import_title }
+    modal_head(mut v, title, .None, send(.State(.Escape)), look)
     v.row("from", ui.Box { gap: 8.0, align: .Center }) { mut v =>
         v.text("caption", ravine.copy.IMPORTS_FROM, quiet)
         let source: view str = if source_is_set { data.drafts.source } else { ravine.copy.IMPORTS_CHOOSE_WHY }
@@ -704,7 +900,13 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
         ravine.parts.tip(mut v, "choose", ravine.copy.IMPORTS_CHOOSE_WHY, look)
     }
     let enter: Option<Msg> = if is_ready { .Some(send(submit.clone())) } else { .None }
-    ravine.parts.field_with(mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.dest, source_is_set, move enter, look, "ravine.panel.import.destField") { move text => send(.Dest(text)) }
+    v.row("to", ui.Box { gap: 6.0, align: .End }) { mut v =>
+        v.text_box("home", ravine.copy.IMPORTS_HOME, .Hug, .Fixed(ravine.parts.FIELD_HEIGHT), v.style(ui.Style {
+            color: .Some(p.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face), pad: ui.Insets.xy(0.0, 5.0)
+        }))
+        v.decorative()
+        ravine.parts.field_with(mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.dest, source_is_set, move enter, look, "ravine.panel.import.destField") { move text => send(.Dest(text)) }
+    }
     if !problem.is_empty() { v.text_box("problem", problem, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face)) }
     if source_is_set {
         ravine.parts.optical_toggle_id(mut v, "ignored", ravine.copy.IMPORTS_IGNORED, "", INNER, ravine.parts.Setting { done: ignored, sent: ignored }, "ravine.panel.import.includeIgnored", send(.Tick(.IncludeIgnored)), look)

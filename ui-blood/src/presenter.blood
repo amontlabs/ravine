@@ -1665,6 +1665,9 @@ pub struct ActionRow {
     pub call: str
     pub phase: ActionPhase, pub op: Option<u64> = .None, pub guest_port: Option<u16> = .None
     pub host: Option<str> = .None, pub end: Option<ActionEnd> = .None, pub code: i32 = 0, pub is_past: bool = false
+    /// What the engine answered once it took the call, as JSON. Empty until then.
+    @std.Json(raw: true, omit_empty: true)
+    pub accepted: str = ""
 }
 
 @derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
@@ -1747,6 +1750,28 @@ pub fn ActionRow.sends(a: ActionRow, kind: str) -> bool {
     } catch { std.json.Bad { .. } => false }
 }
 
+/// The computer a fork under way is made from and the checkpoint it starts at. None for any other call.
+pub fn ActionRow.forks(a: ActionRow) -> Option<(u64, u64)> {
+    if !a.sends("fork") { return .None }
+    try {
+        let fork = std.json.Cursor.new(a.call).field("data")?.field("data")?
+        .Some((fork.field("computer")?.as_u64()?, fork.field("checkpoint")?.as_u64()?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// The placeholder a computer sees in place of a secret, as the engine gave it for this call, and the secret's name when it
+/// gave that too. None for a call that gives none.
+pub fn ActionRow.placeholder(a: ActionRow) -> Option<(Option<str>, str)> {
+    if a.accepted.is_empty() { return .None }
+    try {
+        let accepted = std.json.Cursor.new(a.accepted)
+        if accepted.field("kind")?.as_str()? != "attachment" { return .None }
+        let data = accepted.field("data")?
+        let name: Option<str> = try { .Some(data.field("name")?.as_str()?) } catch { std.json.Bad { .. } => .None }
+        .Some((name, data.field("placeholder")?.as_str()?))
+    } catch { std.json.Bad { .. } => .None }
+}
+
 /// The network mode that a change of it under way asks for.
 pub fn ActionRow.asks_mode(a: ActionRow) -> Option<NetworkMode> {
     try {
@@ -1757,6 +1782,11 @@ pub fn ActionRow.asks_mode(a: ActionRow) -> Option<NetworkMode> {
 
 /// What one host's engine last answered: its state, what is under way on it, and its History.
 pub struct Engine { pub host: u32, pub projection: Projection, pub actions: Actions, pub history: HistoryRows }
+
+/// Whether something is under way on `computer`: what this window asked, or an operation of the engine's own.
+pub fn Engine.is_at_work_on(e: Engine, computer: u64) -> bool {
+    e.actions.is_under_way(.Computer, computer, 0) || (e.projection.computer(computer) is .Some(row) && row.op is .Some(_))
+}
 
 /// The engine of `host` among those read.
 pub fn engine_of(engines: [Engine], host: u32) -> Option<view Engine> {

@@ -166,6 +166,8 @@ priv struct FakePresenter {
     priv hold_preview_key: bool = false
     /// When true, adds an in-flight `.Computer` action on host 0 computer 7 (for `TOPIC_ACTIONS` tests).
     priv computer_busy: bool = false
+    /// Computer 7 is paused because the disk under it is full.
+    priv is_disk_full: bool = false
     /// Keeps new `Local` jobs in `UnderWay` until `release_local_jobs()` is called.
     priv hold_local_jobs: bool = false
     /// The jobs asked for and not read yet.
@@ -596,6 +598,9 @@ pub service PresenterApi.FakeControl {
     fn release_preview_key()
     /// Toggles an in-flight `.Computer` action on host 0 computer 7 and raises only `TOPIC_ACTIONS`.
     fn set_computer_busy(busy: bool)
+    /// Pauses computer 7 because the disk under it is full, or has it run again, and raises `TOPIC_FLEET` and
+    /// `TOPIC_PROJECTION`.
+    fn set_disk_full(is_full: bool)
     /// Keeps new `Local` jobs in `UnderWay` until `release_local_jobs()` is called.
     fn hold_local_jobs(hold: bool)
     /// Marks all held `Local` jobs as `Ended` and raises `TOPIC_JOBS`.
@@ -706,6 +711,12 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
                 if job.what == .PreviewKey && job.state != .Ended { job.state = .Ended }
             }
             s.moved(TOPIC_JOBS)
+        }
+    }
+    fn set_disk_full(is_full: bool) {
+        state.with_mutex { s =>
+            s.is_disk_full = is_full
+            s.moved(TOPIC_FLEET | TOPIC_PROJECTION)
         }
     }
     fn set_computer_busy(busy: bool) {
@@ -864,7 +875,16 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             )
         }
         let answer = fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?
-        let (computer, image, ended) = state.with_mutex { s => (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone()) }
+        let (computer, image, ended, is_disk_full) = state.with_mutex { s => (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone(), s.is_disk_full) }
+        if is_disk_full {
+            let runs = "\"name\":\"api-refactor\",\"state\":\"running\""
+            let paused = "\"name\":\"api-refactor\",\"state\":\"paused\",\"pause_cause\":\"disk_full\""
+            if q is .Fleet { answer = std.text.replace(answer, runs, paused) }
+            if q is .Projection(of) && of.host == 0 {
+                answer = std.text.replace(answer, runs, "\"name\":\"api-refactor\",\"state\":\"paused\"")
+                answer = std.text.replace(answer, "\"ask_revision\":4,\"services\":[],\"pause_cause\":null", "\"ask_revision\":4,\"services\":[],\"pause_cause\":\"disk_full\"")
+            }
+        }
         if q is .Fleet {
             if computer is .Some(raw) { answer = std.text.replace(answer, "\"damaged_above\":7}]", "\"damaged_above\":7},$raw]") }
             if !image.is_empty() { answer = std.text.replace(answer, "{\"v\":10,\"hosts\":", "{\"v\":10,\"image\":$image,\"hosts\":") }
@@ -1076,7 +1096,8 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
     }
     fn open_events() -> i32 {
         note(state, "open_events")
-        3
+        // Nothing here wakes the window: a test says when the Mac has something to tell.
+        -1
     }
     fn set_menus(menus: Menus) {
         let listed: Vec<str> = ["${computer.id}:${computer.name}" for computer in menus.computers]
