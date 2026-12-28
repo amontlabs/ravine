@@ -188,6 +188,8 @@ priv const FRESH_ROWS: [Rows; 4] =
 
 pub struct State {
     pub place: Place = .Overview
+    /// The host whose secrets Overview shows and where it makes a computer: the last one something was opened on.
+    pub overview_host: u32 = 0
     pub lens: ravine.presenter.Lens = .Record
     pub span: Span = .Live
     /// By lens, in `Lens`'s order.
@@ -239,6 +241,8 @@ pub struct State {
     pub computers: Vec<ComputerSeen> = []
     /// Computers of this Mac that are not stopped and operations under way on it, as the fleet last said.
     pub active: u32 = 0
+    /// The names of those computers, for the question a quit asks: the first few, then how many more there are.
+    pub active_names: str = ""
     /// Whether a recipe setup command is currently running locally (factored into `QuitPolicy` active checks).
     pub active_recipe: bool = false
     /// Whether `Effect.StopRecipe` has already been emitted for the current quit stop sequence.
@@ -259,6 +263,8 @@ pub struct State {
 
 pub enum Msg {
     Open(Place)
+    /// Shows Overview, with what it shows of one host being of this one.
+    OpenHost(u32)
     Lens(ravine.presenter.Lens)
     /// A receipt that ends at no checkpoint, or where it starts, is none.
     Span(Span)
@@ -617,6 +623,7 @@ priv fn open(mut s: State, place: Place) -> Vec<Effect> {
 priv fn arrive(mut s: State, place: Place) {
     let back = s.kept.remove(place) ?? Kept { lens: .Record, span: .Live, rows: FRESH_ROWS, dock: .None }
     s.place = place
+    if place is .Workspace { host, .. } { s.overview_host = host }
     s.lens = back.lens
     s.span = back.span
     s.rows = back.rows
@@ -720,6 +727,9 @@ priv fn forget(mut s: State, host: u32) {
     if of_host(s.place, host) { arrive(mut s, .Overview) }
 }
 
+/// How many active computers the question a quit asks names before it counts the others.
+priv const QUIT_NAMES: u64 = 3
+
 /// Takes what the fleet says now: the history of each host, its computers, and what a quit waits for.
 priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     let followed: Vec<u32> = [host.host for host in hosts]
@@ -733,9 +743,12 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     // still drop any stale confirm, ask standing, or open ask belonging to an unfollowed host.
     if s.confirm is .Some(confirm) && !followed.contains(confirm.action.host) { s.confirm = .None }
     s.asks.retain { standing => followed.contains(standing.key.host) }
+    if !followed.contains(s.overview_host) { s.overview_host = 0 }
     if s.ask_read is .Some(read) && !followed.contains(read.host) { s.ask_read = .None }
     let was = std.mem.take(mut s.computers)
     let active: u32 = 0
+    let named: u64 = 0
+    s.active_names = ""
     s.locals = []
     s.unreached = []
     for host in hosts {
@@ -754,9 +767,17 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
         if host.is_local {
             s.locals.push(host.host)
             active += host.operations
-            for i in from..s.computers.len() { if s.computers[i].state != .Stopped { active += 1 } }
+            for i in from..s.computers.len() {
+                if s.computers[i].state == .Stopped { continue }
+                active += 1
+                named += 1
+                if named > QUIT_NAMES { continue }
+                if named > 1 { s.active_names.push(", ") }
+                s.active_names.push(s.computers[i].name)
+            }
         }
     }
+    if named > QUIT_NAMES { s.active_names.push(" and ${named - QUIT_NAMES} more") }
     s.active = active
     s.is_connected = !s.locals.is_empty() && s.locals.all { host => !s.unreached.contains(host) }
     for place in s.kept.keys() { if !has(s.computers, place) { let _ = s.kept.remove(place) } }
@@ -973,6 +994,10 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
     let in_computer = s.place != .Overview
     match move msg {
         .Open(place) => return open(mut s, place)
+        .OpenHost(host) => {
+            if !s.uninstalling { s.overview_host = host }
+            return open(mut s, .Overview)
+        }
         .Lens(lens) => if in_computer { s.lens = lens }
         .Span(span) => {
             let is_none = span is .Receipt { from, to } && (to == 0 || from == to)
@@ -1107,6 +1132,9 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
     []
 }
 
+/// The host of what is shown.
+pub fn State.host(s: State) -> u32 { match s.place { .Workspace { host, .. } => host, .Overview => s.overview_host } }
+
 /// Resolved `(host, optional computer)` targeted by the Extensions overlay:
 /// explicit `s.extension_computer` if still present, else active workspace computer if still present,
 /// else first followed computer in `s.computers`, else `(active_host, .None)`.
@@ -1120,15 +1148,14 @@ pub fn State.extension_target(s: State) -> (u32, Option<u64>) {
     if !s.computers.is_empty() {
         return (s.computers[0].host, .Some(s.computers[0].id))
     }
-    let fallback_host: u32 = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
-    (fallback_host, .None)
+    (s.host(), .None)
 }
 
 /// What the presenter is told to keep fresh: the computer and the lens shown, the receipt read, the
 /// line looked at, and what the docks read beside. Overview has the record of every computer that runs
 /// read on, and so does the deck.
 pub fn State.view(s: State) -> ravine.presenter.View {
-    let place_host: u32 = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
+    let place_host = s.host()
     if s.overlay == .Some(.Extensions) {
         let (ext_host, ext_comp) = s.extension_target()
         let ext_docks: Vec<ravine.presenter.Ask> = []
@@ -1158,7 +1185,7 @@ pub fn State.view(s: State) -> ravine.presenter.View {
     let docks: Vec<ravine.presenter.Ask> = []
     if s.dock is .Some(_) { docks.push(.Secrets) }
     let .Workspace { host, computer } = s.place else {
-        return ravine.presenter.View { docks, poll_fleet: s.window_visible || s.deck_open }
+        return ravine.presenter.View { host: s.host(), docks, poll_fleet: s.window_visible || s.deck_open }
     }
     let of = ravine.presenter.OfComputer { computer }
     // The presenter reads the opinions of a line by its number, and has none of one that does not read.

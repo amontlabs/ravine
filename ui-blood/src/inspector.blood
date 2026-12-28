@@ -351,6 +351,7 @@ priv fn draw_inspector_head<Msg>(
         ravine.parts.heading(mut v, "title", label, 2u32, title_font, look.palette.ink, .End)
         if !detail.is_empty() { v.text("detail", detail, detail_style) }
         ravine.parts.close_button(mut v, "close", "Close inspector", send(.App(.ToggleInspector)), look)
+        ravine.parts.tip(mut v, "close", "Close", look)
     }
 }
 
@@ -382,6 +383,7 @@ priv fn draw_field<Msg>(
     let color = if is_alert { look.palette.bad } else if is_mono { look.palette.ink } else { look.palette.ink2 }
     v.row_ix(i, ui.Box { gap: 10.0, pad: ui.Insets { bottom: 5.0 } }) { mut v =>
         v.button_box("name", if copied { "Copied" } else { name }, .Fixed(FIELD_NAME_W), .Fixed(18.0), if copied { inks.field_copied } else { inks.field_btn }, send(.CopyField { target }))
+        ravine.parts.tip(mut v, "name", "Copy value", look)
         ravine.parts.copyable(mut v, "value", shown, font, color, look, .Fill, .None)
         v.on_input { move e => match e.kind {
             .Focus => .Send(send(.TextFocus { target: .Inspector, focused: true }))
@@ -402,11 +404,13 @@ priv fn draw_link_field<Msg>(
     move on_jump: ravine.workspace.Event,
     data: ravine.workspace.WorkspaceData,
     inks: Inks,
+    look: ravine.parts.Look,
     send: |move ravine.workspace.Event| -> Msg,
 ) {
     let copied = data.screen.is_copied(target)
     v.row_ix(i, ui.Box { gap: 10.0, pad: ui.Insets { bottom: 5.0 } }) { mut v =>
         v.button_box("name", if copied { "Copied" } else { name }, .Fixed(FIELD_NAME_W), .Fixed(18.0), if copied { inks.field_copied } else { inks.field_btn }, send(.CopyField { target }))
+        ravine.parts.tip(mut v, "name", "Copy value", look)
         v.button_box("value", value, .Fill, .Fixed(18.0), inks.link_btn, send(move on_jump))
         v.role(.Link)
     }
@@ -482,6 +486,7 @@ priv fn draw_inspected<Msg>(
         ravine.parts.heading(mut v, "kind", inspected.words.kind, 2u32, title_font, look.palette.ink, .End)
         v.text_box("seq", "#${ravine.parts.grouped(inspected.line.seq)}", .Hug, .Hug, inks.number)
         ravine.parts.close_button(mut v, "close", "Close inspector", send(.App(.ToggleInspector)), look)
+        ravine.parts.tip(mut v, "close", "Close", look)
     }
     match rail {
         .Fact => {}
@@ -790,7 +795,7 @@ priv fn draw_traffic_inspector<Msg>(
 
         draw_section_head(mut v, "req_head", "REQUEST SIDE", look)
         if ex.req_seq is .Some(rseq) {
-            draw_link_field(mut v, 10, "seq", "${ravine.parts.grouped(rseq)} ↗", .TrafficReqSeq, .JumpToRecord { seq: rseq, sub: 0 }, data, inks, send)
+            draw_link_field(mut v, 10, "seq", "${ravine.parts.grouped(rseq)} ↗", .TrafficReqSeq, .JumpToRecord { seq: rseq, sub: 0 }, data, inks, look, send)
         }
         draw_field(mut v, 11, "provider", provider, .TrafficProvider, true, false, data, inks, look, send)
         draw_field(mut v, 12, "model", model_asked, .TrafficModelAsked, true, false, data, inks, look, send)
@@ -799,7 +804,7 @@ priv fn draw_traffic_inspector<Msg>(
 
         draw_section_head(mut v, "rep_head", "REPLY SIDE", look)
         if ex.rep_seq is .Some(pseq) {
-            draw_link_field(mut v, 20, "seq", "${ravine.parts.grouped(pseq)} ↗", .TrafficRepSeq, .JumpToRecord { seq: pseq, sub: 0 }, data, inks, send)
+            draw_link_field(mut v, 20, "seq", "${ravine.parts.grouped(pseq)} ↗", .TrafficRepSeq, .JumpToRecord { seq: pseq, sub: 0 }, data, inks, look, send)
         }
         draw_field(mut v, 21, "status", status, .TrafficStatus, true, false, data, inks, look, send)
         draw_field(mut v, 22, "model", model_answered, .TrafficModelAnswered, true, false, data, inks, look, send)

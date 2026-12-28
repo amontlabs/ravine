@@ -608,7 +608,7 @@ test "the Mac's shim answers through the linked C, and does nothing to a window 
 test "startup loads real recipes, uses canonical Helpers/ravine path, omits JumpTo Import on remote, and SecretKey Escape closes Overview preview first" {
     provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
         // 1. App.new() starts with NO dummy recipes (Limited/Open/Closed).
-        assert ravine.app.App.new().recipes.is_empty()
+        assert ravine.app.App.new().recipe_items.is_empty()
 
         let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
         defer r.close()
@@ -664,29 +664,37 @@ test "recipes run via MacShellApi, helpers_ravine_path and safe_ssh_command hard
         let w = fake_windows(mut r)?
 
         // Item 1: real recipes loaded at startup & refreshed on NewComputer open; RunRecipe + RecipeDone error/ok.
-        assert w.app.recipes.len() == 1 && w.app.recipes[0].name == "web"
-        assert w.app.recipes[0].says == "ubuntu-26.04 · 1 package · 1 host · 1 secret"
+        assert w.app.recipe_items.len() == 1 && w.app.recipe_items[0].name == "web"
+        assert w.app.recipe_items[0].summary == "ubuntu-26.04 · 1 package · 1 host · 1 secret"
         let before_acts = ravine.presenter.PresenterApi.FakeControl.acts().len()
         send(mut r, mut w, .State(.Toggle(.NewComputer)))
         let after_acts = ravine.presenter.PresenterApi.FakeControl.acts()
         assert after_acts.len() > before_acts && after_acts[after_acts.len() - 1].contains("recipes_list")
 
-        send(mut r, mut w, .Panels(.Recipe(.Some(0))))
-        send(mut r, mut w, .Panels(.Text { field: .Name, text: "my-web" }))
-        send(mut r, mut w, .Panels(.Local(.RunRecipe)))
+        send(mut r, mut w, .NewComputerPanel(.Recipe(.Some(0))))
+        send(mut r, mut w, .NewComputerPanel(.Name("my-web")))
+        send(mut r, mut w, .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 0) }))
         assert w.app.recipe_busy
         assert ravine.presenter.MacShellApi.FakeControl.calls().any({ c => c.starts_with("run_recipe /fake/Helpers/ravine /fake/data web  my-web limited") })
 
         ravine.presenter.MacShellApi.FakeControl.set_recipe_error("recipe failed: missing secret")
         ravine.presenter.MacShellApi.FakeControl.tell(.RecipeDone { ok: false })
         send(mut r, mut w, .Woken)
-        assert !w.app.recipe_busy && w.app.s.overlay == .Some(.NewComputer) && w.app.toasts.contains("recipe failed: missing secret")
+        assert !w.app.recipe_busy && w.app.s.overlay == .Some(.NewComputer) && w.app.recipe_failure == "recipe failed: missing secret"
+        // What was typed stays, and no line at the foot of the window repeats what the dialog says.
+        assert w.app.new_comp.name == "my-web" && w.app.new_comp.recipe == .Some(0) && !w.app.toasts.contains("recipe failed: missing secret")
 
-        send(mut r, mut w, .Panels(.Local(.RunRecipe)))
-        assert w.app.recipe_busy
+        send(mut r, mut w, .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 0) }))
+        assert w.app.recipe_busy && w.app.recipe_failure == ""
         ravine.presenter.MacShellApi.FakeControl.tell(.RecipeDone { ok: true })
         send(mut r, mut w, .Woken)
-        assert !w.app.recipe_busy && w.app.s.overlay is .None && w.app.panel.name == "" && w.app.panel.recipe is .None
+        assert !w.app.recipe_busy && w.app.s.overlay == .Some(.NewComputer) && w.app.new_comp.is_busy()
+        // The computer is shown once the engine has it, and the dialog lets go of what was typed.
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.Some("{\"id\":21,\"name\":\"my-web\",\"state\":\"running\",\"network_mode\":\"limited\"}"))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.overlay is .None && w.app.s.place == .Workspace { host: 0, computer: 21 }
+        assert w.app.new_comp.name == "" && w.app.new_comp.recipe is .None && !w.app.new_comp.is_busy()
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.None)
 
         // 7f: chrome.ssh_enabled reflects this Mac's links.ssh == .On.
         assert w.app.links.ssh == .On && w.app.chrome().ssh_enabled
@@ -750,16 +758,16 @@ test "Pass 2B HIGH #4: safe_ssh_command constructs local aside.conf and hardens 
     assert ravine.app.safe_ssh_command(local, plain_local, .Off, "/Users/me/..", "/Users/me/.ravine") == ""
 }
 
-test "Pass 2B HIGH #3: RunRecipe fails closed when panel.server is not a followed host" {
+test "Pass 2B HIGH #3: a recipe runs nowhere when the server picked is followed no more" {
     provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
         let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
         defer r.close()
         let w = fake_windows(mut r)?
         send(mut r, mut w, .State(.Toggle(.NewComputer)))
-        send(mut r, mut w, .Panels(.Recipe(.Some(0))))
-        send(mut r, mut w, .Panels(.Text { field: .Name, text: "ghost-box" }))
-        w.app.panel.server = 99
-        give(mut r, mut w, .Panels(.Local(.RunRecipe)))
+        send(mut r, mut w, .NewComputerPanel(.Recipe(.Some(0))))
+        send(mut r, mut w, .NewComputerPanel(.Name("ghost-box")))
+        w.app.new_comp.server = 99
+        give(mut r, mut w, .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 99) }))
         assert !w.app.recipe_busy
         assert !ravine.presenter.MacShellApi.FakeControl.calls().any({ c => c.starts_with("run_recipe ") })
     }
@@ -771,44 +779,45 @@ test "Pass 2B HIGH #2: recipes_list refresh preserves selected recipe by name" {
         defer r.close()
         let w = fake_windows(mut r)?
         send(mut r, mut w, .State(.Toggle(.NewComputer)))
-        send(mut r, mut w, .Panels(.Recipe(.Some(0))))
-        assert w.app.recipes[0].name == "web" && w.app.panel.recipe == .Some(0)
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
         ravine.presenter.PresenterApi.FakeControl.set_recipes_result(.Some(
             "{\"v\":10,\"recipes\":[{\"name\":\"api\",\"system\":\"ubuntu-26.04\",\"packages\":[],\"allowed_hosts\":[],\"required_secrets\":[]},{\"name\":\"web\",\"system\":\"ubuntu-26.04\",\"packages\":[{\"name\":\"git\",\"version\":\"2.49.0\"}],\"allowed_hosts\":[\"api.github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]}],\"earlier_ravine\":[\"old-dev\"],\"error\":null}"
         ))
-        send(mut r, mut w, .State(.Toggle(.NewComputer)))
-        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        // The recipes are read again as the dialog opens, and one is picked from those shown before the answer is there.
+        give(mut r, mut w, .State(.Toggle(.NewComputer)))
+        give(mut r, mut w, .NewComputerPanel(.Recipe(.Some(0))))
+        assert w.app.recipe_items[0].name == "web" && w.app.new_comp.recipe == .Some(0)
         send(mut r, mut w, .Woken)
-        assert w.app.recipes.len() == 2 && w.app.recipes[1].name == "web"
-        assert w.app.panel.recipe == .Some(1)
-        assert w.app.recipes[1].packages_text == "git 2.49.0"
-        assert w.app.recipes[1].hosts_text == "api.github.com"
-        assert w.app.recipes[1].secrets_text == "GITHUB_TOKEN"
+        assert w.app.recipe_items.len() == 2 && w.app.recipe_items[1].name == "web"
+        assert w.app.new_comp.recipe == .Some(1)
+        assert w.app.recipe_items[1].packages_text == "git 2.49.0"
+        assert w.app.recipe_items[1].hosts_text == "api.github.com"
+        assert w.app.recipe_items[1].secrets_text == "GITHUB_TOKEN"
         assert w.app.earlier_recipes_notice.contains("old-dev")
 
-        // B10 [LOW #10]: ChooseCopyIn & ChooseSource update auto-filled dest on "Change…" unless manually edited.
+        // B10 [LOW #10]: a new choice of what to copy in or import updates auto-filled dest on "Change…" unless manually edited.
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/me/first-dir"]))
-        send(mut r, mut w, .Panels(.Local(.ChooseCopyIn)))
-        assert w.app.panel.copy_source == "/Users/me/first-dir" && w.app.panel.copy_dest == "first-dir" && !w.app.panel.copy_dest_edited
+        send(mut r, mut w, .NewComputerPanel(.ChooseCopyIn))
+        assert w.app.new_comp.copy_source == "/Users/me/first-dir" && w.app.new_comp.copy_dest == "first-dir" && !w.app.new_comp.copy_dest_edited
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/me/second-dir"]))
-        send(mut r, mut w, .Panels(.Local(.ChooseCopyIn)))
-        assert w.app.panel.copy_dest == "second-dir"
-        send(mut r, mut w, .Panels(.Text { field: .CopyDest, text: "custom-dest" }))
-        assert w.app.panel.copy_dest_edited
+        send(mut r, mut w, .NewComputerPanel(.ChooseCopyIn))
+        assert w.app.new_comp.copy_dest == "second-dir"
+        send(mut r, mut w, .NewComputerPanel(.CopyDest("custom-dest")))
+        assert w.app.new_comp.copy_dest_edited
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/me/third-dir"]))
-        send(mut r, mut w, .Panels(.Local(.ChooseCopyIn)))
-        assert w.app.panel.copy_source == "/Users/me/third-dir" && w.app.panel.copy_dest == "custom-dest"
+        send(mut r, mut w, .NewComputerPanel(.ChooseCopyIn))
+        assert w.app.new_comp.copy_source == "/Users/me/third-dir" && w.app.new_comp.copy_dest == "custom-dest"
 
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/me/imp-one"]))
-        send(mut r, mut w, .Panels(.Local(.ChooseSource)))
+        send(mut r, mut w, .Panels(.ChooseSource))
         assert w.app.panel.dest == "imp-one" && !w.app.panel.dest_edited
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/me/imp-two"]))
-        send(mut r, mut w, .Panels(.Local(.ChooseSource)))
+        send(mut r, mut w, .Panels(.ChooseSource))
         assert w.app.panel.dest == "imp-two"
-        send(mut r, mut w, .Panels(.Text { field: .Dest, text: "keep-dest" }))
+        send(mut r, mut w, .Panels(.Dest("keep-dest")))
         assert w.app.panel.dest_edited
         ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/Users/me/imp-three"]))
-        send(mut r, mut w, .Panels(.Local(.ChooseSource)))
+        send(mut r, mut w, .Panels(.ChooseSource))
         assert w.app.panel.source == "/Users/me/imp-three" && w.app.panel.dest == "keep-dest"
 
         // B8 [MEDIUM #8]: Overview .ShowLine resets Span to Live, clears Filter, selects seq 2, and scrolls to it.
@@ -1335,10 +1344,10 @@ test "LOW 4: closed overlays suppress background recipes_list and server_check V
 
         // Start a server check while Servers is open, close Servers before it completes: NO announcement.
         send(mut r, mut w, .State(.Toggle(.Servers)))
-        send(mut r, mut w, .Panels(.Show(.Adding)))
-        send(mut r, mut w, .Panels(.Text { field: .Target, text: "me@example.com" }))
+        send(mut r, mut w, .ServersPanel(.OpenAdd))
+        send(mut r, mut w, .ServersPanel(.Target("me@example.com")))
         ravine.presenter.PresenterApi.FakeControl.hold_local_jobs(true)
-        send(mut r, mut w, .Panels(.Local(.CheckServer)))
+        send(mut r, mut w, .ServersPanel(.StartCheck))
         send(mut r, mut w, .State(.Escape))
         assert w.app.s.overlay is .None
         ravine.presenter.MacShellApi.FakeControl.clear_announcements()
@@ -1349,10 +1358,10 @@ test "LOW 4: closed overlays suppress background recipes_list and server_check V
         // Run a server check while Servers stays open: announces politely.
         ravine.presenter.PresenterApi.FakeControl.hold_local_jobs(false)
         send(mut r, mut w, .State(.Toggle(.Servers)))
-        send(mut r, mut w, .Panels(.Show(.Adding)))
-        send(mut r, mut w, .Panels(.Text { field: .Target, text: "me@example.com" }))
+        send(mut r, mut w, .ServersPanel(.OpenAdd))
+        send(mut r, mut w, .ServersPanel(.Target("me@example.com")))
         ravine.presenter.MacShellApi.FakeControl.clear_announcements()
-        send(mut r, mut w, .Panels(.Local(.CheckServer)))
+        send(mut r, mut w, .ServersPanel(.StartCheck))
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.announcements().any({ a => a.polite && a.text == "The check could not run." })
     }
@@ -1667,8 +1676,11 @@ test "Fix 6: non-quadratic pending_arrived during live_scroll_paused, 700ms stan
         // 3. Quadratic `pending_arrived` regression check during `live_scroll_paused`:
         //    anchor away from top (`rows.top = 2`), begin trackpad scroll, arrive 3 wakes of 5 lines each ->
         //    total `pending_arrived` MUST be exact entry shift (NOT quadratic sum!).
+        //    The record is longer than the window, so that it can be scrolled at all.
+        ravine.presenter.PresenterApi.FakeControl.arrive(40)
+        send(mut r, mut w, .Woken)
         send(mut r, mut w, .Workspace(.Newest))
-        send(mut r, mut w, .State(.Scrolled { dy: 2.0 * ravine.theme.LAYOUT_ROW_HEIGHT, count: 8, height: 100.0 }))
+        send(mut r, mut w, .State(.Scrolled { dy: 2.0 * ravine.theme.LAYOUT_ROW_HEIGHT, count: 48, height: 100.0 }))
         let before_top = w.app.s.rows[0].top
         assert before_top == 2
         let .Some((_, anc_comp, anc_seq)) = ravine.workspace.top_anchor(w.app.workspace.active_entries(w.app.shown.window), before_top) else {
@@ -1677,7 +1689,7 @@ test "Fix 6: non-quadratic pending_arrived during live_scroll_paused, 700ms stan
         }
         let t_now = ui.WindowHost.now_ns()
         send(mut r, mut w, .Workspace(.Wheel {
-            dy: 0.0, count: 8, height: 100.0
+            dy: 0.0, count: 48, height: 100.0
             phase: .Began, momentum_phase: .None, precise: true, time_ns: t_now
         }))
         assert w.app.workspace.live_scroll_paused
@@ -1689,7 +1701,7 @@ test "Fix 6: non-quadratic pending_arrived during live_scroll_paused, 700ms stan
         let held_delta = w.app.workspace.pending_arrived
         assert held_delta > 0 && held_delta <= 15
         send(mut r, mut w, .Workspace(.Wheel {
-            dy: 0.0, count: 23, height: 100.0
+            dy: 0.0, count: 63, height: 100.0
             phase: .Ended, momentum_phase: .None, precise: true, time_ns: ui.WindowHost.now_ns()
         }))
         assert !w.app.workspace.live_scroll_paused
@@ -1837,13 +1849,16 @@ priv layer LargeLoadMock(move init: LargeLoadState): ravine.presenter.PresenterA
             s.held
         }
         let has_more = held > rq.count.to_u64()
-        let row = ravine.presenter.RecordLine {
-            seq: held, sub: 0
-            row: .Some(ravine.presenter.RecordRow { seq: held, time_ns: 1_000_000_000, shown: .Report, query: .Report })
+        // As many lines as fill a window: a read of more is answered as if they were all here.
+        let first = rq.first.to_u64()
+        let end = std.num.min(first + std.num.min(rq.count.to_u64(), 300), held)
+        let rows: Vec<ravine.presenter.RecordLine> = [ravine.presenter.RecordLine {
+            seq: held - i, sub: 0
+            row: .Some(ravine.presenter.RecordRow { seq: held - i, time_ns: 1_000_000_000, shown: .Report, query: .Report })
             raw: "{\"kind\":\"report\",\"is\":\"report\",\"say\":\"ok\"}"
-        }
+        } for i in first..end]
         let encoded = v10(std.json.encode(ravine.presenter.RecordRows {
-            rows: [row], has_more, is_read: true, code: 0, held, may_lack_lines: false
+            rows: move rows, has_more, is_read: true, code: 0, held, may_lack_lines: false
             total_lines: held, total_reports: 1, disk: ravine.presenter.DiskReading { reached_start: true }
         }))
         out.push_str(encoded)
@@ -1884,6 +1899,35 @@ test "Fix 6B: LoadOlder at 9,000->9,500 and 10,000 lines never sets has_more or 
         assert !app.shown.window.answer.has_more && app.shown.window.answer.held == 12_000
         let seen_counts = LargeLoadCtl.counts()
         assert seen_counts.any({ c => c >= 12_000 })
+    }
+}
+
+test "End and Home go to the last and the first line of a record of which only a part is read" {
+    provide { ui.WindowHost, LargeLoadMock(LargeLoadState { held: 100_300 }), ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let app = ravine.app.App.new()
+        let _ = ravine.state.reduce(mut app.s, .Fleet([ravine.state.HostSeen {
+            host: 0, history: .Some("000000000000000000000000000000a1"), is_local: true, is_live: true
+            computers: [ravine.state.ComputerSeen { host: 0, id: 7, name: "atlas", state: .Running }]
+        }]))
+        let _ = ravine.state.reduce(mut app.s, .Open(.Workspace { host: 0, computer: 7 }))
+        app.shown.meta = ravine.presenter.FeedMeta { log_version: 100_300, last_seq: 100_300, lines: 100_300 }
+        app.workspace.list_viewport_h[0] = 480.0
+        let cmds = ui.Cmds.new<ravine.app.Msg>()
+        ravine.app.update(mut app, .State(.Span(.Live)), mut cmds)
+        ravine.app.update(mut app, .State(.Filter(ravine.presenter.Filter { search: "a" })), mut cmds)
+        ravine.app.update(mut app, .State(.Filter(ravine.presenter.Filter {})), mut cmds)
+        assert app.shown.window.is_paged() && app.shown.window.count == 100_300 && app.shown.window.first == 0
+
+        ravine.app.update(mut app, .Workspace(.Move(.Last)), mut cmds)
+        assert app.s.rows[0].selected == .Some(ravine.state.LineSelection.at(1))
+        let rows = (480.0f32 / ravine.theme.LAYOUT_ROW_HEIGHT).to_u64()
+        assert app.s.rows[0].top + rows >= 100_300 && app.shown.window.first > 0
+        assert app.workspace.pending_edge is .None
+
+        ravine.app.update(mut app, .Workspace(.Move(.First)), mut cmds)
+        assert app.s.rows[0].selected == .Some(ravine.state.LineSelection.at(100_300))
+        assert app.s.rows[0].top == 0 && app.shown.window.first == 0
+        assert app.workspace.pending_edge is .None
     }
 }
 
@@ -2006,5 +2050,639 @@ test "Probe E: Extensions panel opened on remote host stays locked to host 1 whe
         assert app.ext_draft.target_computer == .Some((1, 3))
         assert app.s.extension_computer == .Some((1, 3))
         assert app.s.view().host == 1
+    }
+}
+
+/// What the frame of a window now shows: where a part is, what it says, and how far one that scrolls went.
+priv struct Shown { at: Option<ui.Rect> = .None, says: str = "", offset: f32 = 0.0 }
+
+priv fn shown(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, id: ui.Id) -> Shown {
+    let out = Shown {}
+    let .Some(ix) = r.find_slot(.Main) else { return out }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        out.at = lw.session.scene.rect_of(id)
+        out.offset = lw.session.scene.scroll_of(id)
+        let d = lw.session.scene.slab.v.decl
+        if d.find(id) is .Some(node) {
+            let from = d.text_at[node.to_u64()].to_u64()
+            out.says = std.text.from_utf8_lossy(d.bytes[from..from + d.text_len[node.to_u64()].to_u64()])
+        }
+    }
+    out
+}
+
+/// A key by its number on the Mac, as the Mac posts it to the main window.
+priv fn press_key(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, key: i64) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    assert ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_KEY.to_u64(), 0, key, 0) != 0
+    for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+}
+
+priv fn press_return(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} { press_key(mut r, mut w, ui.engine.HOST_KEY_ENTER.to_i64()) }
+
+/// What the pointer does at `(x, y)` of the main window, and the two turns after it.
+priv fn point(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, kind: u32, x: f32, y: f32) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    assert ui.WindowHost.post_event(r.window_handle(.Main), kind.to_u64(), 0, (x * 16.0).to_i64(), (y * 16.0).to_i64()) != 0
+    for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+}
+
+/// How many times the engine was asked for something whose words hold `part`.
+priv fn times_asked(part: str) -> u64 needs { ravine.presenter.PresenterApi.FakeControl } {
+    let n: u64 = 0
+    for act in ravine.presenter.PresenterApi.FakeControl.acts() { if act.contains(part) { n += 1 } }
+    n
+}
+
+priv fn new_computer_card() -> ui.Id { ui.key("window").child("new_computer").child("middle").child("card") }
+
+test "making a computer keeps the dialog: it says how the Linux image comes, why it failed with what was typed, and opens the computer once it is made" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        let card = new_computer_card()
+        let name = card.child("form").child("scroll").child("name").child("field")
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        assert w.app.scene_text_focused && shown(mut r, name).at is .Some(_)
+        // With no name there is nothing to make.
+        press_return(mut r, mut w)
+        assert times_asked("\"setup\"") == 0 && !w.app.new_comp.is_busy() && w.app.s.overlay == .Some(.NewComputer)
+        let word: [u32; 3] = ['w', 'e', 'b']
+        for ch in word { typed(mut r, mut w, ch) }
+        assert w.app.new_comp.name == "web"
+        press_return(mut r, mut w)
+        assert times_asked("\"setup\"") == 1 && w.app.new_comp.is_busy()
+        assert w.app.s.overlay == .Some(.NewComputer) && w.app.new_comp.name == "web" && w.app.toasts.is_empty()
+        // Return again, and the button, ask for no second one.
+        press_return(mut r, mut w)
+        send(mut r, mut w, .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 0) }))
+        assert times_asked("\"setup\"") == 1
+
+        // The image comes first, once: how far it is shows in the dialog.
+        let image = card.child("image")
+        assert shown(mut r, image).at is .None
+        ravine.presenter.PresenterApi.FakeControl.set_image("{\"state\":\"downloading\",\"downloaded_bytes\":300000000,\"total_bytes\":600000000,\"image\":\"Ubuntu 26.04 LTS arm64\"}")
+        send(mut r, mut w, .Woken)
+        assert shown(mut r, image.child("words").child("label")).says == "Downloading Ubuntu 26.04"
+        assert shown(mut r, image.child("words").child("detail")).says == "300 / 600 MB · 50%"
+        ravine.presenter.PresenterApi.FakeControl.set_image("{\"state\":\"preparing\",\"downloaded_bytes\":1,\"total_bytes\":4}")
+        send(mut r, mut w, .Woken)
+        assert shown(mut r, image.child("words").child("label")).says == "Preparing Linux image"
+        assert shown(mut r, image.child("words").child("detail")).says == "Step 2 of 4"
+
+        // The engine refuses it: the dialog says why, and what was typed is still there to send again.
+        ravine.presenter.PresenterApi.FakeControl.set_image("")
+        let .Some(sent) = w.app.new_comp.sent else { assert false; return }
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_ended(.Some("{\"id\":$sent,\"key\":{\"what\":\"computer\",\"computer\":0,\"id\":0,\"name\":\"web\"},\"call\":{\"kind\":\"computers\",\"data\":{\"kind\":\"set_up\",\"data\":{\"name\":\"web\"}}},\"phase\":\"sending\",\"op\":null,\"end\":\"refused\",\"code\":2001,\"is_past\":false}"))
+        send(mut r, mut w, .Woken)
+        assert !w.app.new_comp.is_busy() && w.app.s.overlay == .Some(.NewComputer) && w.app.new_comp.name == "web"
+        assert !w.app.new_comp.error.is_empty() && w.app.toasts.is_empty()
+        assert shown(mut r, card.child("failure").child("scroll").child("text")).says == w.app.new_comp.error
+
+        // The next try is made: the dialog waits while the computer is set up, then opens it and lets go of the form.
+        press_return(mut r, mut w)
+        assert times_asked("\"setup\"") == 2 && w.app.new_comp.error == "" && w.app.new_comp.is_busy()
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.Some("{\"id\":21,\"name\":\"web\",\"state\":\"setting_up\",\"network_mode\":\"limited\"}"))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.overlay == .Some(.NewComputer) && w.app.s.place == .Overview
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.Some("{\"id\":21,\"name\":\"web\",\"state\":\"running\",\"network_mode\":\"limited\"}"))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.overlay is .None && w.app.s.place == .Workspace { host: 0, computer: 21 } && w.app.new_comp.name == ""
+    }
+}
+
+test "closing the dialog while a computer is made lets it go on, opens nothing, and says a later failure at the foot of the window" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        send(mut r, mut w, .NewComputerPanel(.Name("web")))
+        send(mut r, mut w, .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 0) }))
+        assert w.app.new_comp.is_busy()
+        assert ui.WindowHost.post_event(r.window_handle(.Main), ui.engine.EV_KEY.to_u64(), 0, 27, 0) != 0
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overlay is .None && !w.app.new_comp.is_busy() && w.app.new_comp.name == ""
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.Some("{\"id\":21,\"name\":\"web\",\"state\":\"running\",\"network_mode\":\"limited\"}"))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.place == .Overview && w.app.s.overlay is .None
+    }
+}
+
+test "New computer opens empty each time: nothing of a form that was left, its name or what it was to copy, is in the next" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        send(mut r, mut w, .NewComputerPanel(.Name("web")))
+        send(mut r, mut w, .NewComputerPanel(.Mode(.Open)))
+        send(mut r, mut w, .NewComputerPanel(.ToggleIgnored))
+        send(mut r, mut w, .NewComputerPanel(.ToggleEnv))
+        send(mut r, mut w, .NewComputerPanel(.ToggleHttps))
+        assert w.app.new_comp.name == "web" && w.app.new_comp.copy_env
+        press_on(mut r, mut w, new_computer_card().child("keys").child("cancel"))
+        assert w.app.s.overlay is .None
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        let form = w.app.new_comp
+        assert form.name == "" && form.mode == .Limited && !form.copy_ignored && !form.copy_env && !form.copy_https
+    }
+}
+
+test "Return in the address of a server checks that server, once" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        send(mut r, mut w, .ServersPanel(.OpenAdd))
+        // The address has the keyboard as the page opens. Empty, Return checks nothing.
+        press_return(mut r, mut w)
+        assert times_asked("server_check") == 0
+        let word: [u32; 3] = ['b', 'o', 'x']
+        for ch in word { typed(mut r, mut w, ch) }
+        assert w.app.servers_draft.target == "box"
+        press_return(mut r, mut w)
+        assert times_asked("server_check") == 1
+        // A second one does not start while the first is under way.
+        press_return(mut r, mut w)
+        assert times_asked("server_check") == 1
+    }
+}
+
+test "a list of servers that cannot be read is said in Servers, with its file and what to do, until it is read again" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some("{\"v\":10,\"whole\":false,\"hosts\":[],\"error\":\"damaged\"}"))
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        let problem = ui.key("window").child("servers_panel").child("middle").child("card").child("list_page").child("scroll").child("problem")
+        assert shown(mut r, problem).at is .Some(_)
+        assert w.app.servers_model.list_problem.contains(ravine.copy.ONBOARDING_LIST_UNREAD)
+        assert w.app.servers_model.list_fix.contains("hosts.json") && w.app.servers_model.list_fix.contains("not a list of servers")
+        // It stays when the line at the foot of the window has gone.
+        w.app.toasts.clear()
+        send(mut r, mut w, .Woken)
+        assert shown(mut r, problem).at is .Some(_)
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some("{\"v\":10,\"whole\":true,\"hosts\":[],\"error\":null}"))
+        ravine.presenter.MacShellApi.FakeControl.tell(.BecameActive)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        assert w.app.servers_model.list_problem == "" && shown(mut r, problem).at is .None
+    }
+}
+
+test "a bar is dragged and pressed beside its thumb, and what it stands for scrolls there" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        // More computers than the column beside Overview has room for.
+        let more = "{\"id\":100,\"name\":\"c100\",\"state\":\"stopped\",\"network_mode\":\"limited\"}"
+        for id in 101..140u64 { more.push(",{\"id\":$id,\"name\":\"c$id\",\"state\":\"stopped\",\"network_mode\":\"limited\"}") }
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.Some(more))
+        send(mut r, mut w, .Woken)
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let hosts = ui.key("window").child("page").child("body").child("hosts")
+        let .Some(room) = shown(mut r, hosts.child("scroll")).at else { assert false; return }
+        assert shown(mut r, hosts.child("scroll")).offset == 0.0 && shown(mut r, hosts.child("bar")).at is .Some(_)
+        let (x, y) = (room.right() - 5.0, room.y + 12.0)
+        point(mut r, mut w, ui.engine.EV_MOVE, x, y)
+        point(mut r, mut w, ui.engine.EV_DOWN, x, y)
+        point(mut r, mut w, ui.engine.EV_MOVE, x, y + 60.0)
+        let dragged = shown(mut r, hosts.child("scroll")).offset
+        assert dragged > 30.0
+        point(mut r, mut w, ui.engine.EV_MOVE, x, y + 30.0)
+        assert shown(mut r, hosts.child("scroll")).offset < dragged && shown(mut r, hosts.child("scroll")).offset > 0.0
+        point(mut r, mut w, ui.engine.EV_UP, x, y + 30.0)
+        // A press far under the thumb goes a page down.
+        let held = shown(mut r, hosts.child("scroll")).offset
+        point(mut r, mut w, ui.engine.EV_DOWN, x, room.bottom() - 6.0)
+        point(mut r, mut w, ui.engine.EV_UP, x, room.bottom() - 6.0)
+        assert shown(mut r, hosts.child("scroll")).offset > held
+    }
+}
+
+/// How many parts that scroll in the frame `win` shows have no bar of their own. Each that scrolls is put in `seen`.
+priv fn scrolls(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, w: ravine.Windows, win: ravine.Win, mut seen: Vec<ui.Id>) -> u64 {
+    let bare: u64 = 0
+    // These keep how far they went themselves, and the rest ask the window.
+    let own = [
+        ravine.boundary_dock.body_scroll_id(ravine.app.boundary_dock_root())
+        ravine.extensions_panel.list_scroll_id(ravine.app.extensions_panel_root())
+        ravine.extensions_panel.detail_scroll_id(ravine.app.extensions_panel_root())
+        ravine.workspace.inspector_facts_id(ravine.app.stage_id())
+    ]
+    let .Some(ix) = r.find_slot(win) else { return 1 }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        let d = lw.session.scene.slab.v.decl
+        for at in 0..d.id.len() {
+            if !(d.kind[at] is .Scroll) { continue }
+            let id = d.id[at]
+            let has_bar = own.any { o => o == id }
+            for i in 0..ravine.parts.BARS { if w.app.look.bars.id(i) == id { has_bar = true } }
+            if !has_bar { bare += 1 }
+            if !seen.contains(id) { seen.push(id) }
+        }
+    }
+    bare
+}
+
+/// Presses the bar of `part` far under its thumb. How far the part went.
+priv fn paged(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, part: ui.Id) -> f32 needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    let .Some(room) = shown(mut r, part).at else { return 0.0 - 1.0 }
+    // Its bar is there once it was scrolled.
+    point(mut r, mut w, ui.engine.EV_MOVE, room.x + 4.0, room.y + 4.0)
+    point(mut r, mut w, ui.engine.EV_SCROLL, 0.0, 0.0 - 4.0)
+    let before = shown(mut r, part).offset
+    let (x, y) = (room.right() - 5.0, room.bottom() - 6.0)
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { point(mut r, mut w, kind, x, y) }
+    shown(mut r, part).offset - before
+}
+
+test "every part of the window that scrolls has a bar, and a press on the bar of a panel or a dock scrolls it" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let list = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionList> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionList {
+                extensions: [ravine.presenter.ExtensionSummary {
+                    id: "com.local.one", origin: .Shipped, name: .Some("Local One")
+                    about: .Some("One of this Mac"), digest: .Some("d0"), grants: .Some(ravine.presenter.ExtensionGrants {})
+                }]
+            })
+        }))
+        // More than the detail has room for.
+        let asked: Vec<str> = []
+        for i in 0..40u64 { asked.push("host$i.example") }
+        let detail = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionInspect> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionInspect {
+                id: "com.local.one", origin: .Shipped, digest: "d0"
+                grants: ravine.presenter.ExtensionGrants { hosts_to_allow: asked.clone(), tools: move asked }
+                files: [ravine.presenter.ExtensionFile { name: "manifest.json", text: "{\"id\":\"com.local.one\"}" }]
+            })
+        }))
+        ravine.presenter.PresenterApi.FakeControl.set_extensions_result(.Some(list))
+        ravine.presenter.PresenterApi.FakeControl.set_extension_inspect_result(.Some(detail))
+        let w = fake_windows(mut r)?
+        let seen: Vec<ui.Id> = []
+        assert scrolls(mut r, w, .Main, mut seen) == 0
+        for overlay in [ravine.state.Overlay.NewComputer, .Servers, .JumpTo, .Extensions] {
+            send(mut r, mut w, .State(.Toggle(overlay)))
+            for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+            assert w.app.s.overlay == .Some(overlay) && scrolls(mut r, w, .Main, mut seen) == 0
+            if overlay == .Extensions {
+                send(mut r, mut w, .Woken)
+                for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+                let detail = ravine.extensions_panel.detail_scroll_id(ravine.app.extensions_panel_root())
+                assert paged(mut r, mut w, detail) > 0.0 && scrolls(mut r, w, .Main, mut seen) == 0
+            }
+            send(mut r, mut w, .State(.Escape))
+        }
+        assert !w.app.s.asks.is_empty()
+        let read = w.app.s.asks[0].key
+        send(mut r, mut w, .State(.ReadAsk(.Some(read))))
+        assert ravine.turn(mut r, mut w) && scrolls(mut r, w, .Main, mut seen) == 0
+        send(mut r, mut w, .State(.ReadAsk(.None)))
+        send(mut r, mut w, .State(.Deck(true)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert r.is_open(.Deck) && scrolls(mut r, w, .Deck, mut seen) == 0
+        send(mut r, mut w, .State(.Deck(false)))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        assert ravine.turn(mut r, mut w) && scrolls(mut r, w, .Main, mut seen) == 0
+        send(mut r, mut w, .State(.ToggleSecrets))
+
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(8)))))
+        send(mut r, mut w, .State(.ToggleInspector))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert scrolls(mut r, w, .Main, mut seen) == 0 && seen.contains(ravine.workspace.inspector_facts_id(ravine.app.stage_id()))
+        send(mut r, mut w, .State(.Toggle(.Switcher)))
+        assert ravine.turn(mut r, mut w) && scrolls(mut r, w, .Main, mut seen) == 0
+        send(mut r, mut w, .State(.Escape))
+        send(mut r, mut w, .State(.ToggleBoundary))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert scrolls(mut r, w, .Main, mut seen) == 0
+        assert paged(mut r, mut w, ravine.boundary_dock.body_scroll_id(ravine.app.boundary_dock_root())) > 0.0
+        // The hosts, the lanes, New computer, Servers, the three of Extensions, an ask read whole, the deck, Secrets,
+        // the Inspector, the Switcher and Boundary.
+        assert seen.len() == 13
+    }
+}
+
+/// What the window says of the part `id` while the pointer is on it.
+priv fn tip_on(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, id: ui.Id) -> str needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    let .Some(at) = shown(mut r, id).at else { return "nothing is there" }
+    // From elsewhere, so that the pointer comes onto the part.
+    point(mut r, mut w, ui.engine.EV_MOVE, 1.0, 1.0)
+    point(mut r, mut w, ui.engine.EV_MOVE, at.x + std.num.min(at.w / 2.0, 12.0), at.y + at.h / 2.0)
+    w.app.look.tips.said()
+}
+
+test "the parts of a computer say what they do while they are pointed at" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(8)))))
+        send(mut r, mut w, .State(.ToggleInspector))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let lens = ravine.app.stage_id().child("workspace").child("lens")
+        let bar = ravine.app.stage_id().child("workspace").child("lensbar")
+        let rows = lens.child("rows").child("Record").child("rows")
+        assert tip_on(mut r, mut w, bar.child("search")) == "Filter rows (F)"
+        assert tip_on(mut r, mut w, bar.child("inspector")) == "Inspector (⌘I)" && tip_on(mut r, mut w, bar.child("kinds")) == "Filter line kinds"
+        assert tip_on(mut r, mut w, bar.child("span")) == "Hold to a receipt (R)"
+        assert tip_on(mut r, mut w, rows.index(0)) == "Fact"
+        assert tip_on(mut r, mut w, lens.child("inspector").child("head").child("close")) == "Close"
+        assert tip_on(mut r, mut w, ravine.workspace.inspector_facts_id(ravine.app.stage_id()).index(0).child("name")) == "Copy value"
+
+        // What was typed in the filter is cleared by its own button.
+        send(mut r, mut w, .Workspace(.Search("zzz")))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        let clear = bar.child("search").child("end").child("clear")
+        assert tip_on(mut r, mut w, clear) == "Clear filter"
+        press_on(mut r, mut w, clear)
+        assert w.app.s.filter.search == "" && shown(mut r, clear).at is .None
+
+        // A kind the chamber counts is looked at in the record.
+        send(mut r, mut w, .State(.Popover(.Some(.Aperture { host: 0, computer: 7 }))))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        let kind = ui.key("window").child("chamber").child("place").child("card").child("inside").child("words").index(1)
+        assert tip_on(mut r, mut w, kind) == "Show tool lines in Record"
+        press_on(mut r, mut w, kind)
+        assert w.app.s.popover is .None && w.app.s.filter.kinds == .Some(ravine.workspace.kind_bit(.ToolCall))
+
+        send(mut r, mut w, .State(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE)))))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        let import = ui.key("window").child("more").child("place").child("card").child("import")
+        assert tip_on(mut r, mut w, import) == ravine.copy.IMPORTS_OPEN_WHY
+        send(mut r, mut w, .State(.Popover(.None)))
+
+        // What an import sent, and what it left on the Mac.
+        w.app.engines[0].actions.imports.push(ravine.presenter.ImportRow {
+            computer: 7, op: 99, state: .Ended
+            event: """
+                {"computer":7,"op":99,"spec":{"source":"/tmp/repo","dest":"repo","include_ignored":false,"include_env":false,
+                "https_remotes":false},"outcome":{"kind":"done"},"summary":{"files":5,"dirs":0,"links":0,"bytes":12800,
+                "skipped_ignored":0,"skipped_env":1,"skipped_links_outside":0,"skipped_special":0,"skipped_unreadable":0,
+                "repositories":0,"ssh_remotes":1,"remotes_rewritten":0,"credentials_removed":0,"attempts":1}}
+                """
+        })
+        send(mut r, mut w, .State(.Lens(.Record)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        let line = ravine.app.stage_id().child("import_line")
+        let says: [(ui.Id, str); 6] = [
+            (line.child("said").child("over"), "~/repo"), (line.child("in_place").child("over"), ravine.copy.IMPORTS_IN_PLACE_WHY)
+            (line.child("sent").child("over"), ravine.copy.IMPORTS_SENT_WHY), (line.child("left").index(0).child("chip").child("over"), ravine.copy.IMPORTS_LEFT_ENV_WHY)
+            (line.child("note").index(0).child("chip").child("over"), ravine.copy.IMPORTS_SSH_KEPT_WHY), (line.child("hide"), ravine.copy.IMPORTS_DISMISS_WHY)
+        ]
+        for (id, words) in says { assert tip_on(mut r, mut w, id) == words }
+
+        // A notice goes when its own button is pressed, and the others stay.
+        w.app.toasts = ["Copied", "Saved"]
+        r.invalidate(.Main)
+        assert ravine.turn(mut r, mut w)
+        let close = ui.key("window").child("toasts").index(0).child("close")
+        assert tip_on(mut r, mut w, close) == "Close"
+        press_on(mut r, mut w, close)
+        assert w.app.toasts == ["Saved"]
+    }
+}
+
+test "the controls of the Extensions panel say what they do while they are pointed at" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        ravine.presenter.PresenterApi.FakeControl.set_extensions_result(.Some(v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionList> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionList { extensions: [
+                ravine.presenter.ExtensionSummary { id: "com.imported", origin: .Imported, name: .Some("Imported"), digest: .Some("d0"), grants: .Some(ravine.presenter.ExtensionGrants {}) }
+                ravine.presenter.ExtensionSummary { id: "com.missing", origin: .Missing }
+            ] })
+        }))))
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Toggle(.Extensions)))
+        send(mut r, mut w, .Woken)
+        assert w.app.ext_cache.rows.len() == 2
+        let panel = ravine.app.extensions_panel_root()
+        let right = panel.child("ext_body").child("right")
+        for at in 0..2u64 {
+            send(mut r, mut w, .ExtensionsPanel(.SelectExtension(at)))
+            for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+            if w.app.ext_cache.rows[at].id == "com.missing" {
+                let origin = ravine.extensions_panel.detail_scroll_id(panel).child("ext_head").child("origin").child("over")
+                assert tip_on(mut r, mut w, origin) == ravine.copy.EXTENSIONS_MISSING_WHY
+                continue
+            }
+            assert tip_on(mut r, mut w, right.child("foot").child("install")) == ravine.copy.EXTENSIONS_INSTALL_WHY
+            assert tip_on(mut r, mut w, right.child("foot").child("remove")) == ravine.copy.EXTENSIONS_REMOVE_WHY
+        }
+        let head = panel.child("head")
+        assert tip_on(mut r, mut w, head.child("import")) == ravine.copy.EXTENSIONS_IMPORT_WHY
+        assert tip_on(mut r, mut w, head.child("close")) == "Close (esc)"
+    }
+}
+
+/// Clicks on the middle of the part `id`.
+priv fn press_on(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, id: ui.Id) needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    let .Some(at) = shown(mut r, id).at else { assert false; return }
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { point(mut r, mut w, kind, at.x + at.w / 2.0, at.y + at.h / 2.0) }
+}
+
+test "a click on an empty place of the Extensions panel leaves it open, and one beside it closes it" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Toggle(.Extensions)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let .Some(card) = shown(mut r, ravine.app.extensions_panel_root()).at else { assert false; return }
+        for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { point(mut r, mut w, kind, card.right() - 5.0, card.bottom() - 70.0) }
+        assert w.app.s.overlay == .Some(.Extensions)
+        for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { point(mut r, mut w, kind, card.x - 8.0, card.y - 8.0) }
+        assert w.app.s.overlay is .None
+    }
+}
+
+test "the keys of a list go by what is in view before it was ever scrolled, and the row picked is in view" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        ravine.presenter.PresenterApi.FakeControl.arrive(100)
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.shown.window.count == 108
+        let rows = ravine.app.stage_id().child("workspace").child("lens").child("rows").child("Record").child("rows")
+        let .Some(room) = shown(mut r, rows).at else { assert false; return }
+        let page = (room.h / ravine.theme.LAYOUT_ROW_HEIGHT).to_u64()
+        assert page > 4
+        let picked: Vec<u64> = []
+        for key in [ui.engine.HOST_KEY_DOWN, ui.engine.HOST_KEY_PAGE_DOWN, ui.engine.HOST_KEY_PAGE_DOWN, ui.engine.HOST_KEY_END, ui.engine.HOST_KEY_PAGE_UP, ui.engine.HOST_KEY_HOME] {
+            press_key(mut r, mut w, key.to_i64())
+            let .Some(line) = w.app.s.rows[0].selected else { assert false; return }
+            picked.push(line.seq)
+            let at: Option<ui.Rect> = if w.app.workspace_data() is .Some(data) {
+                if ravine.workspace.selected_row_id(ravine.app.stage_id(), w.app.s, data) is .Some(id) { shown(mut r, id).at } else { .None }
+            } else { .None }
+            let .Some(row) = at else { assert false; return }
+            assert row.y >= room.y - 0.5 && row.bottom() <= room.bottom() + 0.5
+        }
+        // Line 4 is there twice, and the last is line 2. A page keeps one row of the one before in view.
+        let step = page - 1
+        assert picked == [108, 108 - step, 108 - 2 * step, 2, 1 + step, 108]
+    }
+}
+
+test "a dialog opens with the keyboard in its first field, which is on no frame yet as it is asked for" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        let word: [u32; 2] = ['a', 'p']
+        send(mut r, mut w, .State(.Toggle(.JumpTo)))
+        for ch in word { typed(mut r, mut w, ch) }
+        assert w.app.s.search == "ap" && w.app.s.overlay == .Some(.JumpTo)
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        for ch in word { typed(mut r, mut w, ch) }
+        assert w.app.new_comp.name == "ap"
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        send(mut r, mut w, .ServersPanel(.OpenAdd))
+        for ch in word { typed(mut r, mut w, ch) }
+        assert w.app.servers_draft.target == "ap"
+    }
+}
+
+priv fn overlaps(a: ui.Rect, b: ui.Rect) -> bool { a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom() }
+
+test "a notice stands beside the raw line the Mac draws, and moves away once that is there" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(8)))))
+        send(mut r, mut w, .State(.CopySelection))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert w.app.toasts == ["Copied"] && w.app.chrome().natives[0] is .None
+        let notice = ui.key("window").child("toasts").index(0)
+        let .Some(before) = shown(mut r, notice).at else { assert false; return }
+        assert before.right() == w.app.size.w - 16.0
+
+        send(mut r, mut w, .State(.ToggleInspector))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let .Some(pane) = w.app.chrome().natives[0] else { assert false; return }
+        let .Some(after) = shown(mut r, notice).at else { assert false; return }
+        assert w.app.toasts == ["Copied"] && overlaps(before, pane) && !overlaps(after, pane)
+        assert after.x >= 0.0 && after.y >= 0.0 && after.right() <= w.app.size.w && after.bottom() <= w.app.size.h
+    }
+}
+
+test "opening the server that was just added shows that server in Overview, whatever was shown before" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert w.app.host() == 0 && w.app.s.overlay == .Some(.Servers)
+        w.app.servers_draft.begin_job(43)
+        assert w.app.servers_draft.finish_install_ready(43, 1, "build-box")
+        send(mut r, mut w, .ServersPanel(.OpenReadyHost))
+        assert w.app.s.overlay is .None && w.app.s.place == .Overview && w.app.host() == 1
+        assert ravine.presenter.PresenterApi.FakeControl.shown().contains("\"host\":1")
+    }
+}
+
+/// The sizes of the fields of the main window whose text would start at their top. `count` adds those there are.
+priv fn high_fields(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut count: u64) -> str {
+    let high = ""
+    let .Some(ix) = r.find_slot(.Main) else { return "no window" }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        let d = lw.session.scene.slab.v.decl
+        for at in 0..d.id.len() {
+            let .Some(node) = lw.session.scene.a11y.node(d.id[at]) else { continue }
+            if !(node.role is .TextField) { continue }
+            let .Some(rect) = lw.session.scene.rect_of(d.id[at]) else { continue }
+            count += 1
+            let pad = d.styles[d.style[at].to_u64()].pad
+            // A text with more room than this is laid out as lines, from the top.
+            if rect.h - pad.top - pad.bottom > d.font[at].size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO {
+                high = "$high${rect.h} high, ${pad.top} above, letters of ${d.font[at].size_pt}. "
+            }
+        }
+    }
+    high
+}
+
+test "the text of every field stands in its middle" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        for overlay in [ravine.state.Overlay.JumpTo, .NewComputer, .Servers, .Extensions] {
+            send(mut r, mut w, .State(.Toggle(overlay)))
+            if overlay == .Servers { send(mut r, mut w, .ServersPanel(.OpenAdd)) }
+            for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+            let count: u64 = 0
+            assert high_fields(mut r, mut count) == ""
+            assert count > 0
+            send(mut r, mut w, .State(.Escape))
+            send(mut r, mut w, .State(.Escape))
+        }
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        for is_secrets in [false, true] {
+            send(mut r, mut w, .State(if is_secrets { .ToggleSecrets } else { .ToggleBoundary }))
+            for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+            let count: u64 = 0
+            assert high_fields(mut r, mut count) == ""
+            assert count > 0
+        }
+    }
+}
+
+test "the card of a computer that is set up on this Mac says how far the Linux image is" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.Some("{\"id\":21,\"name\":\"web\",\"state\":\"setting_up\",\"network_mode\":\"limited\"}"))
+        ravine.presenter.PresenterApi.FakeControl.set_image("{\"state\":\"downloading\",\"downloaded_bytes\":300000000,\"total_bytes\":600000000,\"image\":\"Ubuntu 26.04 LTS arm64\"}")
+        send(mut r, mut w, .Woken)
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let .Some(lane) = w.app.overview_data().lanes.find_index { l => l.name == "web" } else { assert false; return }
+        let state = ravine.app.stage_id().child("overview").child("lanes").child("scroll").child("all").child("cards").index(lane).child("face").child("card").child("words").child("alerts").child("state").child("text")
+        assert shown(mut r, state).says == "Downloading · 50%"
+        ravine.presenter.PresenterApi.FakeControl.set_image("{\"state\":\"preparing\",\"downloaded_bytes\":1,\"total_bytes\":4}")
+        send(mut r, mut w, .Woken)
+        assert shown(mut r, state).says == "Preparing · 2/4"
+        // Once the image is there the card says the state again.
+        ravine.presenter.PresenterApi.FakeControl.set_image("")
+        send(mut r, mut w, .Woken)
+        assert shown(mut r, state).says == ravine.copy.STATE_WORDS_SETTING_UP
     }
 }

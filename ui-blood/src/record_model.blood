@@ -2152,6 +2152,11 @@ pub fn stratum_count(counts: ravine.presenter.StratumCounts, i: u64) -> u64 { co
 /// What each of `ravine.copy.STRATA` is to a filter of the record.
 pub const STRATUM_KINDS: [ravine.presenter.RecordKind; 5] = [.ModelCall, .ToolCall, .FileChange, .HostReached, .Report]
 
+/// What a press on each of `ravine.copy.STRATA` does.
+pub const STRATUM_TIPS: [str; 5] = [
+    "Show model lines in Record", "Show tool lines in Record", "Show file lines in Record", "Show host lines in Record", "Show reports in Record"
+]
+
 priv fn particle(seq: u64, kind: u32, u: f32, v: f32) -> ravine.parts.Particle {
     ravine.parts.Particle { seq, u, v, kind: ravine.presenter.LineKind.of(kind) }
 }

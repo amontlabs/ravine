@@ -328,6 +328,7 @@ priv fn spine_data(app: App) -> ravine.spine.SpineData {
 /// window, what hangs from it over all of it, and no dock of its own.
 priv fn draw(app: App, mut v: ui.View<Msg>) {
     let is_overview = app.state.place == .Overview
+    ravine.parts.begin_tips(mut v, app.look)
     ravine.chrome.draw_window(
         mut v, app.state, app.chrome(), app.frame(), app.look, { move e => .Chrome(e) },
         { mut v =>
@@ -350,6 +351,7 @@ priv fn draw(app: App, mut v: ui.View<Msg>) {
                 ravine.workspace.draw_workspace_menus(mut v, app.state, workspace_data(app), app.look) { move event => .Workspace(event) }
                 ravine.spine.draw_spine_popovers(mut v, app.state, spine_data(app), app.look) { move event => .Spine(event) }
             }
+            ravine.parts.draw_tip(mut v, app.size, app.look)
         },
     )
 }
@@ -393,11 +395,16 @@ priv fn App.take(mut app: App, move msg: Msg) {
 }
 
 priv fn on(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    let focus_row = msg is .Workspace(.Step(_))
+    let (focus_row, is_up): (bool, bool) = match msg {
+        .Workspace(.Step(by)) => (true, by < 0)
+        .Workspace(.Move(stride)) => (true, stride.is_up())
+        _ => (false, false)
+    }
     let focus_history: Option<ravine.overview.RowId> = if msg is .Overview(.SelectHistory(row)) { .Some(row) } else { .None }
     app.take(move msg)
     let stage = ui.key("window").child("page").child("body").child("stage")
     if focus_row {
+        if ravine.workspace.reveal_selected(app.state, workspace_data(app), is_up) is .Some(told) { app.told(told) }
         if ravine.workspace.selected_row_id(stage, app.state, workspace_data(app)) is .Some(id) { cmds.focus(id) }
     }
     if focus_history is .Some(row) {
@@ -500,7 +507,7 @@ test "Overview passes the strict layout lint and can be read, in every appearanc
 }
 
 test "a warm frame of Overview allocates nothing on the heap" {
-    for app in overviews(.Dark) {
+    for app in move overviews(.Dark) {
         let w = open(app)
         let shell = ui.FakeShell {}
         for _ in 0..3u64 { show(mut w, app) }
@@ -669,7 +676,7 @@ test "History is dragged by its bar, folds away and comes back" {
 
 /// The badges of the card of lane `lane`, as they are drawn, left to right.
 priv fn alerts(w: ui.Scene<Msg>, lane: u64) -> Vec<str> {
-    let row = node(["overview", "lanes", "all", "cards"]).index(lane).child("face").child("card").child("words").child("alerts")
+    let row = node(["overview", "lanes", "scroll", "all", "cards"]).index(lane).child("face").child("card").child("words").child("alerts")
     let out: Vec<str> = []
     for key in ["damaged", "unchecked", "state", "refused", "held", "links", "gap"] {
         let d = w.slab.v.decl
@@ -684,7 +691,7 @@ test "a card says a state only when its aperture cannot, never that it runs, and
     // atlas has a request held and a sign-in that waits; the others say the state their aperture cannot.
     assert std.text.join(alerts(w, 0), ", ") == "1 held, 1 link" && std.text.join(alerts(w, 1), ", ") == "Paused: disk full"
     assert std.text.join(alerts(w, 2), ", ") == "Starting…" && alerts(w, 3).is_empty() && std.text.join(alerts(w, 4), ", ") == "Not observed"
-    let cards = node(["overview", "lanes", "all", "cards"])
+    let cards = node(["overview", "lanes", "scroll", "all", "cards"])
     assert !draws(w, "Running") && w.rect_of(cards.index(3).child("face").child("card").child("words").child("alerts").child("state")) is .None
     // What is wrong comes first, and more than one thing is said.
     app.fleet.hosts[0].computers[0].check = .Some(ravine.presenter.RecordCheck { is_unchecked: false, bad_seq: .Some(7) })
@@ -694,7 +701,7 @@ test "a card says a state only when its aperture cannot, never that it runs, and
     let wide = open(app)
     let all = alerts(wide, 0)
     // Five things are wrong or wait. As many as fit are said, the worst first, and the rest are counted.
-    let more = node(["overview", "lanes", "all", "cards"]).index(0).child("face").child("card").child("words").child("alerts").child("more").child("text")
+    let more = node(["overview", "lanes", "scroll", "all", "cards"]).index(0).child("face").child("card").child("words").child("alerts").child("more").child("text")
     assert all[0] == "damaged" && all.len() < 5 && wide.slab.v.decl.find(more) is .Some(ix) && spoken(wide, ix.to_u64()) == "+${5 - all.len()}"
     assert findings(wide, app.look) == ""
     // A narrow card shows fewer: what is damaged is never the one left out, and nothing overflows.
@@ -866,13 +873,13 @@ test "History lists every host by time, and a line picked is a crosshair on its 
     let w = open(app)
     press(mut w, mut app, "Started")
     assert app.overview.picked is .Some(row) && row.host == 1 && row.seq == 3
-    assert rect(w, ["overview", "lanes", "all", "ridge", "crosshair"]).h > 0.0
+    assert rect(w, ["overview", "lanes", "scroll", "all", "ridge", "crosshair"]).h > 0.0
 }
 
 test "a click on a lane opens its computer, on whichever host it is" {
     let app = App.new(.Dark)
     let w = open(app)
-    let ridge = rect(w, ["overview", "lanes", "all", "ridge"])
+    let ridge = rect(w, ["overview", "lanes", "scroll", "all", "ridge"])
     play(mut w, mut app, click(ui.Rect.new(ridge.x + 300.0, ridge.y + 4.0 * 48.0, 10.0, 48.0)))
     assert app.state.place == .Workspace { host: 1, computer: 1 }
 }
@@ -883,11 +890,11 @@ test "the wheel moves the lanes and History, each within its own, and a menu ope
     app.resize(1280.0, 460.0)
     let w = open(app)
     let lanes = rect(w, ["overview", "lanes"])
-    let card = node(["overview", "lanes", "all", "cards"]).index(0)
+    let card = node(["overview", "lanes", "scroll", "all", "cards"]).index(0)
     let (first, x) = (w.rect_of(card), lanes.x + 300.0)
     play(mut w, mut app, [.Wheel { x, y: lanes.y + 10.0, dy: 60.0 }, .Tick { now_ns: 1_000_000_000 }])
     assert first is .Some(before) && w.rect_of(card) is .Some(after) && after.y == before.y - 60.0
-    let button = rect(w, ["overview", "lanes", "all", "cards"])
+    let button = rect(w, ["overview", "lanes", "scroll", "all", "cards"])
     play(mut w, mut app, click(ui.Rect.new(button.x + 180.0, button.y + 2.0 * 48.0, 34.0, 48.0)))
     assert app.state.popover == .Some(.Aperture { host: 0, computer: 3 })
     // Where the button ends is told in the window's points, under the titlebar and its strips, and the menu
@@ -905,7 +912,7 @@ test "the wheel moves the lanes and History, each within its own, and a menu ope
 
 /// The aperture on the card of `lane`.
 priv fn aperture(w: ui.Scene<Msg>, lane: u64) -> ui.Rect {
-    w.rect_of(node(["overview", "lanes", "all", "cards"]).index(lane).child("ring").child("aperture")) ?? ui.Rect.zero()
+    w.rect_of(node(["overview", "lanes", "scroll", "all", "cards"]).index(lane).child("ring").child("aperture")) ?? ui.Rect.zero()
 }
 
 /// The chamber open beside an aperture, or nothing.
@@ -977,7 +984,7 @@ test "a chamber that opened by itself takes no click meant for what is beside it
     let app = previewing(.Dark, 0)
     let w = open(app)
     let card = preview(w)
-    let last = w.rect_of(node(["overview", "lanes", "all", "cards"]).index(4)) ?? ui.Rect.zero()
+    let last = w.rect_of(node(["overview", "lanes", "scroll", "all", "cards"]).index(4)) ?? ui.Rect.zero()
     assert card.h > 0.0 && card.bottom() < last.y
     play(mut w, mut app, click(ui.Rect.new(last.x + 60.0, last.y, 60.0, last.h)))
     assert app.state.place == .Workspace { host: 1, computer: 1 } && app.overview.preview == .Idle
@@ -1002,7 +1009,7 @@ test "a press on an aperture keeps its chamber open until it is let go of" {
     play(mut w, mut app, click(ui.Rect.new(900.0, 300.0, 10.0, 10.0)))
     assert preview(w).h == 0.0 && app.state.place == .Overview
     // VoiceOver and the keyboard press it too.
-    play(mut w, mut app, [.Focus { id: node(["overview", "lanes", "all", "cards"]).index(1).child("ring").child("aperture").child("action") }, .Key { key: .Enter }])
+    play(mut w, mut app, [.Focus { id: node(["overview", "lanes", "scroll", "all", "cards"]).index(1).child("ring").child("aperture").child("action") }, .Key { key: .Enter }])
     assert app.overview.preview is .Open { pinned: true, computer: 2, .. } && (preview(w).y - (aperture(w, 1).y - 16.0)).abs() <= 1.0
 }
 
@@ -1943,7 +1950,7 @@ test "the hosts and the calls read from a record that no longer holds say so, wh
 test "a card's menu allows only what it shows whole, answers nothing twice, and its key is pressed where it stands" {
     let app = App.new(.Dark)
     let w = open(app)
-    let cards = node(["overview", "lanes", "all", "cards"])
+    let cards = node(["overview", "lanes", "scroll", "all", "cards"])
     let more = w.rect_of(cards.index(0).child("actions")) ?? ui.Rect.zero()
     // VoiceOver hears what the key is for and whose it is: the three dots are only drawn.
     assert w.slab.v.decl.find(cards.index(0).child("actions").child("more")) is .Some(key) && spoken(w, key.to_u64()) == "More actions"
@@ -2067,11 +2074,17 @@ test "a window that is resized lays the screen out again as it is: with the insp
 
 priv fn hover_center(at: ui.Rect) -> Vec<ui.Input> { [.Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 }] }
 
+/// What the window says of the control at `at` once the pointer has rested there for as long as a tip takes.
+priv fn tip_over(mut w: ui.Scene<Msg>, mut app: App, at: ui.Rect) -> str {
+    play(mut w, mut app, hover_center(at))
+    let over = w.hovered()
+    for now_ns in [0u64, 450_000_000] { let _ = app.look.tips.follow(over, w.rect_of(over) ?? ui.Rect.zero(), false, now_ns) }
+    show(mut w, app)
+    tip_text(w)
+}
+
 priv fn tip_text(w: ui.Scene<Msg>) -> str {
-    let work = node(["work_tip", "tip", "text"])
-    if w.slab.v.decl.find(work) is .Some(ix) { return spoken(w, ix.to_u64()) }
-    let spine = node(["spine_tip", "tip", "text"])
-    if w.slab.v.decl.find(spine) is .Some(ix) { spoken(w, ix.to_u64()) } else { "" }
+    if w.slab.v.decl.find(node(["tip_place", "tip", "text"])) is .Some(ix) { spoken(w, ix.to_u64()) } else { "" }
 }
 
 priv fn words_in(text: str) -> u64 {
@@ -2088,13 +2101,13 @@ priv fn words_in(text: str) -> u64 {
 test "the controls of the spine and lens bar show short tooltips while pointed at, with no layout findings or warm allocations" {
     let app = scrolled()
     let w = open(app)
-    assert w.rect_of(node(["work_tip"])) is .None && w.rect_of(node(["spine_tip"])) is .None
+    assert tip_text(w) == ""
     let spine = ui.key("window").child("page").child("spine").child("spine_bar")
     let bar = node(["workspace", "lensbar"])
     let lenses = bar.child("lenses").child("names")
     let live_targets: [(ui.Id, str); 16] = [
         (spine.child("left"), "Inspect recent activity"),
-        (spine.child("bench_wrap"), "Drag calipers to inspect receipt"),
+        (spine.child("bench_wrap"), "Drag calipers to inspect a receipt"),
         (spine.child("now_cap"), "Right edge is now"),
         (spine.child("right").child("checkpoint"), "Take checkpoint (T)"),
         (spine.child("right").child("fork"), "Fork from checkpoint"),
@@ -2105,7 +2118,7 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
         (lenses.index(2), "Network (3)"),
         (lenses.index(3), "Traffic (4)"),
         (bar.child("newest"), "Jump to newest (G)"),
-        (bar.child("span"), "Open last receipt (R)"),
+        (bar.child("span"), "Hold to a receipt (R)"),
         (bar.child("kinds"), "Filter line kinds"),
         (bar.child("search"), "Filter rows (F)"),
         (bar.child("inspector"), "Inspector (⌘I)"),
@@ -2113,8 +2126,7 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
     for (id, expected) in live_targets {
         let box = w.rect_of(id) ?? ui.Rect.zero()
         assert box.w > 0.0
-        play(mut w, mut app, hover_center(box))
-        assert tip_text(w) == expected && words_in(expected) <= 6
+        assert tip_over(mut w, mut app, box) == expected && words_in(expected) <= 6
     }
     // Warm frames stay allocation-free while a workspace tooltip is mounted.
     let shell = ui.FakeShell {}
@@ -2122,15 +2134,11 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
     warm_frames(mut w, app, mut shell)
     assert shell.presented == 8
 
-    // Popover or overlay suppresses workspace tooltips.
+    // What a menu covers says nothing.
     app.told(.Popover(.Some(.Menu(ravine.workspace.MENU_KINDS))))
     show(mut w, app)
-    assert w.rect_of(node(["work_tip"])) is .None && w.rect_of(node(["spine_tip"])) is .None
+    assert tip_over(mut w, mut app, w.rect_of(bar.child("inspector")) ?? ui.Rect.zero()) == ""
     app.told(.Popover(.None))
-    app.told(.Toggle(.JumpTo))
-    show(mut w, app)
-    assert w.rect_of(node(["work_tip"])) is .None && w.rect_of(node(["spine_tip"])) is .None
-    app.told(.Escape)
 
     // Receipt mode spine and span tooltips.
     app.told(.Span(.Receipt { from: 9, to: 12 }))
@@ -2141,8 +2149,7 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
         (spine.child("right").child("fork"), "Fork from checkpoint"),
         (bar.child("span"), "Back to Live (R)"),
     ] {
-        play(mut w, mut app, hover_center(w.rect_of(id) ?? ui.Rect.zero()))
-        assert tip_text(w) == expected && words_in(expected) <= 6
+        assert tip_over(mut w, mut app, w.rect_of(id) ?? ui.Rect.zero()) == expected && words_in(expected) <= 6
     }
 
     // Strict layout & contrast lint across all 4 appearances and narrow/wide widths while hovering Spine & LensBar.
@@ -2152,8 +2159,7 @@ test "the controls of the spine and lens bar show short tooltips while pointed a
             of.resize(width, if width == 960.0 { 620.0 } else { 760.0 })
             let s = open(of)
             for id in [spine.child("left"), spine.child("bench_wrap"), spine.child("right").child("boundary"), lenses.index(0), bar.child("inspector")] {
-                play(mut s, mut of, hover_center(s.rect_of(id) ?? ui.Rect.zero()))
-                assert !tip_text(s).is_empty() && findings(s, of.look) == ""
+                assert !tip_over(mut s, mut of, s.rect_of(id) ?? ui.Rect.zero()).is_empty() && findings(s, of.look) == ""
             }
         }
     }
@@ -2573,6 +2579,60 @@ test "Pass 2A LOW #5: alerts_of prefers Projection over stale waiting_asks, insp
     let inw = open(idx_net)
     press(mut inw, mut idx_net, "pypi.org")
     assert idx_net.state.rows[2].selected is .None && idx_net.workspace.selected_host is .None
+}
+
+test "Page Up, Page Down, Home, End and Return go through the list of every lens, with the row picked in view" {
+    for lens in [ravine.presenter.Lens.Record, .Diff, .Network, .Traffic] {
+        let app = App.at(.Dark, lens)
+        // More rows in every list than its part of the window holds.
+        let slot: u64 = match lens { .Record => 0, .Diff => 1, .Network => 2, .Traffic => 3 }
+        app.window = ravine.workspace.Window.of(0, 60, ravine.presenter.RecordRows { has_more: false, ..record_rows(60) }, 0)
+        app.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, value: .Some(ravine.presenter.Diff {
+            gaps: [], rows: [ravine.presenter.DiffRow { path: "src/f${i + 10}.zig", kind: .Added, size_after: .Some(640) } for i in 0..60u64]
+        }) }
+        let reached: Vec<ravine.presenter.RecordLine> = [
+            line(NEWEST - i, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"h${i + 10}.example.com\",\"bytes_out\":${900 - i}") for i in 0..60u64
+        ]
+        app.totals = ravine.workspace.host_totals_at(reached, 0)
+        let calls: Vec<ravine.presenter.RecordLine> = [
+            line(NEWEST - i, .Fact, .ModelCall, "\"kind\":\"model_call\",\"status\":200,\"conversation\":\"c1\",\"request\":$i") for i in 0..60u64
+        ]
+        let words: Vec<ravine.workspace.Words> = [ravine.workspace.Words.of(l, 0) for l in calls]
+        app.exchanges = ravine.workspace.exchanges_at(calls, words, 0)
+        if app.state.shows_inspector() { app.told(.ToggleInspector) }
+        let w = open(app)
+        let list = ravine.workspace.list_id(stage(), lens)
+        let room = w.rect_of(list) ?? ui.Rect.zero()
+        assert room.h > 100.0 && room.h < 40.0 * ravine.theme.LAYOUT_ROW_HEIGHT
+        app.workspace.sync_list(lens, room.h)
+        let tops: Vec<u64> = []
+        for key in [ui.KeyIn.Down, .PageDown, .PageDown, .End, .PageUp, .Home] {
+            play(mut w, mut app, [.Key { key }])
+            show(mut w, app)
+            assert app.state.rows[slot].selected is .Some(_)
+            tops.push(app.state.rows[slot].top)
+            let .Some(id) = ravine.workspace.selected_row_id(stage(), app.state, workspace_data(app)) else { assert false; return }
+            let .Some(at) = w.rect_of(id) else { assert false; return }
+            assert at.y >= room.y - 0.5 && at.bottom() <= room.bottom() + 0.5
+            assert w.focused() == id
+        }
+        // A page down leaves the first page, End is the furthest, and Home is back at the start.
+        assert tops[0] == 0 && tops[2] > 0 && tops[3] > tops[2] && tops[4] <= tops[3] && tops[5] == 0
+        assert !app.state.shows_inspector()
+        play(mut w, mut app, [.Key { key: .Enter }])
+        assert app.state.shows_inspector()
+    }
+}
+
+test "the filter keeps the keys of the lists while it is typed in" {
+    let app = App.at(.Dark, .Record)
+    let w = open(app)
+    app.workspace.sync_list(.Record, 400.0)
+    play(mut w, mut app, [.Focus { id: ravine.workspace.filter_field(stage()) }])
+    app.workspace.sync_focus(w.focused(), stage(), true)
+    show(mut w, app)
+    for key in [ui.KeyIn.Home, .End, .PageDown, .PageUp] { play(mut w, mut app, [.Key { key }]) }
+    assert app.state.rows[0].selected is .None && app.state.rows[0].top == 0
 }
 
 test "Pass 2B MEDIUM #8: Overview ShowLine resets Span to Live and clears Filter" {

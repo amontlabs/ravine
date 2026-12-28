@@ -1709,6 +1709,19 @@ test "a quit with nothing active leaves at once, stopping an idle engine" {
     assert s.overlay is .None && s.quit_phase == .Running
 }
 
+test "the computers a quit is about are named, three at most, and those of a server are not" {
+    let s = State {}
+    let mac = HostSeen {
+        host: 0, history: .Some(MAC), is_local: true, is_live: true
+        computers: [computer(0, 7, "api-refactor", .Running), computer(0, 8, "old", .Stopped), computer(0, 9, "docs", .Paused)]
+    }
+    let _ = reduce(mut s, .Fleet([mac.clone(), server()]))
+    assert s.active == 2 && s.active_names == "api-refactor, docs"
+    for (id, name) in [(10u64, "web"), (11, "db"), (12, "cache")] { mac.computers.push(computer(0, id, name, .Running)) }
+    let _ = reduce(mut s, .Fleet([mac.clone()]))
+    assert s.active == 5 && s.active_names == "api-refactor, docs, web and 2 more"
+}
+
 test "operations under way count as active, and those of a server do not" {
     let s = State {}
     let busy: Vec<HostSeen> = [
@@ -1716,7 +1729,7 @@ test "operations under way count as active, and those of a server do not" {
         HostSeen { host: 1, history: .Some(SERVER), is_local: false, is_live: true, computers: [computer(1, 3, "docs-site", .Running)], operations: 4 }
     ]
     let _ = reduce(mut s, .Fleet(busy))
-    assert s.active == 2 && s.is_connected
+    assert s.active == 2 && s.is_connected && s.active_names == ""
     let _ = reduce(mut s, .Fleet([server()]))
     assert s.active == 0 && !s.is_connected
     assert reduce(mut s, .Quit) == [.Quit(.StopIdle)]

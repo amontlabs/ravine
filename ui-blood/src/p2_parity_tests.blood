@@ -554,7 +554,7 @@ test "P2 ScrollPhase pauses live updates during trackpad/momentum scroll and flu
     assert !h.screen.live_scroll_paused && timed_out.any { m => m is .Arrived { lines: 4, .. } }
 
     // 6. Reduce Motion suppresses rubber-band displacement
-    h.look = ravine.parts.Look { reduce_motion: true, ..h.look }
+    h.look.reduce_motion = true
     let _ = h.apply_event(.Wheel {
         dy: -50.0, count: 30, height: 300.0
         phase: .Began, momentum_phase: .None, precise: true, time_ns: 4_000_000_000u64

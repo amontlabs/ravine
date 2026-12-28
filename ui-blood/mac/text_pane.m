@@ -60,7 +60,10 @@ static RavineTextPane *make_pane(void) {
     RavineTextPane *pane = [RavineTextPane new];
     RavineTextView *view = [RavineTextView textViewUsingTextLayoutManager:YES];
     pane.documentView = view;
-    pane.drawsBackground = view.drawsBackground = NO;
+    // The pane lies over what the window draws. Opaque, in the color of the well it fills (`e0`), it lets none of that
+    // show through its text.
+    pane.drawsBackground = view.drawsBackground = YES;
+    pane.backgroundColor = view.backgroundColor = rv_color(0xeaebe8, 0x0b0c0e);
     pane.hasVerticalScroller = pane.hasHorizontalScroller = pane.autohidesScrollers = YES;
     view.editable = view.richText = NO;
     view.selectable = view.usesFindBar = view.incrementalSearchingEnabled = YES;

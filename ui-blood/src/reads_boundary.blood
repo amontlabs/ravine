@@ -1050,6 +1050,8 @@ pub struct PortDisplay {
     pub can_copy: bool
     pub can_browser: bool
     pub can_preview: bool
+    /// The accessibility identifier of its row. A computer has one preview proxy, whose own is 0 whatever its port.
+    pub ax_id: str = ""
 }
 
 priv fn port_kind_rank(kind: ravine.presenter.PortKind) -> u8 {
@@ -1146,6 +1148,7 @@ pub fn port_displays(
             can_copy: local_open_fwd
             can_browser: local_open_fwd
             can_preview: local_open_fwd
+            ax_id: "ravine.dock.boundary.port.${if port.kind == .Preview { 0 } else { port.guest_port }}"
         })
     }
     out
@@ -1178,6 +1181,8 @@ pub fn unopened_listeners(
 pub struct ListenerDisplay {
     pub row: ravine.presenter.ListenerRow
     pub port_text: str
+    /// The accessibility identifier of its row.
+    pub ax_id: str = ""
 }
 
 pub fn listener_displays(
@@ -1185,7 +1190,7 @@ pub fn listener_displays(
     ports: [ravine.presenter.PortRow],
     computer: u64,
 ) -> Vec<ListenerDisplay> {
-    [ListenerDisplay { row: l, port_text: "${l.port}" } for l in unopened_listeners(listeners, ports, computer)]
+    [ListenerDisplay { row: l, port_text: "${l.port}", ax_id: "ravine.dock.boundary.listener.${l.port}" } for l in unopened_listeners(listeners, ports, computer)]
 }
 
 /// Pre-formatted port pre-grant range row for zero-alloc rendering.

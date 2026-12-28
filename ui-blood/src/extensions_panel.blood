@@ -143,6 +143,8 @@ pub enum Event {
     ReadAgain
     ListScroll(ui.kit.ScrollerEvent)
     DetailScroll(ui.kit.ScrollerEvent)
+    /// The pointer did something on the bar of the file shown.
+    Bar(ravine.parts.BarEvent)
     ListWheel(f32)
     DetailWheel(f32)
 }
@@ -366,7 +368,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: Data, draft: Draft) -> 
             if pin.action(s, target_host, .Call(move call)) is .Some(action) { [.Act(action)] } else { [] }
         }
         .ToggleComputerPicker | .Filter(_) | .SelectFile(_) | .BeginGrantService(_) | .CancelGrantService
-        | .BeginRemove(_) | .CancelRemove | .ImportFile | .ListScroll(_) | .DetailScroll(_)
+        | .BeginRemove(_) | .CancelRemove | .ImportFile | .ListScroll(_) | .DetailScroll(_) | .Bar(_)
         | .ListWheel(_) | .DetailWheel(_) => []
     }
 }
@@ -428,7 +430,7 @@ pub fn Draft.apply(mut d: Draft, data: Data, move e: Event, sent: bool) {
             d.detail_scroll = ui.nonneg_f32(d.detail_scroll + dy)
             d.detail_scroller.on_scroll(data.now_ns)
         }
-        .State(_) | .Install { .. } | .Enable { .. } | .Disable { .. } | .ImportFile | .ReadAgain => {}
+        .State(_) | .Install { .. } | .Enable { .. } | .Disable { .. } | .ImportFile | .ReadAgain | .Bar(_) => {}
     }
 }
 
@@ -650,9 +652,11 @@ priv fn draw_header<Msg>(
             mut v, "import", ravine.copy.EXTENSIONS_IMPORT_FILE, .Raised, import_state,
             "ravine.panel.extensions.import", send(.ImportFile), look,
         )
+        ravine.parts.tip(mut v, "import", ravine.copy.EXTENSIONS_IMPORT_WHY, look)
         ravine.parts.close_button_id(
             mut v, "close", "Close", "ravine.panel.extensions.close", send(.State(.Escape)), look,
         )
+        ravine.parts.tip(mut v, "close", "Close (esc)", look)
     }
     if draft.computer_picker_open && !data.computers.is_empty() {
         v.row("comp_bar", ui.Box {
@@ -919,7 +923,7 @@ priv fn draw_detail_right<Msg>(
                     }
                     ravine.parts.copyable(mut v, "id", row.id, mono_font, p.ink2, look, .Fill, .End)
                     let origin_tone: ravine.parts.BadgeTone = if is_missing { .Waiting } else { .Quiet }
-                    ravine.parts.optical_badge(mut v, "origin", origin_badge_word(row.origin), origin_tone, look)
+                    ravine.parts.badge_with_tip(mut v, "origin", origin_badge_word(row.origin), origin_tone, if is_missing { ravine.copy.EXTENSIONS_MISSING_WHY } else { "" }, look)
                     if row.makes_no_computer {
                         ravine.parts.optical_badge(mut v, "no_comp", ravine.copy.EXTENSIONS_NO_COMPUTER, .Quiet, look)
                     }
@@ -1058,14 +1062,17 @@ priv fn draw_detail_right<Msg>(
                             let cur_file = insp.files[active_fi]
                             let wrap: ravine.presenter.TextPaneWrap = if cur_file.name.ends_with(".json") { .Json } else { .Mono }
                             pane_slot = .Some(TextPaneSlot { file_index: active_fi, wrap })
-                            v.scroll("files_pane", ui.Box {
-                                h: .Fixed(FILE_PANE_HEIGHT), pad: ui.Insets.all(10.0)
+                            v.stack("files_pane", ui.Box {
+                                h: .Fixed(FILE_PANE_HEIGHT)
                                 style: v.style(ui.Style {
                                     bg: .Some(p.e0), border_w: 1.0, border: .Some(p.line_on_e0), radius: ravine.theme.RADIUS_CONTROL
                                 })
                             }) { mut v =>
-                                v.identify("ravine.panel.extensions.fileViewer")
-                                ravine.parts.copyable(mut v, "preview", cur_file.text, caption_mono, p.ink2, look, .Fill, .None)
+                                v.scroll("scroll", ui.Box { h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+                                    v.identify("ravine.panel.extensions.fileViewer")
+                                    ravine.parts.copyable(mut v, "preview", cur_file.text, caption_mono, p.ink2, look, .Fill, .None)
+                                }
+                                ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
                             }
                         }
                     } else if !data.inspect_error.is_empty() {
@@ -1109,6 +1116,7 @@ priv fn draw_detail_right<Msg>(
                     if is_busy { .InFlight } else { key_state(data.is_live) },
                     "ravine.panel.extensions.remove.confirm", send(.ConfirmRemove { pin, index: row_idx }), look,
                 )
+                ravine.parts.tip(mut v, "confirm_rem", ravine.copy.EXTENSIONS_REMOVE_WHY, look)
             } else {
                 if foot_row.can_remove {
                     ravine.parts.optical_button_id(
@@ -1116,6 +1124,7 @@ priv fn draw_detail_right<Msg>(
                         if is_busy { .InFlight } else { key_state(data.is_live) },
                         "ravine.panel.extensions.remove", send(.BeginRemove(row_idx)), look,
                     )
+                    ravine.parts.tip(mut v, "remove", ravine.copy.EXTENSIONS_REMOVE_WHY, look)
                 }
                 let has_fresh_inspect = data.inspect is .Some(insp) && insp.id == foot_row.id && !row_is_stale
                 if foot_row.can_install {
@@ -1124,18 +1133,21 @@ priv fn draw_detail_right<Msg>(
                         mut v, "install", ravine.copy.EXTENSIONS_INSTALL, .Primary, st,
                         "ravine.panel.extensions.install", send(.Install { pin, index: row_idx }), look,
                     )
+                    ravine.parts.tip(mut v, "install", ravine.copy.EXTENSIONS_INSTALL_WHY, look)
                 } else if foot_row.can_enable {
                     let st: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(data.is_live && target_comp is .Some(_) && has_fresh_inspect) }
                     ravine.parts.optical_button_id(
                         mut v, "enable", ravine.copy.EXTENSIONS_ENABLE, .Primary, st,
                         "ravine.panel.extensions.enable", send(.Enable { pin, index: row_idx }), look,
                     )
+                    ravine.parts.tip(mut v, "enable", ravine.copy.EXTENSIONS_ENABLE_WHY, look)
                 } else if foot_row.can_disable {
                     let st: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(data.is_live && target_comp is .Some(_)) }
                     ravine.parts.optical_button_id(
                         mut v, "disable", ravine.copy.EXTENSIONS_DISABLE, .Raised, st,
                         "ravine.panel.extensions.disable", send(.Disable { pin, index: row_idx }), look,
                     )
+                    ravine.parts.tip(mut v, "disable", ravine.copy.EXTENSIONS_DISABLE_WHY, look)
                 }
             }
         }
@@ -1161,8 +1173,9 @@ pub fn draw<Msg>(
 
     v.col("extensions_inspector", ui.Box {
         w: .Fill, max_w: PANEL_WIDTH, h: .Fill, max_h: PANEL_HEIGHT
+        // Over what is behind it, so that a click on an empty place of the card stays in the card.
         style: v.style(ui.Style {
-            bg: .Some(p.e2), radius: ravine.theme.RADIUS_POPOVER
+            overlay: true, bg: .Some(p.e2), radius: ravine.theme.RADIUS_POPOVER
             border_w: 1.0, border: .Some(p.line2_on_e2)
         })
     }) { mut v =>

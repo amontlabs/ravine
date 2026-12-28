@@ -284,7 +284,7 @@ test "secrets dock: presets, host pills, placeholder, smart env var 63B cap, Att
         h.events = []
         w.invalidate()
         let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
-        let del_btn = ui.key("root").child("secrets").child("list").child("secret").index(1).child("confirm_delete").child("keys").child("delete").child("action")
+        let del_btn = ui.key("root").child("secrets").child("list").child("scroll").child("secret").index(1).child("confirm_delete").child("keys").child("delete").child("action")
         assert w.a11y.node(del_btn) is .Some(del_ax) && (del_ax.flags & ui.DISABLED) != 0
         let _ = ui.Tape { steps: [.Key { key: .Enter, mods: ui.Mods { cmd: true } }] }.run_with(
             mut w, mut h, mut shell, ui.OutlineText {}, draw_secrets_harness,
@@ -422,11 +422,11 @@ test "chrome WaitingStrip: bidi/invisible hex escape (strip + deck), NO PLAIN HO
     let _ = scene.step_with(cb, mut shell, ui.OutlineText {}, draw_chrome_bench)
     let link_node = ui.key("window").child("page").child("strips").child("link").index(11)
     let line = link_node.child("line")
-    assert spoken(scene, line.child("no_plain_host").child("text")) == ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST
+    assert spoken(scene, line.child("no_plain_host").child("badge").child("text")) == ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST
     assert spoken(scene, line.child("callback").child("text")) == "callback :8080"
     assert spoken(scene, line.child("asked")).starts_with("asked ")
-    assert spoken(scene, link_node.child("whole").child("url")) == ravine.chrome.escape_shown(spoofy_url)
-    assert spoken(scene, link_node.child("whole").child("query_box").child("more_params")) == "+3 more"
+    assert spoken(scene, link_node.child("whole").child("scroll").child("url")) == ravine.chrome.escape_shown(spoofy_url)
+    assert spoken(scene, link_node.child("whole").child("scroll").child("query_box").child("more_params")) == "+3 more"
     // AllowOnce is rendered directly on the non-plain auto-expanded link (not deadlocked behind Read all).
     assert spoken(scene, line.child("keys").child("allow")) == ravine.copy.PORTS_BROWSER
     assert ravine.chrome.strips_height(cb.s, cb.data()) == rect_of(scene, ui.key("window").child("page").child("strips")).h
@@ -484,9 +484,9 @@ test "chrome HealthStrip: ancestor damaged_above, guarded VerifyRecord, ShowDama
     assert ravine.chrome.strips_height(cb.s, cb.data()) == rect_of(scene, strips).h
 
     // HostSidebar bottom "Servers" button + fleet waiting badge.
-    let hosts_side = ui.key("window").child("page").child("body").child("hosts")
+    let hosts_side = ui.key("window").child("page").child("body").child("hosts").child("scroll")
     assert spoken(scene, hosts_side.child("servers_foot").child("servers").child("action")) == ravine.copy.ONBOARDING_HOSTS_TITLE
-    assert spoken(scene, hosts_side.child("servers_foot").child("waiting").child("text")) == "1 waiting"
+    assert spoken(scene, hosts_side.child("servers_foot").child("waiting").child("badge").child("text")) == "1 waiting"
 
     // VerifyRecord succeeds for unchecked engine record, and is REFUSED for a healthy computer (id 8)!
     let pin = ravine.state.Pin.of(cb.s, 0)
@@ -620,12 +620,12 @@ test "spine: real api.FilesImported decoding, decimal sizes, out-of-range needle
     }
     let parsed = ravine.spine.parse_import_row(imp_row)
     assert !parsed.is_failure && parsed.is_in_place && parsed.has_warnings
-    assert parsed.headline.contains("5 files") && parsed.headline.contains("12.8 kB")
-    assert parsed.left_chips.any({ c => c == "1 env file" })
-    assert parsed.left_chips.any({ c => c == "3 Git-ignored" })
-    assert parsed.note_chips.any({ c => c == "2 credentials removed" })
-    assert parsed.note_chips.any({ c => c == "1 SSH remote" })
-    assert parsed.note_chips.any({ c => c == ravine.copy.IMPORTS_FOLDER_NOT_OPENED })
+    assert parsed.headline == "~/repo" && parsed.sent == "5 files, 2 folders · 12.8 kB"
+    assert parsed.left_chips.any({ c => c.text == "1 env file" && c.why == ravine.copy.IMPORTS_LEFT_ENV_WHY && !c.is_warning })
+    assert parsed.left_chips.any({ c => c.text == "3 Git-ignored" })
+    assert parsed.note_chips.any({ c => c.text == "2 credentials removed" })
+    assert parsed.note_chips.any({ c => c.text == "1 SSH remote" && c.why == ravine.copy.IMPORTS_SSH_KEPT_WHY && c.is_warning })
+    assert parsed.note_chips.any({ c => c.text == ravine.copy.IMPORTS_FOLDER_NOT_OPENED && c.why == "Folder could not be opened for git inspection" })
 
     // Failure comes from outcome.kind == "failed" + outcome.data (guest_disk_full, destination_exists, source_unreadable).
     let full_row = ravine.presenter.ImportRow {
@@ -768,7 +768,7 @@ test "spine: real api.FilesImported decoding, decimal sizes, out-of-range needle
     sh.ssh_link = .Blocked
     scene.invalidate()
     let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_spine_harness)
-    assert spoken(scene, ssh_body.child("ssh_setup").child("include_box").child("line")) == "Include /Users/me/.local/share/ravine/ssh_config"
+    assert spoken(scene, ssh_body.child("ssh_setup").child("include_box").child("line")) == "Include \"/Users/me/.local/share/ravine/ssh_config\""
 
     // History change AFTER fork appeared clears "Open api-refactor-3" immediately!
     let copy_drafts = sh.drafts.clone()
@@ -981,7 +981,7 @@ test "overview History: multi-host filter, dropped menu persistence, cross-host 
     let _ = ravine.state.reduce(mut ob.s, .Popover(.Some(.Menu(ravine.overview.MENU_FILTERS))))
     scene.invalidate()
     let _ = scene.step_with(ob, mut shell, ui.OutlineText {}, draw_overview_bench)
-    let comp_100 = ui.key("root").child("filters_menu").child("place").child("card").child("computers_scroll").child("comp").index(100)
+    let comp_100 = ui.key("root").child("filters_menu").child("place").child("card").child("computers_scroll").child("scroll").child("comp").index(100)
     assert spoken(scene, comp_100.child("pick")) == "old-b"
     assert strict_findings(scene) == ""
 
@@ -1000,12 +1000,14 @@ priv struct ServersHarness {
     model: ravine.servers_panel.ServersModel
     drafts: ravine.servers_panel.Drafts = ravine.servers_panel.Drafts {}
     appearance: ravine.theme.Appearance = .Dark
+    window_h: f32 = 800.0
+    events: Vec<str> = []
 }
 
 priv fn draw_servers_harness(sh: ServersHarness, mut v: ui.View<ravine.servers_panel.Event>) {
     let look = ravine.parts.Look.of(sh.appearance)
-    let data = ravine.servers_panel.ServersData { model: sh.model, drafts: sh.drafts }
-    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(800.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+    let data = ravine.servers_panel.ServersData { model: sh.model, drafts: sh.drafts, window_h: sh.window_h }
+    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(sh.window_h), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
         ravine.servers_panel.draw_servers_panel(mut v, sh.s, data, look) { move e => e }
     }
 }
@@ -1075,12 +1077,12 @@ test "servers 4-step wizard, UTF-8 POSIX shell quoting, size_token guard, error_
         assert !sh.drafts.finish_install_ready(42, 2, "build-box")
         assert sh.drafts.step == .Address
 
-        // Step 4: Ready + OpenReadyHost carries open_host = .Some(2).
+        // Step 4: Ready, then the server that was added is the one Overview shows.
         sh.drafts.begin_job(43)
         assert sh.drafts.finish_install_ready(43, 2, "build-box")
         assert sh.drafts.step == .Ready && sh.drafts.open_host_label == "Open build-box"
         let open_res = sh.drafts.apply(sh.model, .OpenReadyHost)
-        assert open_res.open_host == .Some(2) && open_res.msgs.any({ m => m is .Open(.Overview) })
+        assert open_res.msgs.len() == 1 && open_res.msgs[0] is .OpenHost(2)
 
         // Detail page: Real Grow store GiB input + finish_uninstall clears uninstalling_host.
         let _ = sh.drafts.apply(sh.model, .OpenDetail(1))
@@ -1104,9 +1106,10 @@ test "servers 4-step wizard, UTF-8 POSIX shell quoting, size_token guard, error_
         let shell = ui.FakeShell {}
         let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
         let card = ui.key("win").child("servers_panel").child("middle").child("card")
-        assert spoken(scene, card.child("error_banner").child("text")) == "SSH uninstall refused"
-        assert scene.rect_of(card.child("grow_section").child("actions").child("grow_toggle")) is .Some(_)
-        assert scene.rect_of(card.child("confirm_remove").child("keys").child("uninstall")) is .Some(_)
+        let page = card.child("server").child("scroll")
+        assert spoken(scene, page.child("error_banner").child("text")) == "SSH uninstall refused"
+        assert scene.rect_of(page.child("grow_section").child("actions").child("grow_toggle")) is .Some(_)
+        assert scene.rect_of(page.child("confirm_remove").child("keys").child("uninstall")) is .Some(_)
         assert strict_findings(scene) == ""
 
         // Non-Linux server 2 detail: hides grow_toggle AND confirm_remove uninstall button AND clears Server 1's error_banner!
@@ -1115,9 +1118,9 @@ test "servers 4-step wizard, UTF-8 POSIX shell quoting, size_token guard, error_
         let _ = sh.drafts.apply(sh.model, .AskRemove)
         scene.invalidate()
         let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
-        assert scene.rect_of(card.child("error_banner")) is .None
-        assert scene.rect_of(card.child("grow_section").child("actions").child("grow_toggle")) is .None
-        assert scene.rect_of(card.child("confirm_remove").child("keys").child("uninstall")) is .None
+        assert scene.rect_of(page) is .Some(_) && scene.rect_of(page.child("error_banner")) is .None
+        assert scene.rect_of(page.child("grow_section").child("actions").child("grow_toggle")) is .None
+        assert scene.rect_of(page.child("confirm_remove").child("keys").child("uninstall")) is .None
         assert strict_findings(scene) == ""
         // Retrying uninstall on Server 1 also clears any prior error_banner!
         let _ = sh.drafts.apply(sh.model, .OpenDetail(1))
@@ -1138,6 +1141,8 @@ priv struct NewCompHarness {
     image_fraction: f32 = 0.0
     drafts: ravine.new_computer_panel.Drafts = ravine.new_computer_panel.Drafts {}
     appearance: ravine.theme.Appearance = .Dark
+    window_h: f32 = 800.0
+    events: Vec<ravine.new_computer_panel.Event> = []
 }
 
 priv fn NewCompHarness.data(nh: NewCompHarness) -> ravine.new_computer_panel.NewComputerData {
@@ -1146,16 +1151,69 @@ priv fn NewCompHarness.data(nh: NewCompHarness) -> ravine.new_computer_panel.New
         recipes_error: "", earlier_recipes_notice: ""
         recipe_failure: nh.recipe_failure
         image_label: nh.image_label, image_fraction: nh.image_fraction
-        drafts: nh.drafts
+        drafts: nh.drafts, window_h: nh.window_h
     }
 }
 
 priv fn draw_new_comp_harness(nh: NewCompHarness, mut v: ui.View<ravine.new_computer_panel.Event>) {
     let look = ravine.parts.Look.of(nh.appearance)
     let data = nh.data()
-    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(800.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
+    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(nh.window_h), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
         ravine.new_computer_panel.draw_new_computer_panel(mut v, nh.s, data, look) { move e => e }
     }
+}
+
+test "a computer is asked for with the server, the network and the copy picked, and none of a copy is left where none is taken" {
+    let (s, fleet, _) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Toggle(.NewComputer))
+    let recipes: Vec<ravine.new_computer_panel.RecipeItem> = [
+        ravine.new_computer_panel.RecipeItem { name: "web", system: "ubuntu-26.04", summary: "ubuntu-26.04 · 1 package", packages_text: "git 2.49.0", hosts_text: "api.github.com", secrets_text: "GITHUB_TOKEN" }
+    ]
+    let nh = NewCompHarness { s, fleet, recipes }
+    let of_mac = ravine.state.Pin.of(nh.s, 0)
+    let to_copy: [ravine.new_computer_panel.Event; 6] = [.Name("box"), .Mode(.Open), .CopyDest("app"), .ToggleIgnored, .ToggleEnv, .ToggleHttps]
+
+    // On this Mac, what is copied goes with what was ticked.
+    nh.drafts.copy_source = "/Users/me/app"
+    for event in to_copy { let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, event.clone()) }
+    let sent = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin: of_mac })
+    let spec = ravine.presenter.ImportSpec { source: "/Users/me/app", dest: "app", include_ignored: true, include_env: true, https_remotes: true }
+    assert sent.msgs.len() == 1
+    let .Act(asked) = sent.msgs[0] else { assert false; return }
+    assert asked.host == 0 && asked.do == .Call(.Computers(.Setup(ravine.presenter.Setup { name: "box", network_mode: .Open, copy_in: .Some(spec) })))
+
+    // A server takes no copy and a recipe brings its own files, so neither keeps a tick. A source that is taken back
+    // leaves them for the next one.
+    for event in [ravine.new_computer_panel.Event.Server(1), .Recipe(.Some(0)), .ClearCopyIn] {
+        nh.drafts = ravine.new_computer_panel.Drafts { copy_source: "/Users/me/app" }
+        for step in to_copy { let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, step.clone()) }
+        let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, event.clone())
+        assert nh.drafts.copy_source == "" && nh.drafts.copy_dest == "" && !nh.drafts.copy_dest_edited
+        let is_kept = event is .ClearCopyIn
+        assert nh.drafts.copy_ignored == is_kept && nh.drafts.copy_env == is_kept && nh.drafts.copy_https == is_kept
+        assert nh.drafts.name == "box" && nh.drafts.mode == .Open
+    }
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Server(1))
+    let on_server = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin: ravine.state.Pin.of(nh.s, 1) })
+    assert on_server.msgs.len() == 1
+    let .Act(there) = on_server.msgs[0] else { assert false; return }
+    assert there.host == 1 && there.do == .Call(.Computers(.Setup(ravine.presenter.Setup { name: "box", network_mode: .Open, copy_in: .None })))
+
+    // All a recipe adds and needs is read before anything is made from it, and one place to make it is no choice.
+    nh.drafts = ravine.new_computer_panel.Drafts { recipe: .Some(0) }
+    let scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, 800.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
+    let form = ui.key("win").child("new_computer").child("middle").child("card").child("form").child("scroll")
+    let detail = form.child("recipes").child("detail")
+    assert spoken(scene, detail.child("sum")) == "ubuntu-26.04 · 1 package" && spoken(scene, detail.child("pkgs").child("v")) == "git 2.49.0"
+    assert spoken(scene, detail.child("hosts").child("v")) == "api.github.com" && spoken(scene, detail.child("secrets").child("v")) == "GITHUB_TOKEN"
+    assert scene.rect_of(form.child("server_pick")) is .Some(_)
+    for i in 1..nh.fleet.hosts.len() { nh.fleet.hosts[i].is_followed = false }
+    scene.invalidate()
+    let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
+    assert scene.rect_of(form.child("server_pick")) is .None && strict_findings(scene) == ""
 }
 
 test "new computer panel: dest control-byte check, CopyIn waits until copy finishes, Recipe confirms before clearing, recipe #4+ visible" {
@@ -1187,9 +1245,16 @@ test "new computer panel: dest control-byte check, CopyIn waits until copy finis
     let blank_sub = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin })
     assert blank_sub.msgs.any({ m => m is .Act(a) && a.do is .Call(.Computers(.Setup(_))) })
     assert nh.drafts.pending_source == .Blank && nh.drafts.pending_open_name == "fresh-blank"
+    // What was typed stays, a second Set up asks nothing, and no change is taken while the first is under way.
+    assert nh.drafts.is_busy() && nh.drafts.name == "fresh-blank"
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Name("other"))
+    assert nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin }).msgs.is_empty() && nh.drafts.name == "fresh-blank"
     nh.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 55, name: "fresh-blank", state: .SettingUp, network_mode: .Limited })
-    assert nh.drafts.resolve_auto_open(nh.fleet, []) == .Some((0, 55))
-    assert nh.drafts.pending_open_host is .None
+    assert nh.drafts.resolve_auto_open(nh.fleet, [], []) is .None
+    let set_up_ix = nh.fleet.hosts[0].computers.len() - 1
+    nh.fleet.hosts[0].computers[set_up_ix].state = .Running
+    assert nh.drafts.resolve_auto_open(nh.fleet, [], []) == .Some((0, 55))
+    assert !nh.drafts.is_busy() && nh.drafts.name == ""
 
     // Copy-in auto-open WAITS while SettingUp or Copying, then opens once Running + copy ended!
     nh.drafts.copy_source = "/Users/me/project"
@@ -1198,12 +1263,15 @@ test "new computer panel: dest control-byte check, CopyIn waits until copy finis
     let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin })
     assert nh.drafts.pending_source == .CopyIn
     nh.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 56, name: "copy-box", state: .SettingUp, network_mode: .Limited })
-    assert nh.drafts.resolve_auto_open(nh.fleet, []) is .None
+    assert nh.drafts.resolve_auto_open(nh.fleet, [], []) is .None
     let last_ix = nh.fleet.hosts[0].computers.len() - 1
     nh.fleet.hosts[0].computers[last_ix].state = .Running
     let copying = [ravine.presenter.ImportRow { computer: 56, op: 1, state: .Copying }]
-    assert nh.drafts.resolve_auto_open(nh.fleet, copying) is .None
-    assert nh.drafts.resolve_auto_open(nh.fleet, []) == .Some((0, 56))
+    // The copy has not started yet, then goes on, then ends.
+    assert nh.drafts.resolve_auto_open(nh.fleet, [], []) is .None
+    assert nh.drafts.resolve_auto_open(nh.fleet, copying, []) is .None
+    let copied = [ravine.presenter.ImportRow { computer: 56, op: 1, state: .Ended }]
+    assert nh.drafts.resolve_auto_open(nh.fleet, copied, []) == .Some((0, 56))
 
     // Recipe path: keeps form intact until confirm_recipe_started; note_recipe_failed clears pending!
     let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Recipe(.Some(0)))
@@ -1212,25 +1280,178 @@ test "new computer panel: dest control-byte check, CopyIn waits until copy finis
     assert rec_sub.command is .Some(.RunRecipe { recipe: "rust-dev", name: "rust-box", .. })
     assert nh.drafts.name == "rust-box" && nh.drafts.pending_open_host is .None
     nh.drafts.confirm_recipe_started(0, "rust-box", .Some(HIST_A.clone()), nh.fleet)
-    assert nh.drafts.name == "" && nh.drafts.pending_source == .Recipe && nh.drafts.pending_open_host == .Some(0)
+    assert nh.drafts.name == "rust-box" && nh.drafts.pending_source == .Recipe && nh.drafts.pending_open_host == .Some(0)
     // Calling note_recipe_failed clears pending recipe state immediately.
     nh.drafts.note_recipe_failed()
-    assert nh.drafts.pending_open_host is .None && nh.drafts.pending_open_name == ""
+    assert nh.drafts.pending_open_host is .None && nh.drafts.pending_open_name == "" && nh.drafts.name == "rust-box"
     // Re-arm and confirm auto-open resolves when rust-box arrives.
     nh.drafts.confirm_recipe_started(0, "rust-box", .Some(HIST_A.clone()), nh.fleet)
     nh.fleet.hosts[0].computers.push(ravine.presenter.FleetComputer { id: 57, name: "rust-box", state: .Running, network_mode: .Limited })
-    assert nh.drafts.resolve_auto_open(nh.fleet, []) == .Some((0, 57))
+    // The recipe goes on after the computer runs: it opens once the recipe is done.
+    assert nh.drafts.resolve_auto_open(nh.fleet, [], []) is .None
+    nh.drafts.recipe_made = true
+    assert nh.drafts.resolve_auto_open(nh.fleet, [], []) == .Some((0, 57)) && nh.drafts.name == ""
 
-    // Render copyable recipe failure AND 4th recipe ("go-dev") in second wrapped row!
+    // The Linux image is said first while it is fetched; then why the recipe failed, and the 4th recipe on a second row.
     let scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, 800.0)
     scene.prefer(.Instant)
     let shell = ui.FakeShell {}
     let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
-    let rec_box = ui.key("win").child("new_computer").child("middle").child("card").child("recipes")
-    assert spoken(scene, rec_box.child("recipe_failure").child("text")) == "exit 1: package foo not found"
+    let nc_card = ui.key("win").child("new_computer").child("middle").child("card")
+    assert spoken(scene, nc_card.child("image").child("words").child("label")) == "Preparing Linux image"
+    assert scene.rect_of(nc_card.child("failure")) is .None && strict_findings(scene) == ""
+    nh.image_label = ""
+    scene.invalidate()
+    let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
+    let rec_box = nc_card.child("form").child("scroll").child("recipes")
+    assert spoken(scene, nc_card.child("failure").child("scroll").child("text")) == "exit 1: package foo not found"
     assert spoken(scene, rec_box.child("choices_wrap").index(1).index(3).child("r").child("action")) == "go-dev"
     assert strict_findings(scene) == ""
 }
+
+/// Return with the keyboard on `at` of New computer: what the dialog sends for it.
+priv fn return_in(mut nh: NewCompHarness, at: ui.Id) -> [u64; 3] {
+    let scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, nh.window_h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
+    assert scene.rect_of(at) is .Some(_)
+    nh.events = []
+    let _ = ui.Tape { steps: [.Focus { id: at }, .Key { key: .Enter }] }.run_with(
+        mut scene, mut nh, mut shell, ui.OutlineText {}, draw_new_comp_harness,
+    ) { mut st, move ev, move cmds =>
+        st.events.push(move ev)
+        cmds
+    }
+    let sent = [0u64; 3]
+    for ev in nh.events { if ev is .Submit { .. } { sent[0] += 1 } else if ev is .Close { sent[1] += 1 } else { sent[2] += 1 } }
+    sent
+}
+
+test "Return in a field of New computer sets it up once, never while Cancel has the keyboard, it has no name, or one is being made" {
+    let (s, fleet, _) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Toggle(.NewComputer))
+    let nh = NewCompHarness { s, fleet, recipes: [] }
+    let name = ravine.new_computer_panel.name_field(ui.key("win"))
+    let keys = ui.key("win").child("new_computer").child("middle").child("card").child("keys")
+    // Nothing to set up without a name.
+    assert return_in(mut nh, name) == [0, 0, 0]
+    nh.drafts.name = "web"
+    assert return_in(mut nh, name) == [1, 0, 0]
+    assert return_in(mut nh, keys.child("cancel").child("action")) == [0, 1, 0]
+    assert return_in(mut nh, keys.child("create")) == [1, 0, 0]
+    // The folder's place in the home is a field of the same form.
+    nh.drafts.copy_source = "/Users/me/project"
+    nh.drafts.copy_dest = "project"
+    let dest = ui.key("win").child("new_computer").child("middle").child("card").child("form").child("scroll").child("copy_in").child("dest").child("field")
+    assert return_in(mut nh, dest) == [1, 0, 0]
+    // While it is made Return asks nothing again.
+    let _ = nh.drafts.apply(nh.s, nh.fleet, nh.recipes, false, .Submit { pin: ravine.state.Pin.of(nh.s, 0) })
+    assert nh.drafts.is_busy() && return_in(mut nh, name) == [0, 0, 0]
+}
+
+test "Return in the forms of Secrets adds or attaches once the form is whole, and only goes on to the next field before" {
+    let exts = secrets_sample_extensions()
+    let (s, _, _) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .Form(.Some(.AddSecret)))
+    let computers: Vec<ravine.presenter.ComputerRow> = [sample_computer(7, "api-refactor", .Limited)]
+    let one = ravine.presenter.SecretSummary { id: 1, name: "Anthropic", allowed_hosts: ["api.anthropic.com"], attached_computers: [] }
+    let model = ravine.secrets_dock.build_model([one], [], computers, exts, .None, "")
+    let h = SecretsHarness { s, model, computers, attachments: [], rules: [], actions: empty_actions() }
+    let form = ui.key("root").child("secrets").child("form")
+    let (name, hosts) = (form.child("name").child("field"), form.child("hosts").child("field"))
+    assert return_in_secrets(mut h, name) == "next"
+    h.drafts.secret_name = "Anthropic"
+    assert return_in_secrets(mut h, name) == "next"
+    h.drafts.host_input = "api.anthropic.com"
+    assert return_in_secrets(mut h, hosts) == "host"
+    h.drafts.host_input = ""
+    h.drafts.host_pills = ["api.anthropic.com"]
+    assert return_in_secrets(mut h, hosts) == "add" && return_in_secrets(mut h, name) == "add"
+    h.is_host_live = false
+    assert return_in_secrets(mut h, name) == "next"
+
+    h.is_host_live = true
+    let _ = ravine.state.reduce(mut h.s, .Form(.Some(.AttachToComputer { secret: 1 })))
+    let env = ui.key("root").child("secrets").child("list").child("scroll").child("secret").index(1).child("attach_form").child("env").child("field")
+    h.drafts.attach_env_var = "ANTHROPIC_API_KEY"
+    assert return_in_secrets(mut h, env) == ""
+    h.drafts.attach_computer = .Some(7)
+    assert return_in_secrets(mut h, env) == "attach"
+    h.drafts.attach_env_error = "Not a name of a variable"
+    assert return_in_secrets(mut h, env) == ""
+}
+
+priv fn return_in_secrets(mut h: SecretsHarness, at: ui.Id) -> str {
+    let scene = ui.Scene.open<ravine.secrets_dock.Event>(1024, ravine.theme.LAYOUT_DOCK_WIDTH, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+    assert scene.rect_of(at) is .Some(_)
+    h.events = []
+    let _ = ui.Tape { steps: [.Focus { id: at }, .Key { key: .Enter }] }.run_with(
+        mut scene, mut h, mut shell, ui.OutlineText {}, draw_secrets_harness,
+    ) { mut st, move ev, move cmds =>
+        st.events.push(move ev)
+        cmds
+    }
+    let sent: Vec<str> = []
+    for ev in h.events {
+        sent.push(match ev { .AddSecret { .. } => "add", .SubmitAttach { .. } => "attach", .CommitHostInput => "host", .NameDone => "next", _ => "other" })
+    }
+    std.text.join(sent, " ")
+}
+
+test "New computer and Servers stay in a low window: the title and the keys stand still, and what is between scrolls to its end" {
+    let recipes: Vec<ravine.new_computer_panel.RecipeItem> = [
+        ravine.new_computer_panel.RecipeItem { name: "recipe-$i", summary: "Linux · 2 packages", packages_text: "rustc, cargo" } for i in 0..9u64
+    ]
+    let (s, fleet, _) = sample_fleet_state()
+    let nc_s = s.clone()
+    let _ = ravine.state.reduce(mut nc_s, .Toggle(.NewComputer))
+    let srv_s = s.clone()
+    let _ = ravine.state.reduce(mut srv_s, .Toggle(.Servers))
+    let servers: Vec<ravine.servers_panel.ServerSummary> = [
+        ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+            host: i.to_u32() + 1, name: "build-$i", ssh_target: "ops@build-$i", ravine_version: "0.9.0", computers_count: 2
+        }) for i in 0..14u64
+    ]
+    for window_h in [360.0f32, 480.0, 640.0] {
+        let nh = NewCompHarness { s: nc_s.clone(), fleet: fleet.clone(), recipes: recipes.clone(), recipe_failure: "exit 1: package foo not found", window_h }
+        nh.drafts.copy_source = "/Users/me/project"
+        let scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, window_h)
+        scene.prefer(.Instant)
+        let shell = ui.FakeShell {}
+        for _ in 0..2u64 { scene.invalidate(); let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness) }
+        let card = ui.key("win").child("new_computer").child("middle").child("card")
+        assert stands_in(rect_of(scene, card), window_h) && strict_findings(scene) == ""
+        let keys = rect_of(scene, card.child("keys"))
+        let form = rect_of(scene, card.child("form").child("scroll"))
+        assert keys.bottom() <= rect_of(scene, card).bottom() && form.h >= 60.0 && form.bottom() <= keys.y
+        scene.input_with(mut nh, .Wheel { x: form.x + 40.0, y: form.y + 20.0, dy: 4000.0, precise: true }, draw_new_comp_harness) { mut _st, move _ev, move cmds => cmds }
+        scene.invalidate()
+        let _ = scene.step_with(nh, mut shell, ui.OutlineText {}, draw_new_comp_harness)
+        assert scene.scroll_of(card.child("form").child("scroll")) > 0.0 && rect_of(scene, card.child("keys")) == keys
+
+        let sh = ServersHarness { s: srv_s.clone(), model: ravine.servers_panel.ServersModel { servers: servers.clone(), ssh_link: .On, cli_link: .On, local_version: "0.9.0" }, window_h }
+        let srv = ui.Scene.open<ravine.servers_panel.Event>(1024, 1280.0, window_h)
+        srv.prefer(.Instant)
+        let shell2 = ui.FakeShell {}
+        for _ in 0..2u64 { srv.invalidate(); let _ = srv.step_with(sh, mut shell2, ui.OutlineText {}, draw_servers_harness) }
+        let panel = ui.key("win").child("servers_panel").child("middle").child("card")
+        assert stands_in(rect_of(srv, panel), window_h) && strict_findings(srv) == ""
+        let body = rect_of(srv, panel.child("list_page").child("scroll"))
+        srv.input_with(mut sh, .Wheel { x: body.x + 40.0, y: body.y + 20.0, dy: 4000.0, precise: true }, draw_servers_harness) { mut _st, move _ev, move cmds => cmds }
+        srv.invalidate()
+        let _ = srv.step_with(sh, mut shell2, ui.OutlineText {}, draw_servers_harness)
+        assert srv.scroll_of(panel.child("list_page").child("scroll")) > 0.0 && stands_in(rect_of(srv, panel), window_h)
+    }
+}
+
+/// Whether a card is whole in a window `window_h` high, with a margin above and under it.
+priv fn stands_in(card: ui.Rect, window_h: f32) -> bool { card.h > 0.0 && card.y >= 16.0 && card.bottom() <= window_h - 16.0 }
 
 test "jobs parity: server_check local_version wire key, refusals, native sheet parent_window, picked_file resign/catch_up" {
     // CRITICAL wire key check matching engine/src/client/c.zig:3004: "local_version", NEVER "version"!
@@ -1256,11 +1477,9 @@ test "jobs parity: server_check local_version wire key, refusals, native sheet p
     let save_opts = ravine.app.save_sheet_options(777, .Markdown, 1, 3)
     assert save_opts.parent == 777 && save_opts.default_name == .Some("receipt-1-3.md")
 
-    // Grow command GiB substitution vs SIZE_IN_GIB placeholder on server entry.
+    // The grow command holds the size typed.
     let grow = ravine.app.grow_command_for_gib("ops@srv", .None, .None, 350)
     assert grow.contains("store grow 350") && !grow.contains("SIZE_IN_GIB")
-    let placeholder_grow = ravine.app.grow_command_placeholder("ops@srv", .None, .None)
-    assert placeholder_grow.contains("store grow SIZE_IN_GIB")
 
     // Empty kept_data_dir / remote_ravine_path normalizes to .None across BOTH entry & response fields!
     assert ravine.app.non_empty_opt(.Some("")) is .None
@@ -1286,12 +1505,6 @@ test "jobs parity: server_check local_version wire key, refusals, native sheet p
         exp_app.window = 42
         ravine.app.export_file(mut exp_app, .Markdown, exp_pin, 0, 7, 1, 3)
         assert exp_app.host_ns > 0
-
-        // CheckServer clears any stale active_server_job_id before asking the presenter.
-        app.links.active_server_job_id = .Some(777)
-        app.panel.target = "ops@build-box"
-        ravine.app.ask_local(mut app, .CheckServer)
-        assert app.links.active_server_job_id != .Some(777)
 
         assert ravine.app.note_local_engine_answered(fleet)
         let disconnected_s = ravine.state.State.new()

@@ -20,6 +20,10 @@ pub struct Look {
     /// `mono_face` leaning, for what a program says and nobody checked. It stands upright until a window gives
     /// the look one that leans.
     pub italic_face: u8 = ui.FACE_MONO
+    /// What the control pointed at does, in words, for the window to show beside it.
+    pub tips: Tips = Tips {}
+    /// Where the parts that scroll are, for the bar over each.
+    pub bars: Bars = Bars {}
 }
 
 pub fn Look.of(appearance: ravine.theme.Appearance) -> Look { Look { appearance, palette: appearance.palette() } }
@@ -352,6 +356,15 @@ pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Ms
 
 /// Like `close_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
 pub fn close_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
+    close_button_with(mut v, key, label, ax_id, move msg, .None, look)
+}
+
+/// Like `close_button_id`, for a card where Return does something else: while the keyboard is on the button, Return presses it.
+pub fn close_button_first<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
+    close_button_with(mut v, key, label, ax_id, msg.clone(), .Some(move msg), look)
+}
+
+priv fn close_button_with<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, move enter: Option<Msg>, look: Look) {
     let p = look.palette
     let size: f32 = 24.0
     v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
@@ -360,6 +373,7 @@ pub fn close_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: st
             pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, font: unseen_font()
         }), move msg)
         if !ax_id.is_empty() { v.identify(ax_id) }
+        if move enter is .Some(first) { v.on_key(.Enter, ui.Mods {}, move first) }
         v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             v.text_box("glyph", "×", .Fill, .Hug, v.style(ui.Style {
@@ -405,6 +419,15 @@ pub fn optical_key<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, m
 /// Like `optical_key`, with extra VoiceOver `flags` (such as `ui.CHECKED`), optional `value`, and
 /// an optional explicit macOS `AXIdentifier` (`ax_id`).
 pub fn optical_key_id<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
+    optical_key_with(mut v, key, shown, label, flags, value, ax_id, move msg, .None, look)
+}
+
+/// Like `optical_key`, for a card where Return does something else: while the keyboard is on the key, Return presses it.
+pub fn optical_key_first<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, shown: str, label: str, move msg: Msg, look: Look) {
+    optical_key_with(mut v, key, shown, label, 0u8, "", "", msg.clone(), .Some(move msg), look)
+}
+
+priv fn optical_key_with<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str, flags: u8, value: str, ax_id: str, move msg: Msg, move enter: Option<Msg>, look: Look) {
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, shown, font)
@@ -417,6 +440,7 @@ pub fn optical_key_id<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: str
         }), move msg)
         if flags != 0 || !value.is_empty() { v.describe(flags, value) }
         if !ax_id.is_empty() { v.identify(ax_id) }
+        if move enter is .Some(first) { v.on_key(.Enter, ui.Mods {}, move first) }
         v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
             v.decorative()
             v.text_box("words", shown, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
@@ -468,11 +492,13 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
             .Disabled => {
                 v.describe(ui.DISABLED | flags, value)
                 if !ax_id.is_empty() { v.identify(ax_id) }
+                hover_over(mut v)
             }
             .InFlight => {
                 v.describe(ui.DISABLED | flags, "In progress")
                 if !ax_id.is_empty() { v.identify(ax_id) }
                 ghost_knob(mut v, "sent", at, radius, look)
+                hover_over(mut v)
             }
         }
     }
@@ -552,31 +578,301 @@ pub fn small_caps_label<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Loo
 priv const POP_DARK: f32 = 0.5
 priv const POP_LIGHT: f32 = 0.2
 
-/// What a control does, in six words at most. Mount it while the pointer rests on the control, in a stack
-/// with room for it: a stack squeezes what is taller than itself.
-pub fn tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: Look) {
-    v.row(key, ui.Box { w: .Hug, style: v.style(ui.Style {
-        overlay: true
-        blocks_input: false
-        pad: ui.Insets.xy(8.0, 4.0)
-        bg: .Some(look.palette.e3)
-        border_w: 1.0
-        border: .Some(look.palette.line2_on_e3)
-        radius: ravine.theme.RADIUS_CONTROL
-        shadow_blur: 12.0
-        shadow_dy: 4.0
-        shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
-    }) }) { mut v =>
-        let font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
-        v.text("text", text, v.style(ui.Style { color: .Some(look.palette.ink), font }))
+/// The longest tip kept, in bytes: a longer one ends in an ellipsis.
+priv const TIP_MOST: u64 = 192
+/// How long the pointer rests on a control before its tip shows, and how long after one shows the next comes at once.
+priv const TIP_AFTER_NS: u64 = 450_000_000
+priv const TIP_WARM_NS: u64 = 300_000_000
+/// How far a tip stands from its control, and from the edges of the window.
+priv const TIP_GAP: f32 = 5.0
+priv const TIP_EDGE: f32 = 6.0
+priv const TIP_WIDEST: f32 = 360.0
+priv const TIP_LINE: f32 = 15.0
+
+/// The tip of the control pointed at. A control says its words while it is drawn, and the window draws them last, over
+/// everything else, so that no part that scrolls cuts them. `follow` tells it after each frame what the pointer is on.
+pub struct Tips {
+    over: ui.Id = ui.Id.none()
+    at: ui.Rect = ui.Rect.zero()
+    since_ns: u64 = 0
+    warm_until_ns: u64 = 0
+    pub is_open: bool = false
+    /// The words of the open tip.
+    shown: str = ""
+    /// The pointer was pressed on the control: its tip stays away until the pointer goes to another.
+    is_put_away: bool = false
+    words: std.cell.Cell<[u8; 192]> = std.cell.Cell.new([0u8; 192])
+    length: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    said_on: std.cell.Cell<ui.Id> = std.cell.Cell.new(ui.Id.none())
+    /// The part of the control the words are of, from the control's own corner. None for all of it.
+    spot: std.cell.Cell<Option<ui.Rect>> = std.cell.Cell.new(Option.None)
+}
+
+/// Takes that the pointer is on `over`, which is at `at` and is pressed or not, at `now_ns`. Whether the window
+/// draws another tip than before.
+pub fn Tips.follow(mut t: Tips, over: ui.Id, at: ui.Rect, is_pressed: bool, now_ns: u64) -> bool {
+    let was_open = t.is_open
+    if over != t.over {
+        if was_open { t.warm_until_ns = now_ns.saturating_add(TIP_WARM_NS) }
+        t.over = over
+        t.is_put_away = false
+        t.is_open = false
+        // Next to a tip that showed, one waits no more.
+        t.since_ns = if now_ns < t.warm_until_ns { now_ns.saturating_sub(TIP_AFTER_NS) } else { now_ns }
+    }
+    let has_moved = t.at != at
+    t.at = at
+    if is_pressed { t.is_put_away = true }
+    // What stands on a chart follows the pointer from the start, and through a drag.
+    if t.spot.get() is .Some(_) { t.is_open = t.has_words() } else if t.is_put_away || !t.has_words() { t.is_open = false } else if now_ns >= t.since_ns.saturating_add(TIP_AFTER_NS) { t.is_open = true }
+    if !t.is_open { return was_open }
+    let words = t.said()
+    let has_changed = words != t.shown
+    if has_changed { t.shown = move words }
+    !was_open || has_moved || has_changed
+}
+
+/// Whether the control pointed at said what it does.
+priv fn Tips.has_words(t: Tips) -> bool { !t.over.is_none() && t.length.get() > 0 && t.said_on.get() == t.over }
+
+/// When the tip of the control pointed at shows, on the window's clock. None when it is there, or there is none.
+pub fn Tips.next_wake_ns(t: Tips) -> Option<u64> {
+    if t.is_open || t.is_put_away || t.spot.get() is .Some(_) || !t.has_words() { return .None }
+    .Some(t.since_ns.saturating_add(TIP_AFTER_NS))
+}
+
+/// The words the last frame said of the control pointed at. Empty when it said none.
+pub fn Tips.said(t: Tips) -> str {
+    let bytes = t.words.get()
+    let length = std.num.min(t.length.get(), TIP_MOST)
+    std.text.from_utf8_slice(bytes[0..length]) ?? ""
+}
+
+priv fn Tips.say(t: Tips, on: ui.Id, words: str, spot: Option<ui.Rect>) {
+    let bytes = [0u8; 192]
+    let whole = words.len() <= TIP_MOST
+    let end = if whole { words.len() } else { ui.snap_utf8_cluster(words, 0, words.len(), TIP_MOST - ELLIPSIS.len()) }
+    for i in 0..end { bytes[i] = words.byte(i) }
+    let length = end
+    if !whole {
+        for i in 0..ELLIPSIS.len() { bytes[end + i] = ELLIPSIS.byte(i) }
+        length += ELLIPSIS.len()
+    }
+    t.words.set(bytes)
+    t.length.set(length)
+    t.said_on.set(on)
+    t.spot.set(spot)
+}
+
+/// Says what the part just drawn as `key` does, in a few words, for as long as the pointer rests on it.
+pub fn tip<Msg>(mut v: ui.View<Msg>, key: str, words: str, look: Look) {
+    let id = v.scope_id().child(key)
+    tip_of(mut v, id, words, look)
+}
+
+/// Like `tip`, of the part whose id is `id`.
+pub fn tip_of<Msg>(mut v: ui.View<Msg>, id: ui.Id, words: str, look: Look) {
+    if !words.is_empty() && v.hover_within(id) { look.tips.say(v.hovered(), words, .None) }
+}
+
+/// Like `tip`, of what a chart shows at `spot`, in the chart's own points: it stands beside that and shows at once.
+pub fn tip_at<Msg>(mut v: ui.View<Msg>, id: ui.Id, words: str, spot: ui.Rect, look: Look) {
+    if !words.is_empty() && v.hover_within(id) { look.tips.say(v.hovered(), words, .Some(spot)) }
+}
+
+/// A place over what is no control, such as a badge, that shows `words` while pointed at. It is the last of the stack it
+/// covers, and lets every press and scroll through.
+pub fn tip_area<Msg>(mut v: ui.View<Msg>, key: str, words: str, look: Look) {
+    v.rect(key, ui.Box.fill())
+    v.on_input { move _ => .Pass }
+    v.decorative()
+    tip(mut v, key, words, look)
+}
+
+/// Like `tip`, for the part just drawn when it is no control itself: `words` show while the pointer is on it and on no
+/// control in it. Every press and scroll goes through.
+pub fn tip_over<Msg>(mut v: ui.View<Msg>, key: str, words: str, look: Look) {
+    v.on_input { move _ => .Pass }
+    let id = v.scope_id().child(key)
+    if !words.is_empty() && v.hovered() == id { look.tips.say(v.hovered(), words, .None) }
+}
+
+/// A badge that says more while it is pointed at.
+pub fn badge_with_tip<Msg>(mut v: ui.View<Msg>, key: str, text: str, tone: BadgeTone, words: str, look: Look) {
+    v.stack(key, ui.Box { w: .Hug }) { mut v =>
+        optical_badge(mut v, "badge", text, tone, look)
+        tip_area(mut v, "over", words, look)
     }
 }
 
-/// What a control does, floated over the window or dock without taking clicks. Mount it in a stack that fills
-/// the surface, only while the control is pointed at.
-pub fn floating_tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, at: ui.Insets, justify: ui.Justify, align: ui.Align, look: Look) {
-    v.row(key, ui.Box { h: .Fill, align, justify, pad: at, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        tooltip(mut v, "tip", text, look)
+/// Lets the pointer rest on a control that takes no press, so that its tip can say why.
+pub fn hover_over<Msg>(mut v: ui.View<Msg>) {
+    v.rect("over", ui.Box.fill())
+    v.on_input { move _ => .Pass }
+    v.decorative()
+}
+
+/// Forgets the words the last frame of this window said of the control pointed at: the first thing a window draws. What
+/// another window said of its own stays.
+pub fn begin_tips<Msg>(mut v: ui.View<Msg>, look: Look) {
+    if v.hovered() == look.tips.said_on.get() { look.tips.length.set(0) }
+}
+
+/// The tip of the control pointed at, once it is due: the last thing a window of `size` draws, in the stack that fills it.
+pub fn draw_tip<Msg>(mut v: ui.View<Msg>, size: ui.Size, look: Look) {
+    let t: view Tips = look.tips
+    if !t.is_open || !t.has_words() || v.hovered() != t.over { return }
+    let words: view str = t.shown
+    let font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+    let (width, height) = (size.w, size.h)
+    let whole = std.f32.ceil(v.measure_text(words, font)) + 1.0
+    let most = std.num.max<f32>(std.num.min<f32>(TIP_WIDEST, width - 2.0 * TIP_EDGE - 18.0), 40.0)
+    let inner = std.num.min<f32>(whole, most)
+    let lines = std.f32.ceil(whole / inner)
+    // Words that wrap leave the end of a line empty: one more is counted for them.
+    let tall = (if lines > 1.0 { lines + 1.0 } else { 1.0 }) * TIP_LINE + 10.0
+    let wide = inner + 18.0
+    let at = if t.spot.get() is .Some(spot) { ui.Rect.new(t.at.x + spot.x, t.at.y + spot.y, spot.w, spot.h) } else { t.at }
+    let left = std.num.clamp<f32>(at.x + (at.w - wide) / 2.0, TIP_EDGE, std.num.max<f32>(width - wide - TIP_EDGE, TIP_EDGE))
+    let under = at.bottom() + TIP_GAP
+    let top = if under + tall <= height - TIP_EDGE { under } else { ui.nonneg_f32(at.y - TIP_GAP - tall) }
+    v.col("tip_place", ui.Box { h: .Fill, pad: ui.Insets { left, top }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.decorative()
+        v.row("tip", ui.Box { w: .Fixed(wide), style: v.style(ui.Style {
+            overlay: true
+            blocks_input: false
+            pad: ui.Insets.xy(8.0, 4.0)
+            bg: .Some(look.palette.e3)
+            border_w: 1.0
+            border: .Some(look.palette.line2_on_e3)
+            radius: ravine.theme.RADIUS_CONTROL
+            shadow_blur: 12.0
+            shadow_dy: 4.0
+            shadow_alpha: if look.appearance.is_dark() { POP_DARK } else { POP_LIGHT }
+        }) }) { mut v =>
+            v.text_box("text", words, .Fill, .Hug, v.style(ui.Style { color: .Some(look.palette.ink), font }))
+        }
+    }
+}
+
+// Scrolling
+
+/// How far a part scrolled, how much of it is seen and how much there is, as the last frame laid it out.
+@derive(Copy, Eq, Show)
+pub struct Extent { pub offset: f32 = 0.0, pub viewport_h: f32 = 0.0, pub content_h: f32 = 0.0 }
+
+pub fn Extent.scrolls(e: Extent) -> bool { e.viewport_h > 0.0 && e.content_h > e.viewport_h + 0.5 }
+
+/// What the pointer did on the bar of the part that scrolls as `on`.
+@derive(Copy, Eq, Show)
+pub struct BarEvent { pub on: ui.Id, pub event: ui.kit.ScrollerEvent }
+
+/// How many parts that scroll the windows show at once at most: one more has no bar.
+pub const BARS: u64 = 16
+
+/// The parts the Mac's own momentum scrolls, each with a bar over its trailing edge that shows while it moves. A part
+/// takes a place here as it is drawn, and `follow` lets go of it once a frame draws it no more.
+pub struct Bars {
+    extents: [Extent; 16] = [Extent {}; 16]
+    states: [ui.kit.ScrollerState; 16] = [ui.kit.ScrollerState {}; 16]
+    pub now_ns: u64 = 0
+    /// Where a drag of a bar, or a press beside its thumb, takes its part: the window scrolls it there.
+    pub wanted: Option<(ui.Id, f32)> = .None
+    ids: std.cell.Cell<[ui.Id; 16]> = std.cell.Cell.new([ui.Id.none(); 16])
+}
+
+/// The part that has the place `at`, or none.
+pub fn Bars.id(b: Bars, at: u64) -> ui.Id { b.ids.get()[at] }
+
+priv fn Bars.place_of(b: Bars, id: ui.Id) -> Option<u64> {
+    if id.is_none() { return .None }
+    let ids = b.ids.get()
+    for i in 0..BARS { if ids[i] == id { return .Some(i) } }
+    .None
+}
+
+/// How the last frame laid out the part `id`, and how its bar stands. None for one that has no place.
+pub fn Bars.of(b: Bars, id: ui.Id) -> Option<(Extent, ui.kit.ScrollerState)> {
+    let at = b.place_of(id)?
+    .Some((b.extents[at], b.states[at]))
+}
+
+/// The place of `id`, which it takes when it has none.
+priv fn Bars.take(b: Bars, id: ui.Id) -> Option<u64> {
+    if b.place_of(id) is .Some(at) { return .Some(at) }
+    let ids = b.ids.get()
+    for i in 0..BARS {
+        if !ids[i].is_none() { continue }
+        ids[i] = id
+        b.ids.set(ids)
+        return .Some(i)
+    }
+    .None
+}
+
+/// Takes how the last frame laid out the part at the place `at`, none when it drew it no more. Whether its bar is
+/// another now.
+pub fn Bars.follow(mut b: Bars, at: u64, extent: Option<Extent>, now_ns: u64) -> bool {
+    let was = b.extents[at]
+    let .Some(next) = extent else {
+        let ids = b.ids.get()
+        ids[at] = ui.Id.none()
+        b.ids.set(ids)
+        b.extents[at] = Extent {}
+        b.states[at].reset()
+        return false
+    }
+    if was == next { return false }
+    b.extents[at] = next
+    // A bar shows once as its part opens longer than its place, and each time the part scrolls.
+    if next.scrolls() && (was.offset != next.offset || !was.scrolls()) { b.states[at].on_scroll(now_ns) }
+    b.states[at].sync_scrollable(next.scrolls(), now_ns)
+    was.scrolls() || next.scrolls()
+}
+
+/// Takes what the pointer did on a bar.
+pub fn Bars.apply(mut b: Bars, did: BarEvent) {
+    let .Some(at) = b.place_of(did.on) else { return }
+    if b.states[at].apply(did.event) is .Some(offset) { b.wanted = .Some((did.on, offset)) }
+}
+
+/// Has the window scroll the part `on` to where `did` took its bar, for a bar whose owner keeps how it stands.
+pub fn Bars.drag(mut b: Bars, on: ui.Id, did: ui.kit.ScrollerEvent) {
+    match did {
+        .ScrollTo { offset, .. } => { b.wanted = .Some((on, offset)) }
+        .PageTo { offset, .. } => { b.wanted = .Some((on, offset)) }
+        .Hover { .. } | .DragStart { .. } | .DragEnd { .. } | .Cancel { .. } => {}
+    }
+}
+
+/// Has the window scroll the part `on` as far as what stands `top` points into it, `height` tall, needs to be seen whole.
+pub fn Bars.reveal(mut b: Bars, on: ui.Id, top: f32, height: f32) {
+    let .Some(at) = b.place_of(on) else { return }
+    let e = b.extents[at]
+    if !e.scrolls() { return }
+    if top < e.offset { b.wanted = .Some((on, top)) } else if top + height > e.offset + e.viewport_h { b.wanted = .Some((on, top + height - e.viewport_h)) }
+}
+
+/// When a bar that shows next looks another way, on the window's clock.
+pub fn Bars.next_wake_ns(b: Bars, now_ns: u64, reduce_motion: bool) -> Option<u64> {
+    let next: Option<u64> = .None
+    for i in 0..BARS {
+        if !b.extents[i].scrolls() { continue }
+        if b.states[i].next_wake_ns(now_ns, reduce_motion) is .Some(due) {
+            next = .Some(if next is .Some(before) { std.num.min(before, due) } else { due })
+        }
+    }
+    next
+}
+
+/// The bar of the part `key`, which scrolls: the last of a stack that holds the two and nothing else.
+pub fn scroll_bar<Msg>(mut v: ui.View<Msg>, key: str, look: Look, send: |BarEvent| -> Msg) {
+    let on = v.scope_id().child(key)
+    let .Some(at) = look.bars.take(on) else { return }
+    let extent = look.bars.extents[at]
+    if !extent.scrolls() { return }
+    scroller(mut v, "bar", look.bars.states[at], extent.offset, extent.viewport_h, extent.content_h, look.bars.now_ns, look) { event =>
+        send(BarEvent { on, event })
     }
 }
 
@@ -1368,6 +1664,8 @@ pub struct Lane {
     pub fork: Option<Fork> = Option.None
     /// Checkpoints on this lane's rail, in chronological order.
     pub checkpoints: Vec<Checkpoint> = []
+    /// What each of them is called, in the same order: its label, or what made it.
+    pub checkpoint_names: Vec<str> = []
     /// Record gap moments along the shared axis (`0.0..=1.0`), from `Query.GrainGaps`.
     pub gap_ats: Vec<f32> = []
 }
@@ -1445,7 +1743,8 @@ priv const PLACE_STEP: f32 = 8.0
 /// How far from a checkpoint tick on Overview a click still hits that checkpoint.
 priv const CHECKPOINT_REACH: f32 = 8.0
 
-priv fn hit_checkpoint(checkpoints: [Checkpoint], x: f32, width: f32) -> Option<Checkpoint> {
+/// The checkpoint of a lane `width` wide that is nearest `x`, if one is near enough to be meant.
+pub fn hit_checkpoint(checkpoints: [Checkpoint], x: f32, width: f32) -> Option<Checkpoint> {
     let best: Option<Checkpoint> = .None
     let dist = CHECKPOINT_REACH
     for c in checkpoints {
@@ -1949,16 +2248,22 @@ priv fn fitting<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32) 
 /// numbered `alert` carries a carmine dot.
 pub fn optical_segments<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
     let none: [str; 0] = []
-    optical_segments_inner(mut v, key, names, none, on, alert, look, send)
+    optical_segments_inner(mut v, key, names, none, on, alert, true, look, send)
+}
+
+/// Like `optical_segments`, for one that takes no press unless `is_enabled`.
+pub fn optical_segments_with<Msg>(mut v: ui.View<Msg>, key: str, names: [str], on: u64, is_enabled: bool, look: Look, send: |u64| -> Msg) {
+    let none: [str; 0] = []
+    optical_segments_inner(mut v, key, names, none, on, .None, is_enabled, look, send)
 }
 
 /// Like `optical_segments`, showing each segment's shortcut keycap decoratively so VoiceOver speaks only the
 /// segment's name (for example "Record" rather than "Record 1").
 pub fn optical_segments_keys<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
-    optical_segments_inner(mut v, key, names, keys, on, alert, look, send)
+    optical_segments_inner(mut v, key, names, keys, on, alert, true, look, send)
 }
 
-priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, look: Look, send: |u64| -> Msg) {
+priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str], keys: [str], on: u64, alert: Option<u64>, is_enabled: bool, look: Look, send: |u64| -> Msg) {
     let radius = ravine.theme.RADIUS_CONTROL
     let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
     let (track, start, picked) = (0.0f32, 0.0f32, 0.0f32)
@@ -1970,11 +2275,12 @@ priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str],
     }
     let style = ui.Style {
         bg: .Some(ui.Color.clear()), radius, font: label_font(look)
-        color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink)
+        color: .Some(if is_enabled { look.palette.ink2 } else { look.palette.ink3 })
+        hover_color: .Some(if is_enabled { look.palette.ink } else { look.palette.ink3 })
     }
     // The words of the alert stand left of its dot.
     let pad = ui.Insets { right: SEGMENT_DOT }
-    let on_ink = ui.Style { color: .Some(look.palette.ink), ..style }
+    let on_ink = ui.Style { color: .Some(if is_enabled { look.palette.ink } else { look.palette.ink3 }), ..style }
     let (off, held) = (v.style(style), v.style(on_ink))
     let (off_alert, held_alert) = (v.style(ui.Style { pad, ..style }), v.style(ui.Style { pad, ..on_ink }))
     let unseen_btn_on = v.style(ui.Style { bg: .Some(ui.Color.clear()), radius, pad: ui.Insets.zero(), font: unseen_font() })
@@ -1999,7 +2305,7 @@ priv fn optical_segments_inner<Msg>(mut v: ui.View<Msg>, key: str, names: [str],
                     if shortcut.is_empty() {
                         let ink = if is_alert { if i == on { held_alert } else { off_alert } } else if i == on { held } else { off }
                         v.button_box("segment", names[i], .Fill, .Fill, ink, send(i))
-                        v.describe(flags, if is_alert { "damaged" } else { "" })
+                        v.describe(if is_enabled { flags } else { flags | ui.DISABLED }, if is_alert { "damaged" } else { "" })
                     } else {
                         v.button_box("segment", names[i], .Fill, .Fill, if i == on { unseen_btn_on } else { unseen_btn_off }, send(i))
                         v.describe(flags, if is_alert { "damaged" } else { "" })
@@ -2104,18 +2410,19 @@ pub fn text_input_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str,
 }
 
 priv const CAPTION_HEIGHT: f32 = 14.0
-/// How tall the field of `field` is, under its caption.
+/// How tall the field of `field_id` is, under its caption.
 pub const FIELD_HEIGHT: f32 = 28.0
 
-/// A caption over a recessed field as wide as its column, which holds `value` and sends each change of it.
-@inline
-pub fn field<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, send: |move str| -> Msg) {
-    field_id(mut v, key, caption, value, look, "") { move text => send(move text) }
-}
-
-/// Like `field`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the text field node.
+/// A caption over a recessed field as wide as its column, which holds `value`, sends each change of it and is `ax_id` on
+/// the Mac.
 @inline
 pub fn field_id<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, ax_id: str, send: |move str| -> Msg) {
+    field_with(mut v, key, caption, value, true, .None, look, ax_id) { move text => send(move text) }
+}
+
+/// Like `field_id`, for a field that Return leaves with `enter`, when there is one, and that takes no keys unless `is_enabled`.
+@inline
+pub fn field_with<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, is_enabled: bool, move enter: Option<Msg>, look: Look, ax_id: str, send: |move str| -> Msg) {
     let p = look.palette
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
         v.text_box("caption", caption, .Fill, .Fixed(CAPTION_HEIGHT), ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.label_face))
@@ -2123,11 +2430,13 @@ pub fn field_id<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, lo
         let recess = v.style(ui.Style {
             pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
             border: .Some(p.line_on_e0)
-            color: .Some(if value.is_empty() { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
+            color: .Some(if value.is_empty() || !is_enabled { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
             font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
         })
         v.field("field", caption, value, ui.FieldSpec { h: .Fixed(FIELD_HEIGHT), style: recess }) { move text => send(move text) }
+        if !is_enabled { v.describe(ui.DISABLED, "") }
         if !ax_id.is_empty() { v.identify(ax_id) }
+        if move enter is .Some(msg) { if is_enabled { v.on_key(.Enter, ui.Mods {}, move msg) } }
     }
 }
 
@@ -2135,6 +2444,16 @@ priv const CHECK_BOX: f32 = 16.0
 
 /// A box to tick beside its label, as wide as both. VoiceOver reads it as a switch.
 pub fn optical_check<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_on: bool, move msg: Msg, look: Look) {
+    optical_check_with(mut v, key, label, Ticked { is_on }, "", move msg, look)
+}
+
+/// How a box to tick stands. One that is not enabled takes no press.
+@derive(Copy, Eq, Show)
+pub struct Ticked { pub is_on: bool, pub is_enabled: bool = true }
+
+/// Like `optical_check`, for one that may take no press, with its identifier on the Mac.
+pub fn optical_check_with<Msg>(mut v: ui.View<Msg>, key: str, label: str, ticked: Ticked, ax_id: str, move msg: Msg, look: Look) {
+    let Ticked { is_on, is_enabled } = ticked
     let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let width = CHECK_BOX + 8.0 + std.f32.ceil(v.measure_text(label, font)) + 2.0
     v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(CONTROL_HEIGHT) }) { mut v =>
@@ -2145,9 +2464,12 @@ pub fn optical_check<Msg>(mut v: ui.View<Msg>, key: str, label: str, is_on: bool
         }
         v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
             pad: ui.Insets { left: CHECK_BOX + 8.0 }, bg: .Some(ui.Color.clear())
-            color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink), font
+            color: .Some(if is_enabled { look.palette.ink2 } else { look.palette.ink3 })
+            hover_color: .Some(if is_enabled { look.palette.ink } else { look.palette.ink3 }), font
         }), move msg)
         v.describe_switch(is_on)
+        if !is_enabled { v.describe(ui.DISABLED, "") }
+        if !ax_id.is_empty() { v.identify(ax_id) }
     }
 }
 
@@ -2201,6 +2523,18 @@ pub fn hover_card<Msg>(mut v: ui.View<Msg>, key: str, at: ui.Rect, move close: M
 priv const SCRIM_DARK: f32 = 0.56
 priv const SCRIM_LIGHT: f32 = 0.3
 
+/// The least room a card leaves to the window's edges, above and below.
+priv const CARD_MARGIN: f32 = 24.0
+priv const CARD_PAD: f32 = 16.0
+/// The least of a card's body that shows, however low the window.
+priv const CARD_BODY_LEAST: f32 = 96.0
+
+/// How tall the part of a floating card that scrolls may be in a window `window_h` high, when `around` of the card
+/// stays above and below it.
+pub fn card_room(window_h: f32, around: f32) -> f32 {
+    std.num.max<f32>(window_h - 2.0 * (CARD_MARGIN + CARD_PAD) - around, CARD_BODY_LEAST)
+}
+
 /// A card `width` wide in the middle of the window, over a scrim that takes every click meant for what is
 /// behind. A click on the scrim and Escape send `close`. VoiceOver reads it as a dialog named `title`.
 @inline
@@ -2215,7 +2549,7 @@ pub fn floating<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, width
     let middle: ui.Group = v.open_col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center })
     defer v.end(move middle)
     let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(width), gap: 12.0, style: v.style(ui.Style {
-        overlay: true, pad: ui.Insets.all(16.0), radius: ravine.theme.RADIUS_POPOVER, bg: .Some(look.palette.e2)
+        overlay: true, pad: ui.Insets.all(CARD_PAD), radius: ravine.theme.RADIUS_POPOVER, bg: .Some(look.palette.e2)
         border_w: 1.0, border: .Some(look.palette.line2_on_e2), shadow_blur: 24.0, shadow_dy: 8.0
         shadow_alpha: if is_dark { POP_DARK } else { POP_LIGHT }
     }) })

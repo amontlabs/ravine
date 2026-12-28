@@ -85,7 +85,9 @@ pub fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
     match win {
         .Main => draw_main(app, mut v)
         .Deck => {
+            ravine.parts.begin_tips(mut v, app.look)
             ravine.chrome.draw_deck_window(mut v, app.s, app.chrome(), app.look) { move event => .Chrome(event) }
+            ravine.parts.draw_tip(mut v, ui.Size { w: ravine.chrome.DECK_WIDTH, h: DECK_HEIGHT }, app.look)
             v.key(.Escape, ui.Mods {}, .State(.Deck(false)))
         }
         .Settings => {
@@ -112,8 +114,9 @@ priv fn draw_extensions_modal(app: ravine.app.App, mut v: ui.View<ravine.app.Msg
 
 priv fn draw_main(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
     let s = app.s
-    let look = app.look
+    let look: view ravine.parts.Look = app.look
     let spine = app.spine_data()
+    ravine.parts.begin_tips(mut v, look)
     ravine.chrome.draw_window(
         mut v, s, app.chrome(), app.frame(), look, { move event => .Chrome(event) },
         { mut v => if spine is .Some(sp) {
@@ -156,6 +159,7 @@ priv fn draw_main(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
                 }
                 .Some(.QuitConfirm) | .None => {}
             }
+            ravine.parts.draw_tip(mut v, app.size, look)
         },
     )
     v.key(.Escape, ui.Mods {}, .Escape)
@@ -210,11 +214,14 @@ pub fn open(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { O
         r.font(FACE_MONO, "IBM Plex Mono")
         // By its own name: the family's would give the upright one.
         r.font(FACE_ITALIC, italic)
-        w.app.look = ravine.parts.Look { text_face: FACE_TEXT, label_face: FACE_LABEL, mono_face: FACE_MONO, italic_face: FACE_ITALIC, ..w.app.look }
+        w.app.look.text_face = FACE_TEXT
+        w.app.look.label_face = FACE_LABEL
+        w.app.look.mono_face = FACE_MONO
+        w.app.look.italic_face = FACE_ITALIC
     } else {
         // An app that holds no fonts draws in the Mac's, and so does what leans.
         r.font(FACE_ITALIC, italic)
-        w.app.look = ravine.parts.Look { italic_face: FACE_ITALIC, ..w.app.look }
+        w.app.look.italic_face = FACE_ITALIC
     }
 }
 
@@ -236,6 +243,23 @@ priv fn sample_scroll(scene: ui.Scene<ravine.app.Msg>, id: ui.Id) -> ravine.exte
     ravine.extensions_panel.ScrollMetrics { offset, viewport_h: rect.h, content_h: rect.h }
 }
 
+/// How `scene` lays out the part that scrolls as `id`: none when it is not there. Another part that scrolls may lie over
+/// the middle of it, so each one under that point is looked at, from the front.
+priv fn extent_of(scene: ui.Scene<ravine.app.Msg>, id: ui.Id) -> Option<ravine.parts.Extent> {
+    if id.is_none() { return .None }
+    let at = scene.rect_of(id)?
+    let offset = scene.scroll_of(id)
+    let before = std.u64.MAX
+    loop {
+        let .Some((range, next)) = scene.scroll_range_below(at.x + at.w * 0.5, at.y + at.h * 0.5, before) else {
+            return .Some(ravine.parts.Extent { offset, viewport_h: at.h, content_h: at.h })
+        }
+        if range.key == id.bits { return .Some(ravine.parts.Extent { offset, viewport_h: range.height, content_h: range.height + range.most }) }
+        if next >= before { return .Some(ravine.parts.Extent { offset, viewport_h: at.h, content_h: at.h }) }
+        before = next
+    }
+}
+
 /// Whether `scene`'s currently focused node is ANY text input (`v.field`/`v.text_field`) or
 /// selectable text (`v.selectable_text`/`copyable`), queried directly from `Scene` authority routes.
 pub fn scene_focus_is_text<Msg>(scene: ui.Scene<Msg>) -> bool {
@@ -250,8 +274,16 @@ pub fn scene_focus_is_text<Msg>(scene: ui.Scene<Msg>) -> bool {
 }
 
 /// Samples live focus, scroll metrics, and clipped native-pane layout rects from `.Main`'s `Scene`.
-priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>) -> ravine.app.SceneMetrics {
+priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>, bars: ravine.parts.Bars) -> ravine.app.SceneMetrics {
     let out = ravine.app.SceneMetrics {}
+    if r.find_slot(.Deck) is .Some(deck_ix) {
+        let leased_deck = r.take_slot(deck_ix)
+        if move leased_deck is .Some(lw) {
+            defer r.restore_slot(deck_ix, move lw)
+            read_pointer(lw.session.scene, mut out)
+            read_extents(lw.session.scene, bars, mut out)
+        }
+    }
     let .Some(ix) = r.find_slot(.Main) else { return out }
     let leased = r.take_slot(ix)
     if move leased is .Some(lw) {
@@ -259,6 +291,9 @@ priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>) -> ravine.
         let scene = lw.session.scene
         out.focused = scene.focused()
         out.focused_is_text = scene_focus_is_text(scene)
+        for lens in [ravine.presenter.Lens.Record, .Diff, .Network, .Traffic] {
+            if scene.rect_of(ravine.workspace.list_id(ravine.app.stage_id(), lens)) is .Some(at) { out.list = .Some((lens, at.h)) }
+        }
         let insp_id = ravine.workspace.inspector_facts_id(ravine.app.stage_id())
         let insp = sample_scroll(scene, insp_id)
         out.inspector_offset = insp.offset
@@ -274,8 +309,92 @@ priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>) -> ravine.
             scene.rect_of(ravine.extensions_panel.file_pane_id(ext_root)),
             scene.rect_of(ext_detail_id),
         )
+        read_pointer(scene, mut out)
+        read_extents(scene, bars, mut out)
     }
     out
+}
+
+/// What the pointer is on in `scene`, unless it is on nothing there: it is over one window at most.
+priv fn read_pointer(scene: ui.Scene<ravine.app.Msg>, mut out: ravine.app.SceneMetrics) {
+    let id = scene.hovered()
+    if id.is_none() { return }
+    let .Some(at) = scene.rect_of(id) else { return }
+    out.hovered = id
+    out.hovered_at = at
+    out.is_pressed = !scene.pressed().is_none()
+}
+
+/// How the parts that scroll in `scene` are laid out. Each is in one window alone.
+priv fn read_extents(scene: ui.Scene<ravine.app.Msg>, bars: ravine.parts.Bars, mut out: ravine.app.SceneMetrics) {
+    for i in 0..ravine.parts.BARS {
+        if out.extents[i] is .None { out.extents[i] = extent_of(scene, bars.id(i)) }
+    }
+}
+
+/// Gives the keyboard to the part that asked for it before a frame had it, once one has.
+priv fn follow_focus(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } {
+    let .Some((id, frames)) = w.app.focus_due else { return }
+    let (is_there, has_it) = (false, false)
+    let .Some(ix) = r.find_slot(.Main) else { return }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        is_there = lw.session.scene.control(id) is .Some(_)
+        has_it = lw.session.scene.focused() == id
+    }
+    w.app.focus_due = if is_there || frames <= 1 { .None } else { .Some((id, frames - 1)) }
+    if is_there && !has_it {
+        let _ = r.send(mut w, .Main, .Due, { mut _w, move _msg, mut cmds => cmds.focus(id) })
+        r.invalidate(.Main)
+    }
+}
+
+/// Where in `scene` the wheel scrolls the part `id`: where the pointer is when it can be, so that what it is on stays,
+/// and otherwise a point nothing else that scrolls lies over. None when there is no such point.
+priv fn wheel_point(scene: ui.Scene<ravine.app.Msg>, id: ui.Id) -> Option<(f32, f32)> {
+    let at = scene.rect_of(id)?
+    let points: [(f32, f32); 6] = [
+        (scene.eph.pointer_x, scene.eph.pointer_y), (at.x + at.w * 0.5, at.y + at.h * 0.5), (at.x + 2.0, at.y + 2.0)
+        (at.right() - 2.0, at.y + 2.0), (at.x + 2.0, at.bottom() - 2.0), (at.right() - 2.0, at.bottom() - 2.0),
+    ]
+    for (x, y) in points {
+        if scene.scroll_range(x, y) is .Some(range) && range.key == id.bits { return .Some((x, y)) }
+    }
+    .None
+}
+
+/// Scrolls the part whose bar was dragged, or pressed beside its thumb, to where that took it.
+priv fn follow_bars(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } {
+    let .Some((id, to)) = std.mem.take(mut w.app.look.bars.wanted) else { return }
+    for win in [Win.Main, .Deck] {
+        let .Some(ix) = r.find_slot(win) else { continue }
+        let leased = r.take_slot(ix)
+        let has_moved = false
+        // What the parts under that point make of the wheel, taken once the window is back in its place.
+        let told: Vec<ravine.app.Msg> = []
+        if move leased is .Some(lw) {
+            defer r.restore_slot(ix, move lw)
+            if extent_of(lw.session.scene, id) is .Some(extent) && wheel_point(lw.session.scene, id) is .Some((x, y)) {
+                let most = ui.nonneg_f32(extent.content_h - extent.viewport_h)
+                let dy = std.num.clamp<f32>(to, 0.0, most) - extent.offset
+                if dy != 0.0 {
+                    lw.session.scene.input_with(
+                        mut told, .Wheel { x, y, dy, precise: true }, { _told, mut v => draw(win, w.app, mut v) },
+                        { mut told, move msg, move cmds =>
+                            told.push(move msg)
+                            cmds
+                        },
+                    )
+                    has_moved = true
+                }
+            }
+        }
+        if !has_moved { continue }
+        for msg in move told { let _ = r.send(mut w, win, move msg, { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) }) }
+        r.invalidate(win)
+        return
+    }
 }
 
 /// One turn of the windows: waits for something to happen, takes it, and draws what came of it. False once they
@@ -295,12 +414,16 @@ pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool n
     }
     if !goes_on { return false }
     ready(mut r, mut w)
+    follow_focus(mut r, mut w)
     let now_ns = ui.WindowHost.now_ns()
-    let metrics = read_scene_metrics(mut r)
+    let metrics = read_scene_metrics(mut r, w.app.look.bars)
     if ravine.app.sync_scene_metrics(mut w.app, metrics, now_ns) {
         r.invalidate(.Main)
+        if w.app.s.deck_open { r.invalidate(.Deck) }
     }
+    follow_bars(mut r, mut w)
     ravine.app.after_frame(mut w.app, w.is_deck_placed, now_ns)
+    if std.mem.replace(mut w.app.natives_moved, false) { r.invalidate(.Main) }
     true
 }
 

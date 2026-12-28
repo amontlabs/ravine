@@ -29,7 +29,6 @@ priv struct Page {
     sweep: Option<ravine.parts.LaneSpan> = Option.None
     opened_receipt: Option<ravine.parts.LaneSpan> = Option.None
     is_controlled: bool = false
-    tip: str = "Copy the address"
     copies: u64 = 0
     /// How many messages the parts sent.
     heard: u64 = 0
@@ -80,7 +79,7 @@ priv fn Page.new(appearance: ravine.theme.Appearance, materials: bool) -> Page {
 }
 
 priv fn draw(page: Page, mut v: ui.View<Msg>) {
-    let look = page.look
+    let look: view ravine.parts.Look = page.look
     v.col("page", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
         v.row("rails", ui.Box { gap: 8.0 }) { mut v =>
             for i in 0..2 * RAILS.len() {
@@ -120,7 +119,6 @@ priv fn draw(page: Page, mut v: ui.View<Msg>) {
         ravine.parts.overview_ridge(mut v, "overview", "Computers", WIDTH, page.lanes, page.place, page.picked, page.sweep, look) { did =>
             .Overview { did }
         }
-        v.stack("tip", ui.Box {}) { mut v => ravine.parts.tooltip(mut v, "text", page.tip, look) }
     }
 }
 
@@ -273,7 +271,8 @@ priv fn busy(appearance: ravine.theme.Appearance, materials: bool) -> Page {
 test "every part passes the strict layout lint, at rest and busy, in every appearance and on both kinds of surface" {
     for appearance in APPEARANCES {
         for materials in [true, false] {
-            for page in [Page.new(appearance, materials), busy(appearance, materials)] {
+            let pages: Vec<Page> = [Page.new(appearance, materials), busy(appearance, materials)]
+            for page in move pages {
                 assert findings(open(page)) == ""
             }
         }
@@ -281,7 +280,8 @@ test "every part passes the strict layout lint, at rest and busy, in every appea
 }
 
 test "a warm frame of every part allocates nothing on the heap" {
-    for page in [Page.new(.Dark, false), busy(.Dark, false), busy(.LightHighContrast, true)] {
+    let pages: Vec<Page> = [Page.new(.Dark, false), busy(.Dark, false), busy(.LightHighContrast, true)]
+    for page in move pages {
         let w = open(page)
         let shell = ui.FakeShell {}
         for _ in 0..3u64 { show(mut w, page) }
@@ -466,7 +466,7 @@ test "a badge and a tooltip draw the surface their words sit on" {
     let w = ui.Scene.open<Msg>(256, 840.0, 640.0)
     let shell = ui.Window.headless(.Dark)
     let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw)
-    for (node, surface) in [(id("controls", "waiting"), p.amber_wash), (id("controls", "refused"), p.carmine_wash), (id("tip", "text"), p.e3)] {
+    for (node, surface) in [(id("controls", "waiting"), p.amber_wash), (id("controls", "refused"), p.carmine_wash)] {
         let at = rect(w, node)
         let drawn = [q for q in shell.core.fb.quads if std.simd.f32x4.to_array(q.rect) == [at.x, at.y, at.w, at.h]]
         assert drawn.len() == 1
@@ -474,7 +474,55 @@ test "a badge and a tooltip draw the surface their words sit on" {
     }
 }
 
-test "the words of a tooltip are six at most, and longer ones still draw" {
+/// A control in the last corner of a window, and what its tip says.
+priv struct Cornered { look: ravine.parts.Look, words: str }
+
+priv fn draw_cornered(page: Cornered, mut v: ui.View<Msg>) {
+    ravine.parts.begin_tips(mut v, page.look)
+    v.stack("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(page.look.palette.e1) }) }) { mut v =>
+        v.row("page", ui.Box { h: .Fill, align: .End, justify: .End }) { mut v =>
+            ravine.parts.optical_button(mut v, "save", "Save", .Raised, .Disabled, .Save, page.look)
+            ravine.parts.tip(mut v, "save", page.words, page.look)
+        }
+        ravine.parts.draw_tip(mut v, ui.Size { w: 400.0, h: 200.0 }, page.look)
+    }
+}
+
+test "a tip waits, stays in the window, and is cut at an ellipsis when it is too long to keep" {
+    let page = Cornered { look: ravine.parts.Look.of(.Dark), words: "Nothing to save yet" }
+    let w = ui.Scene.open<Msg>(256, 400.0, 200.0)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let place = ui.key("window").child("tip_place").child("tip")
+    let save = ui.key("window").child("page").child("save")
+    let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_cornered)
+    let at = w.rect_of(save) ?? ui.Rect.zero()
+    let _ = ui.Tape { steps: [.Move { x: at.x + 4.0, y: at.y + 4.0 }] }.run_with(mut w, mut page, mut shell, ui.OutlineText {}, draw_cornered) { mut _page, move _msg, move cmds => cmds }
+    // The control takes no press, and still says why.
+    let over = w.hovered()
+    assert page.look.tips.said() == page.words
+    assert !page.look.tips.follow(over, at, false, 1_000_000_000) && page.look.tips.next_wake_ns() == .Some(1_450_000_000)
+    assert !page.look.tips.follow(over, at, false, 1_449_999_999) && page.look.tips.follow(over, at, false, 1_450_000_000)
+    assert page.look.tips.next_wake_ns() is .None
+    w.invalidate()
+    let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_cornered)
+    assert w.rect_of(place) is .Some(tip) && tip.right() <= 394.0 && tip.bottom() <= at.y && tip.y >= 0.0
+    assert spoken(w, place.child("text")).0 == page.words
+    // Far too long: it wraps within the window, and what is kept of it ends in an ellipsis.
+    page.words = "é".repeat(300)
+    for _ in 0..2u64 {
+        w.invalidate()
+        let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_cornered)
+        let _ = page.look.tips.follow(over, at, false, 2_000_000_000)
+    }
+    let said = spoken(w, place.child("text")).0
+    assert said.ends_with("…") && said.starts_with("éé") && said.len() <= 192
+    assert w.rect_of(place) is .Some(tall) && tall.x >= 6.0 && tall.right() <= 394.0
+    // A press puts it away until the pointer goes to another control.
+    assert page.look.tips.follow(over, at, true, 2_100_000_000) && !page.look.tips.follow(over, at, false, 9_000_000_000)
+}
+
+test "the words of a tooltip are six at most" {
     let hints = [
         ravine.copy.EXTENSIONS_OPEN_WHY, ravine.copy.EXTENSIONS_IMPORT_WHY, ravine.copy.PRESETS_PICK_WHY,
         ravine.copy.IMPORTS_CHOOSE_WHY, ravine.copy.IMPORTS_REMOVE_WHY, ravine.copy.IMPORTS_DISMISS_WHY,
@@ -482,8 +530,6 @@ test "the words of a tooltip are six at most, and longer ones still draw" {
         ravine.copy.PORTS_UNVERIFIED_WHY,
     ]
     for hint in hints { assert hint.split(" ").len() <= 6 }
-    let page = Page { tip: ravine.copy.ASKS_DISMISS_WHY.clone(), ..Page.new(.Dark, false) }
-    assert spoken(open(page), id("tip", "text").child("text")).0 == ravine.copy.ASKS_DISMISS_WHY
 }
 
 test "a disabled button gives up the color of its tone, so its dimmed label can be read" {
@@ -1062,7 +1108,8 @@ priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
 test "every word can be read in every appearance" {
     for appearance in APPEARANCES {
         let theme: ui.tokens.Theme = if appearance.is_dark() { .Dark } else { .Light }
-        for page in [Page.new(appearance, false), busy(appearance, false)] {
+        let pages: Vec<Page> = [Page.new(appearance, false), busy(appearance, false)]
+        for page in move pages {
             let w = open(page)
             let out: Vec<ui.LayoutFinding> = []
             ui.lint_contrast(w, ui.ContrastConfig { theme }, mut out)
@@ -1108,7 +1155,7 @@ priv fn draw_kit(kit: Kit, mut v: ui.View<KitMsg>) {
             }
             ravine.parts.optical_key(mut v, "jump", "⌘K", "Jump to", .Pick(9), look)
             ravine.parts.text_input(mut v, "name", "Name", kit.text, 200.0, .Some(.Enter), .Some(.Escape), look) { move _text => KitMsg.Typed }
-            ravine.parts.field(mut v, "host", "Allow host", kit.text, look) { move _text => KitMsg.Typed }
+            ravine.parts.field_id(mut v, "host", "Allow host", kit.text, look, "") { move _text => KitMsg.Typed }
             ravine.parts.optical_toggle_id(mut v, "outside", "Claude Code", "", 300.0, ravine.parts.Setting { done: true, sent: true, is_outside: true }, "", .Tick, look)
             ravine.parts.optical_toggle_id(mut v, "own", "Read traffic", "", 300.0, ravine.parts.Setting { done: true, sent: true }, "", .Tick, look)
             ravine.parts.flat_button(mut v, "filters", "Filters", if kit.menu { .Open } else { .Off }, .Pick(8), look)
@@ -1405,7 +1452,7 @@ priv fn draw_a11y_parts(cut_w: f32, mut v: ui.View<Msg>) {
     let body = ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_BODY, look.text_face)
     v.col("box", ui.Box { gap: 8.0, pad: ui.Insets.all(8.0), style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
         ravine.parts.cut_text(mut v, "clipped", "https://api.example.com/v1/projects/alpha/deployments", cut_w, body)
-        ravine.parts.field(mut v, "name_field", "Computer name", "api", look) { move _ => .Save }
+        ravine.parts.field_id(mut v, "name_field", "Computer name", "api", look, "") { move _ => .Save }
         ravine.parts.optical_choice(mut v, "mode_on", "Limited", true, .Ready, .Save, look)
         ravine.parts.optical_choice(mut v, "mode_off", "Open", false, .Ready, .Save, look)
         ravine.parts.optical_segments_keys(mut v, "lenses", ["Record", "Diff", "Network", "Traffic"], ["1", "2", "3", "4"], 0, .None, look) { _ => .Save }
@@ -1494,7 +1541,7 @@ priv struct ResponsivePage {
 }
 
 priv fn draw_responsive(page: ResponsivePage, mut v: ui.View<ResponsiveMsg>) {
-    let look = page.look
+    let look: view ravine.parts.Look = page.look
     let p = look.palette
     let body_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)

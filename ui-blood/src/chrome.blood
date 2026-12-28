@@ -15,6 +15,10 @@ pub struct LinkPlainCheck {
     pub plain_host: bool
 }
 
+/// A held line whose tool no rule can name: to deny it always is to deny every tool of its host.
+@derive(Copy, Eq, Show)
+pub struct ToolUnnamed { pub host: u32, pub computer: u64, pub line: u32 }
+
 /// Decoded query component of a sign-in URL and its raw decoded UTF-8 byte length.
 @derive(Eq, Show)
 pub struct QuerySummary {
@@ -48,6 +52,10 @@ pub struct ChromeData {
     pub utc_offset_s: i64 = 0
     /// Optional out-of-frame `MacShellApi.text_check(.Link, ...)` verdicts for sign-in links.
     pub link_plain_checks: Option<[LinkPlainCheck]> = .None
+    /// The held lines whose tool `MacShellApi.text_check(.NamedTool, ...)` refuses.
+    pub tools_unnamed: Option<[ToolUnnamed]> = .None
+    /// Where the Mac draws a field of its own over this window: the text pane and the field of a secret.
+    pub natives: [Option<ui.Rect>; 2] = [Option.None, Option.None]
     /// Window height in points for capping expanded non-plain link strips (0 uses default 1/3 cap).
     pub window_h: f32 = 0.0
 }
@@ -79,6 +87,10 @@ pub enum Event {
     DeckOpen
     /// Open New computer in the main window from the menu bar deck.
     DeckNewComputer
+    /// The pointer did something on the bar of a part that scrolls.
+    Bar(ravine.parts.BarEvent)
+    /// The notice at this place among those shown is read.
+    CloseToast(u64)
 }
 
 /// Checks whether `url` names a plain host via the canonical engine check (`MacShellApi.text_check(.Link, ...)`).
@@ -407,6 +419,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
             let .Some(action) = pin.action(s, host, .Call(.Computers(move call))) else { return [] }
             [ravine.state.confirm_msg(s, move action, origin)]
         }
+        .CloseToast(_) => []
         .VerifyRecord { host, computer, pin } => {
             if !can_verify_record(data.fleet, host, computer) { return [] }
             let .Some(action) = pin.action(s, host, .VerifyRecord(ravine.presenter.OfComputer { computer })) else { return [] }
@@ -429,6 +442,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
             if s.overlay != .Some(.NewComputer) { msgs.push(.Toggle(.NewComputer)) }
             msgs
         }
+        .Bar(_) => []
     }
 }
 
@@ -546,9 +560,8 @@ pub fn draw_window<Msg: std.Clone>(
                 }
             }
         }
-        draw_top_bar_tooltip(mut v, s, data, look)
         floats(mut v)
-        draw_toasts(mut v, data, look)
+        draw_toasts(mut v, data, at.window, look, send)
         draw_quit_overlay(mut v, s, look, send)
     }
 }
@@ -588,8 +601,8 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                     v.text("label", "Overview", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
                 }
             }
+            ravine.parts.tip(mut v, "overview", "Overview (⌘1)", look)
             let is_narrow = s.breakpoint < .Medium
-            let says_command = false
             let jump = if is_narrow { ravine.copy.SHORTCUTS_JUMP_TO } else { "Jump to ⌘K" }
             let fixed = TRAFFIC_LIGHTS + 10.0 + 6.0 * 8.0 + ravine.parts.button_width(mut v, jump, look) + ravine.parts.button_width(mut v, "Secrets ⌘5", look)
                 + std.f32.ceil(v.measure_text("Overview", ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face))) + 40.0
@@ -629,6 +642,9 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                         v.text("caret", "⌄", quiet)
                     }
                 }
+                if v.hover_within(v.scope_id().child("switcher")) {
+                    ravine.parts.tip(mut v, "switcher", if status.is_empty() { "$name · Switch computer" } else { "$name · $status · Switch computer" }, look)
+                }
                 if waiting > 0 {
                     v.stack("waiting", ui.Box { w: .Hug, h: .Fixed(KEY_HEIGHT) }) { mut v =>
                         v.button_box("action", "Others waiting", .Fill, .Fill, v.style(ui.Style {
@@ -641,26 +657,31 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                             ravine.parts.optical_badge(mut v, "count", if waiting == 1 { "1 waiting" } else { "$waiting waiting" }, .Waiting, look)
                         }
                     }
+                    if v.hover_within(v.scope_id().child("waiting")) {
+                        ravine.parts.tip(mut v, "waiting", if waiting == 1 { "1 other computer needs you" } else { "$waiting other computers need you" }, look)
+                    }
                 }
                 if !data.ssh_command.is_empty() {
                     let copy: Event = if data.ssh_enabled { .CopySsh } else { .State(.Toggle(.Servers)) }
-                    if ravine.parts.pill_width(mut v, data.ssh_command, look) <= SSH_MAX {
-                        ravine.parts.optical_pill_id(mut v, "ssh", data.ssh_command, "ravine.topBar.sshCopy", send(move copy), look)
-                    } else {
-                        ravine.parts.optical_pill_id(mut v, "ssh", "ssh", "ravine.topBar.sshCopy", send(move copy), look)
-                        says_command = v.hover_within(v.scope_id().child("ssh"))
+                    let is_whole = ravine.parts.pill_width(mut v, data.ssh_command, look) <= SSH_MAX
+                    let shown: view str = if is_whole { data.ssh_command } else { "ssh" }
+                    ravine.parts.optical_pill_id(mut v, "ssh", shown, "ravine.topBar.sshCopy", send(move copy), look)
+                    if v.hover_within(v.scope_id().child("ssh")) {
+                        let does = if data.ssh_enabled { "Copy the SSH command" } else { ravine.copy.ONBOARDING_ENABLE_SSH }
+                        ravine.parts.tip(mut v, "ssh", if is_whole { does } else { "$does: ${data.ssh_command}" }, look)
                     }
                 }
             }
-            if says_command {
-                v.row("room", ui.Box { h: .Fixed(KEY_HEIGHT), align: .Center }) { mut v => ravine.parts.tooltip(mut v, "command", data.ssh_command, look) }
-            } else { v.spacer("room", .Fill, .Fixed(0.0)) }
+            v.spacer("room", .Fill, .Fixed(0.0))
             if s.place == .Overview {
                 ravine.parts.optical_button_id(mut v, "new", "New computer", .Raised, .Ready, "ravine.topBar.newComputer", send(.State(.Toggle(.NewComputer))), look)
+                ravine.parts.tip(mut v, "new", "New computer (⌘N)", look)
             }
             ravine.parts.optical_key_id(mut v, "jump", jump, "Jump to", 0u8, "", "ravine.topBar.jumpTo", send(.State(.Toggle(.JumpTo))), look)
+            ravine.parts.tip(mut v, "jump", "Jump to (⌘K)", look)
             let secrets_flags: u8 = if s.dock is .Some(.Secrets { .. }) { ui.CHECKED } else { 0u8 }
             ravine.parts.optical_key_id(mut v, "secrets", "Secrets ⌘5", "Secrets", secrets_flags, "", "ravine.topBar.secrets", send(.State(.ToggleSecrets)), look)
+            ravine.parts.tip(mut v, "secrets", "Secrets (⌘5)", look)
         }
         ravine.parts.rule(mut v, "edge", p.line_on_e2)
     }
@@ -668,42 +689,6 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
 
 /// The widest the SSH command stands whole in the titlebar: a longer one is copied by a pill that says `ssh`.
 priv const SSH_MAX: f32 = 220.0
-
-/// What a key of the titlebar or host sidebar does, floated over the window while pointed at. Nothing while
-/// anything hangs or floats over the window, or while a long SSH command already stands beside its pill.
-priv fn draw_top_bar_tooltip<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, look: ravine.parts.Look) {
-    if s.popover is .Some(_) || s.overlay is .Some(_) { return }
-    let page = v.scope_id().child("page")
-    let bar = page.child("top").child("bar")
-    let top = ravine.theme.LAYOUT_TITLEBAR_HEIGHT + 2.0
-    if v.hover_within(bar.child("overview")) {
-        return ravine.parts.floating_tooltip(mut v, "top_tip", "Overview (⌘1)", ui.Insets { top, left: 78.0 }, .Start, .Start, look)
-    }
-    if s.place is .Workspace { .. } {
-        if v.hover_within(bar.child("switcher")) {
-            return ravine.parts.floating_tooltip(mut v, "top_tip", "Switch computer", ui.Insets { top, left: 160.0 }, .Start, .Start, look)
-        }
-        if v.hover_within(bar.child("waiting")) {
-            return ravine.parts.floating_tooltip(mut v, "top_tip", "View waiting computers", ui.Insets { top, left: 260.0 }, .Start, .Start, look)
-        }
-        if v.hover_within(bar.child("ssh")) && !data.ssh_command.is_empty() && ravine.parts.pill_width(mut v, data.ssh_command, look) <= SSH_MAX {
-            let words = if data.ssh_enabled { "Copy SSH command" } else { "Enable SSH in Servers" }
-            return ravine.parts.floating_tooltip(mut v, "top_tip", words, ui.Insets { top, left: 320.0 }, .Start, .Start, look)
-        }
-    }
-    if s.place == .Overview && v.hover_within(bar.child("new")) {
-        return ravine.parts.floating_tooltip(mut v, "top_tip", "New computer (⌘N)", ui.Insets { top, right: 180.0 }, .End, .Start, look)
-    }
-    if v.hover_within(bar.child("jump")) {
-        return ravine.parts.floating_tooltip(mut v, "top_tip", "Jump to (⌘K)", ui.Insets { top, right: 100.0 }, .End, .Start, look)
-    }
-    if v.hover_within(bar.child("secrets")) {
-        return ravine.parts.floating_tooltip(mut v, "top_tip", "Secrets (⌘5)", ui.Insets { top, right: 10.0 }, .End, .Start, look)
-    }
-    if s.place == .Overview && v.hover_within(page.child("body").child("hosts").child("servers_foot").child("servers")) {
-        ravine.parts.floating_tooltip(mut v, "top_tip", "Manage servers", ui.Insets { left: 10.0, bottom: 44.0 }, .Start, .End, look)
-    }
-}
 
 /// How many computers, other than `computer` of `host`, have something that waits for an answer or a damaged record.
 priv fn others_waiting(data: ChromeData, host: u32, computer: u64) -> u64 {
@@ -1196,7 +1181,7 @@ priv fn draw_asks<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeD
         for line in engine.projection.ask_lines {
             if !of.holds(engine.host, line.computer) || n >= most { continue }
             n += 1
-            draw_line(mut v, s, engine, line, surface, pin, width, inks, look, send)
+            draw_line(mut v, s, data, engine, line, surface, pin, width, inks, look, send)
         }
     }
 }
@@ -1215,6 +1200,9 @@ priv const KEY_GAP: f32 = 6.0
 priv const WHO_MAX: f32 = 150.0
 priv const WHAT_MAX: f32 = 240.0
 
+/// The room of all that an ask or a link says, under its line.
+priv const WHOLE: ui.Box = ui.Box { h: .Fixed(READ_HEIGHT - 8.0), gap: 4.0, pad: ui.Insets { left: 14.0, right: 10.0 } }
+
 /// A row of the strip: who asks and for what on one line, with the keys that answer at its right. What does
 /// not fit its line is cut, and then the row offers no yes: Read all opens it, with all it asks for under the
 /// line, and shut it is refused or left to wait.
@@ -1224,7 +1212,7 @@ priv fn ask_row_height<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, height: f32
         edge(mut v, height, look.palette.amber)
         line(mut v)
         if show_whole {
-            v.scroll("whole", ui.Box { h: .Fixed(READ_HEIGHT - 8.0), gap: 4.0, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v => whole(mut v) }
+            v.stack("whole", ui.Box { h: .Fixed(READ_HEIGHT - 8.0) }) { mut v => whole(mut v) }
         }
     }
 }
@@ -1237,7 +1225,7 @@ priv fn ask_row<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, s: ravine.state.St
         edge(mut v, height, look.palette.amber)
         line(mut v)
         if is_open {
-            v.scroll("whole", ui.Box { h: .Fixed(READ_HEIGHT - 8.0), gap: 4.0, pad: ui.Insets { left: 14.0, right: 10.0 } }) { mut v => whole(mut v) }
+            v.stack("whole", ui.Box { h: .Fixed(READ_HEIGHT - 8.0) }) { mut v => whole(mut v) }
         }
     }
 }
@@ -1286,7 +1274,7 @@ priv fn draw_link_shown<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
             v.text_box("who", who, .Fixed(name_w), .Hug, v.style(ui.Style { color: .Some(p.ink), font: who_font, text_cut: .End }))
             v.text("what", "Sign-in", inks.what)
             if !plain {
-                ravine.parts.optical_badge(mut v, "no_plain_host", ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST, .Damaged, look)
+                ravine.parts.badge_with_tip(mut v, "no_plain_host", ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST, .Damaged, "Link hides its host", look)
                 v.spacer("room", .Fill, .Fixed(0.0))
             } else {
                 ravine.parts.text_line(mut v, "detail", safe_url, mono_font, p.ink2, .End)
@@ -1307,50 +1295,56 @@ priv fn draw_link_shown<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
                 }
                 if !show_whole && (!is_whole || q_len is .Some(_)) || is_open {
                     read_key(mut v, ask, is_open, inks, send)
+                    ravine.parts.tip(mut v, "read", if is_open { "Hide the full link" } else { "Show the full link" }, look)
                 }
                 answer_key(mut v, "deny", ravine.copy.ASKS_DENY, surface, ask, .Deny, 0, pin, who, inks, send)
+                ravine.parts.tip(mut v, "deny", ravine.copy.ASKS_DENY_WHY, look)
                 if opens && (is_whole || show_whole) {
                     answer_key(mut v, "allow", ravine.copy.PORTS_BROWSER, surface, ask, .AllowOnce, 0, pin, who, inks, send)
+                    ravine.parts.tip(mut v, "allow", if plain { ravine.copy.PORTS_BROWSER } else { ravine.copy.WAITING_READ_WHOLE_LINK }, look)
                 }
             }
         }
     }, { mut v =>
-        ravine.parts.copyable(mut v, "url", safe_url, mono_font, p.ink, look, .Fill, .None)
-        if query_summary(link.url) is .Some(qs) {
-            let params = query_params(link.url)
-            v.col("query_box", ui.Box {
-                gap: 2.0, pad: ui.Insets.xy(8.0, 4.0)
-                style: v.style(ui.Style { bg: .Some(p.e2), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line_on_e2) })
-            }) { mut v =>
-                ravine.parts.copyable(mut v, "decoded", qs.decoded, mono_font, p.ink, look, .Fill, .None)
-                let shown_p = std.num.min(params.len(), 6)
-                for i in 0..shown_p {
-                    let qp = params[i]
-                    v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        v.text("key", qp.key, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
-                        ravine.parts.copyable(mut v, "val", qp.value, mono_font, p.ink, look, .Fill, .None)
+        v.scroll("scroll", WHOLE) { mut v =>
+            ravine.parts.copyable(mut v, "url", safe_url, mono_font, p.ink, look, .Fill, .None)
+            if query_summary(link.url) is .Some(qs) {
+                let params = query_params(link.url)
+                v.col("query_box", ui.Box {
+                    gap: 2.0, pad: ui.Insets.xy(8.0, 4.0)
+                    style: v.style(ui.Style { bg: .Some(p.e2), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line_on_e2) })
+                }) { mut v =>
+                    ravine.parts.copyable(mut v, "decoded", qs.decoded, mono_font, p.ink, look, .Fill, .None)
+                    let shown_p = std.num.min(params.len(), 6)
+                    for i in 0..shown_p {
+                        let qp = params[i]
+                        v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.text("key", qp.key, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
+                            ravine.parts.copyable(mut v, "val", qp.value, mono_font, p.ink, look, .Fill, .None)
+                        }
+                    }
+                    if params.len() > shown_p {
+                        v.text("more_params", "+${params.len() - shown_p} more", inks.quiet)
                     }
                 }
-                if params.len() > shown_p {
-                    v.text("more_params", "+${params.len() - shown_p} more", inks.quiet)
+            }
+            if !opens {
+                if host_of(data.fleet, engine.host) is .Some(host) {
+                    v.row("remote", ui.Box { gap: 4.0 }) { mut v =>
+                        v.text("lead", "Ravine cannot open on this Mac a link from", inks.quiet)
+                        ravine.parts.host_text(mut v, "host", host, inks.quiet)
+                    }
                 }
             }
         }
-        if !opens {
-            if host_of(data.fleet, engine.host) is .Some(host) {
-                v.row("remote", ui.Box { gap: 4.0 }) { mut v =>
-                    v.text("lead", "Ravine cannot open on this Mac a link from", inks.quiet)
-                    ravine.parts.host_text(mut v, "host", host, inks.quiet)
-                }
-            }
-        }
+        ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
     })
 }
 
 priv const READ_ALL: str = "Read all"
 
 /// A request or a connection held for an answer. Deny comes first: the narrower answer is the nearer one.
-priv fn draw_line<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, engine: ravine.presenter.Engine, line: ravine.presenter.AskLineRow, surface: ravine.state.AskSurface, pin: ravine.state.Pin, width: f32, inks: AskInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_line<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, engine: ravine.presenter.Engine, line: ravine.presenter.AskLineRow, surface: ravine.state.AskSurface, pin: ravine.state.Pin, width: f32, inks: AskInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     let ask = line_key(engine.host, line)
     let who = s.computer_name(engine.host, line.computer)
@@ -1395,21 +1389,50 @@ priv fn draw_line<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, engine: ravin
                     v.text("busy", ravine.copy.PROGRESS_ANSWER_ASK, inks.quiet)
                     return
                 }
-                if !is_whole || is_open { read_key(mut v, ask, is_open, inks, send) }
+                if !is_whole || is_open {
+                    read_key(mut v, ask, is_open, inks, send)
+                    if v.hover_within(v.scope_id().child("read")) { ravine.parts.tip(mut v, "read", whole_ask(line), look) }
+                }
                 if !line.awaits_answer() { v.text("status", ravine.copy.ASKS_ANSWERED, inks.quiet) }
                 if line.may_be_set_aside() {
                     answer_key(mut v, "aside", ravine.copy.ASKS_DISMISS, surface, ask, .SetAside, revision, pin, line.host, inks, send)
+                    ravine.parts.tip(mut v, "aside", ravine.copy.ASKS_DISMISS_WHY, look)
                 }
                 if !line.awaits_answer() { return }
                 answer_key(mut v, "deny", ravine.copy.ASKS_DENY, surface, ask, .Deny, revision, pin, line.host, inks, send)
-                if !once { answer_key(mut v, "never", ravine.copy.ASKS_ALWAYS_DENY, surface, ask, .AlwaysDeny, revision, pin, line.host, inks, send) }
+                ravine.parts.tip(mut v, "deny", ravine.copy.ASKS_DENY_WHY, look)
+                if !once {
+                    answer_key(mut v, "never", ravine.copy.ASKS_ALWAYS_DENY, surface, ask, .AlwaysDeny, revision, pin, line.host, inks, send)
+                    let is_unnamed = data.tools_unnamed is .Some(all) && all.any { t => t.host == engine.host && t.computer == line.computer && t.line == line.line }
+                    ravine.parts.tip(mut v, "never", if is_unnamed { ravine.copy.ASKS_ANY_TOOL_ALWAYS_DENY_WHY } else { always_deny_why(line.tool) }, look)
+                }
                 if reads && !once && line.rule.is_empty() {
                     answer_key(mut v, "add", ravine.copy.ASKS_ALLOW_AND_ADD, surface, ask, .AllowAndAdd, revision, pin, line.host, inks, send)
+                    ravine.parts.tip(mut v, "add", ravine.copy.ASKS_ALLOW_AND_ADD_WHY, look)
                 }
-                if reads { answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, surface, ask, .AllowOnce, revision, pin, line.host, inks, send) }
+                if reads {
+                    answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, surface, ask, .AllowOnce, revision, pin, line.host, inks, send)
+                    ravine.parts.tip(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE_WHY, look)
+                }
             }
         }
-    }, { mut v => draw_whole(mut v, line, inks, look) })
+    }, { mut v =>
+        v.scroll("scroll", WHOLE) { mut v => draw_whole(mut v, line, inks, look) }
+        ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
+    })
+}
+
+/// The whole of what `line` asks for, in one line.
+priv fn whole_ask(line: ravine.presenter.AskLineRow) -> str {
+    let to = if line.is_service_call() { "127.0.0.1:${line.service}" } else { line.host.clone() }
+    let asked = if line.is_connection() { "$to, ${ravine.copy.ASKS_CONNECTION} :${line.port}" } else { "${line.method} $to${line.path}" }
+    if !line.is_answered_once() { return asked }
+    "$asked. ${if line.is_service_call() { ravine.copy.ASKS_SERVICE_ONCE_ONLY } else { ravine.copy.ASKS_HOST_ONCE_ONLY }}"
+}
+
+/// What Always deny refuses of a line that turns on `tool`, as the rule it adds matches.
+priv fn always_deny_why(tool: str) -> str {
+    if tool.is_empty() { ravine.copy.ASKS_ALWAYS_DENY_WHY } else { ravine.copy.ASKS_TOOL_ALWAYS_DENY_WHY }
 }
 
 /// All that a held line asks for, each part on lines of its own: nothing here is cut.
@@ -1486,8 +1509,17 @@ priv fn draw_host_sidebar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
     if width == 0.0 { return }
     let p = look.palette
     let waiting = fleet_waiting_count(data)
-    v.scroll("hosts", ui.Box { w: .Fixed(width), h: .Fill, pad: ui.Insets.xy(8.0, 10.0), style: v.style(ui.Style { bg: .Some(p.e0) }) }) { mut v =>
+    v.stack("hosts", ui.Box { w: .Fixed(width), h: .Fill, style: v.style(ui.Style { bg: .Some(p.e0) }) }) { mut v =>
         v.landmark("ravine.hosts.sidebar", ravine.copy.ONBOARDING_HOSTS_TITLE)
+        v.scroll("scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 10.0) }) { mut v => draw_hosts(mut v, data, waiting, look, send) }
+        ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
+    }
+}
+
+priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, data: ChromeData, waiting: u64, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let is_one = data.fleet.hosts.len() < 2
+    {
         let heading_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.label_face)
         let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
         let lane = v.style(ui.Style {
@@ -1512,6 +1544,9 @@ priv fn draw_host_sidebar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
                         ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
                         ravine.parts.text_line(mut v, "name", c.name, name_font, p.ink, .End)
                     }
+                    if v.hover_within(v.scope_id().child("open")) {
+                        ravine.parts.tip(mut v, "open", if is_one { c.name.clone() } else { "${c.name} on $host_label" }, look)
+                    }
                 }
             }
         }
@@ -1522,31 +1557,64 @@ priv fn draw_host_sidebar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data:
                 mut v, "servers", ravine.copy.ONBOARDING_HOSTS_TITLE, .Raised, .Ready,
                 "ravine.hosts.sidebar.manage", send(.State(.Toggle(.Servers))), look,
             )
+            ravine.parts.tip(mut v, "servers", "Manage servers", look)
             v.spacer("room", .Fill, .Fixed(0.0))
             if waiting > 0 {
-                ravine.parts.optical_badge(mut v, "waiting", if waiting == 1 { "1 waiting" } else { "$waiting waiting" }, .Waiting, look)
+                let does: str = if v.hover_within(v.scope_id().child("waiting")) { "$waiting held requests and sign-in links across all servers" } else { "" }
+                ravine.parts.badge_with_tip(mut v, "waiting", if waiting == 1 { "1 waiting" } else { "$waiting waiting" }, .Waiting, does, look)
             }
         }
     }
 }
 
 /// Short lines at the bottom right, over the window. They take no click.
-priv fn draw_toasts<Msg>(mut v: ui.View<Msg>, data: ChromeData, look: ravine.parts.Look) {
+/// How far the notices stand from the right and the foot of a window of `size`. The Mac draws its own fields over all
+/// the window draws, so `count` notices that would reach under one stand beside it, or over it where that is too narrow.
+pub fn toasts_inset(size: ui.Size, count: u64, natives: [Option<ui.Rect>]) -> ui.Insets {
+    let (right, bottom) = (TOAST_INSET, TOAST_INSET)
+    let width = toast_width(size.w)
+    let height = count.to_f32() * TOAST_ROOM
+    for native in natives {
+        let .Some(at) = native else { continue }
+        let is_under = at.right() > size.w - right - width && at.x < size.w - right
+            && at.bottom() > size.h - bottom - height && at.y < size.h - bottom
+        if !is_under { continue }
+        if at.x >= width + 2.0 * TOAST_INSET { right = size.w - at.x + TOAST_INSET } else { bottom = size.h - at.y + TOAST_INSET }
+    }
+    ui.Insets { left: TOAST_INSET, top: TOAST_INSET, right, bottom }
+}
+
+priv const TOAST_INSET: f32 = 16.0
+priv const TOAST_WIDTH: f32 = 360.0
+/// More than a notice of three lines takes with the gap under it.
+priv const TOAST_ROOM: f32 = 80.0
+
+priv fn toast_width(window: f32) -> f32 { ui.nonneg_f32(std.num.min(TOAST_WIDTH, window - 2.0 * TOAST_INSET)) }
+
+/// The window's notices, the newest at the bottom of its trailing corner. Only the notices take a click: beside them the
+/// window is as if nothing were there.
+priv fn draw_toasts<Msg>(mut v: ui.View<Msg>, data: ChromeData, window: ui.Size, look: ravine.parts.Look, send: |move Event| -> Msg) {
     if data.toasts.is_empty() { return }
     let p = look.palette
     let room = ui.Box {
-        h: .Fill, gap: 8.0, align: .End, justify: .End, pad: ui.Insets.all(16.0)
+        h: .Fill, gap: 8.0, align: .End, justify: .End
+        pad: toasts_inset(window, data.toasts.len(), data.natives)
         style: v.style(ui.Style { overlay: true, blocks_input: false })
     }
+    let width = toast_width(window.w)
     v.col("toasts", room) { mut v =>
         v.landmark("ravine.toast.overlay", "Notices")
         let words = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
         let card = v.style(ui.Style {
-            pad: ui.Insets.xy(12.0, 8.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e3), border_w: 1.0
-            border: .Some(p.line2_on_e3), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.3
+            pad: ui.Insets { left: 12.0, top: 8.0, right: 6.0, bottom: 8.0 }, radius: ravine.theme.RADIUS_CONTROL
+            bg: .Some(p.e3), border_w: 1.0, border: .Some(p.line2_on_e3), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.3
         })
         for i in 0..data.toasts.len() {
-            v.row_ix(i, ui.Box { w: .Hug, style: card }) { mut v => v.text("text", data.toasts[i], words) }
+            v.row_ix(i, ui.Box { w: .Fixed(width), gap: 10.0, align: .Center, style: card }) { mut v =>
+                v.text_box("text", data.toasts[i], .Fill, .Hug, words)
+                ravine.parts.close_button(mut v, "close", "Close", send(.CloseToast(i)), look)
+                ravine.parts.tip(mut v, "close", "Close", look)
+            }
         }
     }
 }
@@ -1622,62 +1690,68 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
         draw_deck_asks(mut v, s, data, inner, look, send)
         let total: u64 = 0
         for host in data.fleet.hosts { if host.is_followed { total += host.computers.len() } }
-        v.scroll("computers", ui.Box { h: .Fill, pad: ui.Insets.xy(DECK_PAD, 6.0) }) { mut v =>
-            let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-            if total == 0 {
-                let is_ready = local is .Some(h) && h.phase == .Live && h.history is .Some(_)
-                v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
-                    if !is_ready {
-                        v.text("waiting", "Ravine is waiting for the engine.", quiet)
-                    } else {
-                        v.text("none", "No computers yet.", quiet)
-                        ravine.parts.optical_button(mut v, "new", "New computer", .Primary, .Ready, send(.DeckNewComputer), look)
-                    }
-                }
-                return
-            }
-            let named = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)
-            let word_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
-            for host in data.fleet.hosts {
-                if !host.is_followed { continue }
-                let pin = ravine.state.Pin.of(s, host.index)
-                for c in host.computers {
-                    let busy = is_busy(data, host.index, c.id)
-                    let ready: ravine.parts.ButtonState = if host.phase != .Live || busy { .Disabled } else { .Ready }
-                    let status = if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) }
-                    let asking_stop = stop_is_asked(s, host.index, c.id)
-                    let first: Option<Power> = match c.state {
-                        .Stopped => .Some(.Start)
-                        .Running => .Some(.Pause)
-                        .Paused => .Some(.Resume)
-                        _ => .None
-                    }
-                    let has_stop = c.state is .Running | .Paused | .NotObserved
-                    let name_w = std.num.min<f32>(std.f32.ceil(v.measure_text(c.name, named)), 96.0)
-                    v.row_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(ASK_HEIGHT), gap: 8.0, align: .Center }) { mut v =>
-                        ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
-                        v.text_box("name", c.name, .Fixed(name_w), .Hug, v.style(ui.Style { color: .Some(p.ink), font: named, text_cut: .End }))
-                        ravine.parts.text_line(mut v, "state", status, word_font, p.ink2, .End)
-                        if asking_stop {
-                            ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, c.name, send(.State(.Confirm(.None))), look)
-                            ravine.parts.optical_button_described(mut v, "stop", "Stop", .Danger, .Ready, 0u8, c.name, send(.State(.Confirmed)), look)
+        v.stack("computers", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(DECK_PAD, 6.0) }) { mut v =>
+                let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+                if total == 0 {
+                    let is_ready = local is .Some(h) && h.phase == .Live && h.history is .Some(_)
+                    v.col("empty", ui.Box { align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+                        if !is_ready {
+                            v.text("waiting", "Ravine is waiting for the engine.", quiet)
                         } else {
-                            if first is .Some(to) {
-                                let label = match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
-                                ravine.parts.optical_button_described(mut v, "first", label, .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
-                            }
-                            if has_stop {
-                                ravine.parts.optical_button_described(mut v, "stop", "Stop", .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
+                            v.text("none", "No computers yet.", quiet)
+                            ravine.parts.optical_button(mut v, "new", "New computer", .Primary, .Ready, send(.DeckNewComputer), look)
+                        }
+                    }
+                    return
+                }
+                let named = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)
+                let word_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+                for host in data.fleet.hosts {
+                    if !host.is_followed { continue }
+                    let pin = ravine.state.Pin.of(s, host.index)
+                    for c in host.computers {
+                        let busy = is_busy(data, host.index, c.id)
+                        let ready: ravine.parts.ButtonState = if host.phase != .Live || busy { .Disabled } else { .Ready }
+                        let status = if host.phase != .Live { ravine.copy.STATE_WORDS_NOT_OBSERVED } else { ravine.parts.state_word(c) }
+                        let asking_stop = stop_is_asked(s, host.index, c.id)
+                        let first: Option<Power> = match c.state {
+                            .Stopped => .Some(.Start)
+                            .Running => .Some(.Pause)
+                            .Paused => .Some(.Resume)
+                            _ => .None
+                        }
+                        let has_stop = c.state is .Running | .Paused | .NotObserved
+                        let name_w = std.num.min<f32>(std.f32.ceil(v.measure_text(c.name, named)), 96.0)
+                        v.row_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(ASK_HEIGHT), gap: 8.0, align: .Center }) { mut v =>
+                            ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
+                            v.text_box("name", c.name, .Fixed(name_w), .Hug, v.style(ui.Style { color: .Some(p.ink), font: named, text_cut: .End }))
+                            ravine.parts.text_line(mut v, "state", status, word_font, p.ink2, .End)
+                            if asking_stop {
+                                ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, c.name, send(.State(.Confirm(.None))), look)
+                                ravine.parts.optical_button_described(mut v, "stop", "Stop", .Danger, .Ready, 0u8, c.name, send(.State(.Confirmed)), look)
+                            } else {
+                                if first is .Some(to) {
+                                    let label = match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
+                                    ravine.parts.optical_button_described(mut v, "first", label, .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
+                                    if v.hover_within(v.scope_id().child("first")) { ravine.parts.tip(mut v, "first", "$label ${c.name}", look) }
+                                }
+                                if has_stop {
+                                    ravine.parts.optical_button_described(mut v, "stop", "Stop", .Raised, ready, 0u8, c.name, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
+                                    if v.hover_within(v.scope_id().child("stop")) { ravine.parts.tip(mut v, "stop", "Stop ${c.name}", look) }
+                                }
                             }
                         }
                     }
                 }
             }
+            ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
         }
         v.row("foot", ui.Box { h: .Fixed(DECK_FOOT), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, DECK_WIDTH, 1.0), look)
             ravine.parts.flat_button(mut v, "overview", "Overview", .Off, send(.DeckOverview), look)
             ravine.parts.flat_button(mut v, "open", "Open Ravine", .Off, send(.DeckOpen), look)
+            ravine.parts.tip(mut v, "open", "Open in window", look)
             v.spacer("room", .Fill, .Fixed(0.0))
             ravine.parts.flat_button(mut v, "quit", "Quit Ravine", .Off, send(.State(.Quit)), look)
         }
@@ -1761,7 +1835,11 @@ priv fn draw_deck_asks<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Ch
                             return
                         }
                         answer_key(mut v, "deny", ravine.copy.ASKS_DENY, .Deck, ask, .Deny, revision, pin, line.host, inks, send)
-                        if is_whole { answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, .Deck, ask, .AllowOnce, revision, pin, line.host, inks, send) }
+                        ravine.parts.tip(mut v, "deny", ravine.copy.ASKS_DENY_WHY, look)
+                        if is_whole {
+                            answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, .Deck, ask, .AllowOnce, revision, pin, line.host, inks, send)
+                            ravine.parts.tip(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE_WHY, look)
+                        }
                     }
                 }
             }
@@ -1801,7 +1879,7 @@ priv fn draw_deck_link_shown<Msg>(
         v.row("who", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
             v.text_box("name", who, .Fixed(who_w), .Hug, v.style(ui.Style { color: .Some(p.ink), font: who_font, text_cut: .End }))
             v.text("what", "Sign-in", inks.what)
-            if !plain { ravine.parts.optical_badge(mut v, "no_plain_host", ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST, .Damaged, look) }
+            if !plain { ravine.parts.badge_with_tip(mut v, "no_plain_host", ravine.copy.EPISTEMIC_BADGES_NO_PLAIN_HOST, .Damaged, "Link hides its host", look) }
         }
         ravine.parts.text_line(mut v, "detail", line1, mono_font, p.ink2, .End)
         if !rest.is_empty() { ravine.parts.text_line(mut v, "detail2", rest, mono_font, p.ink2, .End) }
@@ -1915,6 +1993,9 @@ priv fn quit_question<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: rav
     v.row("active", ui.Box { gap: 6.0 }) { mut v =>
         v.text("count", "${s.active} active", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
         v.text_box("what", "Computers that are not stopped, and work under way.", .Fill, .Hug, words)
+    }
+    if !s.active_names.is_empty() {
+        v.text_box("names", s.active_names, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face))
     }
     if s.quit_failure is .Some(why) {
         let wash = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.carmine_wash_on_e2) })

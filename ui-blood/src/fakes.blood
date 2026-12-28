@@ -151,6 +151,9 @@ priv struct FakePresenter {
     priv history_has_more: bool = false
     /// When true, host 0 reports zero computers in `Fleet` (for Overview remote-only Extensions tests).
     priv mac_empty_computers: bool = false
+    priv one_more_computer: Option<str> = .None
+    priv image: str = ""
+    priv one_more_ended: Option<str> = .None
     /// Preview test controls: custom ports JSON on host 0, whether those ports persist across rebuild,
     /// auto-opening a preview proxy port on `Do.Preview`, stopped sequence code, raw `PreviewKey` result override,
     /// and holding `PreviewKey` jobs in `UnderWay` until released.
@@ -569,6 +572,12 @@ pub service PresenterApi.FakeControl {
     fn set_history_has_more(on: bool)
     /// Reports zero computers on host 0 in `Fleet` and raises `TOPIC_FLEET`.
     fn set_mac_empty_computers(on: bool)
+    /// Adds one computer to the Mac's, as `Fleet` writes one, and raises `TOPIC_FLEET`.
+    fn set_one_more_computer(raw: Option<str>)
+    /// What `Fleet.image` holds, as the engine writes it, empty for nothing.
+    fn set_image(raw: str)
+    /// Adds one action that ended to the Mac's, as `Actions` writes one, and raises `TOPIC_ACTIONS`.
+    fn set_one_more_ended(raw: Option<str>)
     /// Raises `TOPIC_RECORD` without adding any new lines (for redundant-read skip tests).
     fn bump_record()
     /// Clears recorded `acts` for clean assertions.
@@ -659,6 +668,15 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     }
     fn set_mac_empty_computers(on: bool) {
         state.with_mutex { s => s.mac_empty_computers = on; s.moved(TOPIC_FLEET) }
+    }
+    fn set_one_more_computer(raw: Option<str>) {
+        state.with_mutex { s => s.one_more_computer = raw.clone(); s.moved(TOPIC_FLEET) }
+    }
+    fn set_image(raw: str) {
+        state.with_mutex { s => s.image = raw.clone(); s.moved(TOPIC_FLEET) }
+    }
+    fn set_one_more_ended(raw: Option<str>) {
+        state.with_mutex { s => s.one_more_ended = raw.clone(); s.moved(TOPIC_ACTIONS) }
     }
     fn bump_record() {
         state.with_mutex { s => s.moved(TOPIC_RECORD) }
@@ -845,7 +863,14 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
                 s.panel_view_override.clone(), s.history_has_more, s.mac_empty_computers,
             )
         }
-        out.push_str(fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?)
+        let answer = fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?
+        let (computer, image, ended) = state.with_mutex { s => (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone()) }
+        if q is .Fleet {
+            if computer is .Some(raw) { answer = std.text.replace(answer, "\"damaged_above\":7}]", "\"damaged_above\":7},$raw]") }
+            if !image.is_empty() { answer = std.text.replace(answer, "{\"v\":10,\"hosts\":", "{\"v\":10,\"image\":$image,\"hosts\":") }
+        }
+        if q is .Actions(of) && of.host == 0 && ended is .Some(raw) { answer = std.text.replace(answer, "\"ended\":[", "\"ended\":[$raw,") }
+        out.push_str(answer)
     }
     fn grain_project(request: GrainRequest, mut columns: [GrainColumn]) fails { Error } {
         opened(state)?

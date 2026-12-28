@@ -31,6 +31,8 @@ pub struct SceneMetrics {
     pub focused: ui.Id = ui.Id.none()
     /// Whether `Scene` currently focuses ANY text field (`v.field` / `v.text_field`) or selectable text (`v.selectable_text`).
     pub focused_is_text: bool = false
+    /// How tall the list of the lens shown is, and which lens that is.
+    pub list: Option<(ravine.presenter.Lens, f32)> = .None
     pub inspector_offset: f32 = 0.0
     pub inspector_vp_h: f32 = 0.0
     pub inspector_content_h: f32 = 0.0
@@ -38,6 +40,12 @@ pub struct SceneMetrics {
     pub ext_list_scroll: ravine.extensions_panel.ScrollMetrics = ravine.extensions_panel.ScrollMetrics {}
     pub ext_detail_scroll: ravine.extensions_panel.ScrollMetrics = ravine.extensions_panel.ScrollMetrics {}
     pub ext_file_pane_rect: Option<ui.Rect> = .None
+    /// The control the pointer is on, where it is, and whether it is pressed.
+    pub hovered: ui.Id = ui.Id.none()
+    pub hovered_at: ui.Rect = ui.Rect.zero()
+    pub is_pressed: bool = false
+    /// How each part that scrolls is laid out, by its place in `ravine.parts.Bars`. None for one that is not there.
+    pub extents: [Option<ravine.parts.Extent>; 16] = [Option.None; 16]
 }
 
 /// Where the Mac's own views were last put, so that they are told of a place once.
@@ -65,6 +73,9 @@ pub struct App {
     pub shown: Shown
     pub overview: ravine.overview.Screen = ravine.overview.Screen {}
     pub workspace: ravine.workspace.Screen = ravine.workspace.Screen.new()
+    /// Always empty: `PanelsData` names them, and the panels that show recipes and extensions read their own.
+    no_recipes: Vec<ravine.panels.Recipe> = []
+    no_entries: Vec<ravine.panels.Entry> = []
     pub panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
     /// P1: Full-parity Boundary dock & Extensions inspector state and pre-formatted read caches.
     pub boundary_draft: ravine.boundary_dock.Draft = ravine.boundary_dock.Draft.new()
@@ -90,23 +101,19 @@ pub struct App {
     pub new_comp: ravine.new_computer_panel.Drafts = ravine.new_computer_panel.Drafts {}
     pub recipe_items: Vec<ravine.new_computer_panel.RecipeItem> = []
     pub recipe_failure: str = ""
-    pub image_label: str = ""
-    pub image_fraction: f32 = 0.0
     /// Pre-computed plain-host verdicts for sign-in links in Chrome strips.
     pub link_plain_checks: Vec<ravine.chrome.LinkPlainCheck> = []
+    pub tools_unnamed: Vec<ravine.chrome.ToolUnnamed> = []
     /// The secrets of the host shown and the extensions its engine holds.
     pub secrets: Vec<ravine.presenter.SecretSummary> = []
     pub extensions: ravine.presenter.ExtensionList = ravine.presenter.ExtensionList { extensions: [] }
     pub extensions_host: Option<u32> = .None
     /// What Jump to / New Computer / Import panels list.
     pub jump: Vec<ravine.panels.JumpItem> = []
-    pub recipes: Vec<ravine.panels.Recipe> = []
     pub recipe_busy: bool = false
     pub recipes_error: str = ""
     pub earlier_recipes_notice: str = ""
-    pub image: Option<ravine.panels.Progress> = .None
-    pub catalog: Vec<ravine.panels.Entry> = []
-    pub detail: Option<ravine.panels.Detail> = .None
+    pub image: ravine.new_computer_panel.ImageWords = ravine.new_computer_panel.ImageWords {}
     /// What was asked of this Mac and of its servers, and what came of it.
     pub links: Links = Links {}
     pub toasts: Vec<str> = []
@@ -128,11 +135,16 @@ pub struct App {
     priv answer: Option<bool> = .None
     /// What takes the keyboard after the next frame.
     priv focus: Option<ui.Id> = .None
+    /// The part asked for last while no frame has it yet, such as the field of a dialog that opens or a row that scrolls
+    /// into view, and how many more frames may bring it.
+    pub focus_due: Option<(ui.Id, u8)> = .None
     priv view: ravine.presenter.View = ravine.presenter.View {}
     priv clock: ravine.presenter.Clock = ravine.presenter.Clock { now_ns: 0, utc_offset_s: 0 }
     /// The window's own clock when `clock` was read.
     priv host_ns: u64 = 0
     priv toasts_until_ns: i64 = std.i64.MAX
+    /// A field of the Mac's own came, went or moved while notices are shown: they stand elsewhere in the next frame.
+    pub natives_moved: bool = false
     priv engine_asked_ns: i64 = std.i64.MIN
     priv local_answered: bool = false
     priv policy: ravine.state.QuitPolicy = .Ask
@@ -225,7 +237,7 @@ pub fn App.any_text_focused(app: App) -> bool {
 }
 
 /// The host whose secrets, extensions and actions are shown: that of the computer shown, and this Mac in Overview.
-pub fn App.host(app: App) -> u32 { match app.s.place { .Workspace { host, .. } => host, .Overview => 0 } }
+pub fn App.host(app: App) -> u32 { app.s.host() }
 
 pub fn App.computer(app: App) -> Option<u64> { match app.s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None } }
 
@@ -261,7 +273,8 @@ pub fn App.chrome(app: App) -> ravine.chrome.ChromeData {
         fleet: app.fleet, engines: app.engines, ssh_command: app.shown.ssh_command
         ssh_enabled: app.links.ssh == .On, toasts: app.toasts
         now_ns: app.clock.now_ns, awake_ns: app.host_ns, utc_offset_s: app.clock.utc_offset_s
-        link_plain_checks: .Some(app.link_plain_checks), window_h: app.size.h
+        link_plain_checks: .Some(app.link_plain_checks), tools_unnamed: .Some(app.tools_unnamed), window_h: app.size.h
+        natives: [app.natives.pane, app.natives.secret]
     }
 }
 
@@ -274,6 +287,7 @@ pub fn App.overview_data(app: App) -> ravine.overview.OverviewData {
         counts: app.lanes.counts, from_ns: app.lanes.from_ns, to_ns: app.lanes.to_ns, history: app.entries, screen: app.overview
         preview_chamber: if app.overview_chamber is .Some(chamber) { .Some(chamber) } else { .None }
         now_ns: app.host_ns
+        image_words: if app.image.compact.is_empty() { .None } else { .Some(app.image.compact) }
     }
 }
 
@@ -388,7 +402,7 @@ priv fn boundary_data_of(
     no_rules: [ravine.presenter.RuleRow], no_attachments: [ravine.presenter.AttachmentRow],
     no_actions: ravine.presenter.Actions, host_ns: u64,
 ) -> ravine.boundary_dock.Data {
-    let host = match s.place { .Workspace { host, .. } => host, .Overview => 0 }
+    let host = s.host()
     let comp_id: Option<u64> = match s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None }
     let engine = ravine.presenter.engine_of(engines, host)
     let computer: Option<view ravine.presenter.ComputerRow> = if engine is .Some(e) && comp_id is .Some(cid) {
@@ -499,7 +513,7 @@ pub fn App.extensions_panel_data(app: App) -> ravine.extensions_panel.Data {
 
 /// Data for `ravine.servers_panel.draw_servers_panel`.
 pub fn App.servers_panel_data(app: App) -> ravine.servers_panel.ServersData {
-    ravine.servers_panel.ServersData { model: app.servers_model, drafts: app.servers_draft }
+    ravine.servers_panel.ServersData { model: app.servers_model, drafts: app.servers_draft, window_h: app.size.h }
 }
 
 /// Data for `ravine.new_computer_panel.draw_new_computer_panel`.
@@ -507,8 +521,9 @@ pub fn App.new_computer_data(app: App) -> ravine.new_computer_panel.NewComputerD
     ravine.new_computer_panel.NewComputerData {
         fleet: app.fleet, recipes: app.recipe_items, recipes_error: app.recipes_error
         earlier_recipes_notice: app.earlier_recipes_notice, recipe_failure: app.recipe_failure
-        recipe_busy: app.recipe_busy, image_label: app.image_label, image_fraction: app.image_fraction
-        drafts: app.new_comp
+        recipe_busy: app.recipe_busy, image_label: app.image.title, image_fraction: app.image.fraction ?? -1.0
+        image_detail: .Some(app.image.detail), image_caption: .Some(app.image.caption)
+        drafts: app.new_comp, window_h: app.size.h
     }
 }
 
@@ -516,11 +531,11 @@ pub fn App.new_computer_data(app: App) -> ravine.new_computer_panel.NewComputerD
 pub fn App.panels_data(app: App) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
         fleet: app.fleet, host: app.host(), computer: app.computer(), actions: app.actions(), jump: app.jump
-        recipes: app.recipes, recipe_busy: app.recipe_busy, recipes_error: app.recipes_error
+        drafts: app.panel, now_ns: app.host_ns
+        recipes: app.no_recipes, recipe_busy: app.recipe_busy, recipes_error: app.recipes_error
         earlier_recipes_notice: app.earlier_recipes_notice
-        image: app.image, ssh: app.links.ssh, cli: app.links.cli, adding: app.links.adding, add_says: app.links.says
-        uninstalling: app.links.uninstalling, catalog: app.catalog
-        detail: if app.detail is .Some(detail) { .Some(detail) } else { .None }, drafts: app.panel
+        image: .None, ssh: app.links.ssh, cli: app.links.cli, adding: .Idle, add_says: ""
+        uninstalling: app.links.uninstalling, catalog: app.no_entries, detail: .None
     }
 }
 
@@ -589,24 +604,37 @@ pub fn App.due_ns(app: App) -> u64 {
             due = std.num.min(due, ed_due)
         }
     }
+    if app.s.overlay == .Some(.JumpTo) {
+        if app.panel.jump_bar.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(jump_due) { due = std.num.min(due, jump_due) }
+    }
+    if app.look.bars.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(bar_due) { due = std.num.min(due, bar_due) }
+    if app.look.tips.next_wake_ns() is .Some(tip_due) { due = std.num.min(due, tip_due) }
     due
 }
 
 // What the window is told
 
+/// How many frames a part that is to have the keyboard has to come: past them it takes it from nothing the person does.
+priv const FOCUS_FRAMES: u8 = 3
+
 /// Takes `msg`, then does what follows from it: what it asks for is asked, and what is shown now is read.
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Outside, ui.WindowHost } {
     app.clock = ravine.presenter.MacShellApi.clock()
     app.host_ns = ui.WindowHost.now_ns()
+    app.look.bars.now_ns = app.host_ns
     take(mut app, move msg)
     settle(mut app)
     app.has_moved = true
-    if std.mem.take(mut app.focus) is .Some(id) { cmds.focus(id) }
+    if std.mem.take(mut app.focus) is .Some(id) {
+        cmds.focus(id)
+        app.focus_due = .Some((id, FOCUS_FRAMES))
+    }
 }
 
 /// What the parts of the window are drawn in: the screen under the bar, and what hangs or floats over all of it.
 pub fn stage_id() -> ui.Id { ui.key("window").child("page").child("body").child("stage") }
 priv fn stage() -> ui.Id { stage_id() }
+priv fn dock() -> ui.Id { ui.key("window").child("page").child("body").child("dock") }
 priv fn floats() -> ui.Id { ui.key("window") }
 pub fn boundary_dock_root() -> ui.Id { ui.key("window").child("page").child("body").child("dock").child("boundary_dock") }
 pub fn extensions_panel_root() -> ui.Id { ui.key("window").child("extensions_overlay").child("middle").child("extensions_inspector") }
@@ -620,6 +648,11 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if opens_jump { focus_jump(mut app) }
         }
         .Chrome(event) => {
+            if event is .Bar(did) { app.look.bars.apply(did) }
+            if event is .CloseToast(at) && at < app.toasts.len() {
+                app.toasts = [app.toasts[i].clone() for i in 0..app.toasts.len() if i != at]
+                if app.toasts.is_empty() { app.toasts_until_ns = std.i64.MAX }
+            }
             let damaged_seq: Option<u64> = if event is .ShowDamagedLine { seq, .. } { .Some(seq) } else { .None }
             let msgs = event.msgs(app.s, app.chrome())
             let moved = !msgs.is_empty()
@@ -638,6 +671,8 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 _ => .None
             }
             let old_limit = app.overview.history_limit
+            if event is .Bar(did) { app.look.bars.apply(did) }
+            app.overview.now_ns = app.host_ns
             let msgs = app.overview.apply(app.s, app.fleet, app.engines, move event)
             let moved = !msgs.is_empty()
             for told in move msgs { tell(mut app, move told) }
@@ -649,13 +684,17 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 app.focus = ravine.overview.history_row_id(stage(), app.entries, app.engines, row)
             }
         }
-        .Workspace(event) => tell_workspace(mut app, move event)
+        .Workspace(event) => {
+            if event is .InspectorScroll(did) { app.look.bars.drag(ravine.workspace.inspector_facts_id(stage()), did) }
+            tell_workspace(mut app, move event)
+        }
         .Spine(event) => tell_spine(mut app, move event)
         .BoundaryDock(event) => {
             let bdata = boundary_data_of(
                 app.s, app.fleet, app.engines, app.workspace, app.shown, app.secrets,
                 app.extensions, app.boundary_cache, app.no_rules, app.no_attachments, app.no_actions, app.host_ns,
             )
+            if event is .Scroll(did) { app.look.bars.drag(ravine.boundary_dock.body_scroll_id(boundary_dock_root()), did) }
             let outcome = ravine.boundary_dock.handle_event(mut app.boundary_draft, app.s, bdata, move event)
             for told in move outcome.msgs { tell(mut app, move told) }
             if outcome.open_url is .Some(url) {
@@ -668,31 +707,43 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             build_boundary_cache(mut app)
         }
         .SecretsDock(event) => {
-            let host = match app.s.place { .Workspace { host, .. } => host, .Overview => 0 }
+            let host = app.host()
             let engine = ravine.presenter.engine_of(app.engines, host)
             let comps: [ravine.presenter.ComputerRow] = if engine is .Some(e) { e.projection.computers } else { app.no_computers }
             let atts: [ravine.presenter.AttachmentRow] = if engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
             let rules: [ravine.presenter.RuleRow] = if engine is .Some(e) { e.projection.rules } else { app.no_rules }
+            if event is .Bar(did) { app.look.bars.apply(did) }
             let applied = app.secrets_draft.apply(app.s, host, app.secrets_model, comps, atts, rules, move event)
+            if applied.focuses_hosts { app.focus = .Some(ravine.secrets_dock.hosts_field(dock())) }
             for told in move applied.msgs { tell(mut app, move told) }
             if applied.add_secret is .Some(action) { add_secret_action(mut app, action) }
         }
         .ExtensionsPanel(event) => {
             let ext_target = app.ext_draft.target_computer
             let edata = ext_data_of(app.s, app.fleet, app.engines, app.ext_cache, ext_target, app.no_rules, app.no_actions, app.host_ns)
+            if event is .ListScroll(did) { app.look.bars.drag(ravine.extensions_panel.list_scroll_id(extensions_panel_root()), did) }
+            if event is .DetailScroll(did) { app.look.bars.drag(ravine.extensions_panel.detail_scroll_id(extensions_panel_root()), did) }
+            if event is .Bar(did) { app.look.bars.apply(did) }
             let outcome = ravine.extensions_panel.handle_event(mut app.ext_draft, app.s, edata, move event)
             for told in move outcome.msgs { tell(mut app, move told) }
             if outcome.request_import_file { import_extension_from_panel(mut app) }
             build_extensions_cache(mut app)
         }
         .ServersPanel(event) => {
+            if event is .Bar(did) { app.look.bars.apply(did) }
+            let types_address = event is .OpenAdd | .EditAddress
             let applied = app.servers_draft.apply(app.servers_model, move event)
             for told in move applied.msgs { tell(mut app, move told) }
             if applied.command is .Some(cmd) { ask_servers_command(mut app, move cmd) }
-            let _ = applied.open_host
+            if types_address { app.focus = .Some(ravine.servers_panel.target_field(floats())) }
         }
         .NewComputerPanel(event) => {
+            if event is .Bar(did) { app.look.bars.apply(did) }
+            // What a recipe said of the last try goes as the form changes.
+            if event.edits() && !app.new_comp.is_busy() { app.recipe_failure = "" }
             if event is .CopyDest(text) {
+                if app.new_comp.is_busy() { return }
+                app.new_comp.error = ""
                 app.new_comp.copy_dest = text.clone()
                 app.new_comp.copy_dest_edited = true
                 app.new_comp.copy_dest_error = if app.new_comp.copy_source.is_empty() {
@@ -702,18 +753,29 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 }
                 return
             }
+            let submits = event is .Submit { .. }
             let applied = app.new_comp.apply(app.s, app.fleet, app.recipe_items, app.recipe_busy, move event)
             for told in move applied.msgs { tell(mut app, move told) }
             if applied.command is .Some(cmd) { ask_new_computer_command(mut app, move cmd) }
+            // Nothing was asked of the engine when its state is of another history by now.
+            let is_unsent = app.new_comp.is_busy() && app.new_comp.pending_source != .Recipe && app.new_comp.sent is .None
+            if submits && is_unsent { fail_new_computer(mut app, refusal(1011)) }
         }
         .Panels(event) => {
             let cursor_to: Option<u64> = if event is .Cursor(at) { .Some(at) } else { .None }
             let msgs = event.msgs(app.s, app.panels_data())
             let sent = !msgs.is_empty()
             for told in move msgs { tell(mut app, move told) }
-            if event is .Local(local) { ask_local(mut app, local) }
-            app.panel.apply(app.catalog, move event, sent)
-            if cursor_to is .Some(at) { app.panel.scroll_jump_to(app.jump, at) }
+            if event is .Bar(did) { app.look.bars.apply(did) }
+            if event is .SwitcherCursor(at) {
+                app.look.bars.reveal(ravine.panels.switcher_list(floats()), at.to_f32() * ravine.panels.SWITCHER_ROW, ravine.panels.SWITCHER_ROW)
+            }
+            if event is .ChooseSource { choose_import_source(mut app) }
+            app.panel.apply(event, sent)
+            if cursor_to is .Some(at) {
+                app.panel.scroll_jump_to(app.jump, at)
+                app.panel.jump_bar.on_scroll(app.host_ns)
+            }
         }
         .Escape => handle_escape(mut app)
         .Woken => {
@@ -732,6 +794,9 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                     app.ext_draft.list_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_)
                         || app.ext_draft.detail_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_)
                 ))
+                || (app.s.overlay == .Some(.JumpTo) && app.panel.jump_bar.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_))
+                || app.look.bars.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_)
+                || app.look.tips.next_wake_ns() is .Some(_)
             if app.s.place == .Overview {
                 let ticked = app.overview.tick(app.host_ns)
                 let lanes_due = app.lanes.next_change_ns <= app.clock.now_ns
@@ -820,7 +885,7 @@ priv fn tell_spine(mut app: App, move event: ravine.spine.Event) needs { Outside
     )
     for told in move applied.msgs { tell(mut app, move told) }
     if applied.open_naming is .Some(naming) { tell_workspace(mut app, .Name(naming)) }
-    if applied.enable_ssh { ask_local(mut app, .Ssh(true)) }
+    if applied.enable_ssh { set_ssh_link(mut app, true) }
     build_spine_cache(mut app)
 }
 
@@ -831,7 +896,11 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
     }
     let filters = event is .Shortcut(.Filter)
     let names = event is .Name(_) | .Shortcut(.Checkpoint)
-    let stepped = event is .Step(_)
+    let (stepped, is_up): (bool, bool) = match event {
+        .Step(by) => (true, by < 0)
+        .Move(stride) => (true, stride.is_up())
+        _ => (false, false)
+    }
     let last: Option<ravine.parts.Span> = if app.row() is .Some(row) { ravine.workspace.last_receipt(row, app.shown.bench) } else { .None }
     let reads = ravine.workspace.Reads {
         window: app.shown.window, inspected: if app.shown.inspected is .Some(inspected) { .Some(inspected) } else { .None }
@@ -853,6 +922,8 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
     if filters { app.focus = .Some(ravine.workspace.filter_field(stage())) }
     if names { app.focus = .Some(ravine.workspace.naming_field(floats())) }
     if stepped {
+        let reveal: Option<ravine.state.Msg> = if app.workspace_data() is .Some(data) { ravine.workspace.reveal_selected(app.s, data, is_up) } else { .None }
+        if move reveal is .Some(told) { tell(mut app, move told) }
         if app.workspace_data() is .Some(data) { app.focus = ravine.workspace.selected_row_id(stage(), app.s, data) }
     }
 }
@@ -865,7 +936,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
     }
     match event {
         .SecretKey(.Return) => {
-            let host = match app.s.place { .Workspace { host, .. } => host, .Overview => 0 }
+            let host = app.host()
             let engine = ravine.presenter.engine_of(app.engines, host)
             let comps: [ravine.presenter.ComputerRow] = if engine is .Some(e) { e.projection.computers } else { app.no_computers }
             let atts: [ravine.presenter.AttachmentRow] = if engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
@@ -886,16 +957,19 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
             app.recipe_busy = false
             if ok {
                 app.recipe_failure = ""
-                app.new_comp.clear_form()
-                app.panel.name = ""
-                app.panel.recipe = .None
-                if app.s.overlay == .Some(.NewComputer) { tell(mut app, .Toggle(.NewComputer)) }
+                app.new_comp.recipe_made = true
+                open_new_computer(mut app)
             } else {
                 let err = ravine.presenter.MacShellApi.recipe_error()
                 let msg = if err.is_empty() { "Setting up from the recipe failed." } else { err }
-                app.recipe_failure = msg.clone()
                 app.new_comp.note_recipe_failed()
-                say(mut app, msg)
+                // The dialog says it where the try was made. Once it is closed the window does.
+                if app.s.overlay == .Some(.NewComputer) {
+                    app.recipe_failure = msg.clone()
+                    app.pending_announcements.push(msg)
+                } else {
+                    say(mut app, msg)
+                }
             }
             // Fall through so `tell(mut app, .Mac(event))` clears `s.active_recipe` and advances quit stopping.
         }
@@ -931,8 +1005,17 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     let was_new = app.s.overlay == .Some(.NewComputer)
     if msg is .Mac(.Reopen) { app.comes_forward = true }
     for effect in move ravine.state.reduce(mut app.s, move msg) { carry_out(mut app, move effect) }
-    // Refresh registered recipes each time NewComputer opens.
-    if !was_new && app.s.overlay == .Some(.NewComputer) { ask_recipes(mut app) }
+    let is_new = app.s.overlay == .Some(.NewComputer)
+    if !was_new && is_new {
+        // The recipes may have changed since it was last open, and the host is the one looked at.
+        ask_recipes(mut app)
+        app.new_comp.server = app.s.host()
+        app.focus = .Some(ravine.new_computer_panel.name_field(floats()))
+    }
+    if was_new && !is_new {
+        app.new_comp.leave()
+        app.recipe_failure = ""
+    }
     // The Mac may wait on the answer, and so may the person who asked for the quit from another app.
     if !was_asking && app.s.overlay == .Some(.QuitConfirm) { app.comes_forward = true }
 }
@@ -1016,10 +1099,34 @@ priv fn started(mut app: App, action: ravine.presenter.Action, sent: Result<u64,
                 if action.do is .ImportExtension(_) {
                     app.ext_draft.import_status = .Failed { message: msg.clone() }
                 }
-                say(mut app, msg)
+                if action.do is .Call(.Computers(.Setup(_))) && app.new_comp.is_busy() && app.new_comp.sent is .None {
+                    fail_new_computer(mut app, msg)
+                } else {
+                    say(mut app, msg)
+                }
             }
             false
         }
+    }
+}
+
+/// The dialog says `why` the computer it was making was not made, and VoiceOver reads it.
+priv fn fail_new_computer(mut app: App, why: str) {
+    app.new_comp.fail(why)
+    app.pending_announcements.push(why.clone())
+    // The form took no keys while it waited.
+    if app.s.overlay == .Some(.NewComputer) { app.focus = .Some(ravine.new_computer_panel.name_field(floats())) }
+}
+
+/// Opens the computer the dialog waits on once it is ready, which closes the dialog.
+priv fn open_new_computer(mut app: App) needs { Outside } {
+    let .Some(host) = app.new_comp.pending_open_host else { return }
+    let (no_imports, no_failed): ([ravine.presenter.ImportRow; 0], [ravine.presenter.FailedRow; 0]) = ([], [])
+    let engine = ravine.presenter.engine_of(app.engines, host)
+    let imports: [ravine.presenter.ImportRow] = if engine is .Some(e) { e.actions.imports } else { no_imports }
+    let failed: [ravine.presenter.FailedRow] = if engine is .Some(e) { e.actions.failed } else { no_failed }
+    if app.new_comp.resolve_auto_open(app.fleet, imports, failed) is .Some((open_h, open_c)) {
+        tell(mut app, .Open(.Workspace { host: open_h, computer: open_c }))
     }
 }
 
@@ -1028,6 +1135,7 @@ priv fn started(mut app: App, action: ravine.presenter.Action, sent: Result<u64,
 priv fn add_secret_action(mut app: App, action: ravine.presenter.Action) needs { Outside } {
     let .Some(value) = ravine.secret.SecretBytes.take_from_mac(app.window) else {
         say(mut app, "A secret's value is 1 to 4096 bytes long. Type it again.")
+        ravine.presenter.MacShellApi.secret_focus(app.window)
         return
     }
     // The state is asked as of any action: it starts none in a history its host has left.
@@ -1052,21 +1160,8 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if dirty & ravine.presenter.TOPIC_FLEET != 0 {
         if move got<ravine.presenter.Fleet>(.Fleet, mut app.scratch) is .Some(fleet) { app.fleet = move fleet }
         app.image = image_of(app.fleet)
-        match app.image {
-            .Some(prog) => {
-                app.image_label = if prog.total > 0 {
-                    let pct = (prog.sent * 100) / prog.total
-                    "Preparing Linux image ($pct%)…"
-                } else {
-                    "Preparing Linux image…"
-                }
-                app.image_fraction = if prog.total > 0 { ui.clamp01(prog.sent.to_f32() / prog.total.to_f32()) } else { 0.1 }
-            }
-            .None => {
-                app.image_label = ""
-                app.image_fraction = 0.0
-            }
-        }
+        // A server taken off the list is no place for a new computer.
+        if !(app.fleet.hosts.any { h => h.index == app.new_comp.server && h.is_followed }) { app.new_comp.server = app.s.host() }
         let has_live_local = app.fleet.hosts.any { h => h.name is .None && h.phase == .Live }
         if !has_live_local {
             app.local_answered = false
@@ -1082,18 +1177,11 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         let hosts = hosts_seen(app.fleet, app.engines)
         tell(mut app, .Fleet(move hosts))
         build_link_plain_checks(mut app)
+        find_tools_unnamed(mut app)
         follow_previews(mut app)
     }
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_ACTIONS) != 0 {
-        if app.new_comp.pending_open_host is .Some(ph) {
-            let empty_imports: [ravine.presenter.ImportRow; 0] = []
-            let imports: [ravine.presenter.ImportRow] = if ravine.presenter.engine_of(app.engines, ph) is .Some(e) {
-                e.actions.imports
-            } else { empty_imports }
-            if app.new_comp.resolve_auto_open(app.fleet, imports) is .Some((open_h, open_c)) {
-                tell(mut app, .Open(.Workspace { host: open_h, computer: open_c }))
-            }
-        }
+        open_new_computer(mut app)
     }
     if app.s.overlay == .Some(.JumpTo) && dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_AUX | ravine.presenter.TOPIC_ACTIONS) != 0 {
         app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch)
@@ -1137,6 +1225,7 @@ priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi } {
 /// Says of each action that was refused or failed since the last time why it was, once.
 priv fn tell_ends(mut app: App) needs { Outside } {
     let told: Vec<(i32, bool)> = []
+    let unmade: Option<str> = .None
     for engine in app.engines {
         // What ended before the window was there is not told.
         let is_first = app.ended.get_view(engine.host) is .None
@@ -1144,11 +1233,20 @@ priv fn tell_ends(mut app: App) needs { Outside } {
         let newest = last
         for row in engine.actions.ended {
             newest = std.num.max(newest, row.id)
+            // The dialog that waits on a computer says itself why it was not made.
+            let is_awaited = app.new_comp.pending_open_host == .Some(engine.host) && app.new_comp.sent == .Some(row.id)
+            if is_awaited && row.end is .Some(end) && end != .Done {
+                unmade = .Some(if end == .Unknown { refusal(11) } else if engine.host == 0 && row.end == .Some(.Failed) && !app.image.failure.is_empty() {
+                    app.image.failure.clone()
+                } else { refusal(row.code) })
+                continue
+            }
             if row.id <= last || is_first || row.is_past || !(row.end is .Some(.Refused) | .Some(.Failed)) { continue }
             told.push((row.code, row.sends("stop")))
         }
         app.ended.insert(engine.host, newest)
     }
+    if unmade is .Some(why) { fail_new_computer(mut app, why) }
     for (code, stops) in told {
         if stops && app.s.quit_phase == .Stopping { tell(mut app, .StopFailed(code)) } else { say(mut app, refusal(code)) }
     }
@@ -1523,7 +1621,7 @@ priv fn settle(mut app: App) needs { Outside } {
     app.workspace.settle(app.s)
     app.overview.settle_at(app.s, app.fleet, app.engines, app.host_ns)
     sync_preview_chamber(mut app)
-    let host = match app.s.place { .Workspace { host, .. } => host, .Overview => 0 }
+    let host = app.host()
     let comp_id: Option<u64> = match app.s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None }
     let engine = ravine.presenter.engine_of(app.engines, host)
     let cur_row: Option<view ravine.presenter.ComputerRow> = if engine is .Some(e) && comp_id is .Some(cid) {
@@ -1571,7 +1669,7 @@ priv fn settle(mut app: App) needs { Outside } {
         let shist: Option<str> = if app.s.histories.get_view(shost) is .Some(h) { .Some(h.to_owned()) } else { .None }
         app.spine_draft.settle(shost, shist, computer, host_computers, failed)
     }
-    app.panel.settle(app.s, app.fleet, app.links.uninstalling)
+    app.panel.settle(app.s)
     look_again(mut app)
     if app.scroll_to_line is .Some(target) {
         if app.s.place == .Overview || app.s.lens != .Record || app.s.rows[0].selected != .Some(target) {
@@ -1589,6 +1687,11 @@ priv fn settle(mut app: App) needs { Outside } {
             app.scroll_to_line = .None
             if !covers(app.s, app.shown.window) { read_shown(mut app, READ_WINDOW) }
         }
+    }
+    if app.workspace.pending_edge is .Some(_) && app.shown.window.answer.is_read && covers(app.s, app.shown.window) {
+        let edge = app.workspace.pending_edge
+        if app.s.lens == .Record && app.s.place is .Workspace { .. } && edge is .Some(stride) { tell_workspace(mut app, .Move(stride)) }
+        app.workspace.pending_edge = .None
     }
     let view = view_of(app)
     if view != app.view {
@@ -1615,11 +1718,9 @@ priv fn settle(mut app: App) needs { Outside } {
         let picked = ravine.panels.jump_cursor(app.jump, app.s.search, app.panel)
         app.panel.scroll_jump_to(app.jump, picked)
     }
-    let (materials, faces) = (app.look.materials, (app.look.text_face, app.look.label_face, app.look.mono_face, app.look.italic_face))
-    app.look = ravine.parts.Look {
-        materials, reduce_motion: app.s.reduced_motion, text_face: faces.0, label_face: faces.1, mono_face: faces.2, italic_face: faces.3
-        ..ravine.parts.Look.of(app.s.appearance())
-    }
+    app.look.reduce_motion = app.s.reduced_motion
+    app.look.appearance = app.s.appearance()
+    app.look.palette = app.look.appearance.palette()
     if app.s.quit_policy != app.policy {
         app.policy = app.s.quit_policy
         ravine.presenter.MacShellApi.keep_quit_policy(app.policy)
@@ -1687,6 +1788,8 @@ pub fn sync_scene_metrics(mut app: App, metrics: SceneMetrics, at_ns: u64) -> bo
     app.workspace.sync_focus(metrics.focused, stage(), metrics.focused_is_text)
     if app.any_text_focused() != prev_text_focused { changed = true }
 
+    if metrics.list is .Some((lens, height)) { app.workspace.sync_list(lens, height) }
+
     let prev_insp_off = app.workspace.inspector_scroll_y
     let prev_insp_vp = app.workspace.inspector_viewport_h
     let prev_insp_content = app.workspace.inspector_content_h
@@ -1713,6 +1816,11 @@ pub fn sync_scene_metrics(mut app: App, metrics: SceneMetrics, at_ns: u64) -> bo
         app.ext_cache.file_pane_rect = metrics.ext_file_pane_rect
         app.has_moved = true
     }
+    app.look.bars.now_ns = at_ns
+    for i in 0..ravine.parts.BARS {
+        if !app.look.bars.id(i).is_none() && app.look.bars.follow(i, metrics.extents[i], at_ns) { changed = true }
+    }
+    if app.look.tips.follow(metrics.hovered, metrics.hovered_at, metrics.is_pressed, at_ns) { changed = true }
     changed
 }
 
@@ -1770,6 +1878,7 @@ priv fn place_natives(mut app: App) needs { Outside } {
     if pane != app.natives.pane || text != app.natives.text || wrap != app.natives.wrap || (has_turned && pane is .Some(_)) {
         if pane is .Some(rect) { ravine.presenter.MacShellApi.text_pane_show(app.window, rect, text, wrap, app.s.dark) } else { ravine.presenter.MacShellApi.text_pane_hide(app.window) }
     }
+    if !app.toasts.is_empty() && (secret != app.natives.secret || pane != app.natives.pane) { app.natives_moved = true }
     app.natives = Natives { secret, pane, text, wrap, dark: app.s.dark }
 }
 

@@ -1046,6 +1046,29 @@ static void test_pane(void) {
     ravine_mac_text_pane_hide(g_host);
 }
 
+// The color `color` is in the light or the dark look `view` was put in.
+static uint32_t shown_hex(NSView *view, NSColor *color) {
+    __block uint32_t hex = 0;
+    [view.effectiveAppearance performAsCurrentDrawingAppearance:^{ hex = srgb_hex(color); }];
+    return hex;
+}
+
+static void test_pane_is_opaque(void) {
+    Class kind = NSClassFromString(@"RavineTextPane");
+    const uint32_t styles[] = { RAVINE_MAC_PANE_WRAP, RAVINE_MAC_PANE_MONO, RAVINE_MAC_PANE_JSON };
+    for (size_t s = 0; s < 3; s++) {
+        for (uint32_t dark = 0; dark < 2; dark++) {
+            ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)"{}", 2, dark, styles[s]);
+            NSScrollView *pane = rv_overlay(g_host, kind);
+            NSTextView *view = pane.documentView;
+            CHECK(pane.drawsBackground && view.drawsBackground && pane.alphaValue == 1.0);
+            CHECK(shown_hex(pane, pane.backgroundColor) == (dark ? 0x0B0C0E : 0xEAEBE8));
+            CHECK(shown_hex(view, view.backgroundColor) == (dark ? 0x0B0C0E : 0xEAEBE8));
+        }
+    }
+    ravine_mac_text_pane_hide(g_host);
+}
+
 static void test_pane_json_highlight(void) {
     Class kind = NSClassFromString(@"RavineTextPane");
     const char *sample = "{\"key\":\"val\\\"q\",\"num\":-42.5e2,\"ok\":true,\"no\":false,\"nil\":null,\"arr\":[1,2]}";
@@ -2898,6 +2921,7 @@ int main(int argc, char **argv) {
         RUN(test_secret());
         RUN(test_secret_window_goes());
         RUN(test_pane());
+        RUN(test_pane_is_opaque());
         RUN(test_pane_json_highlight());
         RUN(test_deck());
         RUN(test_deck_outside_click());

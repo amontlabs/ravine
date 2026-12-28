@@ -51,21 +51,12 @@ priv struct Page {
     typed_secret: bool = true
     /// What the panels read beside, and what is typed in them.
     jump: Vec<ravine.panels.JumpItem> = []
-    recipes: Vec<ravine.panels.Recipe> = []
-    recipe_busy: bool = false
-    recipes_error: str = ""
-    earlier_recipes_notice: str = ""
-    image: Option<ravine.panels.Progress> = .None
-    ssh: ravine.panels.Link = .Off
-    cli: ravine.panels.Link = .Off
-    adding: ravine.panels.Adding = .Idle
-    add_says: str = ""
-    uninstalling: Option<u32> = .None
-    catalog: Vec<ravine.panels.Entry> = []
-    detail: Option<ravine.panels.Detail> = .None
+    no_recipes: Vec<ravine.panels.Recipe> = []
+    no_entries: Vec<ravine.panels.Entry> = []
     panel: ravine.panels.Drafts = ravine.panels.Drafts.new()
-    /// What a panel left to the caller, in order.
-    locals: Vec<ravine.panels.Local> = []
+    /// How often Import asked the caller for a file or folder.
+    chosen: u64 = 0
+    look: ravine.parts.Look = ravine.parts.Look.of(.Dark)
     /// What `reduce` left to do, in order, and the appearances picked.
     effects: Vec<ravine.state.Effect> = []
     looks: Vec<ravine.presenter.Look> = []
@@ -148,6 +139,7 @@ priv fn sized(move page: Page, size: ui.Size) -> Page {
 priv fn dressed(move page: Page, appearance: ravine.theme.Appearance) -> Page {
     page.s.dark = appearance.is_dark()
     page.s.more_contrast = appearance is .DarkHighContrast | .LightHighContrast
+    page.look = ravine.parts.Look.of(appearance)
     page
 }
 
@@ -286,21 +278,21 @@ priv fn Page.secrets_data(page: Page) -> ravine.secrets_dock.SecretsData {
 priv fn Page.panels(page: Page) -> ravine.panels.PanelsData {
     ravine.panels.PanelsData {
         fleet: page.fleet, host: 0, actions: page.engines[0].actions, jump: page.jump
-        recipes: page.recipes, recipe_busy: page.recipe_busy, recipes_error: page.recipes_error
-        earlier_recipes_notice: page.earlier_recipes_notice, image: page.image
+        recipes: page.no_recipes, recipe_busy: false, recipes_error: page.empty_str, earlier_recipes_notice: page.empty_str, image: .None
         computer: match page.s.place {
             .Workspace { computer, .. } => .Some(computer)
             .Overview => .None
         }
-        ssh: page.ssh, cli: page.cli, adding: page.adding, add_says: page.add_says, uninstalling: page.uninstalling
-        catalog: page.catalog, detail: if page.detail is .Some(detail) { .Some(detail) } else { .None }, drafts: page.panel
+        ssh: .Off, cli: .Off, adding: .Idle, add_says: page.empty_str, uninstalling: .None
+        catalog: page.no_entries, detail: .None, drafts: page.panel
     }
 }
 
 /// The main window as the app lays it out, with nothing of a screen's own in its spine and its stage.
 priv fn draw(page: Page, mut v: ui.View<Msg>) {
-    let look = ravine.parts.Look.of(page.s.appearance())
+    let look: view ravine.parts.Look = page.look
     let data = page.chrome()
+    ravine.parts.begin_tips(mut v, look)
     match page.shown {
         .Deck => ravine.chrome.draw_deck_window(mut v, page.s, data, look) { move e => .Chrome(e) }
         .Settings => ravine.chrome.draw_settings_window(mut v, page.s, look) { move e => .Chrome(e) }
@@ -315,7 +307,10 @@ priv fn draw(page: Page, mut v: ui.View<Msg>) {
                 }
                 .None => {}
             } },
-            { mut v => ravine.panels.draw_overlay(mut v, page.s, page.panels(), look) { move e => .Panels(e) } },
+            { mut v =>
+                ravine.panels.draw_overlay(mut v, page.s, page.panels(), look) { move e => .Panels(e) }
+                ravine.parts.draw_tip(mut v, page.size, look)
+            },
         )
     }
 }
@@ -342,8 +337,7 @@ priv fn Page.settle(mut page: Page) {
         page.s, 0, hist, page.secrets_model,
         page.engines[0].projection.computers, page.engines[0].projection.attachments, page.engines[0].projection.rules,
     )
-    let uninstalling = page.uninstalling
-    page.panel.settle(page.s, page.fleet, uninstalling)
+    page.panel.settle(page.s)
     page.sync_docks()
 }
 
@@ -375,11 +369,11 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
             }
             .Panels(e) => {
                 let cursor_to: Option<u64> = if e is .Cursor(at) { .Some(at) } else { .None }
-                if e is .Local(local) { page.locals.push(local) }
+                if e is .ChooseSource { page.chosen += 1 }
                 let msgs = e.msgs(page.s, page.panels())
                 let sent = !msgs.is_empty()
                 take(mut page, move msgs)
-                page.panel.apply(page.catalog, move e, sent)
+                page.panel.apply(e, sent)
                 if cursor_to is .Some(at) { page.panel.scroll_jump_to(page.jump, at) }
                 page.settle()
             }
@@ -510,7 +504,7 @@ priv fn chrome_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
 
 test "the chrome passes the strict layout lint and can be read, on every surface and in every appearance" {
     for appearance in APPEARANCES {
-        for page in chrome_pages(appearance) {
+        for page in move chrome_pages(appearance) {
             let b = open(page)
             assert findings(b) == ""
             assert unreadable(b, appearance) == ""
@@ -519,7 +513,7 @@ test "the chrome passes the strict layout lint and can be read, on every surface
 }
 
 test "a warm frame of the chrome allocates nothing on the heap" {
-    for page in chrome_pages(.Dark) {
+    for page in move chrome_pages(.Dark) {
         let b = open(page)
         let shell = ui.FakeShell {}
         for _ in 0..3u64 { b.show(page) }
@@ -578,19 +572,15 @@ test "the words of the key for Jump to stand in its middle, as those of the keys
     assert words.h > 0.0 && std.f32.abs((words.y + words.h / 2.0) - (key.y + key.h / 2.0)) <= 0.5
 }
 
-test "a command too long for the titlebar is said beside its pill while that is pointed at" {
+test "a command too long for the titlebar is said whole while its pill is pointed at" {
     let page = in_computer()
     page.ssh_command = "ssh -F /Users/polar/Library/ravine/aside.conf api-refactor"
     let b = open(page)
-    let said = bar("room").child("command").child("text")
-    assert is_drawn(b, bar("ssh")) && !is_drawn(b, said)
     let pill = rect(b, bar("ssh"))
-    b.play(mut page, [.Move { x: pill.x + 4.0, y: pill.y + 4.0 }])
-    assert spoken(b, said) == page.ssh_command && rect(b, said).x > pill.right() && rect(b, said).right() < rect(b, bar("jump")).x
+    assert pill.w > 0.0 && tip_over(mut b, mut page, pill) == "Copy the SSH command: ${page.ssh_command}"
     b.play(mut page, click(pill))
     assert page.effects == [ravine.state.Effect.Copy(page.ssh_command.clone())]
-    b.play(mut page, [.Move { x: pill.x, y: 300.0 }])
-    assert !is_drawn(b, said)
+    assert tip_over(mut b, mut page, ui.Rect.new(pill.x, 300.0, 1.0, 1.0)) == ""
 }
 
 /// The line of a row of the strip, and the keys at its right.
@@ -736,25 +726,42 @@ test "the hosts stand beside Overview only when there are several, and open a co
     let b = open(page)
     let hosts = ui.key("window").child("page").child("body").child("hosts")
     assert rect(b, hosts).w == 216.0
-    b.play(mut page, click(rect(b, hosts.child("computer").index((1 << 32) | 3))))
+    b.play(mut page, click(rect(b, hosts.child("scroll").child("computer").index((1 << 32) | 3))))
     assert page.s.place == .Workspace { host: 1, computer: 3 }
     let alone = fake()
     alone.fleet.hosts.truncate(1)
     assert !is_drawn(open(alone), hosts)
 }
 
-test "toasts stand at the bottom right and take no click" {
+test "toasts stand at the bottom right, wrap what is long, and take a click on their close button alone" {
     let page = in_computer()
-    page.toasts = ["Copied"]
+    page.toasts = ["Copied", "This computer can already reach that port on your Mac. Revoke it first to grant it again."]
     let b = open(page)
-    let toast = rect(b, ui.key("window").child("toasts").index(0))
-    assert toast.right() == WIDTH - 16.0 && toast.bottom() == HEIGHT - 16.0
-    assert !is_drawn(open(in_computer()), ui.key("window").child("toasts"))
-    b.play(mut page, click(toast))
+    let toasts = ui.key("window").child("toasts")
+    let toast = rect(b, toasts.index(1))
+    assert toast.right() == WIDTH - 16.0 && toast.bottom() == HEIGHT - 16.0 && toast.w == 360.0
+    assert rect(b, toasts.index(0)).bottom() == toast.y - 8.0 && toast.h > rect(b, toasts.index(0)).h
+    assert !is_drawn(open(in_computer()), toasts)
+    b.play(mut page, click(rect(b, toasts.index(1).child("text"))))
     assert page.effects.is_empty() && page.s.overlay is .None
+    assert spoken(b, toasts.index(1).child("close").child("action")) == "Close"
 }
 
-priv fn deck_row(host: u64, computer: u64) -> ui.Id { ui.key("deck").child("computers").child("computer").index((host << 32) | computer) }
+test "toasts keep clear of the fields the Mac draws over the window" {
+    let size = ui.Size { w: 1280.0, h: 800.0 }
+    let corner = ui.Rect.new(970.0, 600.0, 280.0, 170.0)
+    assert ravine.chrome.toasts_inset(size, 3, []).right == 16.0
+    // Beside the pane of a raw line, which is in the same corner.
+    let beside = ravine.chrome.toasts_inset(size, 1, [.Some(corner)])
+    assert beside.right == 1280.0 - 970.0 + 16.0 && beside.bottom == 16.0
+    // Over it in a window too narrow for both.
+    let narrow = ravine.chrome.toasts_inset(ui.Size { w: 640.0, h: 620.0 }, 1, [.Some(ui.Rect.new(330.0, 420.0, 280.0, 170.0))])
+    assert narrow.right == 16.0 && narrow.bottom == 620.0 - 420.0 + 16.0
+    // One that is nowhere near moves nothing.
+    assert ravine.chrome.toasts_inset(size, 1, [Option.None, .Some(ui.Rect.new(970.0, 120.0, 280.0, 30.0))]).right == 16.0
+}
+
+priv fn deck_row(host: u64, computer: u64) -> ui.Id { ui.key("deck").child("computers").child("scroll").child("computer").index((host << 32) | computer) }
 
 test "the deck answers asks under the same guard, Deny first, from rows of its own" {
     let page = deck()
@@ -817,8 +824,10 @@ priv fn quit_card() -> ui.Id { ui.key("window").child("quit").child("middle").ch
 test "the quit question keeps running, stops or cancels, and says why a stop failed" {
     let page = fake()
     page.s.active = 2
+    page.s.active_names = "api-refactor, docs-site"
     let _ = ravine.state.reduce(mut page.s, .Quit)
     let b = open(page)
+    assert spoken(b, quit_card().child("names")) == page.s.active_names
     assert spoken(b, quit_card().child("head").child("title")) == "Quit Ravine?" && spoken(b, quit_card().child("active").child("count")) == "2 active"
     assert !is_drawn(b, quit_card().child("failure"))
     assert rect(b, quit_card()).w == 440.0 && rect(b, quit_card()).x == (WIDTH - 440.0) / 2.0
@@ -958,7 +967,7 @@ priv fn dock_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
 
 test "the docks pass the strict layout lint and can be read, in every form and every appearance" {
     for appearance in APPEARANCES {
-        for page in dock_pages(appearance) {
+        for page in move dock_pages(appearance) {
             let b = open(page)
             assert findings(b) == ""
             assert unreadable(b, appearance) == ""
@@ -967,7 +976,7 @@ test "the docks pass the strict layout lint and can be read, in every form and e
 }
 
 test "a warm frame of the docks allocates nothing on the heap" {
-    for page in dock_pages(.Light) {
+    for page in move dock_pages(.Light) {
         let b = open(page)
         let shell = ui.FakeShell {}
         for _ in 0..3u64 { b.show(page) }
@@ -1074,55 +1083,16 @@ priv fn floating(move page: Page, overlay: ravine.state.Overlay) -> Page {
         ravine.panels.JumpItem { title: "api-refactor", detail: "Computer on This Mac", go: .Place(.Workspace { host: 0, computer: 7 }) },
         ravine.panels.JumpItem { title: "Servers", detail: "Panel", go: .Panel(.Servers) },
     ]
-    page.recipes = [
-        ravine.panels.Recipe { name: "web", system: "ubuntu-26.04", says: "ubuntu-26.04 · 2 packages · 1 host" },
-        ravine.panels.Recipe { name: "ml", system: "debian-12", says: "debian-12 · 1 package" },
-    ]
-    page.catalog = [
-        ravine.panels.Entry { id: "claude-code", name: "Claude Code", digest: DIGEST, is_imported: false, on: .Some(true) },
-        ravine.panels.Entry { id: "my-tools", name: "My tools", digest: DIGEST, is_imported: true },
-    ]
     page
 }
 
 priv fn card(panel: str) -> ui.Id { ui.key("window").child(panel).child("middle").child("card") }
 
-/// The pages that between them show every panel in every state.
+/// The pages that between them show Jump to, the switcher and Import in every state.
 priv fn panel_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     let setting_up = floating(in_computer(), .Switcher)
     setting_up.engines[0].actions.under_way = [under_way(.NewComputer, 0, "")]
-    let fetching = floating(fake(), .NewComputer)
-    fetching.image = .Some(ravine.panels.Progress { sent: 3, total: 8 })
-    fetching.panel.name = "docs"
-    let links = floating(fake(), .Servers)
-    links.ssh = .On
-    links.cli = .Blocked
-    let pages: Vec<Page> = [floating(fake(), .JumpTo), floating(fake(), .Switcher), setting_up, floating(fake(), .NewComputer), fetching, links]
-    for (adding, says) in [(ravine.panels.Adding.Idle, ""), (.Checking, ""), (.Checked, "build-box is ready"), (.Installing, ""), (.Failed, "ssh build-box failed or refused your key.")] {
-        let page = floating(fake(), .Servers)
-        page.panel.servers = .Adding
-        page.panel.target = "me@build-box"
-        page.adding = adding
-        page.add_says = says.clone()
-        pages.push(page)
-    }
-    for servers in [ravine.panels.Servers.Detail(1), .Removing(1)] {
-        let page = floating(fake(), .Servers)
-        page.panel.servers = servers
-        pages.push(page)
-    }
-    let uninstalling = floating(fake(), .Servers)
-    uninstalling.panel.servers = .Removing(1)
-    uninstalling.uninstalling = .Some(1)
-    take(mut uninstalling, [ravine.state.Msg.Uninstalling(true)])
-    pages.push(uninstalling)
-    pages.push(floating(in_computer(), .Extensions))
-    for id in ["claude-code", "my-tools"] {
-        let page = floating(in_computer(), .Extensions)
-        page.panel.inspected = .Some(id.clone())
-        if id == "my-tools" { page.detail = .Some(ravine.panels.Detail { allows: ["api.anthropic.com"], reads: ["api.anthropic.com"], rules: 3 }) }
-        pages.push(page)
-    }
+    let pages: Vec<Page> = [floating(fake(), .JumpTo), floating(fake(), .Switcher), setting_up]
     for dest in ["", "work/site"] {
         let page = floating(in_computer(), .Import)
         if !dest.is_empty() { page.panel.source = "/Users/me/site" }
@@ -1131,7 +1101,6 @@ priv fn panel_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
     }
     let out: Vec<Page> = []
     for page in move pages {
-        // What a page of Servers says of its server is put in words when the page is turned to.
         page.settle()
         out.push(dressed(move page, appearance))
     }
@@ -1140,7 +1109,7 @@ priv fn panel_pages(appearance: ravine.theme.Appearance) -> Vec<Page> {
 
 test "the panels pass the strict layout lint and can be read, on every page and in every appearance" {
     for appearance in APPEARANCES {
-        for page in panel_pages(appearance) {
+        for page in move panel_pages(appearance) {
             let b = open(page)
             assert findings(b) == ""
             assert unreadable(b, appearance) == ""
@@ -1149,7 +1118,7 @@ test "the panels pass the strict layout lint and can be read, on every page and 
 }
 
 test "a warm frame of the panels allocates nothing on the heap" {
-    for page in panel_pages(.DarkHighContrast) {
+    for page in move panel_pages(.DarkHighContrast) {
         let b = open(page)
         let shell = ui.FakeShell {}
         for _ in 0..3u64 { b.show(page) }
@@ -1167,12 +1136,20 @@ test "Jump to stands in the middle, the arrows move down its rows, and Return op
     assert page.s.search == "api" && page.panel.cursor == 0
     b.play(mut page, [.Key { key: .Down }, .Key { key: .Down }, .Key { key: .Down }, .Key { key: .Up }])
     assert page.panel.cursor == 1
-    b.play(mut page, [.Key { key: .Enter }])
+    // With the keyboard on the key that closes it, Return closes it.
+    let place = page.s.place
+    b.play(mut page, [.Focus { id: card("jump").child("search").child("esc").child("action") }, .Key { key: .Enter }])
+    assert page.s.place == place && page.s.overlay is .None
+
+    let _ = ravine.state.reduce(mut page.s, .Toggle(.JumpTo))
+    let _ = ravine.state.reduce(mut page.s, .Search("api"))
+    b.show(page)
+    b.play(mut page, [.Key { key: .Down }, .Focus { id: card("jump").child("search").child("field") }, .Key { key: .Enter }])
     assert page.s.place == .Workspace { host: 0, computer: 7 } && page.s.overlay is .None && page.panel.cursor == 0
 
     let _ = ravine.state.reduce(mut page.s, .Toggle(.JumpTo))
     b.show(page)
-    b.play(mut page, click(rect(b, card("jump").child("items").child("item").index(2))))
+    b.play(mut page, click(rect(b, card("jump").child("place").child("items").child("item").index(2))))
     assert page.s.overlay == .Some(.Servers)
     // A row that is gone opens nothing.
     assert ravine.panels.Event.Go(9).msgs(page.s, page.panels()).is_empty()
@@ -1182,7 +1159,7 @@ test "the switcher lists every computer, opens the one pressed, and shows one be
     let page = floating(in_computer(), .Switcher)
     page.engines[0].actions.under_way = [under_way(.NewComputer, 0, "")]
     let b = open(page)
-    let list = card("switcher").child("list")
+    let list = card("switcher").child("list").child("scroll")
     assert spoken(b, list.child("computer").index(8).child("words").child("state")) == "Paused" && is_drawn(b, list.child("setting-up"))
     b.play(mut page, click(rect(b, list.child("computer").index((1 << 32) | 3))))
     assert page.s.place == .Workspace { host: 1, computer: 3 } && page.s.overlay is .None
@@ -1190,143 +1167,18 @@ test "the switcher lists every computer, opens the one pressed, and shows one be
     assert !is_drawn(open(calm), list.child("setting-up"))
 }
 
-test "a computer is set up on the server and network mode picked, or via recipe runner when a recipe is picked" {
-    let page = floating(fake(), .NewComputer)
-    page.image = .Some(ravine.panels.Progress { sent: 1, total: 4 })
-    let b = open(page)
-    let new = card("new")
-    let body = new.child("body")
-    assert is_drawn(b, body.child("bar"))
-    b.play(mut page, click(rect(b, new.child("keys").child("create"))))
-    assert page.effects.is_empty() && page.s.overlay == .Some(.NewComputer)
-    b.play(mut page, typing(body.child("name"), "docs"))
-    b.play(mut page, click(rect(b, body.child("servers").index(1).child("pick"))))
-    b.play(mut page, click(rect(b, body.child("modes").child("Closed"))))
-    assert page.panel.server == 1 && page.panel.mode == .Closed && page.panel.recipe is .None
-    b.play(mut page, click(rect(b, new.child("keys").child("create"))))
-    let setup = ravine.presenter.Setup { name: "docs", network_mode: .Closed }
-    let on_server = ravine.presenter.Action {
-        host: 1, history: .Some("000000000000000000000000000000b1"), do: .Call(.Computers(.Setup(setup)))
-    }
-    assert page.effects == [ravine.state.Effect.Act(on_server)] && page.s.overlay is .None && page.panel.name == ""
-
-    // Picking a real recipe dispatches `.Local(.RunRecipe)` instead of `.Ask(.Setup)`.
-    let recipe_page = floating(fake(), .NewComputer)
-    let rb = open(recipe_page)
-    rb.play(mut recipe_page, typing(body.child("name"), "dev"))
-    rb.play(mut recipe_page, click(rect(rb, body.child("recipe").index(0).child("pick"))))
-    assert recipe_page.panel.recipe == .Some(0)
-    rb.play(mut recipe_page, click(rect(rb, new.child("keys").child("create"))))
-    assert recipe_page.effects.is_empty() && recipe_page.locals == [ravine.panels.Local.RunRecipe]
-}
-
-test "Servers links this Mac, adds a server step by step, and leaves each step to the caller" {
-    let page = floating(fake(), .Servers)
-    let b = open(page)
-    let servers = card("servers")
-    b.play(mut page, click(rect(b, servers.child("ssh").child("key"))))
-    page.cli = .On
-    b.show(page)
-    b.play(mut page, click(rect(b, servers.child("cli").child("key"))))
-    assert page.locals == [ravine.panels.Local.Ssh(true), .Cli(false)]
-    page.cli = .Blocked
-    b.show(page)
-    assert !is_drawn(b, servers.child("cli").child("key"))
-
-    b.play(mut page, click(rect(b, servers.child("keys").child("add"))))
-    assert page.panel.servers == .Adding
-    b.play(mut page, click(rect(b, servers.child("keys").child("next"))))
-    assert page.locals.len() == 2
-    b.play(mut page, typing(servers.child("target"), "me@build-box"))
-    b.play(mut page, click(rect(b, servers.child("keys").child("next"))))
-    assert page.locals.len() == 3 && page.locals[2] == .CheckServer && spoken(b, servers.child("step")) == "ADDRESS"
-    page.adding = .Checking
-    b.show(page)
-    b.play(mut page, click(rect(b, servers.child("keys").child("next"))))
-    assert page.locals.len() == 3 && is_drawn(b, servers.child("keys").child("next").child("sent"))
-    page.adding = .Checked
-    page.add_says = "build-box is ready"
-    b.show(page)
-    assert spoken(b, servers.child("says")) == "build-box is ready"
-    b.play(mut page, click(rect(b, servers.child("keys").child("next"))))
-    assert page.locals.len() == 4 && page.locals[3] == .AddServer
-    b.play(mut page, click(rect(b, servers.child("keys").child("back"))))
-    assert page.panel.servers == .List
-}
-
-test "a server is removed from this Mac or uninstalled, and Servers cannot be left while Ravine is uninstalled" {
-    let page = floating(fake(), .Servers)
-    let b = open(page)
-    let servers = card("servers")
-    b.play(mut page, click(rect(b, servers.child("server").index(1))))
-    assert page.panel.servers == .Detail(1) && spoken(b, servers.child("head").child("title")) == "build-box"
-    b.play(mut page, click(rect(b, servers.child("keys").child("grow"))))
-    b.play(mut page, click(rect(b, servers.child("keys").child("update"))))
-    b.play(mut page, click(rect(b, servers.child("keys").child("remove"))))
-    assert page.panel.servers == .Removing(1) && page.effects.is_empty()
-    b.play(mut page, click(rect(b, servers.child("keys").child("uninstall"))))
-    assert page.locals == [ravine.panels.Local.Grow(1), .Update(1), .Uninstall(1)]
-
-    // While it is uninstalled, neither a click beside the card nor Escape closes the panel, and no command does.
-    page.uninstalling = .Some(1)
-    take(mut page, [ravine.state.Msg.Uninstalling(true)])
-    b.show(page)
-    assert !is_drawn(b, servers.child("keys")) && spoken(b, servers.child("busy")) == "Uninstalling Ravine on build-box…"
-    b.play(mut page, [.Move { x: 20.0, y: 20.0 }, .Down { x: 20.0, y: 20.0 }, .Up { x: 20.0, y: 20.0 }, .Key { key: .Escape }])
-    assert page.s.overlay == .Some(.Servers)
-    take(mut page, [ravine.state.Msg.Mac(.JumpTo), .Mac(.NewComputer), .Mac(.Servers), .Mac(.Overview), .Mac(.Computer(0)), .Mac(.SecretKey(.Escape)), .Toggle(.Servers)])
-    assert page.s.overlay == .Some(.Servers) && page.s.place == .Overview
-
-    page.uninstalling = .None
-    take(mut page, [ravine.state.Msg.Uninstalling(false)])
-    b.show(page)
-    b.play(mut page, click(rect(b, servers.child("keys").child("remove"))))
-    assert page.effects == [ravine.state.Effect.Act(ravine.presenter.Action { host: 1, do: .UnfollowHost })]
-    assert page.panel.servers == .List
-    b.play(mut page, [.Move { x: 20.0, y: 20.0 }, .Down { x: 20.0, y: 20.0 }, .Up { x: 20.0, y: 20.0 }])
-    assert page.s.overlay is .None
-}
-
-test "an extension is installed once what it changes was read, and removed, in the history drawn" {
-    let page = floating(in_computer(), .Extensions)
-    let b = open(page)
-    let extensions = card("extensions")
-    assert spoken(b, extensions.child("list").child("extension").index(0).child("words").child("state")) == "Installed"
-    b.play(mut page, click(rect(b, extensions.child("head").child("import"))))
-    assert page.locals == [ravine.panels.Local.ImportExtension]
-    b.play(mut page, click(rect(b, extensions.child("list").child("extension").index(1))))
-    assert page.panel.inspected == .Some("my-tools") && spoken(b, extensions.child("head").child("title")) == "My tools"
-    assert spoken(b, extensions.child("loading")) == ravine.copy.EXTENSIONS_LOADING
-    b.play(mut page, click(rect(b, extensions.child("keys").child("change"))))
-    assert page.effects.is_empty()
-
-    page.detail = .Some(ravine.panels.Detail { allows: ["api.anthropic.com"], reads: [], rules: 3 })
-    b.show(page)
-    assert spoken(b, extensions.child("allow-0")) == "api.anthropic.com" && spoken(b, extensions.child("rules")) == "3 rules"
-    b.play(mut page, click(rect(b, extensions.child("keys").child("change"))))
-    let install = ravine.presenter.ExtensionInstall { computer: 7, id: "my-tools", shown_digest: DIGEST }
-    assert page.effects == [asked(.Call(.Extensions(.Install(install))))]
-
-    // The engine is rebuilt under the panel: the key drawn before asks nothing.
-    let stale = ravine.panels.Event.Ask { pin: ravine.state.Pin.of(page.s, 0), ask: .Remove(1) }
-    b.play(mut page, click(rect(b, extensions.child("keys").child("remove"))))
-    assert page.effects.len() == 2 && page.effects[1] == asked(.Call(.Extensions(.Remove(ravine.presenter.ExtensionRef { id: "my-tools" }))))
-    assert page.panel.inspected is .None
-    page.fleet.hosts[0].history = .Some("000000000000000000000000000000a2")
-    let _ = ravine.state.reduce(mut page.s, .Fleet(ravine.state.seen(page.fleet)))
-    assert stale.msgs(page.s, page.panels()).is_empty()
-}
-
 test "Import copies what was chosen to a place in the home that holds, and Escape closes it alone" {
     let page = in_computer()
     take(mut page, [ravine.state.Msg.Toggle(.Import)])
     let b = open(page)
     let import = card("import")
-    assert spoken(b, import.child("problem")) == ravine.copy.IMPORTS_DEST_EMPTY
+    // Nothing is asked about files before some are chosen.
+    assert !is_drawn(b, import.child("problem")) && !is_drawn(b, import.child("env")) && !is_drawn(b, import.child("from").child("remove"))
     b.play(mut page, click(rect(b, import.child("from").child("choose"))))
-    assert page.locals == [ravine.panels.Local.ChooseSource]
+    assert page.chosen == 1
     page.panel.source = "/Users/me/site"
     b.show(page)
+    assert spoken(b, import.child("problem")) == ravine.copy.IMPORTS_DEST_EMPTY && spoken(b, import.child("from").child("source").child("text")) == "/Users/me/site"
     for (dest, problem) in [
         ("/etc", ravine.copy.IMPORTS_DEST_ABSOLUTE), (".ravine/x", ravine.copy.IMPORTS_DEST_RESERVED),
         ("a/../b", ravine.copy.IMPORTS_DEST_BAD_NAME), ("-rf", ravine.copy.IMPORTS_DEST_BAD_NAME), ("work/site", ""),
@@ -1345,6 +1197,7 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     assert !page.panel.include_env && !page.panel.include_ignored
 
     take(mut page, [ravine.state.Msg.ToggleBoundary, .Toggle(.Import)])
+    page.panel.source = "/Users/me/site"
     b.show(page)
     b.play(mut page, click(rect(b, import.child("ignored"))))
     b.play(mut page, click(rect(b, import.child("env"))))
@@ -1358,6 +1211,25 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     b.play(mut page, click(rect(b, import.child("env"))))
     take(mut page, [ravine.state.Msg.Mac(.JumpTo)])
     assert page.s.overlay == .Some(.JumpTo) && !page.panel.include_env
+
+    // What was chosen is let go of, and what stands beside it goes too.
+    take(mut page, [ravine.state.Msg.Toggle(.Import)])
+    b.show(page)
+    b.play(mut page, click(rect(b, import.child("from").child("remove"))))
+    assert page.panel.source == "" && page.panel.dest == "" && !is_drawn(b, import.child("env"))
+}
+
+test "Return in Import's own field copies what is ready to go, and nothing else" {
+    let page = in_computer()
+    take(mut page, [ravine.state.Msg.Toggle(.Import)])
+    let b = open(page)
+    let dest = card("import").child("dest").child("field")
+    page.panel.source = "/Users/me/site"
+    b.show(page)
+    b.play(mut page, [.Focus { id: dest }, .Key { key: .Enter }])
+    assert page.effects.is_empty() && page.s.overlay == .Some(.Import)
+    b.play(mut page, [.Commit { text: "site" }, .Key { key: .Enter }])
+    assert page.effects.len() == 1 && page.s.overlay is .None
 }
 
 // What the window holds at the sizes it really has
@@ -1376,7 +1248,7 @@ test "the main window at its least, the deck and Settings pass the strict layout
         pages.push(dressed(move read, appearance))
         let small = Page { shown: .Deck, size: DECK, ..crowded() }
         pages.push(dressed(move small, appearance))
-        for page in pages {
+        for page in move pages {
             let b = open(page)
             assert b.w.rect_of(ui.key(match page.shown { .Window => "window", .Deck => "deck", .Settings => "settings" })) is .Some(root) && root.w == page.size.w && root.h == page.size.h
             assert findings(b) == ""
@@ -1387,7 +1259,7 @@ test "the main window at its least, the deck and Settings pass the strict layout
 
 test "a warm frame of the main window at its least, of the deck and of Settings allocates nothing on the heap" {
     let pages: Vec<Page> = [sized(crowded(), MAIN_MIN), Page { shown: .Deck, size: DECK, ..crowded() }, settings(), sized(in_computer(), MAIN_MIN)]
-    for page in pages {
+    for page in move pages {
         let b = open(page)
         let shell = ui.FakeShell {}
         for _ in 0..3u64 { b.show(page) }
@@ -1454,7 +1326,7 @@ test "a request too long to read in its row is not allowed there: Read all opens
     assert spoken(b, line_row(9).child("detail").child("shown").child("more")) == "…"
     assert spoken(b, line_row(9).child("detail").child("full")) == "/v1/repos/".repeat(12)
     assert b.w.a11y.node(line_row(9).child("detail").child("shown").child("more")) is .None
-    let whole = strips().child("ask").index((7 << 32) | 9).child("whole")
+    let whole = strips().child("ask").index((7 << 32) | 9).child("whole").child("scroll")
     assert !is_drawn(b, whole)
     // A yes that the row never offered asks nothing, however it is sent.
     let pin = ravine.state.Pin.of(page.s, 0)
@@ -1705,59 +1577,31 @@ test "VoiceOver hears which of a few is picked, whether a menu is open, and what
 
 // Panels
 
-test "the page of a server that is gone is the list, and a check under way is not walked away from" {
-    let page = floating(fake(), .Servers)
-    page.panel.servers = .Detail(7)
-    let b = open(page)
-    let servers = card("servers")
-    assert spoken(b, servers.child("head").child("title")) == ravine.copy.ONBOARDING_HOSTS_TITLE && is_drawn(b, servers.child("keys").child("add"))
-    page.settle()
-    assert page.panel.servers == .List
-    page.panel.servers = .Adding
-    page.panel.target = "me@build-box"
-    page.adding = .Checking
-    b.show(page)
-    b.play(mut page, click(rect(b, servers.child("keys").child("back"))))
-    assert page.panel.servers == .Adding
-    page.adding = .Checked
-    b.show(page)
-    b.play(mut page, click(rect(b, servers.child("keys").child("back"))))
-    assert page.panel.servers == .List
-}
-
 test "a panel is a dialog by its name, and a row of its lists is a button that says whether it is the one picked" {
     let page = floating(in_computer(), .Switcher)
     let b = open(page)
     let .Some(dialog) = b.w.a11y.node(card("switcher")) else { assert false; return }
     assert dialog.role is .Dialog
-    let row = card("switcher").child("list").child("computer").index(7).child("pick")
+    let row = card("switcher").child("list").child("scroll").child("computer").index(7).child("pick")
     let .Some(shown) = b.w.a11y.node(row) else { assert false; return }
-    let .Some(other) = b.w.a11y.node(card("switcher").child("list").child("computer").index(8).child("pick")) else { assert false; return }
+    let .Some(other) = b.w.a11y.node(card("switcher").child("list").child("scroll").child("computer").index(8).child("pick")) else { assert false; return }
     assert spoken(b, row) == "api-refactor" && (shown.flags & ui.SELECTED) != 0 && (other.flags & ui.SELECTED) == 0
-    let new = floating(fake(), .NewComputer)
-    let n = open(new)
-    let .Some(mac) = n.w.a11y.node(card("new").child("body").child("servers").index(0).child("pick")) else { assert false; return }
-    assert (mac.flags & ui.SELECTED) != 0
-}
-
-test "an extension that is being changed is changed once, and one being removed is removed once" {
-    let page = floating(in_computer(), .Extensions)
-    page.panel.inspected = .Some("my-tools")
-    page.detail = .Some(ravine.panels.Detail { allows: [], reads: [], rules: 1 })
-    page.engines[0].actions.under_way = [under_way(.Extension, 0, "my-tools")]
-    let b = open(page)
-    let keys = card("extensions").child("keys")
-    assert is_drawn(b, keys.child("change").child("sent"))
-    b.play(mut page, click(rect(b, keys.child("change"))))
-    b.play(mut page, click(rect(b, keys.child("remove"))))
-    assert page.effects.is_empty() && page.panel.inspected == .Some("my-tools")
 }
 
 // Tooltips
 
 priv fn hover(at: ui.Rect) -> Vec<ui.Input> { [.Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 }] }
 
-priv fn tip_words(b: Bench, root: ui.Id) -> str { spoken(b, root.child("tip").child("text")) }
+/// What the window says of the control at `at` once the pointer has rested there for as long as a tip takes.
+priv fn tip_over(mut b: Bench, mut page: Page, at: ui.Rect) -> str {
+    b.play(mut page, hover(at))
+    let over = b.w.hovered()
+    for now_ns in [0u64, 450_000_000] { let _ = page.look.tips.follow(over, rect(b, over), false, now_ns) }
+    b.show(page)
+    tip_words(b)
+}
+
+priv fn tip_words(b: Bench) -> str { spoken(b, ui.key("window").child("tip_place").child("tip").child("text")) }
 
 priv fn word_count(text: str) -> u64 {
     let words: u64 = 0
@@ -1770,52 +1614,34 @@ priv fn word_count(text: str) -> u64 {
     words
 }
 
-test "the controls of the titlebar show short tooltips while pointed at, and stay quiet over a long SSH pill or panel" {
-    let top_tip = ui.key("window").child("top_tip")
+test "the controls of the titlebar say what they do once the pointer rests on them, and what is behind a panel says nothing" {
     let over = fake()
     let b = open(over)
-    assert !is_drawn(b, top_tip)
+    assert tip_words(b) == ""
     for (name, expected) in [("overview", "Overview (⌘1)"), ("new", "New computer (⌘N)"), ("jump", "Jump to (⌘K)"), ("secrets", "Secrets (⌘5)")] {
-        b.play(mut over, hover(rect(b, bar(name))))
-        assert tip_words(b, top_tip) == expected && word_count(expected) <= 6
+        assert tip_over(mut b, mut over, rect(b, bar(name))) == expected && word_count(expected) <= 6
     }
-    // Warm frames stay allocation-free while a titlebar tooltip is mounted.
+    // Warm frames stay allocation-free while the tip is there.
     let shell = ui.FakeShell {}
     for _ in 0..3u64 { b.show(over) }
     warm_frames(mut b, over, mut shell)
-    assert shell.presented == 8
+    assert shell.presented == 8 && tip_words(b) == "Secrets (⌘5)"
 
-    // In a workspace: switcher, waiting badge and short SSH pill.
+    // In a workspace: switcher, waiting badge and SSH pill.
     let ws = fake()
     let _ = ravine.state.reduce(mut ws.s, .Open(.Workspace { host: 0, computer: 8 }))
     let w = open(ws)
-    assert !is_drawn(w, top_tip)
-    for (name, expected) in [("switcher", "Switch computer"), ("waiting", "View waiting computers"), ("ssh", "Copy SSH command")] {
-        w.play(mut ws, hover(rect(w, bar(name))))
-        assert tip_words(w, top_tip) == expected && word_count(expected) <= 6
+    for (name, expected) in [("switcher", "api-refactor-try · Paused · Switch computer"), ("waiting", "1 other computer needs you"), ("ssh", "Copy the SSH command")] {
+        assert tip_over(mut w, mut ws, rect(w, bar(name))) == expected
     }
     ws.ssh_enabled = false
     w.show(ws)
-    assert tip_words(w, top_tip) == "Enable SSH in Servers"
+    assert tip_over(mut w, mut ws, rect(w, bar("ssh"))) == "Enable SSH"
 
-    // A long SSH pill already shows its full command inline, so the floating titlebar tooltip stays quiet.
-    ws.ssh_command = "ssh -F /Users/polar/Library/ravine/aside.conf api-refactor"
-    w.show(ws)
-    let pill = rect(w, bar("ssh"))
-    w.play(mut ws, hover(pill))
-    assert spoken(w, bar("room").child("command").child("text")) == ws.ssh_command && !is_drawn(w, top_tip)
-
-    // Any overlay or popover suppresses titlebar tooltips.
-    ws.ssh_command = "ssh api-refactor"
-    w.show(ws)
-    w.play(mut ws, hover(rect(w, bar("jump"))))
-    assert is_drawn(w, top_tip)
+    // A panel covers the controls: none of them says anything.
     take(mut ws, [ravine.state.Msg.Toggle(.JumpTo)])
     w.show(ws)
-    assert !is_drawn(w, top_tip)
-    take(mut ws, [ravine.state.Msg.Escape, .Popover(.Some(.Menu(1)))])
-    w.show(ws)
-    assert !is_drawn(w, top_tip)
+    assert tip_over(mut w, mut ws, rect(w, bar("overview"))) == ""
 
     // Strict layout and contrast lint across all four appearances and narrow/wide widths while hovered.
     for appearance in APPEARANCES {
@@ -1823,20 +1649,10 @@ test "the controls of the titlebar show short tooltips while pointed at, and sta
             let p = dressed(sized(in_computer(), size), appearance)
             let s = open(p)
             for name in ["overview", "switcher", "ssh", "jump", "secrets"] {
-                s.play(mut p, hover(rect(s, bar(name))))
-                assert is_drawn(s, top_tip) && findings(s) == "" && unreadable(s, appearance) == ""
+                assert tip_over(mut s, mut p, rect(s, bar(name))) != "" && findings(s) == "" && unreadable(s, appearance) == ""
             }
         }
     }
-}
-
-test "NewComputer hides Server picker when only one followed host exists" {
-    let single = fake()
-    single.fleet.hosts.truncate(1)
-    let page = floating(move single, .NewComputer)
-    let b = open(page)
-    assert !is_drawn(b, card("new").child("servers"))
-    assert !is_drawn(b, card("new").child("body").child("servers"))
 }
 
 test "panels ImportFiles call is refused when host is a remote server" {
@@ -1845,7 +1661,7 @@ test "panels ImportFiles call is refused when host is a remote server" {
     page.panel.source = "/Users/me/site"
     page.panel.dest = "site"
     let data = ravine.panels.PanelsData { host: 1, computer: .Some(3), ..page.panels() }
-    let ev = ravine.panels.Event.Ask { pin: ravine.state.Pin.of(page.s, 1), ask: .ImportFiles }
+    let ev = ravine.panels.Event.Import { pin: ravine.state.Pin.of(page.s, 1) }
     assert ev.msgs(page.s, data).is_empty()
 }
 
@@ -1882,93 +1698,6 @@ test "dock ports copy origin-isolated localhost URL instead of bare localhost:po
         take(mut page, move out.msgs)
         assert page.effects == [ravine.state.Effect.Copy("http://3000.c7.localhost:51234")]
     }
-}
-
-test "NewComputer renders real recipes, local-only copy-in, resets sensitive ticks, and passes 4-appearance lint + zero warm allocs" {
-    let page = floating(fake(), .NewComputer)
-    page.recipes = [ravine.panels.Recipe {
-        name: "web", system: "ubuntu-26.04", says: "ubuntu-26.04 · 1 package · 1 host"
-        packages_text: "git 2.49.0", hosts_text: "registry.npmjs.org", secrets_text: "NPM_TOKEN"
-    }]
-    let b = open(page)
-    let body = card("new").child("body")
-    // Two followed hosts -> Server picker IS shown; Network modes, Recipe None + web, and Copy files in are shown.
-    assert is_drawn(b, body.child("servers")) && is_drawn(b, body.child("modes"))
-    assert is_drawn(b, body.child("recipe_none")) && is_drawn(b, body.child("recipe").index(0))
-    assert is_drawn(b, body.child("copy_from"))
-
-    // Set copy-in source + dest + sensitive ticks + Open network mode and verify Setup.copy_in wire payload.
-    page.panel.name = "dev"
-    page.panel.copy_source = "/Users/me/app"
-    page.panel.copy_dest = "app"
-    b.show(page)
-    b.play(mut page, click(rect(b, body.child("modes").child("Open"))))
-    // Scroll the NewComputer body so all copy-in switches sit inside the 440pt scroll viewport before clicking.
-    let body_r = rect(b, body)
-    b.play(mut page, [.Wheel { x: body_r.x + 100.0, y: body_r.y + 100.0, dy: 200.0 }])
-    b.play(mut page, click(rect(b, body.child("copy_ignored").child("action"))))
-    b.play(mut page, click(rect(b, body.child("copy_env").child("action"))))
-    b.play(mut page, click(rect(b, body.child("copy_https").child("action"))))
-    assert page.panel.mode == .Open && page.panel.copy_ignored && page.panel.copy_env && page.panel.copy_https
-
-    // 4-appearance layout & contrast lint + zero warm-frame allocs with copy-in expanded at MAIN_MIN and 1440x900.
-    let shell = ui.FakeShell {}
-    for _ in 0..3u64 { b.show(page) }
-    warm_frames(mut b, page, mut shell)
-    assert shell.presented == 8
-    for appearance in APPEARANCES {
-        for size in [MAIN_MIN, ui.Size { w: 1440.0, h: 900.0 }] {
-            let p = dressed(sized(floating(fake(), .NewComputer), size), appearance)
-            p.recipes = [ravine.panels.Recipe { name: "web", system: "ubuntu-26.04", says: "ubuntu-26.04 · 1 package" }]
-            p.panel.copy_source = "/Users/me/app"
-            p.panel.copy_dest = "app"
-            let s = open(p)
-            assert findings(s) == "" && unreadable(s, appearance) == ""
-        }
-    }
-
-    // Clicking Create sends Setup with copy_in populated.
-    b.play(mut page, click(rect(b, card("new").child("keys").child("create"))))
-    let sent_setup = page.effects.any { eff =>
-        eff is .Act(ravine.presenter.Action {
-            host: 0
-            do: .Call(.Computers(.Setup(ravine.presenter.Setup {
-                name: "dev", network_mode: .Open
-                copy_in: .Some(ravine.presenter.ImportSpec {
-                    source: "/Users/me/app", dest: "app", include_ignored: true, include_env: true, https_remotes: true
-                })
-            })))
-        })
-    }
-    assert sent_setup && page.s.overlay is .None && !page.panel.copy_ignored && !page.panel.copy_env && !page.panel.copy_https
-
-    // Closing NewComputer resets sensitive copy ticks even when Setup was not submitted.
-    take(mut page, [.Toggle(.NewComputer)])
-    page.panel.copy_source = "/Users/me/app"
-    page.panel.copy_dest = "app"
-    page.panel.copy_ignored = true
-    page.panel.copy_env = true
-    page.panel.copy_https = true
-    take(mut page, [.Escape])
-    assert !page.panel.copy_ignored && !page.panel.copy_env && !page.panel.copy_https
-
-    // Switching to remote server clears copy-in and renders IMPORTS_ON_SERVER instead of copy controls.
-    take(mut page, [.Toggle(.NewComputer)])
-    page.panel.copy_source = "/Users/me/app"
-    page.panel.copy_dest = "app"
-    b.show(page)
-    b.play(mut page, click(rect(b, body.child("servers").index(1).child("pick"))))
-    assert page.panel.server == 1 && page.panel.copy_source == "" && is_drawn(b, body.child("copy_remote")) && !is_drawn(b, body.child("copy_from"))
-
-    // Selecting a recipe switches Create to Local.RunRecipe and blocks Ask.Setup.
-    page.panel.name = "web-box"
-    b.show(page)
-    b.play(mut page, click(rect(b, body.child("recipe").index(0).child("pick"))))
-    assert page.panel.recipe == .Some(0) && !is_drawn(b, body.child("copy_remote"))
-    let blocked_setup = ravine.panels.Event.Ask { pin: ravine.state.Pin.of(page.s, 1), ask: .Setup }
-    assert blocked_setup.msgs(page.s, page.panels()).is_empty()
-    b.play(mut page, click(rect(b, card("new").child("keys").child("create"))))
-    assert page.locals.contains(.RunRecipe)
 }
 
 test "deck shows disconnected status, reconnect y-shift, empty states, footer actions, and passes 4-appearance lint + zero warm allocs" {
@@ -2011,14 +1740,14 @@ test "deck shows disconnected status, reconnect y-shift, empty states, footer ac
     waiting.fleet.hosts[0].phase = .Connecting
     waiting.fleet.hosts[0].history = .None
     let wb = open(waiting)
-    assert is_drawn(wb, root.child("computers").child("empty").child("waiting"))
-    assert !is_drawn(wb, root.child("computers").child("empty").child("new"))
+    let none = root.child("computers").child("scroll").child("empty")
+    assert is_drawn(wb, none.child("waiting")) && !is_drawn(wb, none.child("new"))
 
     let empty = deck()
     for h in mut empty.fleet.hosts { h.computers.clear() }
     let eb = open(empty)
-    assert is_drawn(eb, root.child("computers").child("empty").child("none"))
-    assert is_drawn(eb, root.child("computers").child("empty").child("new"))
+    assert is_drawn(eb, none.child("none"))
+    assert is_drawn(eb, none.child("new"))
     let empty_shell = ui.FakeShell {}
     for _ in 0..3u64 { eb.show(empty) }
     warm_frames(mut eb, empty, mut empty_shell)
@@ -2115,43 +1844,6 @@ test "what is typed in the port form is one port, a range with either dash, or n
     }
 }
 
-test "Pass 2B HIGH #2: NewComputer renders recipe details when a recipe is selected" {
-    let rec_page = floating(fake(), .NewComputer)
-    rec_page.recipes = [ravine.panels.Recipe {
-        name: "web", system: "ubuntu-26.04", says: "ubuntu-26.04 · 1 package · 1 host · 1 secret"
-        packages_text: "git 2.49.0", hosts_text: "api.github.com", secrets_text: "GITHUB_TOKEN"
-    }]
-    rec_page.earlier_recipes_notice = "old-dev was registered by an earlier Ravine. Its text is kept: run ravine recipe list in Terminal to see how to register it again."
-    rec_page.panel.recipe = .Some(0)
-    let rec_b = open(rec_page)
-    let details = card("new").child("body").child("recipe_details")
-    assert is_drawn(rec_b, details)
-    assert spoken(rec_b, details.child("system").child("value")) == "ubuntu-26.04"
-    assert spoken(rec_b, details.child("packages").child("value")) == "git 2.49.0"
-    assert spoken(rec_b, details.child("hosts").child("value")) == "api.github.com"
-    assert spoken(rec_b, details.child("secrets").child("value")) == "GITHUB_TOKEN"
-    assert is_drawn(rec_b, card("new").child("body").child("earlier_recipes"))
-
-    // Warm frames allocate nothing and all 4 appearances pass layout/contrast lint with recipe details & earlier_ravine shown!
-    let shell = ui.FakeShell {}
-    for _ in 0..3u64 { rec_b.show(rec_page) }
-    warm_frames(mut rec_b, rec_page, mut shell)
-    assert shell.presented == 8
-    for appearance in APPEARANCES {
-        for size in [MAIN_MIN, ui.Size { w: 1440.0, h: 900.0 }] {
-            let p = dressed(sized(floating(fake(), .NewComputer), size), appearance)
-            p.recipes = [ravine.panels.Recipe {
-                name: "web", system: "ubuntu-26.04", says: "ubuntu-26.04 · 1 package · 1 host · 1 secret"
-                packages_text: "git 2.49.0", hosts_text: "api.github.com", secrets_text: "GITHUB_TOKEN"
-            }]
-            p.earlier_recipes_notice = "old-dev was registered by an earlier Ravine."
-            p.panel.recipe = .Some(0)
-            let s = open(p)
-            assert findings(s) == "" && unreadable(s, appearance) == ""
-        }
-    }
-}
-
 test "Pass 2B MEDIUM #5: non-Forward ports hide Copy button and reject guest_port == 0 CopyPort" {
     provide { ravine.presenter.MacShellApi.Fake } {
         let port_page = boundary()
@@ -2195,7 +1887,7 @@ test "Pass 2B MEDIUM #7: 120-char hostname clamps cleanly in Secrets dock and At
     }
 }
 
-test "Pass 2B LOW #9 & #10: host-scoped Extension under-way in dock, Setup overlay guard, Server copy-in clear" {
+test "Pass 2B LOW #9 & #10: host-scoped Extension under-way in dock" {
     provide { ravine.presenter.MacShellApi.Fake } {
         // B9 [LOW #9]: Boundary dock inspects extensions through Extensions Inspector (enforcing rule-set-shows-grants).
         let ext_page = boundary()
@@ -2206,22 +1898,6 @@ test "Pass 2B LOW #9 & #10: host-scoped Extension under-way in dock, Setup overl
         assert inspected.msgs.any { m => m is .SelectExtension(.Some(id)) && id == "org.example.ext" }
         assert inspected.msgs.any { m => m is .Toggle(.Extensions) }
     }
-
-    // B10 [LOW #10]: .Setup only emits .Toggle(.NewComputer) when s.overlay == .Some(.NewComputer); .Server clears copy-in when host changes.
-    let page = fake()
-    page.panel.name = "box"
-    assert page.s.overlay is .None
-    let msgs = ravine.panels.Event.Ask { pin: ravine.state.Pin.of(page.s, 0), ask: .Setup }.msgs(page.s, page.panels())
-    assert msgs.len() == 1 && msgs[0] is .Act(_)
-
-    page.panel.server = 1
-    page.panel.copy_source = "/Users/me/app"
-    page.panel.copy_dest = "app"
-    page.panel.copy_dest_edited = true
-    page.panel.apply(page.catalog, .Server(1), false)
-    assert page.panel.copy_source == "/Users/me/app"
-    page.panel.apply(page.catalog, .Server(0), false)
-    assert page.panel.server == 0 && page.panel.copy_source == "" && page.panel.copy_dest == "" && !page.panel.copy_dest_edited
 }
 
 test "Switcher supports Up/Down/Enter keyboard navigation and resets cursor on close" {
@@ -2274,15 +1950,7 @@ test "HIGH #1 & #2 + MEDIUM chrome: Deck wraps OAuth sign-in URL with clickable 
         assert typed_color == .Some(appearance.palette().ink)
     }
 
-    // MEDIUM: New computer modes ordered Closed | Limited | Open and close buttons work on docks and modals.
-    let np = floating(fake(), .NewComputer)
-    let nb = open(np)
-    let modes = card("new").child("body").child("modes")
-    assert rect(nb, modes.child("Closed")).x < rect(nb, modes.child("Limited")).x
-    assert rect(nb, modes.child("Limited")).x < rect(nb, modes.child("Open")).x
-    nb.play(mut np, click(rect(nb, card("new").child("head").child("close"))))
-    assert np.s.overlay is .None
-
+    // MEDIUM: close buttons work on docks.
     let bd = boundary()
     let bdb = open(bd)
     assert is_drawn(bdb, dock("boundary").child("head").child("title_col").child("title"))
@@ -2291,7 +1959,7 @@ test "HIGH #1 & #2 + MEDIUM chrome: Deck wraps OAuth sign-in URL with clickable 
 
     let sd = with_form(secrets_dock(), .AddSecret)
     let sdb = open(sd)
-    assert is_drawn(sdb, dock("secrets").child("form").child("value").child("caption_row").child("never"))
+    assert is_drawn(sdb, dock("secrets").child("form").child("value").child("caption_row").child("never_place").child("never"))
     sdb.play(mut sd, click(rect(sdb, dock("secrets").child("head").child("close"))))
     assert sd.s.dock is .None
 }
@@ -2414,9 +2082,6 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
     for (overlay, key, expected) in [
         (ravine.state.Overlay.JumpTo, "jump", "Jump to"),
         (.Switcher, "switcher", "Computers"),
-        (.NewComputer, "new", "New Computer"),
-        (.Servers, "servers", "Servers"),
-        (.Extensions, "extensions", "Extensions"),
         (.Import, "import", "Import files"),
     ] {
         let p = floating(in_computer(), overlay)
@@ -2429,14 +2094,6 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
     let _ = ravine.state.reduce(mut quit_p.s, .Quit)
     let qb = open(quit_p)
     assert qb.w.a11y.node(card("quit")) is .Some(qd) && qd.role is .Dialog && mark_value(qb, card("quit")) == "Quit Ravine"
-
-    // 2. New Computer image download progress exposes percentage non-decoratively on bar and label.
-    let dl = floating(fake(), .NewComputer)
-    dl.image = .Some(ravine.panels.Progress { sent: 3, total: 8 })
-    let dlb = open(dl)
-    let bar_id = card("new").child("body").child("bar")
-    assert dlb.w.a11y.node(bar_id) is .Some(_) && mark_value(dlb, bar_id) == "38%"
-    assert spoken(dlb, card("new").child("body").child("image_head").child("pct")) == "38%"
 
     // 3. Computer status exposed non-decoratively in TopBar switcher, Switcher list, and Deck rows.
     let ws = in_computer()
@@ -2452,8 +2109,8 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
 
     let sw = floating(in_computer(), .Switcher)
     let swb = open(sw)
-    assert mark_value(swb, card("switcher").child("list").child("computer").index(7).child("pick")) == "Running"
-    assert mark_value(swb, card("switcher").child("list").child("computer").index(8).child("pick")) == "Paused"
+    assert mark_value(swb, card("switcher").child("list").child("scroll").child("computer").index(7).child("pick")) == "Running"
+    assert mark_value(swb, card("switcher").child("list").child("scroll").child("computer").index(8).child("pick")) == "Paused"
 
     // 4. Scoped target names on repeated row buttons: Boundary dock, Secrets dock, Deck, and Servers links.
     let bd = boundary()
@@ -2471,11 +2128,6 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
     assert mark_value(dkb, deck_row(0, 7).child("stop").child("action")) == "api-refactor"
     assert mark_value(dkb, deck_row(0, 8).child("first").child("action")) == "api-refactor-try"
     assert mark_value(dkb, deck_row(1, 3).child("first").child("action")) == "docs-site"
-
-    let srv = floating(fake(), .Servers)
-    let srvb = open(srv)
-    assert mark_value(srvb, card("servers").child("ssh").child("key").child("action")) == ravine.copy.ONBOARDING_SSH_TITLE
-    assert mark_value(srvb, card("servers").child("cli").child("key").child("action")) == ravine.copy.ONBOARDING_CLI_TITLE
 }
 
 test "HIGH 1: Jump to resolves multi-host #A #B receipts by causal ancestry from Overview and Workspace" {
@@ -2545,7 +2197,7 @@ test "MEDIUM 3: Jump to keyboard-scrolls overflowing rows into the visible viewp
     over.jump = ravine.app.jump_items_from(over.s, over.fleet, over.engines, many, false, clk)
     assert over.jump.len() == 18
     let ob = open(over)
-    let items_id = card("jump").child("items")
+    let items_id = card("jump").child("place").child("items")
     let vp = rect(ob, items_id)
     let last_ix = over.jump.len() - 1
     let last_before = rect(ob, items_id.child("item").index(last_ix))
@@ -2630,7 +2282,7 @@ test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree acros
         "ravine.panel.secrets.submitAdd",
     ] { assert has_ax_id(sec_form_ids, want) }
 
-    // 4. JumpTo, Switcher, NewComputer, Servers, Extensions, Import overlays.
+    // 4. Jump to, the switcher and Import. What goes with an import shows once something is chosen.
     let jp = in_computer()
     let _ = ravine.state.reduce(mut jp.s, .Toggle(.JumpTo))
     let jp_ids = packed_ax_ids(open(jp).w)
@@ -2640,51 +2292,13 @@ test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree acros
     let _ = ravine.state.reduce(mut sw.s, .Toggle(.Switcher))
     assert has_ax_id(packed_ax_ids(open(sw).w), "ravine.switcher.list")
 
-    let nc = fake()
-    nc.image = .Some(ravine.panels.Progress { sent: 50, total: 100 })
-    let _ = ravine.state.reduce(mut nc.s, .Toggle(.NewComputer))
-    let nc_ids = packed_ax_ids(open(nc).w)
-    for want in [
-        "ravine.panel.newComputer", "ravine.panel.newComputer.close",
-        "ravine.panel.newComputer.nameField", "ravine.panel.newComputer.hostPicker",
-        "ravine.panel.newComputer.copyIn", "ravine.panel.newComputer.copyIn.choose",
-        "ravine.panel.newComputer.progress", "ravine.panel.newComputer.cancel",
-        "ravine.panel.newComputer.create",
-    ] { assert has_ax_id(nc_ids, want) }
-
-    let sv = fake()
-    let _ = ravine.state.reduce(mut sv.s, .Toggle(.Servers))
-    let sv_b = open(sv)
-    let sv_ids = packed_ax_ids(sv_b.w)
-    for want in [
-        "ravine.panel.hosts", "ravine.panel.hosts.close",
-        "ravine.panel.hosts.enableSsh", "ravine.panel.hosts.installCli",
-        "ravine.panel.hosts.addServer",
-    ] { assert has_ax_id(sv_ids, want) }
-    sv.panel.servers = .Adding
-    sv_b.show(sv)
-    let sv_add_ids = packed_ax_ids(sv_b.w)
-    for want in [
-        "ravine.panel.hosts.targetField", "ravine.panel.hosts.nameField",
-        "ravine.panel.hosts.dataDirField", "ravine.panel.hosts.back",
-        "ravine.panel.hosts.add",
-    ] { assert has_ax_id(sv_add_ids, want) }
-    sv.adding = .Failed
-    sv_b.show(sv)
-    assert has_ax_id(packed_ax_ids(sv_b.w), "ravine.panel.hosts.checkAgain")
-
-    let ex = fake()
-    let _ = ravine.state.reduce(mut ex.s, .Toggle(.Extensions))
-    let ex_ids = packed_ax_ids(open(ex).w)
-    for want in ["ravine.panel.extensions", "ravine.panel.extensions.import", "ravine.panel.extensions.close"] {
-        assert has_ax_id(ex_ids, want)
-    }
-
     let im = in_computer()
     let _ = ravine.state.reduce(mut im.s, .Toggle(.Import))
+    assert !has_ax_id(packed_ax_ids(open(im).w), "ravine.panel.import.includeEnv")
+    im.panel.source = "/Users/me/site"
     let im_ids = packed_ax_ids(open(im).w)
     for want in [
-        "ravine.panel.import", "ravine.panel.import.choose", "ravine.panel.import.destField",
+        "ravine.panel.import", "ravine.panel.import.choose", "ravine.panel.import.remove", "ravine.panel.import.destField",
         "ravine.panel.import.includeIgnored", "ravine.panel.import.includeEnv",
         "ravine.panel.import.httpsRemotes", "ravine.panel.import.submit",
     ] { assert has_ax_id(im_ids, want) }

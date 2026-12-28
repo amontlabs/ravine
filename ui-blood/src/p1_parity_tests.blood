@@ -494,6 +494,22 @@ test "Extensions Inspector handles 7-row grants, Change Plan + sign-in warning, 
         ..
     })
 
+    // One that is being changed is changed once: while it is, no other change is asked of it.
+    let busy = ravine.presenter.Actions { ..empty_actions() }
+    busy.under_way.push(ravine.presenter.ActionRow {
+        id: 11, key: ravine.presenter.ActionKey { what: .Extension, computer: 0, id: 0, name: "org.team.helper" }, call: "{}", phase: .Sending
+    })
+    let data_busy = ravine.extensions_panel.Data { actions: busy, ..data_svc }
+    let _ = ravine.extensions_panel.handle_event(mut draft, s, data_busy, .BeginRemove(1))
+    assert ravine.extensions_panel.handle_event(mut draft, s, data_busy, .ConfirmRemove { pin: pin0, index: 1 }).msgs.is_empty()
+    assert draft.handle_escape()
+    draft.target_computer = .Some((1, 3))
+    draft.selected_id = .Some("org.team.helper")
+    let fresh_busy = ravine.extensions_panel.Data { actions: busy, ..data_fresh }
+    assert ravine.extensions_panel.handle_event(mut draft, s, fresh_busy, .Install { pin: pin1, index: 1 }).msgs.is_empty()
+    draft.target_computer = .Some((0, 7))
+    draft.selected_id = .Some("com.ravine.ollama")
+
     // 2-step Remove confirmation + unchecked ConfirmRemove guard + Escape unwinding
     assert ravine.extensions_panel.handle_event(mut draft, s, data_svc, .ConfirmRemove { pin: pin0, index: 1 }).msgs.is_empty()
     let _ = ravine.extensions_panel.handle_event(mut draft, s, data_svc, .BeginRemove(1))
@@ -1186,6 +1202,9 @@ priv struct DockHarness {
     installed: Vec<ravine.boundary_dock.InstalledExtensionItem>
     actions: ravine.presenter.Actions
     draft: ravine.boundary_dock.Draft
+    remote: Option<str> = .None
+    /// The forms that were sent, in words.
+    sent: Vec<str> = []
 }
 
 priv fn build_dock_harness(appearance: ravine.theme.Appearance, vw: f32) -> DockHarness {
@@ -1268,7 +1287,7 @@ priv fn build_dock_harness(appearance: ravine.theme.Appearance, vw: f32) -> Dock
 
 priv fn draw_dock_harness(h: DockHarness, mut v: ui.View<HarnessMsg>) {
     let data = ravine.boundary_dock.Data {
-        host: 0, is_live: true, remote_host: .None, offline_text: "", held_text: ""
+        host: 0, is_live: true, remote_host: if h.remote is .Some(name) { .Some(name) } else { .None }, offline_text: "", held_text: ""
         computer: .Some(h.computer), highlighted_host: .None
         host_rows: h.host_rows, rule_rows: h.rule_rows, pending_host_ghosts: []
         host_presets: h.host_presets, hosts_problem: "", seen: h.seen
@@ -1313,6 +1332,150 @@ test "boundary_dock passes strict layout & contrast lint across all 4 appearance
             warm_dock_frames(mut w, h, mut shell)
         }
     }
+}
+
+/// The boundary as its fields and buttons see it: what they send is noted, and what is typed is not.
+priv fn note_dock(mut h: DockHarness, move msg: HarnessMsg, move cmds: ui.Cmds<HarnessMsg>) -> ui.Cmds<HarnessMsg> {
+    let said: str = match move msg {
+        .Dock(.SubmitHost { read, confirmed, .. }) => "host read=$read confirmed=$confirmed"
+        .Dock(.SubmitPortGrant { .. }) => "range"
+        .Dock(.SubmitAttach { .. }) => "attach"
+        .Dock(.AskGrantService) => "service"
+        .Dock(.SubmitServiceRule { port, .. }) => "rule $port"
+        _ => ""
+    }
+    if !said.is_empty() { h.sent.push(move said) }
+    cmds
+}
+
+priv fn dock_scene(h: DockHarness) -> ui.Scene<HarnessMsg> {
+    // As tall as all of the dock, so that no part of it is scrolled away.
+    let w = ui.Scene.open<HarnessMsg>(1024, 420.0, 2600.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
+    w
+}
+
+priv fn dock_part(path: [str]) -> ui.Id {
+    let id = ui.key("boundary_dock").child("body_wrap").child("body")
+    for part in path { id = if part.len() == 1 && part.byte(0) >= '0' && part.byte(0) <= '9' { id.index((part.byte(0) - '0').to_u64()) } else { id.child(part) } }
+    id
+}
+
+test "Return in each field of the boundary sends its form once, and nothing while the form is empty, sent already or asks first" {
+    let fields: [(Vec<str>, str); 9] = [
+        (["hosts_sec", "add_host", "host_field"], "host read=false confirmed=false")
+        (["ports_sec", "grant_form", "range"], "range")
+        (["secrets_sec", "env_row", "env_field"], "attach")
+        (["services_sec", "svc_form", "port_col", "port"], "service")
+        (["services_sec", "svc_form", "name"], "service")
+        (["services_sec", "svc", "0", "detail", "rule_form", "mp_row", "m_col", "method"], "rule 11434")
+        (["services_sec", "svc", "0", "detail", "rule_form", "mp_row", "path"], "rule 11434")
+        (["services_sec", "svc", "0", "detail", "rule_form", "fkey"], "rule 11434")
+        (["services_sec", "svc", "0", "detail", "rule_form", "fvals"], "rule 11434")
+    ]
+    for (path, said) in fields {
+        let full = build_dock_harness(.Dark, 420.0)
+        full.draft.host_input = "docs.rs"
+        full.draft.port_input = "3000"
+        full.draft.attach_secret = .Some(2)
+        full.draft.attach_env_var = "OPENAI_KEY"
+        full.draft.service_port_input = "8080"
+        full.draft.service_name_input = "local-api"
+        let w = dock_scene(full)
+        assert w.rect_of(dock_part(path)) is .Some(_)
+        let _ = ui.Tape { steps: [.Focus { id: dock_part(path) }, .Key { key: .Enter }] }
+            .run_with(mut w, mut full, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
+        assert std.text.join(full.sent, ", ") == said
+
+        // The form of a rule says itself what it lacks. The others wait until they can be sent.
+        if said == "rule 11434" { continue }
+        let empty = build_dock_harness(.Dark, 420.0)
+        let e = dock_scene(empty)
+        let _ = ui.Tape { steps: [.Focus { id: dock_part(path) }, .Key { key: .Enter }] }
+            .run_with(mut e, mut empty, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
+        assert empty.sent.is_empty()
+    }
+
+    // A host that was sent is not sent again while the engine has not answered.
+    let asked = build_dock_harness(.Dark, 420.0)
+    asked.draft.host_input = " docs.rs"
+    asked.actions.under_way.push(ravine.presenter.ActionRow {
+        id: 9, key: ravine.presenter.ActionKey { what: .Host, computer: 7, name: "docs.rs" }, call: "{}", phase: .Sending
+    })
+    let s = dock_scene(asked)
+    let _ = ui.Tape { steps: [.Focus { id: dock_part(["hosts_sec", "add_host", "host_field"]) }, .Key { key: .Enter }] }
+        .run_with(mut s, mut asked, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
+    assert asked.sent.is_empty()
+
+    // An open computer reads the traffic of a host that is added, which is asked about first for a sign-in.
+    let open = build_dock_harness(.Dark, 420.0)
+    open.computer.network_mode = .Open
+    open.draft.host_input = "docs.rs"
+    let w = dock_scene(open)
+    let field = dock_part(["hosts_sec", "add_host", "host_field"])
+    let _ = ui.Tape { steps: [.Focus { id: field }, .Key { key: .Enter }] }
+        .run_with(mut w, mut open, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
+    assert open.sent == ["host read=true confirmed=false"]
+    open.sent = []
+    open.draft.host_input = "cloudcode-pa.googleapis.com"
+    let a = dock_scene(open)
+    let _ = ui.Tape { steps: [.Focus { id: field }, .Key { key: .Enter }] }
+        .run_with(mut a, mut open, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
+    assert open.sent.is_empty()
+}
+
+/// What the dock says of the part at `path` while the pointer is on it.
+priv fn dock_tip(mut w: ui.Scene<HarnessMsg>, mut h: DockHarness, id: ui.Id) -> str {
+    let at = w.rect_of(id) ?? ui.Rect.zero()
+    assert at.w > 0.0 && at.h > 0.0
+    let _ = ui.Tape { steps: [.Move { x: at.x + at.w / 2.0, y: at.y + at.h / 2.0 }] }
+        .run_with(mut w, mut h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
+    w.invalidate()
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
+    h.look.tips.said()
+}
+
+test "the controls of the boundary say what they do, and why they do nothing" {
+    let h = build_dock_harness(.Dark, 420.0)
+    let w = dock_scene(h)
+    let tips: [(Vec<str>, str); 17] = [
+        (["hosts_sec", "mode_row", "Limited"], "Only listed hosts; no LAN; 1 Mac service granted")
+        (["hosts_sec", "hosts_head_row", "presets_btn"], "Fill the form from an extension")
+        (["hosts_sec", "host", "0", "line", "read"], "Read traffic")
+        (["hosts_sec", "host", "0", "line", "revoke"], "Revoke")
+        (["hosts_sec", "hrule", "0", "rem"], "Remove rule")
+        (["ports_sec", "port", "0", "top", "kind"], "Opened by your pre-grant")
+        (["ports_sec", "port", "1", "top", "kind"], "Opened by a sign-in link")
+        (["ports_sec", "port", "1", "top", "gone"], "Nothing listens now; still open")
+        (["ports_sec", "port", "0", "top", "close"], "Close port")
+        (["ports_sec", "port", "0", "acts", "preview"], "Preview in Ravine")
+        (["ports_sec", "port", "0", "acts", "browser"], "Open in browser")
+        (["ports_sec", "port", "0", "acts", "copy"], "Copy address")
+        (["ports_sec", "list_head", "unver"], "Told by the computer")
+        (["ports_sec", "listener", "0", "loop"], "Loopback only; bridged once open")
+        (["ports_sec", "listener", "0", "open"], "Open to your Mac")
+        (["ports_sec", "listener", "0", "prev"], "Preview through the computer's rules")
+        (["ports_sec", "pgrant", "0", "rev"], "Remove pre-grant")
+    ]
+    for (path, words) in tips { assert dock_tip(mut w, mut h, dock_part(path)) == words }
+    assert dock_tip(mut w, mut h, dock_part(["ports_sec", "grant_form", "pre_grant"])) == "Opens a listener with no click"
+    assert dock_tip(mut w, mut h, dock_part(["ports_sec", "port", "0", "addr"])) == "http://3000.c7.localhost:49152"
+    assert dock_tip(mut w, mut h, dock_part(["services_sec", "svc", "0", "row", "rev"])) == "The computer stops reaching this port on your Mac, and calls in flight are cut."
+    assert dock_tip(mut w, mut h, dock_part(["ext_sec", "head_row", "open_all"])) == "See every extension Ravine holds"
+    assert dock_tip(mut w, mut h, ui.key("boundary_dock").child("head").child("close")) == "Close (B)"
+
+    // Paused, closed, and on a server.
+    let paused = build_dock_harness(.Dark, 420.0)
+    paused.computer.state = .Paused
+    paused.computer.network_mode = .Closed
+    paused.remote = .Some("studio")
+    let p = dock_scene(paused)
+    assert dock_tip(mut p, mut paused, dock_part(["hosts_sec", "mode_row", "Closed"])) == "No internet; 1 studio service granted"
+    assert dock_tip(mut p, mut paused, dock_part(["hosts_sec", "host", "0", "line", "read"])) == "Closed: no traffic to read"
+    assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "port", "0", "acts", "preview"])) == "Paused: connections refused"
+    assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "port", "0", "addr"])) == "This port is open on studio, not on your Mac"
+    assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "listener", "0", "open"])) == "Open on studio"
 }
 
 test "extensions_panel and boundary_dock expose semantic Role.Heading and selectable copyable hostnames" {
@@ -1437,6 +1600,40 @@ test "interactive confirmation, warning, error, preset states, and 45-line scrol
         let _ = dw.step_with(dh, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_modal_states)
         assert lint_all(dw, appearance) == ""
     }
+}
+
+/// The accessibility identifiers of the frame `w` shows.
+priv fn ax_ids(w: ui.Scene<HarnessMsg>) -> Vec<str> {
+    let (nodes, removed, bytes) = (Vec.with_capacity<ui.engine.A11yNode>(512), Vec.with_capacity<u64>(16), Vec.with_capacity<u8>(8192))
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    [std.text.from_utf8_lossy(bytes[n.id_at.to_u64()..n.id_at.to_u64() + n.id_len.to_u64()]) for n in nodes if n.id_len > 0]
+}
+
+test "each port and each program that listens is a group of its own, by its port, and so is what a grant asks" {
+    let h = build_dock_harness(.Dark, 360.0)
+    h.ports = ravine.boundary_reads.port_displays(
+        [
+            ravine.presenter.PortRow { id: 1, computer: 7, guest_port: 3000, host_port: 49152, kind: .Forward, state: .Open, granted_by: .PreGrant }
+            ravine.presenter.PortRow { id: 2, computer: 7, guest_port: 5173, host_port: 0, kind: .Forward, state: .Opening, granted_by: .Link }
+            ravine.presenter.PortRow { id: 3, computer: 7, guest_port: 9000, host_port: 49154, kind: .Preview, state: .Open, granted_by: .Link }
+        ],
+        [], 7, .None,
+    )
+    let w = ui.Scene.open<HarnessMsg>(1024, 360.0, 2400.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
+    let ids = ax_ids(w)
+    for want in ["port.3000", "port.5173", "port.0", "listener.8080"] {
+        assert ids.any { id => id == "ravine.dock.boundary.$want" }
+    }
+    assert !(ids.any { id => id == "ravine.dock.boundary.port.9000" || id == "ravine.dock.boundary.service.confirm" })
+
+    h.draft.service_grant_confirm = .Some(ravine.boundary_dock.ServiceGrantPending {
+        computer: 7, port: 8080, name: "local-api", sentence: "Let api-refactor reach port 8080 on this Mac (local-api)", kept_text: "", kept_all_calls: false
+    })
+    w.invalidate()
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
+    assert ax_ids(w).any { id => id == "ravine.dock.boundary.service.confirm" }
 }
 
 test "Fix 4: clip_file_pane_rect clips Extensions RavineTextPane strictly to detail_scroll viewport and hides when out of view" {

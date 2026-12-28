@@ -185,6 +185,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
             let parent = life.parent
             let above: Option<u64> = if parent is .Some(id) { lives.find_index({ other => other.host == life.host && other.id == id }) } else { .None }
             let checkpoints: Vec<ravine.parts.Checkpoint> = []
+            let checkpoint_names: Vec<str> = []
             if move kept<ravine.presenter.Checkpoints>(aux(life.host, .Checkpoints(ravine.presenter.OfComputer { computer: life.id })), mut scratch) is .Some(cps) {
                 for row in cps.rows {
                     let cp_parent: Option<u64> = if row.parent is .Some(p) { .Some(p) } else { life.fork_cp }
@@ -192,6 +193,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
                         number: row.id, at: share(row.created_at_ns, out.from_ns, now)
                         is_inherited: false, parent: cp_parent
                     })
+                    checkpoint_names.push(checkpoint_name(row))
                 }
             }
             let gap_ats: Vec<f32> = []
@@ -206,12 +208,18 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
                 lifecycle: ravine.parts.aperture_of(host, computer, counts).lifecycle
                 crest: if is_counted { ravine.parts.ridge_crest([sum(column) for column in columns]) } else { [] }
                 fork: if above is .Some(lane) { .Some(ravine.parts.Fork { parent: lane, at: share(life.forked_ns ?? life.from_ns, out.from_ns, now) }) } else { .None }
-                checkpoints, gap_ats
+                checkpoints, checkpoint_names, gap_ats
             })
             true
         }
     }
     out
+}
+
+/// What a checkpoint is called: its label, or what made it.
+priv fn checkpoint_name(row: ravine.presenter.CheckpointRow) -> str {
+    if row.label is .Some(label) { if !label.is_empty() { return label.clone() } }
+    match row.trigger { .Asked => "asked", .Scheduled => "scheduled", .BeforeRestore => "before restore", .BeforeDrop => "before drop" }
 }
 
 priv fn sum(column: ravine.presenter.GrainColumn) -> u64 {
@@ -500,17 +508,13 @@ priv fn arrived_since(s: ravine.state.State, newest: u64, mut scratch: std.bytes
     n
 }
 
-/// The engine's word for how far the Linux image is, while one is made ready.
-@derive(std.Json)
-priv struct ImageStatus { state: str, downloaded_bytes: u64 = 0, total_bytes: u64 = 0 }
-
-priv fn image_of(fleet: ravine.presenter.Fleet) -> Option<ravine.panels.Progress> {
-    if fleet.image.is_empty() { return .None }
-    let .Some(status) = (try std.json.decode<ImageStatus>(fleet.image)).ok() else { return .None }
-    if status.state == "downloading" || status.state == "converting" || status.state == "preparing" {
-        return .Some(ravine.panels.Progress { sent: status.downloaded_bytes, total: status.total_bytes })
+/// How far the Linux image is while the engine of this Mac makes it ready, or why it could not, in words.
+priv fn image_of(fleet: ravine.presenter.Fleet) -> ravine.new_computer_panel.ImageWords {
+    if fleet.image.is_empty() { return ravine.new_computer_panel.ImageWords {} }
+    match try std.json.decode<ravine.new_computer_panel.ImageStatus>(fleet.image) {
+        .Ok(status) => status.words()
+        .Err(_) => ravine.new_computer_panel.ImageWords {}
     }
-    .None
 }
 
 // Pre-formatted read caches for P1 (Boundary dock & Extensions inspector) and P3 (Spine, Secrets, Servers)
@@ -924,9 +928,9 @@ priv fn build_servers_cache(mut app: App) needs { ravine.presenter.MacShellApi }
         }))
     }
     let inc = if app.links.ssh_conf_path.is_empty() {
-        "Include ${app.data}/ssh/ravine.conf"
+        "Include \"${app.data}/ssh/ravine.conf\""
     } else {
-        "Include ${app.links.ssh_conf_path}"
+        "Include \"${app.links.ssh_conf_path}\""
     }
     app.servers_model = ravine.servers_panel.ServersModel {
         servers: summaries
@@ -934,6 +938,9 @@ priv fn build_servers_cache(mut app: App) needs { ravine.presenter.MacShellApi }
         cli_link: to_servers_mac_link(app.links.cli)
         ssh_include_line: inc
         local_version: local_ver
+        list_problem: if app.links.list_problem is .Some(problem) { problem.title() } else { "" }
+        list_fix: if app.links.list_problem is .Some(problem) { problem.fix("${app.data}/hosts.json") } else { "" }
+        list_is_unread: app.links.list_problem is .Some(.Unread(_))
     }
 }
 
@@ -947,6 +954,17 @@ priv fn build_link_plain_checks(mut app: App) needs { ravine.presenter.MacShellA
         }
     }
     app.link_plain_checks = move checks
+}
+
+priv fn find_tools_unnamed(mut app: App) needs { ravine.presenter.MacShellApi } {
+    let found: Vec<ravine.chrome.ToolUnnamed> = []
+    for e in app.engines {
+        for line in e.projection.ask_lines {
+            if line.tool.is_empty() || ravine.presenter.MacShellApi.text_check(.NamedTool, line.tool).is_ok() { continue }
+            found.push(ravine.chrome.ToolUnnamed { host: e.host, computer: line.computer, line: line.line })
+        }
+    }
+    app.tools_unnamed = move found
 }
 
 /// Whether `s` is a valid SSH host/computer alias (`engine/src/ssh/names.zig:validAlias`): 1..=32 bytes of

@@ -18,11 +18,79 @@ pub struct RecipeItem {
     pub secrets_text: str = "None"
 }
 
-/// Optional base-image preparation progress shown while the local engine fetches/unpacks Linux.
+/// The one-time set-up of the Linux image every computer starts from, in the engine's words.
+@derive(std.Json, Eq, Show)
+pub struct ImageStatus {
+    pub state: str, pub downloaded_bytes: u64 = 0, pub total_bytes: u64 = 0, pub image: str = "", pub message: str = ""
+}
+
+pub fn ImageStatus.is_active(i: ImageStatus) -> bool { i.state == "downloading" || i.state == "converting" || i.state == "preparing" }
+
+/// The set-up of the image in the words this app shows. `fraction` is none while how much there is is not known.
 @derive(Eq, Show)
-pub struct ImageProgress {
-    pub label: str
-    pub fraction: f32
+pub struct ImageWords {
+    pub title: str = ""
+    pub detail: str = ""
+    pub caption: str = ""
+    /// One short line, for a lane of Overview.
+    pub compact: str = ""
+    pub fraction: Option<f32> = .None
+    /// Why a set-up failed for want of the image.
+    pub failure: str = ""
+}
+
+priv const IMAGE_ONCE: str = "One-time setup for Linux computers."
+
+/// The name of the image without what every one of them says of itself.
+priv fn short_image_name(image: str) -> str {
+    let name = image.trim()
+    for ending in [" cloud image", " image", " LTS arm64", " arm64", " LTS"] {
+        if name.len() > ending.len() && name.ends_with(ending) {
+            let left: view str = name[0..name.len() - ending.len()]
+            name = left.to_owned()
+        }
+    }
+    if name.is_empty() { "Linux image" } else { name }
+}
+
+/// How much of how much came, in the unit the whole is said in.
+priv fn image_bytes(sent: u64, total: u64) -> str {
+    let done = std.num.min(sent, total)
+    if total >= 1_000_000_000 {
+        let (d, t) = ((done + 50_000_000) / 100_000_000, (total + 50_000_000) / 100_000_000)
+        return "${d / 10}.${d % 10} / ${t / 10}.${t % 10} GB"
+    }
+    if total >= 1_000_000 { return "${(done + 500_000) / 1_000_000} / ${(total + 500_000) / 1_000_000} MB" }
+    "${(done + 500) / 1_000} / ${std.num.max<u64>((total + 500) / 1_000, 1)} KB"
+}
+
+pub fn ImageStatus.words(i: ImageStatus) -> ImageWords {
+    let message = i.message.trim()
+    let (sent, total) = (std.num.min(i.downloaded_bytes, i.total_bytes), i.total_bytes)
+    let percent = if total > 0 { (sent * 100 + total / 2) / total } else { 0 }
+    let step = std.num.min(total, i.downloaded_bytes.saturating_add(1))
+    match i.state {
+        "downloading" | "converting" => ImageWords {
+            title: if i.state == "downloading" { "Downloading ${short_image_name(i.image)}" } else { "Converting disk image" }
+            detail: if total > 0 { "${image_bytes(sent, total)} · $percent%" } else { "Starting…" }
+            caption: IMAGE_ONCE
+            compact: match (i.state == "downloading", total > 0) {
+                (true, true) => "Downloading · $percent%"
+                (true, false) => "Downloading…"
+                (false, true) => "Converting · $percent%"
+                (false, false) => "Converting…"
+            }
+            fraction: if total > 0 { .Some(ui.clamp01(sent.to_f32() / total.to_f32())) } else { .None }
+        }
+        "preparing" => ImageWords {
+            title: "Preparing Linux image"
+            detail: if total > 0 { "Step $step of $total" } else { "Offline setup" }
+            caption: if message.is_empty() { IMAGE_ONCE } else { message }
+            compact: if total > 0 { "Preparing · $step/$total" } else { "Preparing…" }
+        }
+        "offline" | "failed" => ImageWords { failure: message }
+        _ => ImageWords {}
+    }
 }
 
 /// Validates a Copy-in destination path relative to the computer's home directory (`~/`).
@@ -85,19 +153,56 @@ pub struct Drafts {
     pub pending_open_history: Option<str> = .None
     pub pending_source: SourceKind = .Blank
     pub pending_existing_ids: Vec<u64> = []
+    /// The number of the action that sets the pending computer up, once the presenter took it.
+    pub sent: Option<u64> = .None
+    /// The recipe of the pending computer has run to its end.
+    pub recipe_made: bool = false
+    /// Which of its steps a set-up with a copy-in is at, from 1 to `COPY_STEPS`.
+    pub copy_step: u64 = 1
+    /// Why the last try was not done, until the form changes.
+    pub error: str = ""
 }
+
+/// The set-up, the start and the copy.
+pub const COPY_STEPS: u64 = 3
+
+/// Whether what was submitted is still being made: the form then stands as it was sent.
+pub fn Drafts.is_busy(d: Drafts) -> bool { d.pending_open_host is .Some(_) }
+
+/// Ends the wait for what was submitted, which was not done, for the reason `why`. The form keeps what was typed.
+pub fn Drafts.fail(mut d: Drafts, why: str) {
+    d.clear_pending()
+    d.error = why.clone()
+}
+
+/// The dialog closed: the next one opens empty. Nothing ticked for one copy, as the files that may hold secrets, goes
+/// with another. What was being made goes on without the dialog and opens nothing.
+pub fn Drafts.leave(mut d: Drafts) { d = Drafts {} }
+
+/// Takes nothing from the Mac: neither a source nor what was ticked of it.
+priv fn Drafts.drop_copy_in(mut d: Drafts) {
+    d.clear_source()
+    d.copy_ignored = false
+    d.copy_env = false
+    d.copy_https = false
+}
+
+/// Forgets the source and where it was to land. What was ticked stays for the next one.
+priv fn Drafts.clear_source(mut d: Drafts) {
+    d.copy_source = ""
+    d.copy_dest = ""
+    d.copy_dest_edited = false
+    d.copy_dest_error = ""
+}
+
+/// Whether `event` changes the form.
+pub fn Event.edits(event: Event) -> bool { !(event is .Bar(_) | .Close | .Submit { .. }) }
 
 /// Clears only the form fields while keeping any in-flight auto-open tracking intact.
 pub fn Drafts.clear_form(mut d: Drafts) {
     d.name = ""
     d.recipe = .None
-    d.copy_source = ""
-    d.copy_dest = ""
-    d.copy_dest_edited = false
-    d.copy_dest_error = ""
-    d.copy_ignored = false
-    d.copy_env = false
-    d.copy_https = false
+    d.drop_copy_in()
 }
 
 /// Clears pending auto-open tracking.
@@ -106,6 +211,9 @@ pub fn Drafts.clear_pending(mut d: Drafts) {
     d.pending_open_name = ""
     d.pending_open_history = .None
     d.pending_existing_ids = []
+    d.sent = .None
+    d.recipe_made = false
+    d.copy_step = 1
 }
 
 /// Records the submitted computer so `resolve_auto_open` opens its workspace once the engine lists it.
@@ -129,9 +237,13 @@ pub fn Drafts.track_auto_open(
     d.pending_open_history = history.clone()
     d.pending_source = source
     d.pending_existing_ids = existing
+    d.sent = .None
+    d.recipe_made = false
+    d.copy_step = 1
+    d.error = ""
 }
 
-/// Confirms that a Recipe launch succeeded: arms auto-open tracking and clears the form fields.
+/// Takes that a recipe was launched: its computer opens once the run ends and the engine lists it.
 pub fn Drafts.confirm_recipe_started(
     mut d: Drafts,
     host: u32,
@@ -140,7 +252,6 @@ pub fn Drafts.confirm_recipe_started(
     fleet: ravine.presenter.Fleet,
 ) {
     d.track_auto_open(host, name, history, .Recipe, fleet)
-    d.clear_form()
 }
 
 /// Clears Recipe auto-open tracking when the launched recipe fails before creating a computer.
@@ -148,13 +259,15 @@ pub fn Drafts.note_recipe_failed(mut d: Drafts) {
     if d.pending_source == .Recipe { d.clear_pending() }
 }
 
-/// Resolves auto-open against the latest `fleet` and host `imports`. Returns `.Some((host, computer_id))`
-/// once the newly created computer appears (waiting for `.CopyIn` copy to leave `.SettingUp`/`.Copying`),
-/// and clears tracking if the host disappears or changes history.
+/// Follows what was submitted in the latest `fleet`, and in the `imports` and the operations `failed` of its host.
+/// Returns `.Some((host, computer_id))` once the new computer is ready to open, and clears the form then: it is set
+/// up, the recipe that makes it has ended, and what is copied into it was placed or was not. Stops following when
+/// the host is gone or is in another history.
 pub fn Drafts.resolve_auto_open(
     mut d: Drafts,
     fleet: ravine.presenter.Fleet,
     imports: [ravine.presenter.ImportRow],
+    failed: [ravine.presenter.FailedRow],
 ) -> Option<(u32, u64)> {
     let host = d.pending_open_host?
     if d.pending_open_name.is_empty() { return .None }
@@ -167,12 +280,16 @@ pub fn Drafts.resolve_auto_open(
         }
         for c in h.computers {
             if c.name == d.pending_open_name && !d.pending_existing_ids.contains(c.id) {
+                if c.state == .SettingUp || (d.pending_source == .Recipe && !d.recipe_made) { return .None }
                 if d.pending_source == .CopyIn {
-                    let still_copying = c.state == .SettingUp
-                        || imports.any({ imp => imp.computer == c.id && imp.state == .Copying })
-                    if still_copying { return .None }
+                    let is_copying = imports.any { row => row.computer == c.id && row.state == .Copying }
+                    d.copy_step = if is_copying { 3 } else { 2 }
+                    let is_over = imports.any({ row => row.computer == c.id && row.state != .Copying })
+                        || failed.any({ row => row.computer == .Some(c.id) })
+                    if is_copying || !is_over { return .None }
                 }
                 d.clear_pending()
+                d.clear_form()
                 return .Some((host, c.id))
             }
         }
@@ -191,9 +308,14 @@ pub struct NewComputerData {
     pub earlier_recipes_notice: view str
     pub recipe_failure: view str
     pub recipe_busy: bool = false
+    /// What is under way of the one-time set-up of the Linux image, empty when nothing is, and how far it is: a
+    /// fraction, or less than nothing while that is not known.
     pub image_label: view str
     pub image_fraction: f32 = 0.0
+    pub image_detail: Option<view str> = .None
+    pub image_caption: Option<view str> = .None
     pub drafts: view Drafts
+    pub window_h: f32 = 800.0
 }
 
 /// Local side effects requested by the New Computer panel.
@@ -205,6 +327,7 @@ pub enum LocalCommand {
 
 /// Events emitted by `draw_new_computer_panel`.
 pub enum Event {
+    Bar(ravine.parts.BarEvent)
     Close
     Name(str)
     Server(u32)
@@ -249,38 +372,28 @@ pub fn Drafts.apply(
     recipe_busy: bool,
     move event: Event,
 ) -> Applied {
+    if event.edits() {
+        // What was sent is what is being made: the form does not move away from it.
+        if d.is_busy() { return Applied {} }
+        d.error = ""
+    }
     match move event {
+        .Bar(_) => Applied {}
         .Close => Applied { msgs: [.Escape] }
         .Name(text) => { d.name = text; Applied {} }
         .Server(host) => {
             d.server = host
-            if !host_is_local(fleet, host) {
-                d.copy_source = ""
-                d.copy_dest = ""
-                d.copy_dest_edited = false
-                d.copy_dest_error = ""
-            }
+            if !host_is_local(fleet, host) { d.drop_copy_in() }
             Applied {}
         }
         .Mode(mode) => { d.mode = mode; Applied {} }
         .Recipe(ix) => {
             d.recipe = ix
-            if ix is .Some(_) {
-                d.copy_source = ""
-                d.copy_dest = ""
-                d.copy_dest_edited = false
-                d.copy_dest_error = ""
-            }
+            if ix is .Some(_) { d.drop_copy_in() }
             Applied {}
         }
         .ChooseCopyIn => Applied { command: .Some(.ChooseCopyIn) }
-        .ClearCopyIn => {
-            d.copy_source = ""
-            d.copy_dest = ""
-            d.copy_dest_edited = false
-            d.copy_dest_error = ""
-            Applied {}
-        }
+        .ClearCopyIn => { d.clear_source(); Applied {} }
         .CopyDest(text) => {
             d.copy_dest = text.clone()
             d.copy_dest_edited = true
@@ -292,14 +405,14 @@ pub fn Drafts.apply(
         .ToggleHttps => { d.copy_https = !d.copy_https; Applied {} }
         .Submit { pin } => {
             let name = d.name.trim()
-            if name.is_empty() || !host_is_live(fleet, d.server) { return Applied {} }
+            if d.is_busy() || name.is_empty() || !host_is_live(fleet, d.server) { return Applied {} }
             let history: Option<str> = if s.histories.get_view(d.server) is .Some(h) { .Some(h.to_owned()) } else { .None }
             if d.recipe is .Some(ix) && ix < recipes.len() {
                 if recipe_busy { return Applied {} }
                 let recipe = recipes[ix].name.clone()
                 let server = host_name_of(fleet, d.server)
                 let mode = d.mode
-                // Caller invokes `confirm_recipe_started` once `MacShellApi.run_recipe` succeeds so a failed launch keeps the draft intact.
+                // The caller says whether the run started, with `confirm_recipe_started`.
                 return Applied {
                     command: .Some(.RunRecipe { recipe, server, name, mode })
                 }
@@ -322,8 +435,7 @@ pub fn Drafts.apply(
             let setup = ravine.presenter.Setup { name: name.clone(), network_mode: d.mode, copy_in }
             let .Some(action) = pin.action(s, d.server, .Call(.Computers(.Setup(setup)))) else { return Applied {} }
             d.track_auto_open(d.server, name, history, source, fleet)
-            d.clear_form()
-            Applied { msgs: [.Escape, .Act(action)] }
+            Applied { msgs: [.Act(action)] }
         }
     }
 }
@@ -342,7 +454,7 @@ priv fn mode_summary(mode: ravine.presenter.NetworkMode) -> str {
 
 priv fn can_submit(data: NewComputerData) -> bool {
     let d = data.drafts
-    if d.name.trim().is_empty() || !host_is_live(data.fleet, d.server) { return false }
+    if d.is_busy() || d.name.trim().is_empty() || !host_is_live(data.fleet, d.server) { return false }
     if d.recipe is .Some(_) { return !data.recipe_busy }
     if !d.copy_source.is_empty() && host_is_local(data.fleet, d.server) {
         return d.copy_dest_error.is_empty() && !d.copy_dest.trim().is_empty()
@@ -350,7 +462,67 @@ priv fn can_submit(data: NewComputerData) -> bool {
     true
 }
 
-/// Draws the New Computer overlay when `s.overlay == .Some(.NewComputer)`.
+/// The field the name is typed in, in the dialog that floats in `floats`.
+pub fn name_field(floats: ui.Id) -> ui.Id {
+    floats.child("new_computer").child("middle").child("card").child("form").child("scroll").child("name").child("field")
+}
+
+/// What the dialog says between the form and its keys.
+@derive(Copy)
+priv enum Said {
+    Nothing
+    /// The one-time set-up of the Linux image, while a computer waits on it.
+    Image
+    RecipeBusy
+    NotConnected
+    /// Why the last try was not done. `is_recipe` when a recipe says so.
+    Failure { text: view str, is_recipe: bool }
+}
+
+priv const RECIPE_BUSY: str = "Making it from the recipe. A recipe's first computer takes minutes."
+priv const NOT_CONNECTED: str = "Ravine's engine is not connected. The app connects again on its own."
+
+priv fn said_of(data: NewComputerData) -> Said {
+    let d = data.drafts
+    let is_local = host_is_local(data.fleet, d.server)
+    if is_local && !data.image_label.is_empty() { return .Image }
+    if data.recipe_busy && (d.is_busy() || d.recipe is .Some(_)) { return .RecipeBusy }
+    if !data.recipe_failure.is_empty() { return .Failure { text: data.recipe_failure, is_recipe: true } }
+    if !d.error.is_empty() { return .Failure { text: d.error, is_recipe: false } }
+    if !d.is_busy() && !host_is_live(data.fleet, d.server) { return .NotConnected }
+    .Nothing
+}
+
+/// What is under way, beside the keys: the image says so itself.
+priv fn busy_words(data: NewComputerData, said: Said) -> view str {
+    let d = data.drafts
+    if !d.is_busy() || said is .Image { return "" }
+    match d.pending_source {
+        .Recipe => if data.recipe_busy { "" } else { "Setting up computer" }
+        .Blank => "Setting up computer"
+        .CopyIn => match d.copy_step { 1 => "Setting up computer · 1/3", 2 => "Starting · 2/3", _ => "Copying from your Mac · 3/3" }
+    }
+}
+
+priv const GAP: f32 = 12.0
+priv const HEAD: f32 = 28.0
+priv const KEYS: f32 = 28.0
+priv const SAID_PAD: f32 = 10.0
+priv const IMAGE_CARD: f32 = 74.0
+priv const NOTE_LINE: f32 = 18.0
+/// The most of a failure that shows before it scrolls.
+priv const FAILURE_MOST: f32 = 132.0
+
+/// How tall `text` is, `width` wide, as far as its letters tell: no less than what it is drawn as, `most` at most.
+priv fn text_height<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, width: f32, most: f32) -> f32 {
+    let line = std.f32.ceil(font.effective_pt() * 1.35)
+    let lines = std.f32.ceil(v.measure_text(text, font) / width) + 1.0
+    for i in 0..text.len() { if text.byte(i) == '\n' { lines += 1.0 } }
+    std.num.min<f32>(lines * line, most)
+}
+
+/// Draws the New Computer overlay when `s.overlay == .Some(.NewComputer)`. Its title, what it says of the try under
+/// way and its keys stay; the form between them scrolls once the window is too low for it.
 pub fn draw_new_computer_panel<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
@@ -361,174 +533,241 @@ pub fn draw_new_computer_panel<Msg: std.Clone>(
     if s.overlay != .Some(.NewComputer) { return }
     let p = look.palette
     let pin = ravine.state.Pin.of(s, data.drafts.server)
-    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
-    let mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
-    let followed: u64 = 0
-    for h in data.fleet.hosts { if h.is_followed { followed += 1 } }
-    let is_local = host_is_local(data.fleet, data.drafts.server)
-
+    let is_ready = can_submit(data)
+    let said = said_of(data)
+    let small = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let said_height: f32 = match said {
+        .Nothing => 0.0
+        .Image => IMAGE_CARD + GAP
+        .RecipeBusy | .NotConnected => 2.0 * NOTE_LINE + GAP
+        .Failure { text, .. } => text_height(mut v, text, small, PANEL_W - 60.0, FAILURE_MOST) + 2.0 * SAID_PAD + GAP
+    }
+    let room = ravine.parts.card_room(data.window_h, HEAD + GAP + said_height + KEYS + GAP)
     ravine.parts.floating(mut v, "new_computer", "New computer", PANEL_W, look, send(.Close)) { mut v =>
         v.landmark("ravine.panel.newComputer", "New computer")
-        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0 }) { mut v =>
             ravine.parts.heading(mut v, "title", "New computer", 2, ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face), p.ink, .End)
             ravine.parts.close_button_id(mut v, "close", "Close", "ravine.panel.newComputer.close", send(.Close), look)
+            ravine.parts.tip(mut v, "close", "Close (esc)", look)
         }
-        ravine.parts.field_id(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, look, "ravine.panel.newComputer.nameField") { move text =>
-            send(.Name(text))
+        v.stack("form", ui.Box {}) { mut v =>
+            v.scroll("scroll", ui.Box { max_h: room, gap: GAP }) { mut v =>
+                draw_form(mut v, data, if is_ready { .Some(send(.Submit { pin })) } else { .None }, look, send)
+            }
+            ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
         }
-        if followed > 1 {
-            v.col("server_pick", ui.Box { gap: 4.0 }) { mut v =>
-                ravine.parts.small_caps_label(mut v, "label", "Server", look)
-                v.row("choices", ui.Box { gap: 6.0 }) { mut v =>
-                    for h in data.fleet.hosts {
-                        if !h.is_followed { continue }
-                        let hname: view str = if h.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
-                        let st: ravine.parts.ButtonState = if h.phase == .Live { .Ready } else { .Disabled }
-                        v.row_at("h", h.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
-                            ravine.parts.optical_choice(mut v, "pick", hname, data.drafts.server == h.index, st, send(.Server(h.index)), look)
-                        }
+        draw_said(mut v, said, data, look, send)
+        v.row("keys", ui.Box { h: .Fixed(KEYS), gap: 8.0, align: .Center }) { mut v =>
+            let words = busy_words(data, said)
+            v.row("busy", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                if !words.is_empty() {
+                    v.landmark(if data.drafts.pending_source == .CopyIn { "ravine.panel.newComputer.copyIn.progress" } else { "ravine.panel.newComputer.busy" }, words)
+                    ravine.parts.text_line(mut v, "words", words, small, p.ink2, .End)
+                }
+            }
+            ravine.parts.optical_button_id(mut v, "cancel", "Cancel", .Raised, .Ready, "ravine.panel.newComputer.cancel", send(.Close), look)
+            let state: ravine.parts.ButtonState = if data.drafts.is_busy() && !(said is .Image) { .InFlight }
+                else if is_ready { .Ready } else { .Disabled }
+            ravine.parts.optical_button_id(
+                mut v, "create", "Set up", .Primary, state,
+                "ravine.panel.newComputer.create", send(.Submit { pin }), look,
+            )
+        }
+    }
+}
+
+priv fn draw_said<Msg>(mut v: ui.View<Msg>, said: Said, data: NewComputerData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let small = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    match said {
+        .Nothing => {}
+        .Image => {
+            let detail = data.image_detail ?? ""
+            v.col("image", ui.Box {
+                h: .Fixed(IMAGE_CARD), gap: 6.0, pad: ui.Insets.all(SAID_PAD)
+                style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
+            }) { mut v =>
+                v.landmark("ravine.panel.newComputer.progress", data.image_label)
+                v.row("words", ui.Box { h: .Fixed(18.0), gap: 8.0, align: .Center }) { mut v =>
+                    ravine.parts.text_line(mut v, "label", data.image_label, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face), p.ink, .End)
+                    v.text("detail", detail, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
+                }
+                let bar_w = PANEL_W - 32.0 - 2.0 * SAID_PAD
+                v.stack("bar", ui.Box { h: .Fixed(6.0) }) { mut v =>
+                    v.role(.Progress)
+                    v.describe(0u8, detail)
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 6.0), fill: p.e0, radius: 3.0 })
+                    // A third of the bar, in its middle, when how far it is is not known.
+                    let (from, fill_w): (f32, f32) = if data.image_fraction < 0.0 {
+                        (bar_w / 3.0, bar_w / 3.0)
+                    } else {
+                        (0.0, std.num.max<f32>(bar_w * ui.clamp01(data.image_fraction), 4.0))
+                    }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(from, 0.0, fill_w, 6.0), fill: p.clay, radius: 3.0 })
+                }
+                ravine.parts.text_line(mut v, "caption", data.image_caption ?? "", ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face), p.ink3, .End)
+            }
+        }
+        .RecipeBusy | .NotConnected => v.text_box(
+            "note", if said is .RecipeBusy { RECIPE_BUSY } else { NOT_CONNECTED }, .Fill, .Hug, v.style(ui.Style { color: .Some(p.ink2), font: small }),
+        )
+        .Failure { text, is_recipe } => v.stack("failure", ui.Box {
+            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+        }) { mut v =>
+            v.landmark(if is_recipe { "ravine.panel.newComputer.recipeFailure" } else { "ravine.panel.newComputer.failure" }, "Why it was not set up")
+            v.scroll("scroll", ui.Box { max_h: FAILURE_MOST + 2.0 * SAID_PAD, pad: ui.Insets.all(SAID_PAD) }) { mut v =>
+                ravine.parts.copyable(mut v, "text", text, small, p.ink, look, .Fill, .None)
+            }
+            ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
+        }
+    }
+}
+
+/// The form: where, its name, what it starts from, its network and what is copied in. While a computer is made it
+/// shows what was sent and takes no change. `enter` is what Return does in its fields, when it can be sent.
+priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, move enter: Option<Msg>, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let is_open = !data.drafts.is_busy()
+    let ready: ravine.parts.ButtonState = if is_open { .Ready } else { .Disabled }
+    let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+    let mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
+    let is_local = host_is_local(data.fleet, data.drafts.server)
+    let followed: u64 = 0
+    for h in data.fleet.hosts { if h.is_followed { followed += 1 } }
+    if followed > 1 {
+        v.col("server_pick", ui.Box { gap: 4.0 }) { mut v =>
+            v.landmark("ravine.panel.newComputer.hostPicker", "Server")
+            ravine.parts.small_caps_label(mut v, "label", "Server", look)
+            v.row("choices", ui.Box { gap: 6.0 }) { mut v =>
+                for h in data.fleet.hosts {
+                    if !h.is_followed { continue }
+                    let hname: view str = if h.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
+                    let st: ravine.parts.ButtonState = if is_open && h.phase == .Live { .Ready } else { .Disabled }
+                    v.row_at("h", h.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
+                        ravine.parts.optical_choice(mut v, "pick", hname, data.drafts.server == h.index, st, send(.Server(h.index)), look)
                     }
                 }
             }
         }
-        v.col("network", ui.Box { gap: 4.0 }) { mut v =>
-            ravine.parts.small_caps_label(mut v, "label", "Network", look)
-            let on_ix: u64 = match data.drafts.mode { .Closed => 0, .Limited => 1, .Open => 2 }
-            ravine.parts.optical_segments(mut v, "mode", ["Closed", "Limited", "Open"], on_ix, .None, look) { i =>
-                let next: ravine.presenter.NetworkMode = if i == 0 { .Closed } else if i == 1 { .Limited } else { .Open }
-                send(.Mode(next))
-            }
-            v.text_box("why", mode_summary(data.drafts.mode), .Fill, .Hug, quiet)
-        }
-        // Recipe picker + details + copyable errors.
-        if !data.recipes.is_empty() || !data.recipes_error.is_empty() || !data.recipe_failure.is_empty() || !data.earlier_recipes_notice.is_empty() {
-            v.col("recipes", ui.Box { gap: 6.0 }) { mut v =>
-                ravine.parts.small_caps_label(mut v, "label", "Recipe", look)
-                if !data.recipes.is_empty() {
-                    v.col("choices_wrap", ui.Box { gap: 6.0 }) { mut v =>
-                        let per_row: u64 = 3
-                        let total_items = 1 + data.recipes.len()
-                        let row_count = (total_items + per_row - 1) / per_row
-                        for r in 0..row_count {
-                            v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
-                                let first_slot = r * per_row
-                                let end_slot = std.num.min(first_slot + per_row, total_items)
-                                for slot in first_slot..end_slot {
-                                    if slot == 0 {
-                                        ravine.parts.optical_choice(mut v, "blank", "Blank computer", data.drafts.recipe is .None, .Ready, send(.Recipe(.None)), look)
-                                    } else {
-                                        let i = slot - 1
-                                        let rmsg = send(.Recipe(.Some(i)))
-                                        v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
-                                            ravine.parts.optical_choice(mut v, "r", data.recipes[i].name, data.drafts.recipe == .Some(i), .Ready, move rmsg, look)
-                                        }
+    }
+    ravine.parts.field_with(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, data.drafts.name, is_open, enter.clone(), look, "ravine.panel.newComputer.nameField") { move text =>
+        send(.Name(text))
+    }
+    if !data.recipes.is_empty() || !data.recipes_error.is_empty() || !data.earlier_recipes_notice.is_empty() {
+        v.col("recipes", ui.Box { gap: 6.0 }) { mut v =>
+            v.landmark("ravine.panel.newComputer.source", "Starts from")
+            ravine.parts.small_caps_label(mut v, "label", "Starts from", look)
+            if !data.recipes.is_empty() {
+                v.col("choices_wrap", ui.Box { gap: 6.0 }) { mut v =>
+                    let per_row: u64 = 3
+                    let total_items = 1 + data.recipes.len()
+                    let row_count = (total_items + per_row - 1) / per_row
+                    for r in 0..row_count {
+                        v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
+                            let first_slot = r * per_row
+                            let end_slot = std.num.min(first_slot + per_row, total_items)
+                            for slot in first_slot..end_slot {
+                                if slot == 0 {
+                                    ravine.parts.optical_choice(mut v, "blank", "Blank computer", data.drafts.recipe is .None, ready, send(.Recipe(.None)), look)
+                                } else {
+                                    let i = slot - 1
+                                    let rmsg = send(.Recipe(.Some(i)))
+                                    v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                                        ravine.parts.optical_choice(mut v, "r", data.recipes[i].name, data.drafts.recipe == .Some(i), ready, move rmsg, look)
                                     }
                                 }
                             }
                         }
                     }
-                    if data.drafts.recipe is .Some(ix) && ix < data.recipes.len() {
-                        let rec = data.recipes[ix]
-                        v.col("detail", ui.Box {
-                            gap: 4.0, pad: ui.Insets.all(8.0)
-                            style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
-                        }) { mut v =>
-                            if !rec.summary.is_empty() {
-                                ravine.parts.text_line(mut v, "sum", rec.summary, ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.label_face), p.ink, .End)
-                            }
-                            v.row("pkgs", ui.Box { gap: 6.0 }) { mut v =>
-                                v.text("k", "Packages", quiet)
-                                ravine.parts.text_line(mut v, "v", rec.packages_text, mono, p.ink2, .End)
-                            }
-                            v.row("hosts", ui.Box { gap: 6.0 }) { mut v =>
-                                v.text("k", "Hosts", quiet)
-                                ravine.parts.text_line(mut v, "v", rec.hosts_text, mono, p.ink2, .End)
-                            }
-                            v.row("secrets", ui.Box { gap: 6.0 }) { mut v =>
-                                v.text("k", "Secrets", quiet)
-                                ravine.parts.text_line(mut v, "v", rec.secrets_text, mono, p.ink2, .End)
-                            }
+                }
+                if data.drafts.recipe is .Some(ix) && ix < data.recipes.len() {
+                    let rec = data.recipes[ix]
+                    v.col("detail", ui.Box {
+                        gap: 4.0, pad: ui.Insets.all(8.0)
+                        style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
+                    }) { mut v =>
+                        v.landmark("ravine.panel.newComputer.recipeSummary", rec.name)
+                        if !rec.summary.is_empty() {
+                            v.text_box("sum", rec.summary, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.label_face))
+                        }
+                        // All of what it adds and needs shows before anything is made from it.
+                        let whole = v.style(ui.Style { color: .Some(p.ink2), font: mono })
+                        v.row("pkgs", ui.Box { gap: 6.0 }) { mut v =>
+                            v.text("k", "Packages", quiet)
+                            v.text_box("v", rec.packages_text, .Fill, .Hug, whole)
+                        }
+                        v.row("hosts", ui.Box { gap: 6.0 }) { mut v =>
+                            v.text("k", "Hosts", quiet)
+                            v.text_box("v", rec.hosts_text, .Fill, .Hug, whole)
+                        }
+                        v.row("secrets", ui.Box { gap: 6.0 }) { mut v =>
+                            v.text("k", "Secrets", quiet)
+                            v.text_box("v", rec.secrets_text, .Fill, .Hug, whole)
                         }
                     }
                 }
-                if !data.earlier_recipes_notice.is_empty() {
-                    v.text_box("earlier", data.earlier_recipes_notice, .Fill, .Hug, quiet)
-                }
-                if !data.recipes_error.is_empty() {
-                    v.row("read_err", ui.Box {
-                        pad: ui.Insets.all(8.0)
-                        style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-                    }) { mut v =>
-                        ravine.parts.copyable(mut v, "text", data.recipes_error, mono, p.ink, look, .Fill, .None)
-                    }
-                }
-                if !data.recipe_failure.is_empty() {
-                    v.row("recipe_failure", ui.Box {
-                        pad: ui.Insets.all(8.0)
-                        style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-                    }) { mut v =>
-                        v.landmark("ravine.panel.newComputer.recipeFailure", "Recipe error")
-                        ravine.parts.copyable(mut v, "text", data.recipe_failure, mono, p.ink, look, .Fill, .None)
-                    }
+            }
+            if !data.earlier_recipes_notice.is_empty() {
+                v.text_box("earlier", data.earlier_recipes_notice, .Fill, .Hug, quiet)
+            }
+            if !data.recipes_error.is_empty() {
+                v.row("read_err", ui.Box {
+                    pad: ui.Insets.all(8.0)
+                    style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+                }) { mut v =>
+                    ravine.parts.copyable(mut v, "text", data.recipes_error, mono, p.ink, look, .Fill, .None)
                 }
             }
         }
-        // Copy-in section (local Mac only when Blank computer selected).
-        if data.drafts.recipe is .None {
-            v.col("copy_in", ui.Box { gap: 6.0 }) { mut v =>
-                ravine.parts.small_caps_label(mut v, "label", ravine.copy.IMPORTS_COPY_IN, look)
-                if !is_local {
-                    v.text_box("remote", ravine.copy.IMPORTS_ON_SERVER, .Fill, .Hug, quiet)
-                } else if data.drafts.copy_source.is_empty() {
-                    v.row("pick_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        ravine.parts.optical_button_id(
-                            mut v, "choose", ravine.copy.IMPORTS_CHOOSE, .Raised, .Ready,
-                            "ravine.panel.newComputer.chooseCopyIn", send(.ChooseCopyIn), look,
-                        )
-                        v.text_box("why", ravine.copy.IMPORTS_CHOOSE_WHY, .Fill, .Hug, quiet)
-                    }
-                } else {
-                    v.row("source_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        ravine.parts.copyable(mut v, "src", data.drafts.copy_source, mono, p.ink, look, .Fill, .End)
-                        ravine.parts.optical_button(mut v, "change", ravine.copy.IMPORTS_CHANGE, .Raised, .Ready, send(.ChooseCopyIn), look)
-                        ravine.parts.flat_button(mut v, "remove", ravine.copy.IMPORTS_REMOVE, .Off, send(.ClearCopyIn), look)
-                    }
-                    ravine.parts.field_id(
-                        mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.copy_dest,
-                        look, "ravine.panel.newComputer.copyDestField",
-                    ) { move text => send(.CopyDest(text)) }
-                    if !data.drafts.copy_dest_error.is_empty() {
-                        v.text_box("dest_err", data.drafts.copy_dest_error, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
-                    }
-                    v.row("opts", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                        ravine.parts.optical_check(mut v, "ignored", ravine.copy.IMPORTS_IGNORED, data.drafts.copy_ignored, send(.ToggleIgnored), look)
-                        ravine.parts.optical_check(mut v, "env", ravine.copy.IMPORTS_ENV, data.drafts.copy_env, send(.ToggleEnv), look)
-                        ravine.parts.optical_check(mut v, "https", ravine.copy.IMPORTS_HTTPS, data.drafts.copy_https, send(.ToggleHttps), look)
-                    }
-                }
-            }
+    }
+    v.col("network", ui.Box { gap: 4.0 }) { mut v =>
+        ravine.parts.small_caps_label(mut v, "label", "Network", look)
+        let on_ix: u64 = match data.drafts.mode { .Closed => 0, .Limited => 1, .Open => 2 }
+        ravine.parts.optical_segments_with(mut v, "mode", ["Closed", "Limited", "Open"], on_ix, is_open, look) { i =>
+            let next: ravine.presenter.NetworkMode = if i == 0 { .Closed } else if i == 1 { .Limited } else { .Open }
+            send(.Mode(next))
         }
-        // Base image preparation progress bar.
-        if !data.image_label.is_empty() {
-            let bar_w = PANEL_W - 32.0
-            let fill_w = std.num.max<f32>(bar_w * ui.clamp01(data.image_fraction), 4.0)
-            v.col("image", ui.Box { gap: 4.0 }) { mut v =>
-                ravine.parts.text_line(mut v, "label", data.image_label, ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face), p.ink2, .End)
-                v.stack("bar", ui.Box { h: .Fixed(6.0) }) { mut v =>
-                    v.role(.Progress)
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 6.0), fill: p.e0, radius: 3.0 })
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, fill_w, 6.0), fill: p.clay, radius: 3.0 })
-                }
+        v.text_box("why", mode_summary(data.drafts.mode), .Fill, .Hug, quiet)
+    }
+    // A computer made from a recipe takes no copy-in, and an engine copies only from its own disk.
+    if data.drafts.recipe is .Some(_) { return }
+    v.col("copy_in", ui.Box { gap: 6.0 }) { mut v =>
+        v.landmark("ravine.panel.newComputer.copyIn", ravine.copy.IMPORTS_COPY_IN)
+        ravine.parts.small_caps_label(mut v, "label", ravine.copy.IMPORTS_COPY_IN, look)
+        if !is_local {
+            v.text_box("remote", ravine.copy.IMPORTS_ON_SERVER, .Fill, .Hug, quiet)
+        } else if data.drafts.copy_source.is_empty() {
+            v.row("pick_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ravine.parts.optical_button_id(
+                    mut v, "choose", ravine.copy.IMPORTS_CHOOSE, .Raised, ready,
+                    "ravine.panel.newComputer.copyIn.choose", send(.ChooseCopyIn), look,
+                )
+                ravine.parts.tip(mut v, "choose", ravine.copy.IMPORTS_CHOOSE_WHY, look)
+                v.text_box("why", ravine.copy.IMPORTS_CHOOSE_WHY, .Fill, .Hug, quiet)
             }
-        }
-        v.row("keys", ui.Box { gap: 8.0, justify: .End }) { mut v =>
-            ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.Close), look)
-            let state: ravine.parts.ButtonState = if data.recipe_busy { .InFlight }
-                else if can_submit(data) { .Ready } else { .Disabled }
-            ravine.parts.optical_button_id(
-                mut v, "create", "Create", .Primary, state,
-                "ravine.panel.newComputer.submit", send(.Submit { pin }), look,
-            )
+        } else {
+            v.row("source_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                ravine.parts.copyable(mut v, "src", data.drafts.copy_source, mono, p.ink, look, .Fill, .End)
+                ravine.parts.optical_button_id(mut v, "change", ravine.copy.IMPORTS_CHANGE, .Raised, ready, "ravine.panel.newComputer.copyIn.choose", send(.ChooseCopyIn), look)
+                ravine.parts.tip(mut v, "change", ravine.copy.IMPORTS_CHOOSE_WHY, look)
+                ravine.parts.optical_button_id(mut v, "remove", ravine.copy.IMPORTS_REMOVE, .Raised, ready, "ravine.panel.newComputer.copyIn.remove", send(.ClearCopyIn), look)
+                ravine.parts.tip(mut v, "remove", ravine.copy.IMPORTS_REMOVE_WHY, look)
+            }
+            ravine.parts.field_with(
+                mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.copy_dest, is_open, enter.clone(),
+                look, "ravine.panel.newComputer.copyIn.destField",
+            ) { move text => send(.CopyDest(text)) }
+            if !data.drafts.copy_dest_error.is_empty() {
+                v.text_box("dest_err", data.drafts.copy_dest_error, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+            }
+            v.row("opts", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                ravine.parts.optical_check_with(mut v, "ignored", ravine.copy.IMPORTS_IGNORED, ravine.parts.Ticked { is_on: data.drafts.copy_ignored, is_enabled: is_open }, "ravine.panel.newComputer.copyIn.includeIgnored", send(.ToggleIgnored), look)
+                ravine.parts.tip(mut v, "ignored", ravine.copy.IMPORTS_IGNORED_WHY, look)
+                ravine.parts.optical_check_with(mut v, "env", ravine.copy.IMPORTS_ENV, ravine.parts.Ticked { is_on: data.drafts.copy_env, is_enabled: is_open }, "ravine.panel.newComputer.copyIn.includeEnv", send(.ToggleEnv), look)
+                ravine.parts.tip(mut v, "env", ravine.copy.IMPORTS_ENV_WHY, look)
+                ravine.parts.optical_check_with(mut v, "https", ravine.copy.IMPORTS_HTTPS, ravine.parts.Ticked { is_on: data.drafts.copy_https, is_enabled: is_open }, "ravine.panel.newComputer.copyIn.httpsRemotes", send(.ToggleHttps), look)
+                ravine.parts.tip(mut v, "https", ravine.copy.IMPORTS_HTTPS_WHY, look)
+            }
         }
     }
 }

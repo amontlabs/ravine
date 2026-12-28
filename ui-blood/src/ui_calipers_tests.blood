@@ -418,7 +418,7 @@ priv fn draw_app(app: CaliperApp, mut v: ui.View<Msg>) {
             }
             match app.s.overlay {
                 .Some(.Extensions) => draw_caliper_extensions(app, look, mut v)
-                .Some(.Servers) => ravine.servers_panel.draw_servers_panel(mut v, app.s, ravine.servers_panel.ServersData { model: app.servers_model, drafts: app.servers_draft }, look) { move e => .ServersPanel(e) }
+                .Some(.Servers) => ravine.servers_panel.draw_servers_panel(mut v, app.s, ravine.servers_panel.ServersData { model: app.servers_model, drafts: app.servers_draft, window_h: app.size.h }, look) { move e => .ServersPanel(e) }
                 .Some(.NewComputer) => ravine.new_computer_panel.draw_new_computer_panel(mut v, app.s, ravine.new_computer_panel.NewComputerData { fleet: app.fleet, recipes: app.recipe_items, recipes_error: "", earlier_recipes_notice: "", recipe_failure: "", recipe_busy: false, image_label: "", image_fraction: 0.0, drafts: app.new_comp }, look) { move e => .NewComputerPanel(e) }
                 _ => ravine.panels.draw_overlay(mut v, app.s, app.panels_data(), look) { move e => .Panels(e) }
             }
@@ -596,7 +596,7 @@ test "Exp 8b-1: HoverLayoutShift (tol_pt: 0.0) across Overview, Workspace lenses
         assert shifts == ""
         total_controls += n
     }
-    assert total_controls == 260u64
+    assert total_controls == 267u64
 }
 
 test "Exp 8b-2: TestText.default_fractional() (7.375pt / 16.25pt) passes strict lint_layout + lint_contrast across all screens" {
