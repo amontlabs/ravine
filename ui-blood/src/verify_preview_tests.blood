@@ -629,6 +629,7 @@ priv layer PreviewMock(move init_h: PreviewHarness): ravine.presenter.PresenterA
     fn copy_to_clipboard(_host: u64, _text: str) {}
     fn a11y_announce(_host: u64, _text: str, _polite: bool) {}
     fn clock() -> ravine.presenter.Clock { ravine.presenter.Clock { now_ns: 1_700_000_000_000_000_000, utc_offset_s: 0 } }
+    fn utc_offset_at(_epoch_s: i64) -> i64 { 0 }
     fn lens_keys() -> [u32; 4] { [49, 50, 51, 52] }
     fn folder(_which: ravine.presenter.Folder) -> str { "/tmp/rv" }
     fn quit_policy() -> ravine.state.QuitPolicy { .Ask }

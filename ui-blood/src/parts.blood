@@ -30,6 +30,8 @@ pub struct Look {
     pub menu: MenuNav = MenuNav {}
     /// Current window height in points (0 when unspecified) so popovers cap and scroll inside the viewport.
     pub window_h: f32 = 0.0
+    /// Resolved local-timezone DST transitions when populated on live host clocks (empty = fixed offset).
+    pub tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}
 }
 
 /// Default double-click / accidental-repeat guard window (500 ms, matching macOS double-click interval).
@@ -1731,9 +1733,9 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
             v.col("scale_wrap", ui.Box { h: .Fill, pad: ui.Insets { top: floor - 1.0, left: start, right: ravine.geometry.GRAIN_BENCH_PAD_RIGHT } }) { mut v =>
                 v.decorative()
                 v.row("scale", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v =>
-                    v.text_box("start", clock(from_ns, offset_s), .Fill, .Fixed(11.0), scale_left)
-                    v.text_box("mid", clock(mid_ns, offset_s), .Fill, .Fixed(11.0), scale_mid)
-                    v.text_box("end", clock(to_ns, offset_s), .Fill, .Fixed(11.0), scale_right)
+                    v.text_box("start", clock(from_ns, offset_s, look.tz), .Fill, .Fixed(11.0), scale_left)
+                    v.text_box("mid", clock(mid_ns, offset_s, look.tz), .Fill, .Fixed(11.0), scale_mid)
+                    v.text_box("end", clock(to_ns, offset_s, look.tz), .Fill, .Fixed(11.0), scale_right)
                 }
             }
         }
@@ -2296,9 +2298,17 @@ pub fn ink<Msg>(mut v: ui.View<Msg>, color: ui.Color, size: f32, face: u8) -> ui
     v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
 }
 
-/// The time of day of `ns` on a clock `offset` seconds east of UTC.
-pub fn clock(ns: i64, offset: i64) -> str {
-    std.time.format_time(std.time.at_offset(std.time.Timestamp { ns }, offset).time)
+/// Converts `ns` to local `std.time.DateTime`: uses `tz`'s historical DST offset at `ns` when
+/// `tz.has_rules` is true, otherwise applies the explicit fixed `offset` seconds east of UTC.
+pub fn local_datetime(ns: i64, offset: i64, tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}) -> std.time.DateTime {
+    let resolved = if tz.has_rules { tz.offset_at(ns) } else { offset }
+    std.time.at_offset(std.time.Timestamp { ns }, resolved)
+}
+
+/// The time of day of `ns` on a clock `offset` seconds east of UTC (or DST-aware local time when
+/// `tz.has_rules` is true).
+pub fn clock(ns: i64, offset: i64, tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}) -> str {
+    std.time.format_time(local_datetime(ns, offset, tz).time)
 }
 
 /// `n` with a comma between its thousands.

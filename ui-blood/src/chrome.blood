@@ -54,6 +54,8 @@ pub struct ChromeData {
     pub awake_ns: u64 = 0
     /// Seconds east of UTC for local wall-clock formatting.
     pub utc_offset_s: i64 = 0
+    /// Resolved local-timezone DST table (empty uses fixed `utc_offset_s`).
+    pub tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}
     /// Optional out-of-frame `MacShellApi.text_check(.Link, ...)` verdicts for sign-in links.
     pub link_plain_checks: Option<[LinkPlainCheck]> = .None
     /// The held lines whose tool `MacShellApi.text_check(.NamedTool, ...)` refuses.
@@ -395,11 +397,17 @@ pub fn query_params(url: str) -> Vec<QueryParam> {
 }
 
 /// Formats `"asked HH:MM:SS"` from `link.requested_awake_ns` relative to `awake_ns` and `now_ns`.
-pub fn link_asked_at(link: ravine.presenter.LinkRow, now_ns: i64, awake_ns: u64, utc_offset_s: i64) -> Option<str> {
+pub fn link_asked_at(
+    link: ravine.presenter.LinkRow,
+    now_ns: i64,
+    awake_ns: u64,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Option<str> {
     if now_ns <= 0 || link.requested_awake_ns == 0 || awake_ns < link.requested_awake_ns { return .None }
     let elapsed = (awake_ns - link.requested_awake_ns).to_i64()
     let wall_ns = now_ns.saturating_sub(elapsed)
-    .Some("${ravine.copy.WAITING_ASKED_AT} ${ravine.parts.clock(wall_ns, utc_offset_s)}")
+    .Some("${ravine.copy.WAITING_ASKED_AT} ${ravine.parts.clock(wall_ns, utc_offset_s, tz)}")
 }
 
 /// Total number of computers across all followed hosts that currently have waiting asks, links, or damaged records.
@@ -1317,7 +1325,7 @@ priv fn draw_link_shown<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
     let is_open = s.ask_read == .Some(ask)
     let plain = link_is_plain(data, engine.host, link)
     let q_len = query_byte_len(link.url)
-    let asked = link_asked_at(link, data.now_ns, data.awake_ns, data.utc_offset_s)
+    let asked = link_asked_at(link, data.now_ns, data.awake_ns, data.utc_offset_s, data.tz)
     let micro_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let who_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)

@@ -497,7 +497,14 @@ priv fn covers(s: ravine.state.State, window: ravine.workspace.Window) -> bool {
 /// whenever the scroll position fits (with one full-held retry if `has_more && held <= FULL_WINDOW_CAP`) so
 /// `!window.is_paged()` enables seamless `>= 3` folding across `LoadOlder` without page-flip jumps, falling
 /// back to a paged window only past `FULL_WINDOW_CAP`.
-priv fn read_window(s: ravine.state.State, offset: i64, count: u64, meta_held: u64, mut scratch: std.bytes.Bytes) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi } {
+priv fn read_window(
+    s: ravine.state.State,
+    offset: i64,
+    count: u64,
+    meta_held: u64,
+    mut scratch: std.bytes.Bytes,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi } {
     // The end of the list may not be known yet: it is asked for as if it went on past what is in view.
     let query = s.rows_query(std.num.max(count, s.rows[0].top + LINES_BEYOND))?
     let .RecordRows(asked) = query else { return .None }
@@ -516,7 +523,7 @@ priv fn read_window(s: ravine.state.State, offset: i64, count: u64, meta_held: u
             }
         }
         let whole = count_of(s, 0, answer)
-        return .Some(ravine.workspace.Window.of(0, whole, answer, offset))
+        return .Some(ravine.workspace.Window.of(0, whole, answer, offset, tz))
     }
     let before = std.num.min(LINES_BEFORE, std.u64.saturating_sub(LINES_READ.to_u64(), ravine.state.list_realized(s.viewport_h)))
     let top = std.num.min(s.rows[0].top, asked.first.to_u64() + before)
@@ -525,7 +532,7 @@ priv fn read_window(s: ravine.state.State, offset: i64, count: u64, meta_held: u
         host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: first.to_u32(), count: LINES_READ, filter: asked.filter.clone()
     }), mut scratch)?
     let whole = count_of(s, first, answer)
-    .Some(ravine.workspace.Window.of(first, whole, answer, offset))
+    .Some(ravine.workspace.Window.of(first, whole, answer, offset, tz))
 }
 
 /// How many lines came to the list shown since `newest`, of those it lists.
@@ -951,7 +958,9 @@ priv fn build_spine_cache(mut app: App) {
     app.spine_model = ravine.spine.build_model(
         app.s, fhost, row, app.shown.bench.checkpoints, cp_rows, parent_name,
         engine.actions.imports, ssh_view, to_spine_ssh_link(app.links.ssh),
-        app.links.ssh_conf_path, app.data, app.spine_draft, include_line_of(app.links.ssh_include_line, app.links.ssh_error, app.data),
+        app.links.ssh_conf_path, app.data, app.spine_draft,
+        include_line_of(app.links.ssh_include_line, app.links.ssh_error, app.data),
+        app.clock.utc_offset_s, .Some(app.shown.bench.stretches), app.tz,
     )
     app.spine_model.ssh_problem = ssh_problem_of(app.links.ssh_error)
     app.spine_model.live_detail = if row.state == .Running && app.shown.meta.lines > 0 {
@@ -1384,11 +1393,11 @@ priv fn mode_word(mode: ravine.presenter.NetworkMode) -> str {
 }
 
 /// Formats a checkpoint timestamp as `HH:MM` when on the same local day as `clock.now_ns`, else `Mon D HH:MM`.
-priv fn jump_moment(ns: i64, clock: ravine.presenter.Clock) -> str {
-    let time = ravine.parts.clock(ns, clock.utc_offset_s)
+priv fn jump_moment(ns: i64, clock: ravine.presenter.Clock, tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}) -> str {
+    let time = ravine.parts.clock(ns, clock.utc_offset_s, tz)
     let hhmm: view str = if time.len() >= 5 { time[0..5] } else { time }
-    let d = std.time.at_offset(std.time.Timestamp { ns }, clock.utc_offset_s).date
-    let now_d = std.time.at_offset(std.time.Timestamp { ns: clock.now_ns }, clock.utc_offset_s).date
+    let d = ravine.parts.local_datetime(ns, clock.utc_offset_s, tz).date
+    let now_d = ravine.parts.local_datetime(clock.now_ns, clock.utc_offset_s, tz).date
     if d.year == now_d.year && d.month == now_d.month && d.day == now_d.day {
         return hhmm.to_owned()
     }
@@ -1472,6 +1481,7 @@ priv const MAX_SEARCH_CHECKPOINTS: u64 = 24
 pub fn jump_items_from(
     s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine],
     checkpoints: [JumpCheckpoint], reading_cps: bool, clock: ravine.presenter.Clock,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> Vec<ravine.panels.JumpItem> {
     let needle = std.text.lower(s.search.trim())
     let searching = !needle.is_empty()
@@ -1615,7 +1625,7 @@ pub fn jump_items_from(
     for k in 0..cp_limit {
         let cp = checkpoints[sorted[k]]
         let title = if cp.row.label is .Some(lbl) && !lbl.is_empty() { "#${cp.row.id} · $lbl" } else { "#${cp.row.id}" }
-        let detail = "${cp.computer_name} · ${jump_moment(cp.row.created_at_ns, clock)}"
+        let detail = "${cp.computer_name} · ${jump_moment(cp.row.created_at_ns, clock, tz)}"
         offered.push(Candidate {
             item: ravine.panels.JumpItem {
                 title, detail, section: .Checkpoints
@@ -1744,6 +1754,7 @@ pub fn jump_items_from(
 priv fn jump_items(
     s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine],
     clock: ravine.presenter.Clock, mut scratch: std.bytes.Bytes,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> Vec<ravine.panels.JumpItem> needs { ravine.presenter.PresenterApi } {
     let checkpoints: Vec<JumpCheckpoint> = []
     let reading_cps = false
@@ -1764,5 +1775,5 @@ priv fn jump_items(
             }
         }
     }
-    jump_items_from(s, fleet, engines, checkpoints, reading_cps, clock)
+    jump_items_from(s, fleet, engines, checkpoints, reading_cps, clock, tz)
 }

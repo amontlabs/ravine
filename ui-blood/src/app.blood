@@ -145,6 +145,9 @@ pub struct App {
     pub focus_due: Option<(ui.Id, u8)> = .None
     priv view: ravine.presenter.View = ravine.presenter.View {}
     priv clock: ravine.presenter.Clock = ravine.presenter.Clock { now_ns: 0, utc_offset_s: 0 }
+    /// Cached DST transition map for live host clocks (empty in deterministic fake tests).
+    priv tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}
+    priv tz_offset_seen: i64 = -9223372036854775807
     /// The window's own clock when `clock` was read.
     priv host_ns: u64 = 0
     /// A field of the Mac's own came, went or moved while notices are shown: they stand elsewhere in the next frame.
@@ -202,6 +205,7 @@ pub fn start(mut app: App) needs { Outside } fails { ravine.presenter.Error } {
     app.policy = ravine.presenter.MacShellApi.quit_policy()
     app.s.quit_policy = app.policy
     app.clock = ravine.presenter.MacShellApi.clock()
+    refresh_tz(mut app, true)
     app.overview.load_persisted_height()
     let config = ravine.presenter.Config { hosts: [ravine.presenter.HostConfig { data_dir: .Some(app.data.clone()) }] }
     ravine.presenter.PresenterApi.open(std.json.encode(config))?
@@ -269,11 +273,27 @@ priv fn App.row(app: App) -> Option<view ravine.presenter.ComputerRow> {
     engine.projection.computer(id)
 }
 
+/// Rebuilds `app.tz` from `MacShellApi.utc_offset_at` on startup, wake/activation, or whenever the
+/// live host's current UTC offset changes (e.g. crossing DST or switching system timezone).
+priv fn refresh_tz(mut app: App, force: bool) needs { Outside } {
+    if !app.clock.local_tz {
+        app.tz = ravine.presenter.TzMap {}
+        app.look.tz = ravine.presenter.TzMap {}
+        return
+    }
+    if !force && app.tz.has_rules && app.clock.utc_offset_s == app.tz_offset_seen {
+        return
+    }
+    app.tz = ravine.presenter.TzMap.build(app.clock.now_ns) { s => ravine.presenter.MacShellApi.utc_offset_at(s) }
+    app.tz_offset_seen = app.clock.utc_offset_s
+    app.look.tz = app.tz.clone()
+}
+
 pub fn App.chrome(app: App) -> ravine.chrome.ChromeData {
     ravine.chrome.ChromeData {
         fleet: app.fleet, engines: app.engines, ssh_command: app.shown.ssh_command
         ssh_enabled: app.links.ssh == .On, toasts: app.toasts.shown
-        now_ns: app.clock.now_ns, awake_ns: app.host_ns, utc_offset_s: app.clock.utc_offset_s
+        now_ns: app.clock.now_ns, awake_ns: app.host_ns, utc_offset_s: app.clock.utc_offset_s, tz: app.tz.clone()
         link_plain_checks: .Some(app.link_plain_checks), tools_unnamed: .Some(app.tools_unnamed), window_h: app.size.h
         natives: [app.natives.pane, app.natives.secret]
         host_badges: .Some(app.host_badges)
@@ -287,7 +307,7 @@ pub fn App.overview_data(app: App) -> ravine.overview.OverviewData {
     let local_starting = !app.local_start_failed && app.engine_asked_ns != std.i64.MIN
         && !app.fleet.hosts.any({ h => h.name is .None && h.phase == .Live })
     ravine.overview.OverviewData {
-        frame: app.frame().stage, utc_offset_s: app.clock.utc_offset_s, fleet: app.fleet, hosts: app.engines, lanes: app.lanes.lanes
+        frame: app.frame().stage, utc_offset_s: app.clock.utc_offset_s, tz: app.tz.clone(), fleet: app.fleet, hosts: app.engines, lanes: app.lanes.lanes
         counts: app.lanes.counts, from_ns: app.lanes.from_ns, to_ns: app.lanes.to_ns, history: app.entries, screen: app.overview
         preview_chamber: if app.overview_chamber is .Some(chamber) { .Some(chamber) } else { .None }
         now_ns: app.host_ns
@@ -310,7 +330,7 @@ pub fn App.workspace_data(app: App) -> Option<ravine.workspace.WorkspaceData> {
         for computer in host.computers {
             if computer.id != id { continue }
             return .Some(ravine.workspace.WorkspaceData {
-                frame: stage_rect, width: app.size.w, utc_offset_s: app.clock.utc_offset_s, host, computer, row, actions: engine.actions
+                frame: stage_rect, width: app.size.w, utc_offset_s: app.clock.utc_offset_s, tz: app.tz.clone(), host, computer, row, actions: engine.actions
                 meta: app.shown.meta, chamber: app.shown.chamber, bench: app.shown.bench, columns: app.shown.columns, window: app.shown.window
                 inspected: if app.shown.inspected is .Some(inspected) { .Some(inspected) } else { .None }
                 diff: app.shown.diff, diff_gaps: app.shown.diff_gaps
@@ -623,6 +643,7 @@ priv const FOCUS_FRAMES: u8 = 3
 /// Takes `msg`, then does what follows from it: what it asks for is asked, and what is shown now is read.
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Outside, ui.WindowHost } {
     app.clock = ravine.presenter.MacShellApi.clock()
+    refresh_tz(mut app, false)
     app.host_ns = ui.WindowHost.now_ns()
     app.look.bars.now_ns = app.host_ns
     take(mut app, move msg)
@@ -1025,6 +1046,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
         }
         .WillSleep => {}
         .DidWake => {
+            refresh_tz(mut app, true)
             catch_up(mut app)
             keep_engine(mut app)
             if app.s.place == .Overview {
@@ -1040,6 +1062,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
             }
         }
         .BecameActive => {
+            refresh_tz(mut app, true)
             catch_up(mut app)
             ask_mac_refresh(mut app)
         }
@@ -1264,7 +1287,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         open_new_computer(mut app)
     }
     if app.s.overlay == .Some(.JumpTo) && dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_AUX | ravine.presenter.TOPIC_ACTIONS) != 0 {
-        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch)
+        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, app.tz)
     }
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 { app.entries = ravine.overview.latest_first(app.engines) }
     if dirty & ravine.presenter.TOPIC_ACTIONS != 0 {
@@ -1438,7 +1461,7 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
     }
 
     let held_est = std.num.max(app.shown.meta.lines.to_u64(), app.shown.window.answer.held)
-    let next_opt = read_window(app.s, app.clock.utc_offset_s, app.shown.window.count, held_est, mut app.scratch)
+    let next_opt = read_window(app.s, app.clock.utc_offset_s, app.shown.window.count, held_est, mut app.scratch, app.tz)
     let delta: u64 = 0
     let replace_paused_delta = false
     let top_shifted = false
@@ -1446,7 +1469,7 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
         if has_new || app.workspace.live_scroll_paused {
             if !next_window.is_paged() {
                 let next_entries = if !app.workspace.unfolded.is_empty() {
-                    ravine.workspace.build_record_entries(next_window.answer, next_window.words, app.workspace.unfolded, next_window.utc_offset_s, 0)
+                    ravine.workspace.build_record_entries(next_window.answer, next_window.words, app.workspace.unfolded, next_window.utc_offset_s, 0, next_window.span_from_cp, next_window.span_to_cp, next_window.tz)
                 } else {
                     std.slice.to_vec(next_window.entries)
                 }
@@ -1541,7 +1564,7 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
     if parts & READ_WINDOW != 0 {
         app.shown.window_filter = app.s.filter.clone()
         let held_est = std.num.max(app.shown.meta.lines.to_u64(), app.shown.window.answer.held)
-        if move read_window(app.s, offset, app.shown.window.count, held_est, mut app.scratch) is .Some(window) {
+        if move read_window(app.s, offset, app.shown.window.count, held_est, mut app.scratch, app.tz) is .Some(window) {
             if move app.workspace.offer_window(move window) is .Some(accepted) {
                 app.shown.window = move accepted
                 app.workspace.sync_window(app.shown.window)
@@ -1562,7 +1585,7 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
     }
     if parts & READ_LINE != 0 {
         app.shown.inspected = if app.s.rows[0].selected is .Some(picked) {
-            ravine.lens_reads.read_inspected(host, computer, picked, offset, mut app.scratch)
+            ravine.lens_reads.read_inspected(host, computer, picked, offset, mut app.scratch, app.tz)
         } else {
             .None
         }
@@ -1589,7 +1612,7 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
         .Record => {}
         .Diff => {
             let span: Option<ravine.parts.Span> = if app.engine() is .Some(engine) { diff_span(app.s, engine.projection, app.shown, computer) } else { .None }
-            let got_diff = ravine.lens_reads.read_diff(app.s, host, computer, span, offset, mut app.scratch)
+            let got_diff = ravine.lens_reads.read_diff(app.s, host, computer, span, offset, mut app.scratch, app.clock.now_ns, app.tz)
             app.shown.diff = move got_diff.diff
             app.shown.diff_gaps = move got_diff.diff_gaps
             app.shown.diff_lines = move got_diff.diff_lines
@@ -1597,12 +1620,12 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
             app.shown.diff_has_gap = got_diff.has_gap
         }
         .Network => {
-            let got_net = ravine.lens_reads.read_network(app.s, host, computer, offset, mut app.scratch)
+            let got_net = ravine.lens_reads.read_network(app.s, host, computer, offset, mut app.scratch, app.tz)
             app.shown.totals = move got_net.totals
         }
         .Traffic => {
             let cname = app.s.computer_name(host, computer).to_owned()
-            let got_tr = ravine.lens_reads.read_traffic(app.s, host, computer, cname, offset, .Some(app.extensions), mut app.scratch)
+            let got_tr = ravine.lens_reads.read_traffic(app.s, host, computer, cname, offset, .Some(app.extensions), mut app.scratch, app.tz)
             app.shown.exchanges = move got_tr.exchanges
             app.shown.conversations = move got_tr.conversations
             app.shown.panel_refs = move got_tr.panel_refs
@@ -1698,7 +1721,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi } {
             }
         }
         app.shown.seen = ravine.boundary_reads.read_seen(
-            host, id, app.shown.hosts_kept, listed_hosts, app.clock.now_ns, app.clock.utc_offset_s, mut app.scratch,
+            host, id, app.shown.hosts_kept, listed_hosts, app.clock.now_ns, app.clock.utc_offset_s, mut app.scratch, app.tz,
         )
     }
     if move kept<ravine.presenter.SshInfo>(aux(host, .SshInfo(of)), mut app.scratch) is .Some(ssh) {
@@ -1851,7 +1874,7 @@ priv fn settle(mut app: App) needs { Outside } {
         app.panel.cursor = 0
         app.panel.cursor_moved = false
         app.panel.jump_scroll = 0.0
-        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch)
+        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, app.tz)
         let picked = ravine.panels.jump_cursor(app.jump, app.s.search, app.panel)
         app.panel.scroll_jump_to(app.jump, picked)
     }

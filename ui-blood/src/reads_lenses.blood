@@ -163,9 +163,10 @@ pub fn prepare_traffic(
     utc_offset_s: i64,
     segments: [ravine.presenter.ReceiptSegment],
     lack: ravine.workspace.SpanLack = .Whole,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> (Vec<ravine.workspace.Exchange>, Vec<ravine.workspace.TrafficConversation>) {
-    let words = [ravine.workspace.Words.of(line, utc_offset_s) for line in lines]
-    let exs = ravine.workspace.exchanges_at(lines, words, utc_offset_s)
+    let words = [ravine.workspace.Words.of(line, utc_offset_s, tz) for line in lines]
+    let exs = ravine.workspace.exchanges_at(lines, words, utc_offset_s, tz)
     if lack != .Whole {
         for ex in mut exs { ex.may_lack_lines = true }
     }
@@ -213,6 +214,7 @@ pub fn read_traffic(
     utc_offset_s: i64,
     extensions: Option<view ravine.presenter.ExtensionList>,
     mut scratch: std.bytes.Bytes,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> TrafficRead needs { ravine.presenter.PresenterApi } {
     let (from, to) = span_ends(s.span)
     let calls = read_kind_rows(host, computer, from, to, KIND_TRAFFIC, mut scratch)
@@ -227,7 +229,7 @@ pub fn read_traffic(
     } else {
         .Whole
     }
-    let (exs, convs) = prepare_traffic(calls.rows, computer_name, utc_offset_s, calls.segments, lack)
+    let (exs, convs) = prepare_traffic(calls.rows, computer_name, utc_offset_s, calls.segments, lack, tz)
     let panel_refs: Vec<ravine.presenter.PanelRef> = []
     if move read_opt<ravine.presenter.Kept<ravine.presenter.PanelList>>(.Traffic(ravine.presenter.OfHost { host }), mut scratch) is .Some(kept) {
         if move kept.value is .Some(list) {
@@ -244,8 +246,13 @@ pub fn read_traffic(
 }
 
 /// Pure helper: builds sorted Network `HostTotal`s (most-reached first) with failed counts and matching lines.
-pub fn prepare_network(lines: [ravine.presenter.RecordLine], utc_offset_s: i64, may_lack_lines: bool = false) -> Vec<ravine.workspace.HostTotal> {
-    let totals = ravine.workspace.host_totals_at(lines, utc_offset_s)
+pub fn prepare_network(
+    lines: [ravine.presenter.RecordLine],
+    utc_offset_s: i64,
+    may_lack_lines: bool = false,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Vec<ravine.workspace.HostTotal> {
+    let totals = ravine.workspace.host_totals_at(lines, utc_offset_s, tz)
     if may_lack_lines {
         for total in mut totals { total.may_lack_lines = true }
     }
@@ -259,19 +266,24 @@ pub fn read_network(
     computer: u64,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> NetworkRead needs { ravine.presenter.PresenterApi } {
     let (from, to) = span_ends(s.span)
     let rows = read_kind_rows(host, computer, from, to, KIND_HOST_REACHED, mut scratch)
     let has_gap = rows.may_lack_lines || rows.has_more || rows.segments.any({ seg => seg.is_cut })
     NetworkRead {
-        totals: prepare_network(rows.rows, utc_offset_s, has_gap)
+        totals: prepare_network(rows.rows, utc_offset_s, has_gap, tz)
         is_read: rows.is_read, code: rows.code, has_more: rows.has_more, has_gap
     }
 }
 
 /// Pure helper: extracts fact `file_change` lines for the Diff Inspector `"Recorded changes"` section.
-pub fn prepare_diff_lines(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<ravine.workspace.DiffFileLine> {
-    ravine.workspace.diff_file_lines_of(lines, utc_offset_s)
+pub fn prepare_diff_lines(
+    lines: [ravine.presenter.RecordLine],
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Vec<ravine.workspace.DiffFileLine> {
+    ravine.workspace.diff_file_lines_of(lines, utc_offset_s, tz)
 }
 
 /// Reads the full Diff lens: live `Since #N`, checkpoint `Diff`, filtered disk gaps, recorded `file_change` lines,
@@ -283,12 +295,14 @@ pub fn read_diff(
     diff_span: Option<ravine.parts.Span>,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    now_ns: i64 = 0,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> DiffRead needs { ravine.presenter.PresenterApi } {
     let other_counts: Vec<u64> = []
     let since: Option<ravine.workspace.Since> = .None
     if move read_opt<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { host, computer }), mut scratch) is .Some(sc) {
         other_counts = sc.other_counts.clone()
-        if s.span == .Live { since = ravine.workspace.Since.of(sc, utc_offset_s) }
+        if s.span == .Live { since = ravine.workspace.Since.of(sc, utc_offset_s, now_ns, tz) }
     }
     let (gap_from, gap_to): (u64, u64) = match s.span {
         .Receipt { from, to } => (from, to)
@@ -298,10 +312,10 @@ pub fn read_diff(
     let diff_gaps: Vec<ravine.workspace.DiffGap> = if s.span is .Receipt { .. } || diff_span is .Some(_) {
         let gap_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_GAP, mut scratch)
         gap_has_more = gap_rows.has_more
-        ravine.workspace.diff_gaps_of(gap_rows.rows, computer, other_counts, utc_offset_s)
+        ravine.workspace.diff_gaps_of(gap_rows.rows, computer, other_counts, utc_offset_s, tz)
     } else { [] }
     let file_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_FILE_CHANGE, mut scratch)
-    let diff_lines = prepare_diff_lines(file_rows.rows, utc_offset_s)
+    let diff_lines = prepare_diff_lines(file_rows.rows, utc_offset_s, tz)
     // When `diff_span is .None` (fewer than two checkpoints to compare), mark `is_shown: false` so DiffLens
     // shows `"no two checkpoints"` instead of `"No changes on disk"` (`lens5`), while keeping `value: .Some(empty)`
     // for compatibility with callers inspecting `.value`.
@@ -326,10 +340,11 @@ pub fn read_inspected(
     selected: ravine.state.LineSelection,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> Option<ravine.workspace.Inspected> needs { ravine.presenter.PresenterApi } {
     let line = read_opt<ravine.presenter.InspectedLine>(
         .RecordInspector(ravine.presenter.LineQuery { host, computer, seq: selected.seq, sub: selected.sub }),
         mut scratch,
     )?
-    .Some(ravine.workspace.Inspected.of(move line, utc_offset_s))
+    .Some(ravine.workspace.Inspected.of(move line, utc_offset_s, tz))
 }

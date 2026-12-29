@@ -428,6 +428,8 @@ pub service MacShellApi {
     /// Announces `text` to VoiceOver on the window `host`, politely (low priority) or assertively.
     fn a11y_announce(host: u64, text: str, polite: bool)
     fn clock() -> Clock
+    /// Seconds east of UTC in the host's local timezone at Unix epoch second `epoch_s` (DST-accurate).
+    fn utc_offset_at(epoch_s: i64) -> i64
     /// What the keys that pick a lens type in the keyboard layout of now, by `ravine.state.KEY_LENS_*`.
     fn lens_keys() -> [u32; 4]
     /// Empty when the Mac has no such folder.
@@ -465,9 +467,70 @@ pub service MacShellApi {
     fn extension_refusal_about(manifest_path: str, manifest_json: str, reason: str, field: str) -> str
 }
 
+/// Pure, zero-allocation local-timezone DST transition table (up to 24 transitions, covering
+/// ~12 years around `now_ns`). When `has_rules` is false, formatting falls back to fixed
+/// `utc_offset_s`, keeping deterministic tests and golden frames unaffected by host timezone.
+@derive(Eq, Show)
+pub struct TzMap {
+    pub has_rules: bool = false
+    pub before_s: i64 = 0
+    pub count: u64 = 0
+    pub at_s: [i64; 24] = [0; 24]
+    pub after_s: [i64; 24] = [0; 24]
+}
+
+/// Resolves the UTC offset in seconds for Unix timestamp `ns` using `tz`.
+pub fn TzMap.offset_at(tz: TzMap, ns: i64) -> i64 {
+    let secs = ns / 1_000_000_000 - if ns < 0 && (ns % 1_000_000_000) != 0 { 1 } else { 0 }
+    let out = tz.before_s
+    let n = std.num.min(tz.count, 24u64)
+    for i in 0..n {
+        if secs >= tz.at_s[i] { out = tz.after_s[i] } else { break }
+    }
+    out
+}
+
+/// Builds a `TzMap` by sampling 28-day intervals from `now - 6 years` to `now + 1 year` and
+/// binary-searching each offset change to the exact transition second via `probe`.
+pub fn TzMap.build(now_ns: i64, probe: |i64| -> i64) -> TzMap {
+    let now_s = now_ns / 1_000_000_000
+    let span_back: i64 = 6 * 366 * 86400
+    let span_fwd: i64 = 366 * 86400
+    let step: i64 = 28 * 86400
+    let start_s = now_s - span_back
+    let end_s = now_s + span_fwd
+    let prev_s = start_s
+    let prev_off = probe(start_s)
+    let before_s = prev_off
+    let at_s: [i64; 24] = [0; 24]
+    let after_s: [i64; 24] = [0; 24]
+    let count: u64 = 0
+    let cur = start_s + step
+    while prev_s < end_s && count < 24 {
+        let next_s = if cur < end_s { cur } else { end_s }
+        let next_off = probe(next_s)
+        if next_off != prev_off {
+            let lo = prev_s
+            let hi = next_s
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2
+                if probe(mid) == prev_off { lo = mid } else { hi = mid }
+            }
+            at_s[count] = hi
+            after_s[count] = next_off
+            count += 1
+        }
+        prev_s = next_s
+        prev_off = next_off
+        cur += step
+    }
+    TzMap { has_rules: true, before_s, count, at_s, after_s }
+}
+
 /// The Mac's time in nanoseconds since 1970, and how many seconds its clock is ahead of UTC.
+/// `local_tz` is true on live host clocks so `App` builds a `TzMap` for historical DST offsets.
 @derive(Copy, Eq, Show)
-pub struct Clock { pub now_ns: i64, pub utc_offset_s: i64 }
+pub struct Clock { pub now_ns: i64, pub utc_offset_s: i64, pub local_tz: bool = false }
 
 /// A folder the window needs: the engine's data directory, the app's resources, and its programs.
 @derive(Copy, Eq, Show)
@@ -504,6 +567,7 @@ pub extern service MacSys {
     fn preview_sweep(stores: [u8]) = "ravine_mac_preview_sweep"
     fn preview_store(history: [u8], computer: u64, mut out: [u8]) -> u64 = "ravine_mac_preview_store"
     fn clock(mut utc_offset_s: i64) -> i64 = "ravine_mac_clock"
+    fn utc_offset_at(epoch_s: i64) -> i64 = "ravine_mac_utc_offset_at"
     fn key_char(code: u32) -> u32 = "ravine_mac_key_char"
     fn folder(which: u32, mut out: [u8]) -> u64 = "ravine_mac_folder"
     fn quit_choice() -> u32 = "ravine_mac_quit_choice"
@@ -613,8 +677,9 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
     fn clock() -> Clock {
         let utc_offset_s: i64 = 0
         let now_ns = MacSys.clock(mut utc_offset_s)
-        Clock { now_ns, utc_offset_s }
+        Clock { now_ns, utc_offset_s, local_tz: true }
     }
+    fn utc_offset_at(epoch_s: i64) -> i64 { MacSys.utc_offset_at(epoch_s) }
     fn lens_keys() -> [u32; 4] {
         [
             MacSys.key_char(ravine.state.KEY_LENS_1), MacSys.key_char(ravine.state.KEY_LENS_2)

@@ -143,6 +143,9 @@ uint64_t ravine_mac_preview_store(const uint8_t *history, size_t history_len, ui
 // The time in nanoseconds since 1970, and how many seconds the clock on the wall is ahead of UTC now.
 int64_t ravine_mac_clock(int64_t *utc_offset_s);
 
+// Seconds east of UTC in the local timezone at Unix epoch second `epoch_s` (DST-accurate).
+int64_t ravine_mac_utc_offset_at(int64_t epoch_s);
+
 // The character that the key numbered `code` types with no modifier in the keyboard layout of now, 0 for none.
 uint32_t ravine_mac_key_char(uint32_t code);
 

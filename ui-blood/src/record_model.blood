@@ -133,12 +133,17 @@ priv fn clip_chars(text: str, limit: u64) -> str {
 
 /// Formats `ns` as `"HH:MM:SS"` when on the same local calendar day as `now_ns` (when `now_ns != 0`),
 /// or `"24 Dec HH:MM:SS"` otherwise (`lens23`).
-pub fn format_moment(ns: i64, now_ns: i64, utc_offset_s: i64) -> str {
-    let clock = ravine.parts.clock(ns, utc_offset_s)
-    if now_ns != 0 && local_day_key(ns, utc_offset_s) == local_day_key(now_ns, utc_offset_s) {
+pub fn format_moment(
+    ns: i64,
+    now_ns: i64,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> str {
+    let clock = ravine.parts.clock(ns, utc_offset_s, tz)
+    if now_ns != 0 && local_day_key(ns, utc_offset_s, tz) == local_day_key(now_ns, utc_offset_s, tz) {
         return clock
     }
-    "${format_day(ns, now_ns, utc_offset_s)} $clock"
+    "${format_day(ns, now_ns, utc_offset_s, tz)} $clock"
 }
 
 /// How much a Diff file grew or shrank (`lens24`), matching Swift `DiffRowText.size`:
@@ -277,12 +282,17 @@ pub fn time_words(ms: u64) -> str { if ms < 1000 { "$ms ms" } else { "${ms / 100
 
 /// Local calendar day label matching `WorkbenchFormat.day`: `"24 Dec"`, or `"24 Dec 2025"` when `ns` is in a
 /// different local year than `now_ns` (when `now_ns != 0`).
-pub fn format_day(ns: i64, now_ns: i64, utc_offset_s: i64) -> str {
-    let dt = std.time.at_offset(std.time.Timestamp { ns }, utc_offset_s).date
+pub fn format_day(
+    ns: i64,
+    now_ns: i64,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> str {
+    let dt = ravine.parts.local_datetime(ns, utc_offset_s, tz).date
     let mon = std.time.month_short(dt.month)
     let day_num = dt.day.to_u64()
     if now_ns != 0 {
-        let now_dt = std.time.at_offset(std.time.Timestamp { ns: now_ns }, utc_offset_s).date
+        let now_dt = ravine.parts.local_datetime(now_ns, utc_offset_s, tz).date
         if dt.year != now_dt.year {
             return "$day_num $mon ${dt.year}"
         }
@@ -290,9 +300,9 @@ pub fn format_day(ns: i64, now_ns: i64, utc_offset_s: i64) -> str {
     "$day_num $mon"
 }
 
-/// Local calendar day ordinal at `utc_offset_s`, for detecting day transitions between lines.
-priv fn local_day_key(ns: i64, utc_offset_s: i64) -> i64 {
-    let d = std.time.at_offset(std.time.Timestamp { ns }, utc_offset_s).date
+/// Local calendar day ordinal at `utc_offset_s` / `tz`, for detecting day transitions between lines.
+priv fn local_day_key(ns: i64, utc_offset_s: i64, tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}) -> i64 {
+    let d = ravine.parts.local_datetime(ns, utc_offset_s, tz).date
     std.time.days_from_civil(d)
 }
 
@@ -1288,7 +1298,12 @@ priv fn record_metric_of(line: ravine.presenter.RecordLine, json: std.json.Value
 }
 
 /// Internal `Words` builder with a `HelperRunTable` so `call_key` matches Swift `TrafficCallKey` (`spin-M0`).
-priv fn words_of_with_runs(line: ravine.presenter.RecordLine, utc_offset_s: i64, runs: HelperRunTable) -> Words {
+priv fn words_of_with_runs(
+    line: ravine.presenter.RecordLine,
+    utc_offset_s: i64,
+    runs: HelperRunTable,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Words {
     // An unreadable line (`row is .None`) must never have its stored `raw` bytes parsed or leaked.
     let json = if line.row is .Some(_) { parsed(line.raw) } else { std.json.Value.Null }
     let request = traffic_request_of(json)
@@ -1441,7 +1456,7 @@ priv fn words_of_with_runs(line: ravine.presenter.RecordLine, utc_offset_s: i64,
     }
     let summary_clipped = clip_chars(summary, SUMMARY_MAX)
     let tag = tag_words(line)
-    let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
+    let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s, tz) } else { "" }
     let said = "${if tag.is_empty() { "" } else { "$tag, " }}$kind, line ${ravine.parts.grouped(line.seq)}${if time.is_empty() { "" } else { ", $time" }}${if metric.is_empty() { "" } else { ", $metric" }}"
     Words {
         kind, summary: summary_clipped, metric, call, call_key, row_text, tail, is_refused_host, is_alert
@@ -1449,9 +1464,13 @@ priv fn words_of_with_runs(line: ravine.presenter.RecordLine, utc_offset_s: i64,
     }
 }
 
-/// `line` in words, with its time on a clock `utc_offset_s` seconds east of UTC.
-pub fn Words.of(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> Words {
-    words_of_with_runs(line, utc_offset_s, HelperRunTable {})
+/// `line` in words, with its time on a clock `utc_offset_s` seconds east of UTC (or DST-accurate `tz`).
+pub fn Words.of(
+    line: ravine.presenter.RecordLine,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Words {
+    words_of_with_runs(line, utc_offset_s, HelperRunTable {}, tz)
 }
 
 priv const SUMMARY_MAX: u64 = 600
@@ -1699,6 +1718,7 @@ priv fn make_folded_run(
     start_idx: u64,
     end_idx: u64,
     utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> FoldedRun {
     // `rows[start_idx..end_idx]` is newest-first: `start_idx` is newest, `end_idx - 1` is oldest.
     let newest_idx = start_idx
@@ -1715,7 +1735,7 @@ priv fn make_folded_run(
         k -= 1
         let l = rows[k]
         let w = words[k]
-        let t = if l.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s) } else { "—" }
+        let t = if l.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s, tz) } else { "—" }
         members.push(FoldMember {
             row_idx: k, seq: l.seq, sub: l.sub, computer: l.computer
             summary: w.summary.clone(), time: t, metric: w.metric.clone()
@@ -1768,8 +1788,8 @@ priv fn make_folded_run(
         (newest_w.summary.clone(), true, newest_w.metric.clone())
     }
 
-    let from_time = if oldest.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s) } else { "—" }
-    let to_time = if newest.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s) } else { "—" }
+    let from_time = if oldest.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s, tz) } else { "—" }
+    let to_time = if newest.row is .Some(r) { ravine.parts.clock(r.time_ns, utc_offset_s, tz) } else { "—" }
     let count_badge = "×${ravine.parts.grouped(count)} folded"
     let lines_range = "${ravine.parts.grouped(oldest.seq)} – ${ravine.parts.grouped(newest.seq)}"
     let spoken = "$summary, folded ${ravine.parts.grouped(count)} lines"
@@ -1835,6 +1855,7 @@ pub fn build_record_entries(
     now_ns: i64,
     span_from_cp: Option<u64> = .None,
     span_to_cp: Option<u64> = .None,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> Vec<RecordEntry> {
     let rows = answer.rows
     if rows.is_empty() { return [] }
@@ -1887,12 +1908,12 @@ pub fn build_record_entries(
         // Walk newest-first within this computer slice, grouping >= 3 consecutive same-day same-fold_key lines.
         let cur = i
         while cur < slice_end {
-            let cur_day: Option<i64> = if rows[cur].row is .Some(rr) { .Some(local_day_key(rr.time_ns, utc_offset_s)) } else { .None }
+            let cur_day: Option<i64> = if rows[cur].row is .Some(rr) { .Some(local_day_key(rr.time_ns, utc_offset_s, tz)) } else { .None }
             let k = fold_key(rows[cur], words[cur])
             let run_end = cur + 1
             if k is .Some(key_str) {
                 while run_end < slice_end {
-                    let next_day: Option<i64> = if rows[run_end].row is .Some(rr) { .Some(local_day_key(rr.time_ns, utc_offset_s)) } else { .None }
+                    let next_day: Option<i64> = if rows[run_end].row is .Some(rr) { .Some(local_day_key(rr.time_ns, utc_offset_s, tz)) } else { .None }
                     if cur_day != next_day { break }
                     if fold_key(rows[run_end], words[run_end]) != .Some(key_str.clone()) { break }
                     run_end += 1
@@ -1903,7 +1924,7 @@ pub fn build_record_entries(
             if cur_day is .Some(d) {
                 if prev_day is .Some(pd) && pd != d {
                     let ns = if rows[cur].row is .Some(rr) { rr.time_ns } else { 0 }
-                    entries.push(.Day { id: "day:$scope_id:${rows[cur].seq}", label: format_day(ns, ref_ns, utc_offset_s), ns })
+                    entries.push(.Day { id: "day:$scope_id:${rows[cur].seq}", label: format_day(ns, ref_ns, utc_offset_s, tz), ns })
                 }
                 prev_day = .Some(d)
             }
@@ -1929,7 +1950,7 @@ pub fn build_record_entries(
                         })
                     }
                 } else {
-                    entries.push(.Folded(make_folded_run(rows, words, cur, run_end, utc_offset_s)))
+                    entries.push(.Folded(make_folded_run(rows, words, cur, run_end, utc_offset_s, tz)))
                 }
             } else {
                 for m in cur..run_end {
@@ -1986,6 +2007,8 @@ pub struct Window {
     pub entries: Vec<RecordEntry> = []
     /// Clock offset used when formatting `words` and `entries`.
     pub utc_offset_s: i64 = 0
+    /// Resolved DST table used when formatting `words` and `entries`.
+    pub tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}
     /// Receipt span checkpoints when `set_receipt_notice` resolved them (`lens27`).
     pub span_from_cp: Option<u64> = .None
     pub span_to_cp: Option<u64> = .None
@@ -2098,7 +2121,13 @@ pub fn top_anchor(entries: [RecordEntry], top: u64) -> Option<(u64, Option<u64>,
     .None
 }
 
-pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRows, utc_offset_s: i64) -> Window {
+pub fn Window.of(
+    first: u64,
+    count: u64,
+    move answer: ravine.presenter.RecordRows,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Window {
     let missing: u64 = 0
     let has_gap = false
     let unreadable_count: u64 = 0
@@ -2115,7 +2144,7 @@ pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRow
         || answer.disk.has_older
         || answer.segments.any({ seg => seg.is_cut })
     let runs = build_helper_runs(answer.rows, is_descending_rows(answer.rows))
-    let words = [words_of_with_runs(line, utc_offset_s, runs) for line in answer.rows]
+    let words = [words_of_with_runs(line, utc_offset_s, runs, tz) for line in answer.rows]
     let (fork_notice, fork_is_cut) = fork_notice_of(answer.segments)
     let receipt_notice = default_receipt_notice(answer.receipt_status)
     let is_paged = first > 0 || answer.has_more
@@ -2123,18 +2152,25 @@ pub fn Window.of(first: u64, count: u64, move answer: ravine.presenter.RecordRow
         build_paged_entries(answer.rows)
     } else {
         let none_unfolded: [FoldAnchor; 0] = []
-        build_record_entries(answer, words, none_unfolded, utc_offset_s, 0)
+        build_record_entries(answer, words, none_unfolded, utc_offset_s, 0, .None, .None, tz)
     }
-    Window { first, count, words, missing, has_gap, unreadable_count, is_cut, fork_notice, fork_is_cut, receipt_notice, entries, utc_offset_s, answer }
+    Window { first, count, words, missing, has_gap, unreadable_count, is_cut, fork_notice, fork_is_cut, receipt_notice, entries, utc_offset_s, tz: tz.clone(), answer }
 }
 
 /// Rebuilds `window.entries` with `unfolded` anchors and optional `now_ns` reference year.
-pub fn Window.rebuild_entries(mut window: Window, unfolded: [FoldAnchor], utc_offset_s: i64, now_ns: i64) {
+pub fn Window.rebuild_entries(
+    mut window: Window,
+    unfolded: [FoldAnchor],
+    utc_offset_s: i64,
+    now_ns: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) {
     window.utc_offset_s = utc_offset_s
+    if tz.has_rules { window.tz = tz.clone() }
     window.entries = if window.is_paged() {
         build_paged_entries(window.answer.rows)
     } else {
-        build_record_entries(window.answer, window.words, unfolded, utc_offset_s, now_ns, window.span_from_cp, window.span_to_cp)
+        build_record_entries(window.answer, window.words, unfolded, utc_offset_s, now_ns, window.span_from_cp, window.span_to_cp, window.tz)
     }
 }
 
@@ -2155,7 +2191,7 @@ pub fn Window.set_receipt_notice(mut window: Window, span: ravine.state.Span, be
     window.span_to_cp = .Some(to)
     if cp_changed && !window.is_paged() && window.answer.segments.len() > 1 {
         let none_unfolded: [FoldAnchor; 0] = []
-        window.entries = build_record_entries(window.answer, window.words, none_unfolded, window.utc_offset_s, 0, window.span_from_cp, window.span_to_cp)
+        window.entries = build_record_entries(window.answer, window.words, none_unfolded, window.utc_offset_s, 0, window.span_from_cp, window.span_to_cp, window.tz)
     }
     window.receipt_notice = match window.answer.receipt_status {
         .Some(.NeedsRecord) => "Reading ancestor computer's record…"
@@ -2274,7 +2310,11 @@ priv fn push_all_sorted_fields(
     }
 }
 
-pub fn Inspected.of(move answer: ravine.presenter.InspectedLine, utc_offset_s: i64) -> Inspected {
+pub fn Inspected.of(
+    move answer: ravine.presenter.InspectedLine,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Inspected {
     let line = ravine.presenter.RecordLine {
         seq: answer.seq, sub: answer.sub, row: answer.row, unreadable: answer.unreadable.clone(), text: answer.text.clone()
         text_more: answer.text_more, spoken: answer.spoken.clone(), spoken_more: answer.spoken_more, raw: answer.raw.clone()
@@ -2296,7 +2336,7 @@ pub fn Inspected.of(move answer: ravine.presenter.InspectedLine, utc_offset_s: i
         if !prev.is_empty() { chain_prev = escape_display(prev) }
 
         // Keep index 0 as a normal copyable field (`"time"`), followed by readable per-kind facts (`spin24`).
-        push_insp_field(mut fields, mut field_alerts, mut field_sans, "time", format_moment(row.time_ns, 0, utc_offset_s))
+        push_insp_field(mut fields, mut field_alerts, mut field_sans, "time", format_moment(row.time_ns, 0, utc_offset_s, tz))
         let shown_w = match row.shown { .Fact => "fact", .Report => "report · unverified", .Gap => "gap" }
         push_insp_field(mut fields, mut field_alerts, mut field_sans, "is", shown_w, false, true)
         if line.computer is .Some(cid) {
@@ -2444,7 +2484,7 @@ pub fn Inspected.of(move answer: ravine.presenter.InspectedLine, utc_offset_s: i
         if !op_fields.is_empty() && op is .Some(decoded) { opinions.push(decoded) }
     }
     Inspected {
-        words: Words.of(line, utc_offset_s), line, fields, field_alerts, field_sans, chain_prev
+        words: Words.of(line, utc_offset_s, tz), line, fields, field_alerts, field_sans, chain_prev
         opinions, opinion_fields: op_fields, jump_diff_path, jump_network_host, jump_traffic
     }
 }
@@ -2576,7 +2616,11 @@ priv fn host_before(a: HostTotal, b: HostTotal) -> bool {
 /// The hosts of `lines`, sorted most-reached first (then most-refused, then alphabetically, matching Swift
 /// `NetworkHostTally.of`), tracking `failed` counts, deduplicating paired `ended`/`closed` TLS connections, and
 /// collecting matching `host_reached` lines for the Network Inspector.
-pub fn host_totals_at(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<HostTotal> {
+pub fn host_totals_at(
+    lines: [ravine.presenter.RecordLine],
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Vec<HostTotal> {
     let totals: Vec<HostTotal> = []
     // Track open TLS connections `(host_idx, computer, conn_id)` so paired `way: "ended"` + `way: "closed"`
     // count as one reach.
@@ -2614,7 +2658,7 @@ pub fn host_totals_at(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -
         let out_b = number(json, ["bytes_out"])
         let in_b = number(json, ["bytes_in"])
         let moved = out_b is .Some(_) || in_b is .Some(_)
-        let clock = ravine.parts.clock(row.time_ns, utc_offset_s)
+        let clock = ravine.parts.clock(row.time_ns, utc_offset_s, tz)
 
         let word = match outcome {
             .Refused => {
@@ -2709,7 +2753,11 @@ pub struct DiffFileLine {
 }
 
 /// Extracts all fact `file_change` lines from `lines` (newest-first) for matching against Diff paths.
-pub fn diff_file_lines_of(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<DiffFileLine> {
+pub fn diff_file_lines_of(
+    lines: [ravine.presenter.RecordLine],
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Vec<DiffFileLine> {
     let out: Vec<DiffFileLine> = []
     for line in lines {
         let .Some(row) = line.row else { continue }
@@ -2723,7 +2771,7 @@ pub fn diff_file_lines_of(lines: [ravine.presenter.RecordLine], utc_offset_s: i6
         let removes = op_word == "unlink" || op_word == "delete"
         let size_text = if removes { "—" } else if number(json, ["size"]) is .Some(n) { size_words(n) } else { "—" }
         let summary = "$op_word · $size_text"
-        let time = ravine.parts.clock(row.time_ns, utc_offset_s)
+        let time = ravine.parts.clock(row.time_ns, utc_offset_s, tz)
         out.push(DiffFileLine {
             seq: line.seq, sub: line.sub, computer: line.computer, path, old_path, op: op_word, size_text, summary, time
             raw: line.raw.clone()
@@ -3147,7 +3195,12 @@ priv struct ReplyJoin {
 /// `kind:"reply"` lines per `TrafficConversation.swift:325-331`, `lens2`), Tool calls, and raw JSON.
 /// Runs in O(N) using hash maps and a single `HelperRunTable` pre-pass, handling both oldest-first and newest-first
 /// input slices without cross-connection or cross-fork collisions.
-pub fn exchanges_at(lines: [ravine.presenter.RecordLine], words: [Words], utc_offset_s: i64) -> Vec<Exchange> {
+pub fn exchanges_at(
+    lines: [ravine.presenter.RecordLine],
+    words: [Words],
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Vec<Exchange> {
     if lines.is_empty() { return [] }
     let calls: Vec<Exchange> = []
     let call_index: Map<str, u64> = Map.new()
@@ -3330,7 +3383,7 @@ pub fn exchanges_at(lines: [ravine.presenter.RecordLine], words: [Words], utc_of
                 if !target.is_empty() { pieces.push(target.clone()) }
                 std.text.join(pieces, " · ")
             }
-            let trail = if side == "reply" && dur is .Some(ms) { time_words(ms) } else { ravine.parts.clock(row.time_ns, utc_offset_s) }
+            let trail = if side == "reply" && dur is .Some(ms) { time_words(ms) } else { ravine.parts.clock(row.time_ns, utc_offset_s, tz) }
             let is_alert = (exit_code is .Some(c) && c != 0) || (bool_field(json, "denied") ?? false)
             calls[at].tool_calls.push(TrafficToolCall {
                 seq: row.seq, sub: lines[i].sub, computer: lines[i].computer, name: tool_word, side, exit_code
@@ -3368,13 +3421,13 @@ pub fn exchanges_at(lines: [ravine.presenter.RecordLine], words: [Words], utc_of
             if calls[at].req_seq is .None {
                 calls[at].req_seq = .Some(row.seq)
                 calls[at].req_time_ns = row.time_ns
-                calls[at].req_time = ravine.parts.clock(row.time_ns, utc_offset_s)
+                calls[at].req_time = ravine.parts.clock(row.time_ns, utc_offset_s, tz)
                 calls[at].raw = lines[i].raw.clone()
             }
         } else {
             if fact.is_empty() || calls[at].rep_seq is .None {
                 calls[at].rep_seq = .Some(row.seq)
-                calls[at].rep_time = ravine.parts.clock(row.time_ns, utc_offset_s)
+                calls[at].rep_time = ravine.parts.clock(row.time_ns, utc_offset_s, tz)
             }
         }
     }
@@ -3397,7 +3450,7 @@ pub fn exchanges_at(lines: [ravine.presenter.RecordLine], words: [Words], utc_of
                 if ex.status.is_empty() && !rj.status.is_empty() { ex.status = escape_display(rj.status.clone()) }
                 if ex.rep_seq is .None && rj.seq > 0 {
                     ex.rep_seq = .Some(rj.seq)
-                    ex.rep_time = ravine.parts.clock(rj.time_ns, utc_offset_s)
+                    ex.rep_time = ravine.parts.clock(rj.time_ns, utc_offset_s, tz)
                 }
                 if ex.provider.is_empty() && !rj.host.is_empty() { ex.provider = escape_display(rj.host.clone()) }
                 if ex.raw.is_empty() && !rj.raw.is_empty() { ex.raw = rj.raw.clone() }
@@ -3820,9 +3873,13 @@ pub struct DiffGap {
     pub spoken_failed: str = ""
 }
 
-pub fn DiffGap.of_line(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> DiffGap {
-    let words = Words.of(line, utc_offset_s)
-    let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s) } else { "" }
+pub fn DiffGap.of_line(
+    line: ravine.presenter.RecordLine,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> DiffGap {
+    let words = Words.of(line, utc_offset_s, tz)
+    let time = if line.row is .Some(row) { ravine.parts.clock(row.time_ns, utc_offset_s, tz) } else { "" }
     DiffGap {
         computer: line.computer, seq: .Some(line.seq), summary: words.summary, time
         spoken: words.spoken, spoken_damaged: words.spoken_damaged, spoken_failed: words.spoken_failed
@@ -3833,7 +3890,13 @@ pub fn DiffGap.of_line(line: ravine.presenter.RecordLine, utc_offset_s: i64) -> 
 /// `other_counts`), pre-formatting each line for zero-alloc rendering. Ancestor gap lines (`line.computer == .Some(id)`
 /// where `id != computer`) never apply `computer`'s count IDs (each computer numbers counts independently from 1),
 /// conservatively keeping ancestor gaps so real parent disk gaps are never hidden.
-pub fn diff_gaps_of(lines: [ravine.presenter.RecordLine], computer: u64, other_counts: [u64], utc_offset_s: i64) -> Vec<DiffGap> {
+pub fn diff_gaps_of(
+    lines: [ravine.presenter.RecordLine],
+    computer: u64,
+    other_counts: [u64],
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Vec<DiffGap> {
     let none: [u64; 0] = []
     let out: Vec<DiffGap> = []
     for line in lines {
@@ -3844,7 +3907,7 @@ pub fn diff_gaps_of(lines: [ravine.presenter.RecordLine], computer: u64, other_c
             may_hide_files(line.raw, none)
         }
         if !hides { continue }
-        out.push(DiffGap.of_line(line, utc_offset_s))
+        out.push(DiffGap.of_line(line, utc_offset_s, tz))
     }
     out
 }
@@ -3877,7 +3940,12 @@ pub struct Since {
     pub files: Vec<SinceRow> = []
 }
 
-pub fn Since.of(since: ravine.presenter.SinceCheckpoint, utc_offset_s: i64, now_ns: i64 = 0) -> Option<Since> {
+pub fn Since.of(
+    since: ravine.presenter.SinceCheckpoint,
+    utc_offset_s: i64,
+    now_ns: i64 = 0,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> Option<Since> {
     let cp = since.checkpoint?
     let files: Vec<SinceRow> = []
     let seen: Vec<str> = []
@@ -3892,8 +3960,8 @@ pub fn Since.of(since: ravine.presenter.SinceCheckpoint, utc_offset_s: i64, now_
             if seen.contains(path) { continue }
             seen.push(path.clone())
         }
-        let words = Words.of(line, utc_offset_s)
-        let time = if line.row is .Some(row) { format_moment(row.time_ns, now_ns, utc_offset_s) } else { "" }
+        let words = Words.of(line, utc_offset_s, tz)
+        let time = if line.row is .Some(row) { format_moment(row.time_ns, now_ns, utc_offset_s, tz) } else { "" }
         let filter_path = if path.is_empty() { words.summary.clone() } else { escape_display(path) }
         files.push(SinceRow {
             computer: line.computer, seq: line.seq, path: filter_path, summary: words.summary, time

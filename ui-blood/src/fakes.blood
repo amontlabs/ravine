@@ -1273,6 +1273,7 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         if !text.is_empty() { state.with_mutex { s => s.announcements.push(Announced { text: text.clone(), polite }) } }
     }
     fn clock() -> Clock { Clock { now_ns: FAKE_NOW, utc_offset_s: 3600 } }
+    fn utc_offset_at(_epoch_s: i64) -> i64 { 3600 }
     /// A French keyboard: the four keys type no digit.
     fn lens_keys() -> [u32; 4] { ['&', 0xE9, '"', '\''] }
     fn folder(which: Folder) -> str {

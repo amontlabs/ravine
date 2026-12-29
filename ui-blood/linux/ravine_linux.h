@@ -46,24 +46,25 @@
  * 24 | ravine_mac_preview_sweep           | ravine_linux_preview_sweep / ravine_host_preview_sweep
  * 25 | ravine_mac_preview_store           | ravine_linux_preview_store / ravine_host_preview_store
  * 26 | ravine_mac_clock                   | ravine_linux_clock / ravine_host_clock
- * 27 | ravine_mac_key_char                | ravine_linux_key_char / ravine_host_key_char
- * 28 | ravine_mac_folder                  | ravine_linux_folder / ravine_host_folder
- * 29 | ravine_mac_quit_choice             | ravine_linux_quit_choice / ravine_host_quit_choice
- * 30 | ravine_mac_keep_quit_choice        | ravine_linux_keep_quit_choice / ravine_host_keep_quit_choice
- * 31 | ravine_mac_history_height          | ravine_linux_history_height / ravine_host_history_height
- * 32 | ravine_mac_set_history_height      | ravine_linux_set_history_height / ravine_host_set_history_height
- * 33 | ravine_mac_start_engine            | ravine_linux_start_engine / ravine_host_start_engine
- * 34 | ravine_mac_engine_answered         | ravine_linux_engine_answered / ravine_host_engine_answered
- * 35 | ravine_mac_stop_unconnected_engine | ravine_linux_stop_unconnected_engine / ravine_host_stop_unconnected_engine
- * 36 | ravine_mac_run_recipe              | ravine_linux_run_recipe / ravine_host_run_recipe
- * 37 | ravine_mac_recipe_is_running       | ravine_linux_recipe_is_running / ravine_host_recipe_is_running
- * 38 | ravine_mac_stop_recipe             | ravine_linux_stop_recipe / ravine_host_stop_recipe
- * 39 | ravine_mac_recipe_error            | ravine_linux_recipe_error / ravine_host_recipe_error
- * 40 | ravine_mac_text_check              | ravine_linux_text_check / ravine_host_text_check
- * 41 | ravine_mac_hosts_infer_name        | ravine_linux_hosts_infer_name / ravine_host_hosts_infer_name
- * 42 | ravine_mac_version_info            | ravine_linux_version_info / ravine_host_version_info
- * 43 | ravine_mac_extension_files_check   | ravine_linux_extension_files_check / ravine_host_extension_files_check
- * 44 | ravine_mac_extension_refusal_about | ravine_linux_extension_refusal_about / ravine_host_extension_refusal_about
+ * 27 | ravine_mac_utc_offset_at           | ravine_linux_utc_offset_at / ravine_host_utc_offset_at
+ * 28 | ravine_mac_key_char                | ravine_linux_key_char / ravine_host_key_char
+ * 29 | ravine_mac_folder                  | ravine_linux_folder / ravine_host_folder
+ * 30 | ravine_mac_quit_choice             | ravine_linux_quit_choice / ravine_host_quit_choice
+ * 31 | ravine_mac_keep_quit_choice        | ravine_linux_keep_quit_choice / ravine_host_keep_quit_choice
+ * 32 | ravine_mac_history_height          | ravine_linux_history_height / ravine_host_history_height
+ * 33 | ravine_mac_set_history_height      | ravine_linux_set_history_height / ravine_host_set_history_height
+ * 34 | ravine_mac_start_engine            | ravine_linux_start_engine / ravine_host_start_engine
+ * 35 | ravine_mac_engine_answered         | ravine_linux_engine_answered / ravine_host_engine_answered
+ * 36 | ravine_mac_stop_unconnected_engine | ravine_linux_stop_unconnected_engine / ravine_host_stop_unconnected_engine
+ * 37 | ravine_mac_run_recipe              | ravine_linux_run_recipe / ravine_host_run_recipe
+ * 38 | ravine_mac_recipe_is_running       | ravine_linux_recipe_is_running / ravine_host_recipe_is_running
+ * 39 | ravine_mac_stop_recipe             | ravine_linux_stop_recipe / ravine_host_stop_recipe
+ * 40 | ravine_mac_recipe_error            | ravine_linux_recipe_error / ravine_host_recipe_error
+ * 41 | ravine_mac_text_check              | ravine_linux_text_check / ravine_host_text_check
+ * 42 | ravine_mac_hosts_infer_name        | ravine_linux_hosts_infer_name / ravine_host_hosts_infer_name
+ * 43 | ravine_mac_version_info            | ravine_linux_version_info / ravine_host_version_info
+ * 44 | ravine_mac_extension_files_check   | ravine_linux_extension_files_check / ravine_host_extension_files_check
+ * 45 | ravine_mac_extension_refusal_about | ravine_linux_extension_refusal_about / ravine_host_extension_refusal_about
  * ======================================================================================
  */
 #ifndef RAVINE_LINUX_H
@@ -272,6 +273,7 @@ uint64_t ravine_linux_preview_store(
     const uint8_t *history, size_t history_len, uint64_t computer, uint8_t *out, size_t cap);
 
 int64_t  ravine_linux_clock(int64_t *utc_offset_s);
+int64_t  ravine_linux_utc_offset_at(int64_t epoch_s);
 uint32_t ravine_linux_key_char(uint32_t code);
 uint64_t ravine_linux_folder(uint32_t which, uint8_t *out, size_t cap);
 uint32_t ravine_linux_quit_choice(void);
@@ -371,6 +373,7 @@ void     ravine_host_preview_sweep(const uint8_t *stores, size_t stores_len);
 uint64_t ravine_host_preview_store(
     const uint8_t *history, size_t history_len, uint64_t computer, uint8_t *out, size_t cap);
 int64_t  ravine_host_clock(int64_t *utc_offset_s);
+int64_t  ravine_host_utc_offset_at(int64_t epoch_s);
 uint32_t ravine_host_key_char(uint32_t code);
 uint64_t ravine_host_folder(uint32_t which, uint8_t *out, size_t cap);
 uint32_t ravine_host_quit_choice(void);

@@ -1996,28 +1996,30 @@ uint32_t ravine_linux_register_materials(uint64_t host) {
  * Clock, keyboard layout, XDG folders, quit policy
  * -------------------------------------------------------------------------- */
 
+static int64_t local_utc_offset_s(time_t sec) {
+    struct tm local_tm, utc_tm;
+    if (localtime_r(&sec, &local_tm) == NULL || gmtime_r(&sec, &utc_tm) == NULL) return 0;
+    int day_diff = local_tm.tm_yday - utc_tm.tm_yday;
+    if (local_tm.tm_year != utc_tm.tm_year) {
+        day_diff = (local_tm.tm_year > utc_tm.tm_year) ? 1 : -1;
+    }
+    return (int64_t)day_diff * 86400LL
+         + (int64_t)(local_tm.tm_hour - utc_tm.tm_hour) * 3600LL
+         + (int64_t)(local_tm.tm_min - utc_tm.tm_min) * 60LL
+         + (int64_t)(local_tm.tm_sec - utc_tm.tm_sec);
+}
+
+int64_t ravine_linux_utc_offset_at(int64_t epoch_s) {
+    return local_utc_offset_s((time_t)epoch_s);
+}
+
 int64_t ravine_linux_clock(int64_t *utc_offset_s) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
         if (utc_offset_s) *utc_offset_s = 0;
         return 0;
     }
-    if (utc_offset_s) {
-        struct tm local_tm, utc_tm;
-        if (localtime_r(&ts.tv_sec, &local_tm) != NULL &&
-            gmtime_r(&ts.tv_sec, &utc_tm) != NULL) {
-            int day_diff = local_tm.tm_yday - utc_tm.tm_yday;
-            if (local_tm.tm_year != utc_tm.tm_year) {
-                day_diff = (local_tm.tm_year > utc_tm.tm_year) ? 1 : -1;
-            }
-            *utc_offset_s = (int64_t)day_diff * 86400LL
-                          + (int64_t)(local_tm.tm_hour - utc_tm.tm_hour) * 3600LL
-                          + (int64_t)(local_tm.tm_min - utc_tm.tm_min) * 60LL
-                          + (int64_t)(local_tm.tm_sec - utc_tm.tm_sec);
-        } else {
-            *utc_offset_s = 0;
-        }
-    }
+    if (utc_offset_s) *utc_offset_s = local_utc_offset_s(ts.tv_sec);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
@@ -3141,6 +3143,7 @@ uint32_t ravine_host_answer_quit(bool quit) { return ravine_linux_answer_quit(qu
 void     ravine_host_set_status_item(uint32_t waiting_count, bool connected) { ravine_linux_set_status_item(waiting_count, connected); }
 uint32_t ravine_host_configure_deck(uint64_t host) { return ravine_linux_configure_deck(host); }
 int64_t  ravine_host_clock(int64_t *utc_offset_s) { return ravine_linux_clock(utc_offset_s); }
+int64_t  ravine_host_utc_offset_at(int64_t epoch_s) { return ravine_linux_utc_offset_at(epoch_s); }
 uint32_t ravine_host_key_char(uint32_t code) { return ravine_linux_key_char(code); }
 uint64_t ravine_host_folder(uint32_t which, uint8_t *out, size_t cap) { return ravine_linux_folder(which, out, cap); }
 uint32_t ravine_host_quit_choice(void) { return ravine_linux_quit_choice(); }

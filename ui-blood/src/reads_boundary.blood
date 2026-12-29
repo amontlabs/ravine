@@ -428,6 +428,7 @@ pub fn build_seen(
     listed_hosts: [str],
     now_ns: i64,
     utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> SeenState {
     let latest: Option<i64> = .None
     for line in lines {
@@ -475,7 +476,7 @@ pub fn build_seen(
         h.is_refused = h.refused > 0 || h.listed_refused
         h.summary = seen_summary(h.reached, h.refused, h.listed_refused)
         if h.first_seen_ns is .Some(ts) && effective_now >= ts && effective_now - ts < SEEN_FRESH_NS {
-            h.first_seen_text = "${ravine.copy.HOSTS_SEEN_FIRST_SEEN} ${ravine.parts.clock(ts, utc_offset_s)}"
+            h.first_seen_text = "${ravine.copy.HOSTS_SEEN_FIRST_SEEN} ${ravine.parts.clock(ts, utc_offset_s, tz)}"
         }
     }
     for i in 1..hosts.len() {
@@ -508,6 +509,7 @@ pub fn read_seen(
     now_ns: i64,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> SeenState needs { ravine.presenter.PresenterApi } {
     let query = ravine.presenter.Query.RecordRows(ravine.presenter.RowsQuery {
         host, computer, first: 0, count: 10_000
@@ -522,7 +524,7 @@ pub fn read_seen(
         .Err(_) => []
     }
     let lists_view: Option<view ravine.presenter.HostLists> = if lists_kept.value is .Some(v) { .Some(v) } else { .None }
-    let state = build_seen(lists_view, lines, listed_hosts, now_ns, utc_offset_s)
+    let state = build_seen(lists_view, lines, listed_hosts, now_ns, utc_offset_s, tz)
     state.is_loading = lists_kept.is_shown && lists_kept.value is .None && lists_kept.code == 0
     state.is_unread = lists_kept.value is .None && lists_kept.code == 0
     state.error = if lists_kept.code != 0 { read_error_message(lists_kept.code) } else { "" }

@@ -48,6 +48,7 @@ pub struct OverviewData {
     /// The room the screen fills, in the window's points: `ravine.chrome.Frame.stage`.
     pub frame: ui.Rect
     pub utc_offset_s: i64 = 0
+    pub tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}
     pub fleet: view ravine.presenter.Fleet
     pub hosts: [ravine.presenter.Engine]
     pub lanes: [ravine.parts.Lane]
@@ -1452,9 +1453,9 @@ priv const DAY_NS: i64 = 86_400_000_000_000
 
 /// A time on the axis: of day, or with its date on an axis longer than a day.
 priv fn moment(data: OverviewData, ns: i64) -> str {
-    let time = ravine.parts.clock(ns, data.utc_offset_s)
+    let time = ravine.parts.clock(ns, data.utc_offset_s, data.tz)
     if data.to_ns.to_f64() - data.from_ns.to_f64() <= DAY_NS.to_f64() { return time }
-    let date = std.time.at_offset(std.time.Timestamp { ns }, data.utc_offset_s).date
+    let date = ravine.parts.local_datetime(ns, data.utc_offset_s, data.tz).date
     "${std.time.month_short(date.month)} ${date.day.to_u64()} ${time[0..5]}"
 }
 
@@ -1935,7 +1936,7 @@ priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
             }
             v.row("line", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                 v.decorative()
-                v.text_box("time", if row.time_ns is .Some(ns) { ravine.parts.clock(ns, data.utc_offset_s) } else { "Recent" }, .Fixed(64.0), .Fixed(16.0), inks.time)
+                v.text_box("time", if row.time_ns is .Some(ns) { ravine.parts.clock(ns, data.utc_offset_s, data.tz) } else { "Recent" }, .Fixed(64.0), .Fixed(16.0), inks.time)
                 draw_entry_computer(mut v, s, data.screen.history_dropped_names, state, row, name_font, p)
                 v.text_box("category", CATEGORIES[category_ix(row.category)].1, .Fixed(74.0), .Fixed(16.0), inks.quiet)
                 ravine.parts.text_line(mut v, "title", row.title, title_font, p.ink, .End)
@@ -1964,8 +1965,8 @@ priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
 /// The whole of a line of History: its title, its computer (qualified with its server when remote), and its date and time.
 priv fn entry_words(data: OverviewData, state: ravine.presenter.Engine, row: ravine.presenter.HistoryRow) -> str {
     let at = if row.time_ns is .Some(ns) {
-        let date = std.time.at_offset(std.time.Timestamp { ns }, data.utc_offset_s).date
-        "${date.day.to_u64()} ${std.time.month_short(date.month)} ${date.year} ${ravine.parts.clock(ns, data.utc_offset_s)}"
+        let date = ravine.parts.local_datetime(ns, data.utc_offset_s, data.tz).date
+        "${date.day.to_u64()} ${std.time.month_short(date.month)} ${date.year} ${ravine.parts.clock(ns, data.utc_offset_s, data.tz)}"
     } else { "Not yet in the record" }
     let .Some(of) = row.computer else { return "${row.title} · $at" }
     let server: Option<view str> = for h in data.fleet.hosts {

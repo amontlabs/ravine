@@ -1013,7 +1013,7 @@ priv fn draw_links<Msg>(
             let seq = line.seq
             let is_cur = current_seq == .Some(seq) && (current_comp is .None || line.computer is .None || line.computer == current_comp)
             let clock_buf = if w.metric.is_empty() && line.row is .Some(r) {
-                ravine.parts.clock(r.time_ns, data.utc_offset_s)
+                ravine.parts.clock(r.time_ns, data.utc_offset_s, data.tz)
             } else { "" }
             let trail: view str = if !w.metric.is_empty() { w.metric } else { clock_buf }
             v.stack_ix(ravine.workspace.scoped_row_key(line.computer, seq), ui.Box { h: .Fixed(22.0) }) { mut v =>

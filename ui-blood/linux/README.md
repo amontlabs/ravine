@@ -1,6 +1,6 @@
 # Ravine Linux Desktop Host Shim (`ui-blood/linux/`)
 
-C11 + WGSL Linux desktop host backend for `RavineBlood`. It has the 44 FFI entry points and the 13 event tags of [`ui-blood/mac/ravine_mac.h`](../mac/ravine_mac.h), with the same signatures and return codes, on top of Blood's Linux Wayland/X11 + wgpu Vulkan + HarfBuzz/FreeType host (`pkg/ui/linux/`).
+C11 + WGSL Linux desktop host backend for `RavineBlood`. It has the 45 FFI entry points and the 13 event tags of [`ui-blood/mac/ravine_mac.h`](../mac/ravine_mac.h), with the same signatures and return codes, on top of Blood's Linux Wayland/X11 + wgpu Vulkan + HarfBuzz/FreeType host (`pkg/ui/linux/`).
 
 ## Files
 
@@ -48,24 +48,25 @@ Every entry point of `ravine_mac.h` exists here under two names with the same C 
 | 24 | `preview_sweep` | Removes the web data of every computer whose store UUID is not in the given list. A store that an open preview uses is kept. |
 | 25 | `preview_store` | Writes the UUID of the web data of a computer in a history. |
 | 26 | `clock` | Returns the time in nanoseconds since 1970 and writes how many seconds the local clock is ahead of UTC. |
-| 27 | `key_char` | Returns the character a key code types with no modifier in the current keyboard layout, 0 for none. |
-| 28 | `folder` | Writes the path of the data, resources or programs folder. |
-| 29 | `quit_choice` | Returns what quitting does while computers are active: 0 asks, 1 leaves them running, 2 stops them. |
-| 30 | `keep_quit_choice` | Saves that choice. |
-| 31 | `history_height` | Returns the saved height of the Overview history split, or `fallback` when none is saved. |
-| 32 | `set_history_height` | Saves a height. One that is not finite or not above 0 is ignored. |
-| 33 | `start_engine` | Starts `ravine-engine` detached on a data folder. Returns 0 when an engine already runs there, or when the engine this process started has not answered and is still alive. It also returns 0, and starts no engine, when no thread can be started to wait for the engine's end. |
-| 34 | `engine_answered` | Tells the shim the engine it started is live. A later `stop_unconnected_engine` then leaves it alone. |
-| 35 | `stop_unconnected_engine` | Sends `SIGTERM` to the engine this process started, if that engine has not answered and has not ended. Returns 1 when it sent the signal. |
-| 36 | `run_recipe` | Runs `ravine computers setup` on a worker thread and posts `RECIPE_DONE` when it ends. |
-| 37 | `recipe_is_running` | Returns 1 while a recipe runs. |
-| 38 | `stop_recipe` | Asks the running recipe to stop: `SIGTERM` to its process group, then `SIGKILL`. The recipe ends with `RECIPE_DONE` 0 and the error "The recipe was stopped." Does nothing when no recipe runs. |
-| 39 | `recipe_error` | Writes why the last recipe failed. |
-| 40 | `text_check` | Checks a text of one `RAVINE_TEXT_*` kind. |
-| 41 | `hosts_infer_name` | Suggests a server name from an SSH target. |
-| 42 | `version_info` | Writes the client library's version JSON. |
-| 43 | `extension_files_check` | Checks the files an extension manifest names. |
-| 44 | `extension_refusal_about` | Writes the sentence that explains one refusal of a manifest. |
+| 27 | `utc_offset_at` | Returns how many seconds east of UTC the local timezone was at a given Unix epoch second (DST-accurate). |
+| 28 | `key_char` | Returns the character a key code types with no modifier in the current keyboard layout, 0 for none. |
+| 29 | `folder` | Writes the path of the data, resources or programs folder. |
+| 30 | `quit_choice` | Returns what quitting does while computers are active: 0 asks, 1 leaves them running, 2 stops them. |
+| 31 | `keep_quit_choice` | Saves that choice. |
+| 32 | `history_height` | Returns the saved height of the Overview history split, or `fallback` when none is saved. |
+| 33 | `set_history_height` | Saves a height. One that is not finite or not above 0 is ignored. |
+| 34 | `start_engine` | Starts `ravine-engine` detached on a data folder. Returns 0 when an engine already runs there, or when the engine this process started has not answered and is still alive. It also returns 0, and starts no engine, when no thread can be started to wait for the engine's end. |
+| 35 | `engine_answered` | Tells the shim the engine it started is live. A later `stop_unconnected_engine` then leaves it alone. |
+| 36 | `stop_unconnected_engine` | Sends `SIGTERM` to the engine this process started, if that engine has not answered and has not ended. Returns 1 when it sent the signal. |
+| 37 | `run_recipe` | Runs `ravine computers setup` on a worker thread and posts `RECIPE_DONE` when it ends. |
+| 38 | `recipe_is_running` | Returns 1 while a recipe runs. |
+| 39 | `stop_recipe` | Asks the running recipe to stop: `SIGTERM` to its process group, then `SIGKILL`. The recipe ends with `RECIPE_DONE` 0 and the error "The recipe was stopped." Does nothing when no recipe runs. |
+| 40 | `recipe_error` | Writes why the last recipe failed. |
+| 41 | `text_check` | Checks a text of one `RAVINE_TEXT_*` kind. |
+| 42 | `hosts_infer_name` | Suggests a server name from an SSH target. |
+| 43 | `version_info` | Writes the client library's version JSON. |
+| 44 | `extension_files_check` | Checks the files an extension manifest names. |
+| 45 | `extension_refusal_about` | Writes the sentence that explains one refusal of a manifest. |
 
 `text_check` and `extension_files_check` return 0 when nothing is refused. When they refuse, they return the byte length of the reason and write it to `out` if it fits in `cap`, so a buffer that is too small never reads as "valid". They return `UINT64_MAX` on invalid arguments or an internal error. The three other wrappers return the byte length they wrote, or 0.
 
@@ -118,7 +119,7 @@ The windowing host reports focus with `ravine_linux_note_app_active(bool)`. `BEC
 
 `ui-blood/package.blood` has a `linux: Link` block that compiles the five shim sources with `-DRAVINE_LINUX_WITH_CLIENT=1` and links `libravine_client` from `ui-blood/lib/`. Blood uses it only for Linux targets.
 
-A Linux build does not link yet. `MacSys` in `ui-blood/src/presenter.blood` binds each entry point to `ravine_mac_<name>`, and an `extern service` function takes one symbol name, the same for every OS. The Linux shim exports `ravine_linux_<name>` and `ravine_host_<name>`, so those 44 symbols stay undefined on Linux. The presenter and both shims have to agree on one name per entry point first. `ravine_host_<name>` exists for that: the presenter would bind it, `ffi.symbols` would list `"ravine_host_*"`, and the Mac shim would export it too.
+A Linux build does not link yet. `MacSys` in `ui-blood/src/presenter.blood` binds each entry point to `ravine_mac_<name>`, and an `extern service` function takes one symbol name, the same for every OS. The Linux shim exports `ravine_linux_<name>` and `ravine_host_<name>`, so those 45 symbols stay undefined on Linux. The presenter and both shims have to agree on one name per entry point first. `ravine_host_<name>` exists for that: the presenter would bind it, `ffi.symbols` would list `"ravine_host_*"`, and the Mac shim would export it too.
 
 ## Build and Verify
 

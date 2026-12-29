@@ -1028,7 +1028,6 @@ uint32_t ravine_mac_configure_deck(uint64_t host) {
 // Historical local UTC offset (seconds east of UTC) at a specific Unix epoch second, using POSIX
 // `localtime_r` so timestamps across DST transitions format with their own historical offset rather
 // than reusing today's offset.
-int64_t ravine_mac_utc_offset_at(int64_t epoch_s);
 uint64_t ravine_mac_format_local_time(int64_t ns, uint32_t with_millis, uint8_t *out, size_t cap);
 
 int64_t ravine_mac_utc_offset_at(int64_t epoch_s) {

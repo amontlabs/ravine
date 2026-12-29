@@ -713,7 +713,7 @@ priv fn rebuild_screen_entries(mut screen: Screen, window: view Window) {
         screen.expanded_sig = FoldSig {}
         return
     }
-    screen.expanded_entries = build_record_entries(window.answer, window.words, screen.unfolded, window.utc_offset_s, 0)
+    screen.expanded_entries = build_record_entries(window.answer, window.words, screen.unfolded, window.utc_offset_s, 0, window.span_from_cp, window.span_to_cp, window.tz)
     screen.expanded_sig = window_sig(window)
 }
 
@@ -1989,6 +1989,7 @@ pub struct WorkspaceData {
     /// How wide the window is: the spine runs across all of it, over the dock too.
     pub width: f32
     pub utc_offset_s: i64 = 0
+    pub tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}
     pub host: view ravine.presenter.FleetHost
     pub computer: view ravine.presenter.FleetComputer
     pub row: view ravine.presenter.ComputerRow
@@ -3427,7 +3428,7 @@ priv fn draw_line<Msg>(
                 let glyph = match b { .Top => "┌", .Mid => "│", .Bot => "└" }
                 v.text_box("bracket", glyph, .Fixed(12.0), .Fixed(LINE), inks.soft)
             }
-            v.text_box("time", if line.row is .Some(row) { ravine.parts.clock(row.time_ns, data.utc_offset_s) } else { "—" }, .Fixed(64.0), .Fixed(LINE), inks.soft)
+            v.text_box("time", if line.row is .Some(row) { ravine.parts.clock(row.time_ns, data.utc_offset_s, data.tz) } else { "—" }, .Fixed(64.0), .Fixed(LINE), inks.soft)
             v.text_box("kind", words.kind, .Fixed(48.0), .Fixed(LINE), inks.word)
             if tag_of(rail) is .Some((tag, tone)) { ravine.parts.optical_badge(mut v, "tag", tag, tone, look) }
             if is_break { ravine.parts.optical_badge(mut v, "failed", ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED, .Damaged, look) }
@@ -3834,7 +3835,7 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
     let time_shown: view str = if exchange.req_time_display != "—" {
         exchange.req_time_display
     } else if exchange.time_ns > 0 {
-        ravine.parts.clock(exchange.time_ns, data.utc_offset_s)
+        ravine.parts.clock(exchange.time_ns, data.utc_offset_s, data.tz)
     } else { "—" }
     let tools_text = if exchange.tools == 0 {
         ""

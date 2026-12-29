@@ -345,6 +345,8 @@ priv fn to_panel_link(link: SshLinkState) -> ravine.panels.Link {
 }
 
 /// Builds a `SpineModel` outside the draw path so warm frames perform zero heap allocations.
+/// Optionally accepts ancestor `stretches` for grandparent checkpoint attribution (`spin7`) and a
+/// `TzMap` for DST-accurate checkpoint timestamps (`own-A`).
 pub fn build_model(
     s: ravine.state.State,
     host: ravine.presenter.FleetHost,
@@ -360,32 +362,8 @@ pub fn build_model(
     drafts: Drafts,
     ssh_include_line: str = "",
     utc_offset_s: i64 = 0,
-) -> SpineModel {
-    let empty_stretches: Vec<ravine.workspace.Stretch> = []
-    build_model_with(
-        s, host, computer, checkpoints, checkpoint_rows, parent_computer_name,
-        imports, ssh_info, ssh_link, ssh_conf_path, data_dir, drafts,
-        ssh_include_line, utc_offset_s, empty_stretches,
-    )
-}
-
-/// Builds a `SpineModel` with ancestor `stretches` for grandparent checkpoint attribution (`spin7`).
-pub fn build_model_with(
-    s: ravine.state.State,
-    host: ravine.presenter.FleetHost,
-    computer: ravine.presenter.ComputerRow,
-    checkpoints: [ravine.parts.Checkpoint],
-    checkpoint_rows: [ravine.presenter.CheckpointRow],
-    parent_computer_name: str,
-    imports: [ravine.presenter.ImportRow],
-    ssh_info: Option<view ravine.presenter.SshInfo>,
-    ssh_link: SshLinkState,
-    ssh_conf_path: str,
-    data_dir: str,
-    drafts: Drafts,
-    ssh_include_line: str,
-    utc_offset_s: i64,
-    stretches: [ravine.workspace.Stretch],
+    stretches: Option<[ravine.workspace.Stretch]> = .None,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> SpineModel {
     // Always resolve `from == 0` via `parent_of` so receipt ends show `#parent → #to` instead of `"Up to #to"` (`spin2`).
     let ends_label = match s.span {
@@ -445,10 +423,10 @@ pub fn build_model_with(
     }
     let choices: Vec<CheckpointChoice> = []
     for c in checkpoints {
-        let (label, detail_parts) = checkpoint_choice_detail(checkpoint_rows, c.number, utc_offset_s)
+        let (label, detail_parts) = checkpoint_choice_detail(checkpoint_rows, c.number, utc_offset_s, tz)
         let display = if detail_parts.is_empty() { "#${c.number}" } else { "#${c.number} · $detail_parts" }
         let owner = if c.is_inherited {
-            let from_stretch = stretch_name_for_checkpoint(stretches, c.number)
+            let from_stretch = if stretches is .Some(st) { stretch_name_for_checkpoint(st, c.number) } else { "" }
             if !from_stretch.is_empty() { from_stretch }
             else if parent_computer_name.is_empty() { "Parent computer" }
             else { parent_computer_name.clone() }
@@ -501,13 +479,18 @@ priv fn checkpoint_trigger_word(trigger: ravine.presenter.CheckpointTrigger) -> 
     }
 }
 
-priv fn checkpoint_choice_detail(rows: [ravine.presenter.CheckpointRow], id: u64, utc_offset_s: i64) -> (str, str) {
+priv fn checkpoint_choice_detail(
+    rows: [ravine.presenter.CheckpointRow],
+    id: u64,
+    utc_offset_s: i64,
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
+) -> (str, str) {
     for r in rows {
         if r.id != id { continue }
         let label = if r.label is .Some(lbl) && !lbl.is_empty() { ravine.workspace.escape_display(lbl) } else { "" }
         let name_or_trig = if !label.is_empty() { label.clone() } else { checkpoint_trigger_word(r.trigger) }
         let parts: Vec<str> = [name_or_trig]
-        if r.created_at_ns > 0 { parts.push(ravine.workspace.format_moment(r.created_at_ns, 0, utc_offset_s)) }
+        if r.created_at_ns > 0 { parts.push(ravine.workspace.format_moment(r.created_at_ns, 0, utc_offset_s, tz)) }
         return (label, std.text.join(parts, " · "))
     }
     ("", "")

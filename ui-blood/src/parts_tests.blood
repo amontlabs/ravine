@@ -1820,3 +1820,42 @@ test "Wave B2: ClickSeries double-click guard (own-DC), MenuNav + popover cap/no
     // Clicking empty space far from any checkpoint returns .None (no hit).
     assert ravine.parts.Span.click_checkpoint(.None, 10.0, false, cps, w_bench) is .None
 }
+
+test "own-A: TzMap.build, local_datetime, and clock resolve historical DST offsets while keeping fixed offsets deterministic" {
+    // 2026-01-15 12:00:00 UTC (winter), 2026-07-15 12:00:00 UTC (summer)
+    let winter_ns: i64 = 1_768_478_400_000_000_000
+    let summer_ns: i64 = 1_784_116_800_000_000_000
+    // 2026-03-08 07:00:00 UTC (US Eastern spring-forward EST -5h -> EDT -4h)
+    let spring_s: i64 = 1_772_953_200
+    // 2026-11-01 06:00:00 UTC (US Eastern fall-back EDT -4h -> EST -5h)
+    let fall_s: i64 = 1_793_512_800
+
+    // Fixed offsets remain strictly deterministic when TzMap has no rules.
+    assert ravine.parts.clock(winter_ns, 0) == "12:00:00"
+    assert ravine.parts.clock(summer_ns, 3600) == "13:00:00"
+
+    // Build a TzMap simulating America/New_York around 2026-07-15 (today is summer EDT -14400).
+    let tz = ravine.presenter.TzMap.build(summer_ns) { s =>
+        if s >= spring_s && s < fall_s { -14400 } else { -18000 }
+    }
+    assert tz.has_rules && tz.count == 2
+    assert tz.at_s[0] == spring_s && tz.after_s[0] == -14400
+    assert tz.at_s[1] == fall_s && tz.after_s[1] == -18000
+
+    // Even when today's fixed fallback offset is summer (-14400), historical winter timestamps
+    // resolve to EST (-18000 -> 07:00:00, not 08:00:00!), and exact transition seconds hold.
+    assert ravine.parts.clock(winter_ns, -14400, tz) == "07:00:00"
+    assert ravine.parts.clock(summer_ns, -14400, tz) == "08:00:00"
+    assert ravine.parts.clock((spring_s - 1) * 1_000_000_000, -14400, tz) == "01:59:59"
+    assert ravine.parts.clock(spring_s * 1_000_000_000, -14400, tz) == "03:00:00"
+    assert ravine.parts.clock((fall_s - 1) * 1_000_000_000, -14400, tz) == "01:59:59"
+    assert ravine.parts.clock(fall_s * 1_000_000_000, -14400, tz) == "01:00:00"
+
+    // Near-midnight winter timestamp (2026-01-16 04:30:00 UTC): EST is 15 Jan 23:30, whereas
+    // reusing summer EDT (-4h) would put it on the wrong day (16 Jan 00:30)!
+    let near_midnight_ns: i64 = (1_768_478_400 + 16 * 3600 + 30 * 60) * 1_000_000_000
+    let dt = ravine.parts.local_datetime(near_midnight_ns, -14400, tz)
+    assert dt.date.year == 2026 && dt.date.month == 1 && dt.date.day == 15
+    assert ravine.parts.clock(near_midnight_ns, -14400, tz) == "23:30:00"
+    assert ravine.workspace.format_day(near_midnight_ns, summer_ns, -14400, tz) == "15 Jan"
+}

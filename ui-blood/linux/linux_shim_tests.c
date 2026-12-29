@@ -2422,7 +2422,7 @@ static const AbiEntry ABI_TABLE[] = {
     ABI(text_pane_show), ABI(text_pane_show_styled), ABI(text_pane_hide),
     ABI(preview_open), ABI(preview_allow), ABI(preview_close), ABI(preview_close_all),
     ABI(preview_sweep), ABI(preview_store),
-    ABI(clock), ABI(key_char), ABI(folder), ABI(quit_choice), ABI(keep_quit_choice),
+    ABI(clock), ABI(utc_offset_at), ABI(key_char), ABI(folder), ABI(quit_choice), ABI(keep_quit_choice),
     ABI(history_height), ABI(set_history_height),
     ABI(start_engine), ABI(engine_answered), ABI(stop_unconnected_engine),
     ABI(run_recipe), ABI(recipe_is_running), ABI(stop_recipe), ABI(recipe_error),
@@ -2584,7 +2584,7 @@ static long constant_value(const Constant *list, size_t count, const char *name)
 }
 
 static void test_abi_full_parity(void) {
-    CHECK(ABI_COUNT == 44);
+    CHECK(ABI_COUNT == 45);
     bool all_there = true;
     for (size_t i = 0; i < ABI_COUNT; i++) {
         if (!ABI_TABLE[i].linux_fn || !ABI_TABLE[i].host_fn || ABI_TABLE[i].linux_fn == ABI_TABLE[i].host_fn) {
@@ -4213,6 +4213,30 @@ static void test_open_events(void) {
     CHECK(poll(&waited, 1, 0) == 0);
 }
 
+static void test_dst_utc_offset_at(void) {
+    const char *prev_tz = getenv("TZ");
+    char saved[128] = { 0 };
+    if (prev_tz) snprintf(saved, sizeof saved, "%s", prev_tz);
+
+    setenv("TZ", "America/New_York", 1);
+    tzset();
+    /* 2026-01-15 12:00:00 UTC (EST = -18000s) vs 2026-07-15 12:00:00 UTC (EDT = -14400s). */
+    CHECK(ravine_linux_utc_offset_at(1768478400LL) == -18000);
+    CHECK(ravine_linux_utc_offset_at(1784116800LL) == -14400);
+    CHECK(ravine_host_utc_offset_at(1772953199LL) == -18000);
+    CHECK(ravine_host_utc_offset_at(1772953200LL) == -14400);
+    CHECK(ravine_host_utc_offset_at(1793512799LL) == -14400);
+    CHECK(ravine_host_utc_offset_at(1793512800LL) == -18000);
+
+    setenv("TZ", "UTC", 1);
+    tzset();
+    CHECK(ravine_linux_utc_offset_at(0) == 0);
+
+    if (prev_tz) setenv("TZ", saved, 1);
+    else unsetenv("TZ");
+    tzset();
+}
+
 int main(int argc, char **argv) {
     resolve_self_exe(argc > 0 ? argv[0] : NULL);
 
@@ -4273,6 +4297,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_client_wrappers());
     RUN_TEST(test_history_height());
     RUN_TEST(test_wave_c_linux_regressions(wake[0], wake[1]));
+    RUN_TEST(test_dst_utc_offset_at());
     RUN_TEST(test_open_events());
     RUN_TEST(test_preview_exit_wakes(ravine_linux_open_events()));
 
