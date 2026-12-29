@@ -67,8 +67,12 @@ uint64_t ravine_mac_hot_query(uint8_t *out, size_t cap);
 // the line was written, 0 when `json` is empty or longer than `RAVINE_HOT_MAX_REPLY_BYTES`.
 uint32_t ravine_mac_hot_reply(const uint8_t *json, size_t len);
 
-// Says that generation `gen` has drawn its first frame: `[ravine-hot] frame_ready gen=<gen>` on stderr. Call it
-// on any frame: it is said once for a generation, and never for one older than the last.
+// Returns the generation number of the currently loaded dylib (1, 2, ...), or 0 before host_main loads one.
+uint32_t ravine_mac_hot_generation(void);
+
+// Says that generation `gen` has drawn its first frame: `[ravine-hot] frame_ready gen=<gen>` on stderr.
+// Pass 0 to use the host's current `ravine_mac_hot_generation()`. Call it on any frame: it is said once
+// for a generation, and never for one older than the last.
 void ravine_mac_hot_frame_ready(uint32_t gen);
 
 // Copies the latest dev toast UTF-8 text into `out[0..cap]`, truncating on a valid UTF-8 boundary

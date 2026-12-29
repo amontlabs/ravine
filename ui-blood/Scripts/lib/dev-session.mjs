@@ -1478,6 +1478,18 @@ export function createHotControlPlane(opts) {
       return true;
     }
 
+    const dumpFailMatch = line.match(/^\[ravine-hot\] dump_failed\b.*\breq=([^\s]+)/);
+    if (dumpFailMatch) {
+      const reqId = dumpFailMatch[1];
+      const waiter = dumpWaiters.get(reqId);
+      if (waiter) {
+        dumpWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ ok: false, failed: true, req: reqId, error: 'dump_failed' });
+      }
+      return true;
+    }
+
     if (line.startsWith('[ravine-hot] query_reply ')) {
       const rest = line.slice('[ravine-hot] query_reply '.length).trim();
       let reqId = null;
@@ -1569,7 +1581,7 @@ export function createHotControlPlane(opts) {
       return { ok: true, req: reqId, source: 'hot.sock', dump };
     }
 
-    if (confirmed.app === 'crashed') {
+    if (confirmed.app === 'crashed' || confirmed.failed) {
       return confirmed;
     }
 

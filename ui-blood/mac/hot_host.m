@@ -70,9 +70,10 @@ static char g_pending_queries[RAVINE_HOT_MAX_QUERIES][HOT_QUERY_CAP];
 static size_t g_pending_query_count = 0;
 static char g_active_query[HOT_QUERY_CAP];
 
-// The newest generation that said it is on screen.
+// The newest generation that said it is on screen, and the generation currently loaded by host_main.
 static bool g_frame_said = false;
 static uint32_t g_frame_gen = 0;
+static uint32_t g_active_gen = 0;
 
 // Resident application state across dylib generations (guarded by g_hot_lock).
 static uint64_t g_hot_presenter = 0;
@@ -770,9 +771,17 @@ uint32_t ravine_mac_hot_reply(const uint8_t *json, size_t len) {
     }
 }
 
+uint32_t ravine_mac_hot_generation(void) {
+    os_unfair_lock_lock(&g_hot_lock);
+    uint32_t gen = g_active_gen;
+    os_unfair_lock_unlock(&g_hot_lock);
+    return gen;
+}
+
 void ravine_mac_hot_frame_ready(uint32_t gen) {
     @autoreleasepool {
         os_unfair_lock_lock(&g_hot_lock);
+        if (gen == 0 && g_active_gen > 0) gen = g_active_gen;
         bool told = g_frame_said && gen <= g_frame_gen;
         if (!told) {
             g_frame_said = true;
@@ -1221,6 +1230,7 @@ int32_t ravine_mac_hot_host_main(void) {
                 strlcpy(active_path, current_path, sizeof active_path);
                 os_unfair_lock_lock(&g_hot_lock);
                 strlcpy(g_loaded_dylib, active_path, sizeof g_loaded_dylib);
+                g_active_gen = active_gen > UINT32_MAX ? UINT32_MAX : (uint32_t)active_gen;
                 os_unfair_lock_unlock(&g_hot_lock);
                 last_failed_path[0] = '\0';
                 last_attempt_missing = false;
@@ -1371,6 +1381,7 @@ void ravine_mac_hot_reset(void) {
     g_active_query[0] = '\0';
     g_frame_said = false;
     g_frame_gen = 0;
+    g_active_gen = 0;
     g_hot_presenter = 0;
     g_hot_materials_ready = 0;
     free(g_handoff_buf);

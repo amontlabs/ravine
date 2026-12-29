@@ -99,7 +99,7 @@ export const SCOPES = Object.freeze({
     toolchain: () => ['platform', 'os', 'cc', 'zig', 'C_INCLUDE_PATH'],
   },
   'ci-checks-tests': {
-    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', '.atelier/atelier.toml', 'ui-blood/PIN', '.github/workflows/ci.yml'],
+    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', '.atelier/atelier.toml', 'ui-blood/PIN', 'ui-blood/Scripts/lib', 'ui-blood/Scripts/dev-ctl.mjs', '.github/workflows/ci.yml'],
     excludePaths: [APP_SWIFT_TESTS_LIB],
     toolchain: nodeToolchainFn,
   },
