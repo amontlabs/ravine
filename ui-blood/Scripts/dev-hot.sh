@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Launches the Ravine Blood UI native hot-reload dev session (Node 26 FSEvents watcher +
-# `--export-rt` host + `--dev --emit dylib` incremental rebuilds + live Metal shader swap).
+# `--export-rt` host + `--dev --emit dylib` incremental rebuilds + live Metal shader swap +
+# real-VM `--driver helper` default + `session.json` / `ctl.sock` agent control plane).
 #
-#   ui-blood/Scripts/dev-hot.sh [--engine mock|local|none] [--data <dir> | --live-data]
-#                               [--trace <mode>] [--no-daemon] [--clean]
+#   ui-blood/Scripts/dev-hot.sh [--engine local|mock|none] [--data <dir> | --live-data]
+#                               [--keep-vms] [--keychain-in-memory] [--trace <mode>]
+#                               [--seed | --empty] [--no-daemon] [--clean]
 set -euo pipefail
 unset CDPATH
 

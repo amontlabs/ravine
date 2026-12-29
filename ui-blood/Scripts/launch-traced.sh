@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Launches ui-blood/dist/RavineBlood.app with RAVINE_TRACE on, against a data directory of its own,
 # so an agent or developer driving the app never reaches the owner's computers. It prints key=value
-# lines: the app's pid, the trace file, and the commands that dump the app's state, stop it, and
-# remove what the run left.
+# lines: the app's pid, the trace file, the published session-traced.json path, and the commands
+# that dump the app's state, stop it, and remove what the run left.
 #
 #   ui-blood/Scripts/launch-traced.sh [--trace <mode|path>] [--trace-file <path>]
 #                                     [--data <dir> | --live-data] [--engine none|mock|local]
-#                                     [--build | --no-build] [--nocache] [--wait]
+#                                     [--keychain-in-memory] [--build | --no-build]
+#                                     [--nocache] [--wait]
 #
 # The app is started from its bundle's executable, RavineBlood.app/Contents/MacOS/Ravine: macOS
 # still knows it as com.amontlabs.ravine.blood, it keeps the environment it is given, and $! is its own
@@ -19,28 +20,34 @@ usage() {
 usage: ui-blood/Scripts/launch-traced.sh [options]
 
   --trace <mode|path>   RAVINE_TRACE mode (debug, full, off, or comma-separated categories such as
-                        input,focus,store), OR a file path for RAVINE_TRACE_FILE with mode=full
+                        input,focus,store,hot), OR a file path for RAVINE_TRACE_FILE with mode=full
                         (default mode: full)
   --trace-file <path>   RAVINE_TRACE_FILE, made absolute, and never in the owner's data
                         (default: <run_dir>/trace.jsonl)
-  --data <dir>          RAVINE_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes, never
-                        the owner's data, and with no link at run or run/engine.sock
+  --data <dir>          RAVINE_DATA, kept short so <dir>/run/engine.sock fits in 103 bytes (and
+                        <dir> <= 79 bytes with --engine local for helper sockets), never the
+                        owner's data, and with no link at run or run/engine.sock
                         (default: a new folder <run_dir>/d)
   --live-data           the owner's own data, only when the owner asks: $RAVINE_DATA when set,
                         else ~/Library/Application Support/Ravine
-  --engine <kind>       none (default), mock (ravine-e2e-engine) or local (ravine-engine)
+  --engine <kind>       none (default), mock (ravine-e2e-engine) or local (ravine-engine with
+                        --driver helper and real VM runtime assets from app/.vm-out)
+  --keychain-in-memory  with isolated --engine local, keep secrets in memory instead of
+                        --keychain-file (<data>/secrets.vault); incompatible with --live-data
   --build               always run ui-blood/Scripts/build-blood-app.sh first, and build the mock
-                        engine when --engine mock
+                        or local engine when selected
   --no-build            never build; fail fast if RavineBlood.app or the chosen engine is missing
                         (default without --build/--no-build builds only if missing)
   --nocache             export BLOOD_RT_NOCACHE=1 for leak checking with /usr/bin/leaks
-  --wait                stay until the app exits, stop the engine this script started, and exit
-                        with the app's status; run_dir is kept
+  --wait                stay until the app exits, stop the engine this script started, mark
+                        session-traced.json ended, and exit with the app's status; run_dir is kept
   -h, --help            this text
 
 It prints app_pid, engine_pid, bundle_id, app_bundle, run_dir, data_dir, trace_mode, trace_file,
-nocache, app_log, engine_log, dump_cmd (not with --trace off), stop_cmd and cleanup_cmd, one
-key=value a line.
+events_file, session_file, nocache, app_log, engine_log, dump_cmd (not with --trace off), stop_cmd
+and cleanup_cmd, one key=value a line.
+It also writes ui-blood/.blood-dev/session-traced.json (0600, kind="launch-traced", ctl_sock=null)
+so `ui-blood/Scripts/dev-ctl.sh --traced status|trace|logs|dump|bundle` works seamlessly.
 run_dir is a new folder under $ATELIER_TMP, or /private/tmp when that path is long or in the
 owner's data; it holds the logs, the trace by default and the data unless --data or --live-data
 names other data.
@@ -54,6 +61,7 @@ fail() {
 }
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+script_self="$here/$(basename -- "${BASH_SOURCE[0]}")"
 ui_blood="$(cd -- "$here/.." && pwd -P)"
 repo="$(cd -- "$ui_blood/.." && pwd -P)"
 app="$repo/app"
@@ -62,7 +70,9 @@ app_exe="$bundle/Contents/MacOS/Ravine"
 bundle_id="com.amontlabs.ravine.blood"
 socket_name="/run/engine.sock"
 socket_path_max=103
+helper_data_dir_max=79
 engine_ready_seconds=10
+session_traced_file="$ui_blood/.blood-dev/session-traced.json"
 
 trace_mode="full"
 trace_file=""
@@ -71,6 +81,7 @@ trace_file_explicit=0
 data_dir=""
 live_data=0
 engine="none"
+keychain_in_memory=0
 force_build=0
 no_build=0
 nocache=0
@@ -85,7 +96,7 @@ is_trace_mode() {
   local -a tokens=()
   local off_modes=" 0 off false no disabled "
   local on_modes=" 1 on true yes debug full all "
-  local categories=" input hittest focus panel store invariants all "
+  local categories=" input hittest focus panel store invariants hot all "
   [[ "$raw" =~ ^[A-Za-z0-9]+(,[A-Za-z0-9]+)*$ ]] || return 1
   word="$(printf '%s' "$raw" | LC_ALL=C tr 'A-Z' 'a-z')"
   if [[ "$off_modes" == *" $word "* || "$on_modes" == *" $word "* ]]; then return 0; fi
@@ -119,6 +130,7 @@ while [[ $# -gt 0 ]]; do
     --data) needs_value "$@"; data_dir="$2"; shift 2 ;;
     --live-data) live_data=1; shift ;;
     --engine) needs_value "$@"; engine="$2"; shift 2 ;;
+    --keychain-in-memory) keychain_in_memory=1; shift ;;
     --build) force_build=1; shift ;;
     --no-build) no_build=1; shift ;;
     --nocache) nocache=1; shift ;;
@@ -133,6 +145,9 @@ if [[ $force_build -eq 1 && $no_build -eq 1 ]]; then
 fi
 if [[ $trace_file_from_trace -eq 1 && $trace_file_explicit -eq 1 ]]; then
   fail "pass either --trace <path> or --trace-file <path>, not both"
+fi
+if [[ $live_data -eq 1 && $keychain_in_memory -eq 1 ]]; then
+  fail "--keychain-in-memory cannot be combined with --live-data"
 fi
 
 case "$engine" in
@@ -238,7 +253,7 @@ if [[ $live_data -eq 0 && -n "$data_dir" ]]; then
       fail "--data $data_dir is in the owner's data $owners: pass --live-data instead, and only when the owner asks"
     fi
   done
-  for made in "$data_dir/run" "$data_dir/run/engine.sock"; do
+  for made in "$data_dir/run" "$data_dir/run/engine.sock" "$data_dir/h"; do
     [[ ! -L "$made" ]] ||
       fail "--data $data_dir holds a symbolic link at ${made#"$data_dir/"}, to $(readlink -- "$made"): give a folder the engine made, or a new one"
   done
@@ -251,8 +266,13 @@ byte_length() {
 }
 
 check_socket() {
-  local socket="$1$socket_name"
-  local length
+  local dir="$1"
+  local dir_len socket length
+  dir_len="$(byte_length "$dir")"
+  if [[ "$engine" == "local" && $dir_len -gt $helper_data_dir_max ]]; then
+    fail "data directory $dir is $dir_len bytes (> $helper_data_dir_max required for helper sockets <data>/h/<16-hex>.sock <= $socket_path_max): give a shorter --data"
+  fi
+  socket="$dir$socket_name"
   length="$(byte_length "$socket")"
   if [[ $length -gt $socket_path_max ]]; then
     fail "the engine's socket $socket would be $length bytes, longer than $socket_path_max: give a shorter --data"
@@ -260,11 +280,65 @@ check_socket() {
 }
 if [[ -n "$data_dir" ]]; then check_socket "$data_dir"; fi
 
+main_checkout_dir() {
+  local common=""
+  if common="$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" && [[ -n "$common" ]]; then
+    dirname -- "$common"
+    return 0
+  fi
+  return 1
+}
+
 engine_program() {
-  local name="$1" candidate
+  local name="$1" candidate main_dir=""
   for candidate in "$app/.zig-out/bin/$name" "$repo/engine/zig-out/bin/$name"; do
     if [[ -x "$candidate" ]]; then
       echo "$candidate"
+      return 0
+    fi
+  done
+  if main_dir="$(main_checkout_dir)" && [[ "$main_dir" != "$repo" && -x "$main_dir/app/.zig-out/bin/$name" ]]; then
+    echo "$main_dir/app/.zig-out/bin/$name"
+    return 0
+  fi
+  return 1
+}
+
+vm_out_complete() {
+  [[ -f "$1/Image" && -f "$1/libkrun.dylib" && -x "$1/gvproxy" ]]
+}
+
+resolve_vm_out() {
+  local own="$app/.vm-out" main_dir=""
+  if ! vm_out_complete "$own" && main_dir="$(main_checkout_dir)"; then
+    if [[ "$main_dir/app/.vm-out" != "$own" ]] && vm_out_complete "$main_dir/app/.vm-out"; then
+      printf '%s\n' "$main_dir/app/.vm-out"
+      return 0
+    fi
+  fi
+  printf '%s\n' "$own"
+}
+
+resolve_node() {
+  if [[ -n "${NODE:-}" ]]; then
+    if [[ -x "$NODE" && ! -d "$NODE" ]]; then
+      printf '%s\n' "$NODE"
+      return 0
+    fi
+    if command -v "$NODE" >/dev/null 2>&1; then
+      command -v "$NODE"
+      return 0
+    fi
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    command -v node
+    return 0
+  fi
+  local candidate
+  for candidate in "$HOME/.local/bin/node" /opt/homebrew/bin/node /usr/local/bin/node; do
+    if [[ -x "$candidate" && ! -d "$candidate" ]]; then
+      printf '%s\n' "$candidate"
       return 0
     fi
   done
@@ -285,6 +359,23 @@ build_mock_engine() {
   ) >&2
 }
 
+vm_kernel=""
+vm_libkrun=""
+vm_gvproxy=""
+if [[ "$engine" == "local" ]]; then
+  vm_out="$(resolve_vm_out)"
+  vm_kernel="${RAVINE_KERNEL:-$vm_out/Image}"
+  vm_libkrun="${RAVINE_LIBKRUN:-$vm_out/libkrun.dylib}"
+  vm_gvproxy="${RAVINE_GVPROXY:-$vm_out/gvproxy}"
+  missing_assets=()
+  [[ -f "$vm_kernel" ]] || missing_assets+=("Image ($vm_kernel)")
+  [[ -f "$vm_libkrun" ]] || missing_assets+=("libkrun.dylib ($vm_libkrun)")
+  [[ -x "$vm_gvproxy" ]] || missing_assets+=("gvproxy ($vm_gvproxy)")
+  if [[ ${#missing_assets[@]} -gt 0 ]]; then
+    fail "VM runtime assets missing (${missing_assets[*]}): run vm/stage.sh first, or pass --engine mock"
+  fi
+fi
+
 need_app_build=0
 need_mock_build=0
 need_local_build=0
@@ -295,7 +386,9 @@ if [[ $force_build -eq 1 ]]; then
 elif [[ $no_build -eq 0 ]]; then
   if [[ ! -x "$app_exe" ]]; then need_app_build=1; fi
   if [[ "$engine" == "mock" ]] && ! engine_program ravine-e2e-engine >/dev/null 2>&1; then need_mock_build=1; fi
-  if [[ "$engine" == "local" ]] && ! engine_program ravine-engine >/dev/null 2>&1; then need_local_build=1; fi
+  if [[ "$engine" == "local" ]] && { ! engine_program ravine-engine >/dev/null 2>&1 || ! engine_program ravine-helper >/dev/null 2>&1; }; then
+    need_local_build=1
+  fi
 fi
 
 if [[ $need_local_build -eq 1 ]]; then
@@ -317,6 +410,7 @@ if [[ -f "$bundle/Contents/Info.plist" ]]; then
 fi
 
 engine_exe=""
+helper_exe=""
 case "$engine" in
   mock)
     engine_exe="$(engine_program ravine-e2e-engine)" ||
@@ -325,7 +419,13 @@ case "$engine" in
     ;;
   local)
     engine_exe="$(engine_program ravine-engine)" ||
-      fail "ravine-engine is not built: run app/Scripts/build-engine-lib.sh, or pass --build"
+      fail "ravine-engine is not built: run app/Scripts/build-engine-lib.sh safe, or pass --build"
+    if [[ -n "${RAVINE_HELPER_BIN:-}" && -x "${RAVINE_HELPER_BIN}" ]]; then
+      helper_exe="$RAVINE_HELPER_BIN"
+    else
+      helper_exe="$(engine_program ravine-helper)" ||
+        fail "ravine-helper is not built (required for --engine local real VMs): run app/Scripts/build-engine-lib.sh safe first, or pass --engine mock"
+    fi
     ready_marker="ravine-engine: running, data at "
     ;;
 esac
@@ -343,23 +443,90 @@ if [[ -n "$trace_file" ]]; then
 fi
 
 base="/private/tmp"
+max_base_len=59
+if [[ "$engine" == "local" ]]; then max_base_len=50; fi
 if [[ -n "${ATELIER_TMP:-}" && -d "$ATELIER_TMP" ]]; then
   atelier_tmp="$(cd -- "$ATELIER_TMP" && pwd -P)"
   in_owners=0
   for owners in "${owners_dirs[@]}"; do
     if within "$atelier_tmp" "$owners"; then in_owners=1; fi
   done
-  if [[ $in_owners -eq 0 && $(byte_length "$atelier_tmp") -lt 59 ]]; then base="$atelier_tmp"; fi
+  if [[ $in_owners -eq 0 && $(byte_length "$atelier_tmp") -lt $max_base_len ]]; then base="$atelier_tmp"; fi
 fi
 run_dir="$(mktemp -d "$base/ravine-blood-traced-XXXXXX")"
+chmod 700 "$run_dir"
 run_dir="$(cd -- "$run_dir" && pwd -P)"
 
 if [[ -z "$data_dir" ]]; then
   data_dir="$run_dir/d"
+  (umask 077 && mkdir -p -- "$data_dir")
   check_socket "$data_dir"
 fi
 
 if [[ -z "$trace_file" ]]; then trace_file="$run_dir/trace.jsonl"; fi
+events_file="$(dirname -- "$trace_file")/trace.events.jsonl"
+
+session_id="$(basename -- "$run_dir")"
+started_at="$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")"
+node_bin="$(resolve_node || true)"
+
+write_traced_session() {
+  local phase="$1" exit_code="${2:-}"
+  [[ -n "$node_bin" ]] || return 0
+  "$node_bin" - "$here/lib/dev-session.mjs" "$session_traced_file" "$phase" "$session_id" \
+    "$repo" "$script_self" "$$" "$started_at" \
+    "${app_pid:-}" "$bundle_id" "$bundle" \
+    "$engine" "${engine_pid:-}" \
+    "$data_dir" "$live_data" "$run_dir" "$trace_file" "$events_file" \
+    "${app_log:-}" "${engine_log:-}" "$exit_code" <<'EOF'
+import { pathToFileURL } from 'node:url';
+
+const [
+  libPath, sessionPath, phase, sessionId,
+  repo, scriptSelf, orchPidRaw, startedAt,
+  appPidRaw, bundleId, bundlePath,
+  engineArg, enginePidRaw,
+  dataDir, liveDataRaw, runDir, traceFile, eventsFile,
+  appLog, engineLog, exitCodeRaw,
+] = process.argv.slice(2);
+
+const mod = await import(pathToFileURL(libPath).href);
+const toPid = (s) => {
+  const n = Number.parseInt(s, 10);
+  return Number.isInteger(n) && n > 0 ? n : null;
+};
+const engineKind = engineArg === 'local' ? 'vm' : engineArg;
+const ended = phase === 'ended';
+const exitCode = exitCodeRaw !== '' && Number.isInteger(Number.parseInt(exitCodeRaw, 10))
+  ? Number.parseInt(exitCodeRaw, 10)
+  : null;
+
+const rec = mod.createSessionRecord({
+  id: sessionId,
+  kind: 'launch-traced',
+  phase,
+  checkout: mod.realpathNearest(repo),
+  git_sha: mod.gitHeadSha(repo),
+  started_at: startedAt,
+  ended_at: ended ? new Date().toISOString() : null,
+  exit: ended ? { code: exitCode, signal: null } : null,
+  orchestrator: { pid: toPid(orchPidRaw), script_sha: mod.scriptSha256(scriptSelf) },
+  app: { pid: ended ? null : toPid(appPidRaw), bundle_id: bundleId, bundle: bundlePath },
+  engine: { kind: engineKind, pid: ended ? null : toPid(enginePidRaw), key: null },
+  data_dir: dataDir,
+  live_data: liveDataRaw === '1',
+  run_dir: runDir,
+  trace_file: traceFile,
+  events_file: eventsFile,
+  app_log: appLog || null,
+  engine_log: engineLog || null,
+  build_log: null,
+  dev_log: null,
+  ctl_sock: null,
+});
+mod.writeSessionAtomic(sessionPath, rec);
+EOF
+}
 
 app_pid=""
 engine_pid=""
@@ -383,9 +550,26 @@ trap 'exit 143' TERM
 engine_log=""
 if [[ -n "$engine_exe" ]]; then
   engine_log="$run_dir/engine.log"
-  : >"$engine_log"
+  (umask 077 && : >"$engine_log")
   engine_args=(--data "$data_dir")
-  if [[ "$engine" == "local" && $live_data -eq 0 ]]; then engine_args+=(--keychain-in-memory); fi
+  if [[ "$engine" == "local" ]]; then
+    base_disk="${RAVINE_BASE_DISK:-$data_dir/base/disk.raw}"
+    engine_args+=(
+      --driver helper
+      --helper "$helper_exe"
+      --base-disk "$base_disk"
+      --kernel "$vm_kernel"
+      --libkrun "$vm_libkrun"
+      --gvproxy "$vm_gvproxy"
+    )
+    if [[ $live_data -eq 0 ]]; then
+      if [[ $keychain_in_memory -eq 1 ]]; then
+        engine_args+=(--keychain-in-memory)
+      else
+        engine_args+=(--keychain-file)
+      fi
+    fi
+  fi
   if [[ $wait_app -eq 1 ]]; then
     env -u RAVINE_DATA "$engine_exe" "${engine_args[@]}" </dev/null >"$engine_log" 2>&1 &
   else
@@ -415,6 +599,7 @@ if [[ -n "$engine_exe" ]]; then
 fi
 
 app_log="$run_dir/app.log"
+(umask 077 && : >"$app_log")
 app_env=(
   "RAVINE_DATA=$data_dir"
   "RAVINE_TRACE=$trace_mode"
@@ -443,6 +628,8 @@ if ! kill -0 "$app_pid" 2>/dev/null; then
 fi
 launched=1
 
+write_traced_session ready ""
+
 stop_cmd="kill $app_pid"
 if [[ -n "$engine_pid" ]]; then stop_cmd="$stop_cmd $engine_pid"; fi
 
@@ -454,6 +641,8 @@ echo "run_dir=$run_dir"
 echo "data_dir=$data_dir"
 echo "trace_mode=$trace_mode"
 echo "trace_file=$trace_file"
+echo "events_file=$events_file"
+echo "session_file=$session_traced_file"
 echo "nocache=$nocache"
 echo "app_log=$app_log"
 if [[ -n "$engine_log" ]]; then echo "engine_log=$engine_log"; fi
@@ -467,5 +656,6 @@ if [[ $wait_app -eq 1 ]]; then
   app_pid=""
   stop_started
   engine_pid=""
+  write_traced_session ended "$app_status"
   exit "$app_status"
 fi

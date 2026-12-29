@@ -975,10 +975,16 @@ priv fn render_one(
     })
 }
 
+priv fn screen_matches_filter(slug: str, filter: str) -> bool {
+    if filter.is_empty() { return true }
+    slug.contains(filter)
+}
+
 pub fn run() -> u8 needs { ui.WindowHost, ravine.presenter.MacShellApi, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let out_dir = std.sys.Env.var("RAVINE_VISUAL_OUT_DIR") ?? ""
     let fonts_dir = std.sys.Env.var("RAVINE_VISUAL_FONTS_DIR") ?? ""
     let report_path = std.sys.Env.var("RAVINE_VISUAL_REPORT_PATH") ?? ""
+    let screen_filter = std.sys.Env.var("RAVINE_VISUAL_SCREEN_FILTER") ?? ""
     if out_dir.is_empty() || fonts_dir.is_empty() {
         std.sys.Stdio.eprintln("visual_golden: RAVINE_VISUAL_OUT_DIR and RAVINE_VISUAL_FONTS_DIR are required")
         return 2u8
@@ -997,8 +1003,11 @@ pub fn run() -> u8 needs { ui.WindowHost, ravine.presenter.MacShellApi, std.sys.
     let appearances: [ravine.theme.Appearance; 2] = [.Dark, .Light]
     let lines = ""
     let failures: u64 = 0u64
+    let matched: u64 = 0u64
 
     for screen in screens {
+        if !screen_matches_filter(screen.slug(), screen_filter) { continue }
+        matched += 1u64
         for appearance in appearances {
             match render_one(screen, appearance, out_dir, fonts_dir) {
                 .Ok(rep) => {
@@ -1012,6 +1021,11 @@ pub fn run() -> u8 needs { ui.WindowHost, ravine.presenter.MacShellApi, std.sys.
                 }
             }
         }
+    }
+
+    if matched == 0u64 {
+        std.sys.Stdio.eprintln("visual_golden: RAVINE_VISUAL_SCREEN_FILTER='$screen_filter' matched 0 screens")
+        return 2u8
     }
 
     if !report_path.is_empty() {

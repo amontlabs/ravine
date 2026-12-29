@@ -9,7 +9,8 @@
 # grid and 16-bin luminance histogram against `ui-blood/e2e/visual_baseline.json` (or updates
 # it with `--update-baseline`), and writes `<out-dir>/manifest.json`.
 #
-#   ui-blood/Scripts/visual-regression.sh [--out-dir <dir>] [--blood <path>] [--update-baseline] [--baseline <path>]
+#   ui-blood/Scripts/visual-regression.sh [--out-dir <dir>] [--blood <path>] [--screen <slug>]
+#                                         [--update-baseline] [--baseline <path>]
 set -euo pipefail
 unset CDPATH
 
@@ -23,12 +24,13 @@ die() {
 }
 
 usage() {
-  echo "usage: ui-blood/Scripts/visual-regression.sh [--out-dir <dir>] [--blood <path>] [--update-baseline] [--baseline <path>]" >&2
+  echo "usage: ui-blood/Scripts/visual-regression.sh [--out-dir <dir>] [--blood <path>] [--screen <slug>] [--update-baseline] [--baseline <path>]" >&2
   exit 2
 }
 
 out_dir=""
 blood_opt="${BLOOD:-}"
+screen_filter=""
 update_baseline=0
 baseline_path="$ui_blood/e2e/visual_baseline.json"
 while [ $# -gt 0 ]; do
@@ -41,6 +43,11 @@ while [ $# -gt 0 ]; do
     --blood)
       [ $# -ge 2 ] || usage
       blood_opt=$2
+      shift 2
+      ;;
+    --screen)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage
+      screen_filter=$2
       shift 2
       ;;
     --update-baseline)
@@ -62,7 +69,34 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$update_baseline" -eq 1 ] && [ -n "$screen_filter" ]; then
+  echo "visual-regression.sh: --update-baseline cannot be combined with --screen (full 36-frame run is required to update baseline)" >&2
+  exit 2
+fi
+
 [ "$(uname -s)" = "Darwin" ] || die "headless Metal visual regression requires macOS (Darwin)"
+
+# A caller's output directory may contain other numbered images.
+all_screens=(
+  01-overview 02-workspace-record 03-workspace-diff 04-workspace-network
+  05-workspace-traffic 06-jumpto 07-boundary-dock 08-secrets-dock 09-new-computer
+  10-deck 11-extensions-inspector 12-servers-wizard 13-settings 14-quit-confirm
+  15-switcher 16-import-panel 17-disconnected-empty 18-error-waiting-ask
+)
+if [ -n "$screen_filter" ]; then
+  screens=()
+  for screen in "${all_screens[@]}"; do
+    if [[ "$screen" == *"$screen_filter"* ]]; then
+      screens+=("$screen")
+    fi
+  done
+  if [ "${#screens[@]}" -eq 0 ]; then
+    echo "visual-regression.sh: --screen '$screen_filter' matched 0 screens; valid screens: ${all_screens[*]}" >&2
+    exit 2
+  fi
+else
+  screens=("${all_screens[@]}")
+fi
 
 if [ -z "$out_dir" ]; then
   out_dir="$(mktemp -d "${TMPDIR:-/tmp}/ravine-visual-regression.XXXXXX")"
@@ -72,13 +106,6 @@ mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd -P)"
 echo "out_dir=$out_dir"
 
-# A caller's output directory may contain other numbered images.
-screens=(
-  01-overview 02-workspace-record 03-workspace-diff 04-workspace-network
-  05-workspace-traffic 06-jumpto 07-boundary-dock 08-secrets-dock 09-new-computer
-  10-deck 11-extensions-inspector 12-servers-wizard 13-settings 14-quit-confirm
-  15-switcher 16-import-panel 17-disconnected-empty 18-error-waiting-ask
-)
 rm -f "$out_dir/manifest.json"
 for screen in "${screens[@]}"; do
   rm -f "$out_dir/$screen-dark.png" "$out_dir/$screen-light.png"
@@ -191,10 +218,17 @@ bin="$work/visual_golden"
 )
 
 report_jsonl="$work/blood-frames.jsonl"
-echo "visual-regression: rendering 36 2x Retina frames (18 screens x Dark/Light) -> $out_dir"
+expected_frames=$((${#screens[@]} * 2))
+total_baseline_frames=$((${#all_screens[@]} * 2))
+if [ -n "$screen_filter" ]; then
+  echo "visual-regression: rendering $expected_frames 2x Retina frames (${#screens[@]} screen(s) matching '$screen_filter' x Dark/Light) -> $out_dir"
+else
+  echo "visual-regression: rendering $expected_frames 2x Retina frames (${#screens[@]} screens x Dark/Light) -> $out_dir"
+fi
 RAVINE_VISUAL_OUT_DIR="$out_dir" \
 RAVINE_VISUAL_FONTS_DIR="$fonts_dir" \
 RAVINE_VISUAL_REPORT_PATH="$report_jsonl" \
+RAVINE_VISUAL_SCREEN_FILTER="$screen_filter" \
   "$bin"
 
 node_bin="$(command -v node || true)"
@@ -204,14 +238,16 @@ fi
 [ -n "$node_bin" ] || die "node not found on PATH or $HOME/.local/bin/node"
 
 echo "visual-regression: verifying decoded PNG invariants, golden baseline & writing manifest.json..."
-"$node_bin" - "$out_dir" "$report_jsonl" "$baseline_path" "$update_baseline" "${screens[@]}" <<'EOF'
+"$node_bin" - "$out_dir" "$report_jsonl" "$baseline_path" "$update_baseline" "$screen_filter" "$total_baseline_frames" "${screens[@]}" <<'EOF'
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { inflateSync } from 'node:zlib';
 
-const [outDir, reportPath, baselinePath, updateBaselineArg, ...screens] = process.argv.slice(2);
+const [outDir, reportPath, baselinePath, updateBaselineArg, screenFilter, totalBaselineFramesArg, ...screens] = process.argv.slice(2);
 const updateBaseline = updateBaselineArg === '1';
+const isFiltered = Boolean(screenFilter);
+const TOTAL_BASELINE_FRAMES = Number.parseInt(totalBaselineFramesArg, 10);
 const EXPECTED_SCREENS = screens.length;
 const EXPECTED_FRAMES = EXPECTED_SCREENS * 2;
 const GRID_COLS = 16;
@@ -682,7 +718,7 @@ if (updateBaseline) {
     const baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
     if (baseline.schema_version !== 2 || baseline.grid_cols !== GRID_COLS || baseline.grid_rows !== GRID_ROWS
         || baseline.hist_bins !== HIST_BINS || baseline.edge_threshold !== EDGE_GRADIENT_THRESHOLD
-        || !Array.isArray(baseline.frames) || baseline.frames.length !== EXPECTED_FRAMES) {
+        || !Array.isArray(baseline.frames) || baseline.frames.length !== TOTAL_BASELINE_FRAMES) {
       errors.push(`incompatible baseline schema in ${baselinePath}`);
     } else {
       const baseById = new Map(baseline.frames.map((b) => [b.id, b]));
@@ -701,8 +737,10 @@ if (updateBaseline) {
           errors.push(`${f.id} [baseline mismatch]: ${cmp.diffs.join(', ')}`);
         }
       }
-      for (const leftoverId of baseById.keys()) {
-        errors.push(`baseline frame ${leftoverId} was not rendered`);
+      if (!isFiltered) {
+        for (const leftoverId of baseById.keys()) {
+          errors.push(`baseline frame ${leftoverId} was not rendered`);
+        }
       }
     }
   }
@@ -713,6 +751,7 @@ const manifest = {
   renderer: 'blood-metal-headless-2x',
   baseline_mode: baselineMode,
   baseline_path: baselinePath,
+  screen_filter: screenFilter || null,
   screens: byScreen.size,
   frames_total: frames.length,
   frames_passed: frames.filter((f) => f.verdict === 'pass').length,
