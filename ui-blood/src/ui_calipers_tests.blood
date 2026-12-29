@@ -90,10 +90,11 @@ priv struct CaliperApp {
     ssh: str
     toasts: Vec<ravine.toasts.Toast>
     meta: ravine.presenter.FeedMeta = ravine.presenter.FeedMeta { lines: 5 }
+    tz: ravine.presenter.TzMap = ravine.presenter.TzMap {}
 }
 
-priv fn make_look(appearance: ravine.theme.Appearance) -> ravine.parts.Look {
-    ravine.parts.Look { italic_face: LEANING, ..ravine.parts.Look.of(appearance) }
+priv fn make_look(appearance: ravine.theme.Appearance, tz: ravine.presenter.TzMap) -> ravine.parts.Look {
+    ravine.parts.Look { italic_face: LEANING, tz: tz.clone(), ..ravine.parts.Look.of(appearance) }
 }
 
 priv fn build_sample_records() -> (ravine.presenter.RecordRows, ravine.workspace.Inspected) {
@@ -293,7 +294,7 @@ priv fn CaliperApp.workspace_data(app: CaliperApp) -> ravine.workspace.Workspace
         actions: app.engines[0].actions, meta: app.meta, chamber: app.chamber
         bench: app.bench, columns: app.columns, window: app.window, inspected: .Some(app.inspected)
         diff: app.diff, diff_gaps: app.diff_gaps, since: .None, hosts: app.totals, exchanges: app.exchanges, panels: app.panels
-        ssh: app.ssh, screen: app.workspace
+        ssh: app.ssh, screen: app.workspace, tz: app.tz.clone()
     }
 }
 
@@ -374,7 +375,7 @@ priv fn draw_caliper_extensions(app: CaliperApp, look: ravine.parts.Look, mut v:
 }
 
 priv fn draw_app(app: CaliperApp, mut v: ui.View<Msg>) {
-    let look = make_look(app.s.appearance())
+    let look = make_look(app.s.appearance(), app.tz)
     if app.surface == .Deck {
         ravine.chrome.draw_deck_window(mut v, app.s, app.chrome(), look) { move e => .Chrome(e) }
         return
@@ -729,9 +730,23 @@ test "every control of the lens bar fits at 960 by 620 beside the Boundary dock,
 }
 
 test "Exp 8b-4: warm frames prove @budget(max_heap_allocs: 0, max_buffer_copies: 0) across Overview, Workspace, Docks, and Chrome" {
+    // Include a populated multi-transition DST TzMap (America/New_York EST/EDT) to prove warm-frame
+    // local clock lookups allocate 0 bytes on the heap even with historical DST rules active.
+    let dst_tz = ravine.presenter.TzMap {
+        has_rules: true, before_s: -18_000, count: 4
+        at_s: [1_710_054_000, 1_730_613_600, 1_741_503_600, 1_762_063_200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        after_s: [-14_400, -18_000, -14_400, -18_000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+    let rec_dst = workspace_app(.Dark, .Record, .None)
+    rec_dst.tz = dst_tz.clone()
+    let traf_dst = workspace_app(.Dark, .Traffic, .None)
+    traf_dst.tz = dst_tz.clone()
+    let ov_dst = CaliperApp.new(.Dark)
+    ov_dst.tz = dst_tz
     let screens: Vec<CaliperApp> = [
-        CaliperApp.new(.Dark)
-        workspace_app(.Dark, .Record, .None)
+        ov_dst
+        rec_dst
+        traf_dst
         workspace_app(.Dark, .Record, .Some(.Boundary))
         workspace_app(.Dark, .Record, .Some(.Secrets { over_boundary: false }))
         deck_app(.Dark)
@@ -749,4 +764,48 @@ test "Exp 8b-4: warm frames prove @budget(max_heap_allocs: 0, max_buffer_copies:
         warm_frames_zero_copy(mut w, app, mut shell)
         assert shell.presented == before + 8u64
     }
+}
+
+test "Exp 8b-5: 960x620 narrow Workspace Record with long refused host and Traffic with Inspector pass strict layout lint" {
+    let ft = ui.TestText.default_fractional()
+    let long_host_line = ravine.presenter.RecordLine {
+        seq: 99, row: .Some(ravine.presenter.RecordRow {
+            seq: 99, time_ns: T0 + 26 * MINUTE, shown: .Fact, query: .HostReached, outcome: .Some(.Refused)
+        })
+        raw: "{\"kind\":\"host_reached\",\"host\":\"very-long-subdomain-of-telemetry.collector.us-east-1.example.com\",\"outcome\":\"refused\",\"rule\":\"unlisted-hosts-deny-all\",\"denied\":true}"
+    }
+    let rec = workspace_app(.Dark, .Record, .None)
+    rec.size = ui.Size { w: 960.0, h: 620.0 }
+    let _ = ravine.state.reduce(mut rec.s, .Resized(ui.WindowInfo { w: 960.0, h: 620.0, scale: 2.0, focused: true }))
+    let _ = ravine.state.reduce(mut rec.s, .ToggleInspector)
+    let _ = ravine.state.reduce(mut rec.s, .Select(.Some(ravine.state.LineSelection.at(99))))
+    let rows = ravine.presenter.RecordRows {
+        rows: [long_host_line], has_more: false, is_read: true, code: 0, held: 1
+        may_lack_lines: false, total_lines: 1, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }
+    rec.window = ravine.workspace.Window.of(0, 1, rows, 0)
+    assert audit_screen(rec, ui.OutlineText {}, true) == ""
+    assert audit_screen(rec, ft, true) == ""
+
+    let traf = workspace_app(.Dark, .Traffic, .None)
+    traf.size = ui.Size { w: 960.0, h: 620.0 }
+    let _ = ravine.state.reduce(mut traf.s, .Resized(ui.WindowInfo { w: 960.0, h: 620.0, scale: 2.0, focused: true }))
+    if !traf.s.shows_inspector() { let _ = ravine.state.reduce(mut traf.s, .ToggleInspector) }
+    assert traf.s.shows_inspector()
+    traf.exchanges = [
+        ravine.workspace.Exchange {
+            call: "112·2", seq: 20, time_ns: T0 + 25 * MINUTE, model: "claude-opus-4-6"
+            status: "200", reply_text: "reply 200", request_label: "request 112·2"
+            req_time_display: "18:38:20", unread: "not read in full", tools: 0
+            metric: "5.1K in · 640 out"
+        }
+        ravine.workspace.Exchange {
+            call: "14·1", seq: 10, time_ns: T0 + 24 * MINUTE, model: "claude-sonnet-4-6"
+            status: "200", reply_text: "reply 200", request_label: "request 14·1"
+            req_time_display: "18:37:20", unread: "", tools: 2
+            metric: "1.2K in · 410 out · 420 ms"
+        }
+    ]
+    assert audit_screen(traf, ui.OutlineText {}, true) == ""
+    assert audit_screen(traf, ft, true) == ""
 }

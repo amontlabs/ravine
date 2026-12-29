@@ -1028,34 +1028,11 @@ uint32_t ravine_mac_configure_deck(uint64_t host) {
 // Historical local UTC offset (seconds east of UTC) at a specific Unix epoch second, using POSIX
 // `localtime_r` so timestamps across DST transitions format with their own historical offset rather
 // than reusing today's offset.
-uint64_t ravine_mac_format_local_time(int64_t ns, uint32_t with_millis, uint8_t *out, size_t cap);
-
 int64_t ravine_mac_utc_offset_at(int64_t epoch_s) {
     time_t secs = (time_t)epoch_s;
     struct tm broken;
     if (!localtime_r(&secs, &broken)) return 0;
     return (int64_t)broken.tm_gmtoff;
-}
-
-uint64_t ravine_mac_format_local_time(int64_t ns, uint32_t with_millis, uint8_t *out, size_t cap) {
-    const int64_t NS_PER_SEC = 1000000000LL;
-    int64_t secs = ns / NS_PER_SEC;
-    int64_t rem = ns % NS_PER_SEC;
-    if (rem < 0) { rem += NS_PER_SEC; secs -= 1; }
-    time_t t = (time_t)secs;
-    struct tm broken;
-    if (!localtime_r(&t, &broken)) return 0;
-    char buf[16];
-    int len = 0;
-    if (with_millis) {
-        int ms = (int)(rem / 1000000LL);
-        len = snprintf(buf, sizeof buf, "%02d:%02d:%02d.%03d", broken.tm_hour, broken.tm_min, broken.tm_sec, ms);
-    } else {
-        len = snprintf(buf, sizeof buf, "%02d:%02d:%02d", broken.tm_hour, broken.tm_min, broken.tm_sec);
-    }
-    if (len <= 0 || !out || (size_t)len > cap) return 0;
-    memcpy(out, buf, (size_t)len);
-    return (uint64_t)len;
 }
 
 int64_t ravine_mac_clock(int64_t *utc_offset_s) {
@@ -1229,17 +1206,33 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
             g_launched_engine = box;
             os_unfair_lock_unlock(&g_engine_lock);
 
-            void (^reap)(void) = ^{
+            __block void (^reap_retry)(int) = nil;
+            reap_retry = ^(int left) {
                 dispatch_source_t src = nil;
                 os_unfair_lock_lock(&g_engine_lock);
-                reap_engine_child_locked(box, &src);
+                bool done = reap_engine_child_locked(box, &src);
                 os_unfair_lock_unlock(&g_engine_lock);
                 if (src) dispatch_source_cancel(src);
+                if (!done && left > 0) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_MSEC), queue, ^{
+                        reap_retry(left - 1);
+                    });
+                } else if (done) {
+                    reap_retry = nil;
+                }
             };
-            dispatch_source_set_event_handler(ended, reap);
+            dispatch_source_set_event_handler(ended, ^{
+                reap_retry(20);
+            });
             dispatch_resume(ended);
             // Reap immediately in case the child exited before the kqueue filter attached.
-            dispatch_async(queue, reap);
+            dispatch_async(queue, ^{
+                dispatch_source_t src = nil;
+                os_unfair_lock_lock(&g_engine_lock);
+                (void)reap_engine_child_locked(box, &src);
+                os_unfair_lock_unlock(&g_engine_lock);
+                if (src) dispatch_source_cancel(src);
+            });
         } else {
             // Fallback without kqueue source: do not expose g_launched_engine so blocking waitpid never races kill().
             dispatch_async(queue, ^{
@@ -1512,6 +1505,7 @@ static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, 
     enum { RUNNING, ASKED_TO_END, KILLED } stage = RUNNING;
     bool has_ended = false, ended_before_stop = false, leader_exit_zero = false;
     bool is_ending = false, stopped_by_app = false, timed_out = false, child_lost = false;
+    bool exit_noticed = false;
 
     // Watch child exit via libdispatch's shared kqueue (0 extra FDs, does NOT reap pid).
     // Writes '\1' to stop_pipe[1] so poll() wakes immediately on exit without polling slices.
@@ -1557,7 +1551,7 @@ static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, 
     }
 
     while (!has_ended || (out_pipe[0] >= 0 && stage == RUNNING)) {
-        if (!has_ended && !proc_src) {
+        if (!has_ended && (!proc_src || exit_noticed)) {
             siginfo_t si = { 0 };
             if (has_exited_info(pid, &si, &child_lost)) {
                 has_ended = true;
@@ -1572,6 +1566,7 @@ static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, 
 
         uint64_t now = awake_ms();
         if (stage == RUNNING && recipe_stop_pending()) {
+            if (ended_before_stop && leader_exit_zero) break;
             stopped_by_app = true;
             stage = ASKED_TO_END;
             kill_at = now + (uint64_t)stop_ms;
@@ -1614,7 +1609,7 @@ static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, 
 
         uint64_t left = deadline - now;
         int wait_ms = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
-        if (!proc_src && wait_ms > RECIPE_POLL_SLICE_MS) wait_ms = RECIPE_POLL_SLICE_MS;
+        if ((!proc_src || (exit_noticed && !has_ended)) && wait_ms > RECIPE_POLL_SLICE_MS) wait_ms = RECIPE_POLL_SLICE_MS;
         if (wait_ms < 1) wait_ms = 1;
 
         struct pollfd on[2];
@@ -1640,6 +1635,7 @@ static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, 
             if (n > 0) {
                 for (ssize_t i = 0; i < n; i++) {
                     if (woke[i] == 1 && !has_ended) {
+                        exit_noticed = true;
                         siginfo_t si = { 0 };
                         if (has_exited_info(pid, &si, &child_lost)) {
                             has_ended = true;
@@ -1699,7 +1695,7 @@ static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, 
         if (!child_lost) {
             while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
         }
-        *out_wstatus = wstatus;
+        *out_wstatus = child_lost ? (1 << 8) : wstatus;
         return RECIPE_ENDED;
     }
 

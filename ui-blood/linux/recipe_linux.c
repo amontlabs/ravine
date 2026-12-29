@@ -486,11 +486,12 @@ static RecipeEnd run_bounded(
 
         uint64_t now = recipe_awake_ms();
         if (stage == RUNNING && recipe_stop_pending()) {
+            if (ended_before_stop && leader_exit_zero) break;
             stopped_by_app = true;
             stage = ASKED_TO_END;
             kill_at = now + (uint64_t)stop_ms;
             deadline = kill_at;
-            (void)kill(-pid, SIGTERM);
+            if (!reaped) (void)kill(-pid, SIGTERM);
             continue;
         }
         if (now >= deadline) {
@@ -641,7 +642,7 @@ static RecipeEnd run_bounded(
         if (!reaped && !child_lost) {
             while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
         }
-        *out_wstatus = wstatus;
+        *out_wstatus = child_lost ? (1 << 8) : wstatus;
         return RECIPE_ENDED;
     }
 

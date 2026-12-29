@@ -1860,6 +1860,15 @@ static void test_preview_protocol_and_lifecycle(void) {
     CHECK(wait_for_file(pid_file, 3000));
     rv_linux_sleep_ms(80);
 
+    /* Reuse with mismatched proxy_port or rotated key must be rejected (parity with macOS H6). */
+    const char *other_key = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    CHECK(ravine_linux_preview_open(1, 7, store, 36, 50000,
+            (const uint8_t *)key, 64, ports, 3, (const uint8_t *)"api", 3,
+            (const uint8_t *)"http://5173.c7.localhost/", 25) == 0);
+    CHECK(ravine_linux_preview_open(1, 7, store, 36, 49999,
+            (const uint8_t *)other_key, 64, ports, 3, (const uint8_t *)"api", 3,
+            (const uint8_t *)"http://5173.c7.localhost/", 25) == 0);
+
     /* Update allowed ports + navigate same preview id, then wait for helper log to flush. */
     ravine_host_preview_allow(1, ports, 3);
     CHECK(ravine_linux_preview_open(1, 7, store, 36, 49999,
@@ -2137,7 +2146,9 @@ static void test_desktop_host_misc(void) {
     snprintf(eng_marker, sizeof eng_marker, "%s/started", dir);
     CHECK(mkdir(eng_data, 0700) == 0);
     char ebody[PATH_MAX * 2];
-    snprintf(ebody, sizeof ebody, "#!/bin/sh\necho \"$*\" > '%s'\necho 'err-line' >&2\nexit 0\n", eng_marker);
+    snprintf(ebody, sizeof ebody,
+        "#!/bin/sh\necho \"$*\" > '%s.tmp' && mv -f '%s.tmp' '%s'\necho 'err-line' >&2\nexit 0\n",
+        eng_marker, eng_marker, eng_marker);
     CHECK(write_file_mode(fake_eng, ebody, 0700));
     setenv("RAVINE_ENGINE_BIN", fake_eng, 1);
 
@@ -2352,7 +2363,9 @@ static void test_audit_regressions(void) {
     snprintf(fake_eng, sizeof fake_eng, "%s/fake-eng-env.sh", dir);
     snprintf(env_dump, sizeof env_dump, "%s/env.txt", dir);
     CHECK(mkdir(eng_data, 0700) == 0);
-    snprintf(hbody, sizeof hbody, "#!/bin/sh\nenv > '%s'\necho 'err-inside' >&2\nexit 0\n", env_dump);
+    snprintf(hbody, sizeof hbody,
+        "#!/bin/sh\nenv > '%s.tmp' && mv -f '%s.tmp' '%s'\necho 'err-inside' >&2\nexit 0\n",
+        env_dump, env_dump, env_dump);
     CHECK(write_file_mode(fake_eng, hbody, 0700));
     setenv("RAVINE_ENGINE_BIN", fake_eng, 1);
     setenv("RAVINE_SECRET_CANARY", "do_not_leak_this", 1);
@@ -2380,7 +2393,9 @@ static void test_audit_regressions(void) {
     snprintf(fresh_forbidden_log, sizeof fresh_forbidden_log, "%s/ravine/engine.log", fresh_data);
     snprintf(fresh_env_dump, sizeof fresh_env_dump, "%s/fresh-env.txt", dir);
     snprintf(fresh_fake_eng, sizeof fresh_fake_eng, "%s/fake-eng-fresh.sh", dir);
-    snprintf(hbody, sizeof hbody, "#!/bin/sh\necho 'fresh-ok' > '%s'\necho 'err-fresh' >&2\nexit 0\n", fresh_env_dump);
+    snprintf(hbody, sizeof hbody,
+        "#!/bin/sh\necho 'fresh-ok' > '%s.tmp' && mv -f '%s.tmp' '%s'\necho 'err-fresh' >&2\nexit 0\n",
+        fresh_env_dump, fresh_env_dump, fresh_env_dump);
     CHECK(write_file_mode(fresh_fake_eng, hbody, 0700));
     setenv("RAVINE_ENGINE_BIN", fresh_fake_eng, 1);
     setenv("XDG_STATE_HOME", fresh_state, 1);
@@ -4218,7 +4233,8 @@ static void test_dst_utc_offset_at(void) {
     char saved[128] = { 0 };
     if (prev_tz) snprintf(saved, sizeof saved, "%s", prev_tz);
 
-    setenv("TZ", "America/New_York", 1);
+    /* POSIX TZ rule for US Eastern (EST5EDT,M3.2.0/2,M11.1.0/2) works even on minimal containers without tzdata. */
+    setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2", 1);
     tzset();
     /* 2026-01-15 12:00:00 UTC (EST = -18000s) vs 2026-07-15 12:00:00 UTC (EDT = -14400s). */
     CHECK(ravine_linux_utc_offset_at(1768478400LL) == -18000);
@@ -4228,13 +4244,41 @@ static void test_dst_utc_offset_at(void) {
     CHECK(ravine_host_utc_offset_at(1793512799LL) == -14400);
     CHECK(ravine_host_utc_offset_at(1793512800LL) == -18000);
 
-    setenv("TZ", "UTC", 1);
+    setenv("TZ", "UTC0", 1);
     tzset();
     CHECK(ravine_linux_utc_offset_at(0) == 0);
 
     if (prev_tz) setenv("TZ", saved, 1);
     else unsetenv("TZ");
     tzset();
+
+    /* Finding B regression: inherited SIGCHLD == SIG_IGN must fail closed on non-zero recipe exit. */
+    char tmp_tpl[] = "/tmp/ravine-r3-chld-XXXXXX";
+    char *tdir = mkdtemp(tmp_tpl);
+    CHECK(tdir != NULL);
+    if (tdir) {
+        char fscript[PATH_MAX];
+        snprintf(fscript, sizeof fscript, "%s/fail7.sh", tdir);
+        CHECK(write_file_mode(fscript, "#!/bin/sh\nexit 7\n", 0700));
+        setenv("RAVINE_CLI_BIN", fscript, 1);
+        drain_events();
+        struct sigaction prev_chld = { 0 }, ign_chld = { 0 };
+        ign_chld.sa_handler = SIG_IGN;
+        CHECK(sigaction(SIGCHLD, &ign_chld, &prev_chld) == 0);
+        CHECK(ravine_linux_run_recipe(
+            (const uint8_t *)fscript, strlen(fscript),
+            (const uint8_t *)tdir, strlen(tdir),
+            (const uint8_t *)"dev", 3,
+            (const uint8_t *)"", 0,
+            (const uint8_t *)"box", 3,
+            (const uint8_t *)"isolated", 8) == 1);
+        uint64_t arg = 99;
+        CHECK(wait_for_event(RAVINE_LINUX_RECIPE_DONE, &arg, 5000) && arg == 0);
+        CHECK(ravine_linux_recipe_is_running() == 0);
+        CHECK(sigaction(SIGCHLD, &prev_chld, NULL) == 0);
+        unsetenv("RAVINE_CLI_BIN");
+        rm_rf(tdir);
+    }
 }
 
 int main(int argc, char **argv) {

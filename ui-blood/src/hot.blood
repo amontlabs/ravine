@@ -867,9 +867,11 @@ priv fn apply_decoded_state(move decoded: DecodedState, mut app: ravine.app.App)
     app.s.uninstalling = decoded.uninstalling
     app.links.uninstalling = if decoded.uninstalling { decoded.uninstalling_host } else { .None }
     let faces = (app.look.text_face, app.look.label_face, app.look.mono_face, app.look.italic_face)
+    let saved_tz = app.look.tz.clone()
     app.look = ravine.parts.Look {
         materials: app.look.materials, reduce_motion: app.s.reduced_motion
         text_face: faces.0, label_face: faces.1, mono_face: faces.2, italic_face: faces.3
+        tz: move saved_tz
         ..ravine.parts.Look.of(app.s.appearance())
     }
 }

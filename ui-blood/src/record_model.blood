@@ -753,6 +753,9 @@ priv fn gap_words(json: std.json.Value) -> (str, str) {
     let kind = field(json, "kind")
     if kind == "disk_gap" || raw_field(json, "reason") is .Some(_) {
         let reason = field(json, "reason")
+        if reason == "written_back" {
+            return ("The computer's disk was left with changes in its log; they were written in place at its start", "")
+        }
         let s = if reason.is_empty() { "Changes on the disk may be missing" } else { "Changes on the disk may be missing: ${plain_code(reason)}" }
         return (s, "")
     }
@@ -1021,8 +1024,15 @@ priv fn control_words(json: std.json.Value) -> (str, bool) {
         "extension_row_removed" => return ("Removed the extension ${escape_display(field(json, "id"))}", false)
         "files_imported" => {
             let dest = if object_field(json, "spec") is .Some(sp) { escape_display(field(sp, "dest")) } else { "" }
-            let okind = if object_field(json, "outcome") is .Some(o) { field(o, "kind") } else { "" }
+            let (okind, odata) = if object_field(json, "outcome") is .Some(o) {
+                (field(o, "kind"), first_of(o, ["data", "reason", "code"]))
+            } else {
+                ("", "")
+            }
             if okind == "done" { return ("Copied from your Mac to ~/$dest", false) }
+            if okind == "outcome_unknown" || (okind == "failed" && odata == "outcome_unknown") {
+                return ("Copy to ~/$dest not known to be in place", true)
+            }
             if okind == "failed" { return ("Copy to ~/$dest placed nothing", true) }
             return ("Copied to ~/$dest", false)
         }
@@ -2137,8 +2147,10 @@ pub fn Window.of(
             continue
         }
         if line.kind() != .Some(.Gap) { continue }
+        let gjson = parsed(line.raw)
+        if field(gjson, "kind") == "disk_gap" && field(gjson, "reason") == "written_back" { continue }
         has_gap = true
-        missing = missing.saturating_add(missing_in(parsed(line.raw)) ?? 0)
+        missing = missing.saturating_add(missing_in(gjson) ?? 0)
     }
     let is_cut = (!has_gap && unreadable_count == 0 && answer.may_lack_lines)
         || answer.disk.has_older
@@ -2922,8 +2934,7 @@ pub fn fact_tool_field(fact: str, key: str) -> Option<str> {
             val_end -= 9
         }
         if name == key {
-            let v = unquoted(fact[pos..val_end].clone())
-            return if v.is_empty() { .None } else { .Some(v) }
+            return .Some(unquoted(fact[pos..val_end].clone()))
         }
         pos = next_after
     }

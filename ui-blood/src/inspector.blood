@@ -912,7 +912,7 @@ priv fn draw_traffic_inspector<Msg>(
     let status: view str = if !ex.status.is_empty() { ex.status } else { "—" }
     let tok_in = if ex.tokens_in is .Some(n) { ravine.parts.grouped(n) } else { "—" }
     let tok_out = if ex.tokens_out is .Some(n) { ravine.parts.grouped(n) } else { "—" }
-    let took = if ex.duration_ms is .Some(ms) { ravine.workspace.time_words(ms) } else if !ex.metric.is_empty() { ex.metric.clone() } else { "—" }
+    let took = if ex.duration_ms is .Some(ms) { ravine.workspace.time_words(ms) } else { "—" }
 
     v.scroll("facts", FACTS_SCROLL_BOX) { mut v =>
         draw_field(mut v, 0, "call", ex.call, .TrafficCall, true, false, data, inks, look, send)

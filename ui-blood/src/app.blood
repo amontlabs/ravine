@@ -284,9 +284,12 @@ priv fn refresh_tz(mut app: App, force: bool) needs { Outside } {
     if !force && app.tz.has_rules && app.clock.utc_offset_s == app.tz_offset_seen {
         return
     }
-    app.tz = ravine.presenter.TzMap.build(app.clock.now_ns) { s => ravine.presenter.MacShellApi.utc_offset_at(s) }
+    let next_tz = ravine.presenter.TzMap.build(app.clock.now_ns) { s => ravine.presenter.MacShellApi.utc_offset_at(s) }
+    let changed = app.tz.has_rules && next_tz != app.tz
+    app.tz = move next_tz
     app.tz_offset_seen = app.clock.utc_offset_s
     app.look.tz = app.tz.clone()
+    if changed { app.shown.window_meta_sig = .None }
 }
 
 pub fn App.chrome(app: App) -> ravine.chrome.ChromeData {

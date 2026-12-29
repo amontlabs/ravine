@@ -938,7 +938,7 @@ priv fn resolve_copy_value(screen: Screen, s: ravine.state.State, reads: Reads, 
                 .TrafficModelAnswered => ex.model_answered
                 .TrafficTokensIn => if ex.tokens_in is .Some(n) { "$n" } else { "" }
                 .TrafficTokensOut => if ex.tokens_out is .Some(n) { "$n" } else { "" }
-                .TrafficDuration => if ex.duration_ms is .Some(ms) { time_words(ms) } else { ex.metric }
+                .TrafficDuration => if ex.duration_ms is .Some(ms) { time_words(ms) } else { "" }
                 _ => ""
             }
         }
@@ -2038,7 +2038,7 @@ priv const LENS_KINDS: [ravine.presenter.Lens; 4] = [.Record, .Diff, .Network, .
 /// The styles of the rows, made once a frame for all of them.
 @derive(Copy)
 priv struct Inks {
-    number: ui.StyleId, mono: ui.StyleId, soft: ui.StyleId, right: ui.StyleId, right_cut: ui.StyleId, bad: ui.StyleId, bad_left: ui.StyleId, bad_label: ui.StyleId, added: ui.StyleId, word: ui.StyleId, quiet: ui.StyleId, muted_mono: ui.StyleId
+    number: ui.StyleId, mono: ui.StyleId, soft: ui.StyleId, right: ui.StyleId, right_cut: ui.StyleId, bad: ui.StyleId, bad_left: ui.StyleId, bad_label: ui.StyleId, added: ui.StyleId, word: ui.StyleId, quiet: ui.StyleId, muted_mono: ui.StyleId, muted_sans: ui.StyleId
     /// What a program says and nobody checked.
     report: ui.StyleId
 }
@@ -2060,6 +2060,7 @@ priv fn inks_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Inks {
         word: v.style(ui.Style { color: .Some(look.palette.ink), font: sans })
         quiet: v.style(ui.Style { color: .Some(look.palette.ink3), font: sans })
         muted_mono: v.style(ui.Style { color: .Some(look.palette.ink3), font: mono, text_cut: .End })
+        muted_sans: v.style(ui.Style { color: .Some(look.palette.ink2), font: sans, text_cut: .End })
         report: v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(small, look.italic_face) })
     }
 }
@@ -3435,17 +3436,20 @@ priv fn draw_line<Msg>(
             let primary: view str = if !words.row_text.is_empty() { words.row_text } else { words.summary }
             if words.is_refused_host {
                 v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                    v.text("host", primary, inks.mono)
+                    ravine.parts.text_line(mut v, "host", primary, summary_font, summary_color, .End)
                     v.text("refused", "refused", inks.bad_label)
                     if !words.tail.is_empty() {
-                        ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
+                        v.row("tail_box", ui.Box { w: .Fill, max_w: 140.0, align: .Center }) { mut v =>
+                            ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
+                        }
                     }
                 }
             } else if !words.tail.is_empty() {
                 v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: 0.0 }) { mut v =>
-                    let p_style = v.style(ui.Style { color: .Some(summary_color), font: summary_font, text_cut: .End })
-                    v.text("summary", primary, p_style)
-                    ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
+                    ravine.parts.text_line(mut v, "summary", primary, summary_font, summary_color, .End)
+                    v.row("tail_box", ui.Box { w: .Fill, max_w: 160.0, align: .Center }) { mut v =>
+                        ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
+                    }
                 }
             } else {
                 ravine.parts.text_line(mut v, "summary", primary, summary_font, summary_color, .End)
@@ -3459,8 +3463,29 @@ priv fn draw_line<Msg>(
 
 priv fn picked(rows: ravine.state.Rows, line: ravine.state.LineSelection) -> ravine.parts.Held { if rows.selected == .Some(line) { .On } else { .Off } }
 
-/// Clickable lens row area with `first_click(.Acts)`, `LensStanding` (`700 ms`) pointer guard,
-/// and ⌘-click deselect (`lens12`).
+priv fn mix_owner(tag: u64, a: u64, b: u64) -> u64 {
+    let h = (0xcbf29ce484222325u64 ^ tag).wrapping_mul(0x100000001b3u64)
+    let h2 = (h ^ a).wrapping_mul(0x100000001b3u64)
+    (h2 ^ b).wrapping_mul(0x100000001b3u64)
+}
+
+/// Stable zero-allocation logical owner identity for `ClickSeries` double-click suppression (`own-DC`).
+priv fn target_click_owner(target: GuardedTarget) -> u64 {
+    match target {
+        .RecordLine { seq, sub } => mix_owner(0x72656331u64, seq, sub)
+        .FoldedRun { anchor, newest_seq } => mix_owner(0x666c6432u64, anchor.seq, newest_seq)
+        .ShowLine(seq) => mix_owner(0x73687733u64, seq, 0)
+        .ClearSelection => mix_owner(0x636c7234u64, 0, 0)
+        .TryAgain => mix_owner(0x74727935u64, 0, 0)
+        .LoadOlder => mix_owner(0x6f6c6436u64, 0, 0)
+        .DiffRow(idx) => mix_owner(0x64696637u64, idx, 0)
+        .HostRow(idx) => mix_owner(0x68737438u64, idx, 0)
+        .ExchangeRow { computer, seq } => mix_owner(0x65786339u64, computer ?? 0, seq)
+    }
+}
+
+/// Clickable lens row area with `first_click(.Acts)`, `ClickSeries` double-click suppression (`own-DC`),
+/// `LensStanding` (`700 ms`) pointer guard, and ⌘-click deselect (`lens12`).
 priv fn guarded_pick_area<Msg>(
     mut v: ui.View<Msg>,
     label: str,
@@ -3470,14 +3495,23 @@ priv fn guarded_pick_area<Msg>(
     look: ravine.parts.Look,
     send: |move Event| -> Msg,
 ) {
+    let owner = target_click_owner(target)
     ravine.parts.pick_area(mut v, label, said, held, send(.GuardedPick { target, clicked_ns: .None }), look)
     v.first_click(.Acts)
     v.on_input { move e =>
         match e.kind {
-            .Down { button: .Left, .. } => .Send(send(.LensPressed { target, at_ns: e.time_ns }))
-            .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
-                .Send(send(.GuardedPick { target, clicked_ns: .Some(e.time_ns), cmd: e.mods.cmd }))
-            } else { .Take }
+            .Down { button: .Left, clicks } => {
+                if !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, owner, e.rect.x + e.x, e.rect.y + e.y) {
+                    return .Take
+                }
+                .Send(send(.LensPressed { target, at_ns: e.time_ns }))
+            }
+            .Up { button: .Left } => {
+                if !look.clicks.take_accepted() { return .Take }
+                if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                    .Send(send(.GuardedPick { target, clicked_ns: .Some(e.time_ns), cmd: e.mods.cmd }))
+                } else { .Take }
+            }
             _ => .Pass
         }
     }
@@ -3838,7 +3872,7 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
         ravine.parts.clock(exchange.time_ns, data.utc_offset_s, data.tz)
     } else { "—" }
     let tools_text = if exchange.tools == 0 {
-        ""
+        "0 tool calls"
     } else if exchange.tools == 1 {
         "1 tool call"
     } else {
@@ -3849,18 +3883,24 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
         draw_row_cells(mut v, i, .Fact, whole, look) { mut v =>
             v.text_box("time", time_shown, .Fixed(64.0), .Fixed(LINE), inks.soft)
             if !exchange.request_label.is_empty() {
-                v.text_box("req", exchange.request_label, .Fixed(82.0), .Fixed(LINE), inks.muted_mono)
+                v.text_box("req", exchange.request_label, .Fixed(110.0), .Fixed(LINE), inks.muted_sans)
             }
-            v.row("model_box", ui.Box { w: .Fill, min_w: 72.0, max_w: 160.0, align: .Center }) { mut v =>
+            v.row("model_box", ui.Box { w: .Fill, min_w: 56.0, max_w: 160.0, align: .Center }) { mut v =>
                 ravine.parts.text_line(mut v, "model", if exchange.model.is_empty() { "—" } else { exchange.model }, mono_font, look.palette.ink, .End)
             }
-            v.row("status_box", ui.Box { w: .Fill, min_w: 64.0, max_w: 112.0, align: .Center }) { mut v =>
+            v.row("status_box", ui.Box { w: .Fill, min_w: 56.0, max_w: 112.0, align: .Center }) { mut v =>
                 ravine.parts.text_line(mut v, "status", exchange.reply_text, mono_font, look.palette.ink2, .End)
             }
-            if !exchange.unread.is_empty() {
-                ravine.parts.text_line(mut v, "unread", exchange.unread, sans_font, look.palette.bad, .End)
-            } else if !tools_text.is_empty() {
-                ravine.parts.text_line(mut v, "tools", tools_text, sans_font, look.palette.ink3, .End)
+            v.row("detail_box", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                if !exchange.unread.is_empty() {
+                    ravine.parts.text_line(mut v, "unread", exchange.unread, sans_font, look.palette.bad, .End)
+                    v.text("sep", "·", inks.quiet)
+                    v.row("tools_box", ui.Box { w: .Fill, max_w: 96.0, align: .Center }) { mut v =>
+                        ravine.parts.text_line(mut v, "tools", tools_text, sans_font, look.palette.ink3, .End)
+                    }
+                } else {
+                    ravine.parts.text_line(mut v, "tools", tools_text, sans_font, look.palette.ink3, .End)
+                }
             }
             v.text_box("metric", exchange.metric, .Fixed(184.0), .Fixed(LINE), inks.right_cut)
         }

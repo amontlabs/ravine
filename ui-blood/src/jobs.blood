@@ -1399,7 +1399,7 @@ priv fn follow_previews(mut app: App) needs { Outside } {
             if row.state == .Stopped { stopped = .Some(row.code) }
         }
         if stopped is .Some(code) {
-            say_refusal(mut app, code)
+            if code != 0 { say_refusal(mut app, code) }
             continue
         }
         let (forward, proxy) = (open_port(engine.projection, of.computer, .Forward, of.guest_port), open_port(engine.projection, of.computer, .Preview, 0))

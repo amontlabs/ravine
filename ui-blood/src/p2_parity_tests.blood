@@ -1995,3 +1995,159 @@ test "Wave B1 lens3/lens4/lens28/lens-M0/spin-M0/ext2/ext19: partial totals, cut
     let refs = ravine.lens_reads.enabled_traffic_panel_refs(plist, 1, .Some(proj), .None)
     assert refs.len() == 1 && refs[0].extension == "claude-code" && refs[0].panel == "spend"
 }
+
+test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back, files_imported outcome_unknown, refused host narrow lint, empty tool name, and own-DC double-click guard" {
+    // 1. Blocker 4: `disk_gap` with `reason == "written_back"` is NOT a loss gap (both real engine
+    //    `shown: .Fact, query: .Control, written_back: true` AND synthetic `shown: .Gap`).
+    let wb_engine = ravine.presenter.RecordLine {
+        seq: 10, sub: 0, computer: .Some(1)
+        row: .Some(ravine.presenter.RecordRow {
+            seq: 10, time_ns: T_DAY1 + 10_000_000, shown: .Fact, query: .Control
+        })
+        raw: r#"{"kind":"disk_gap","is":"fact","reason":"written_back","block":0,"commit":7,"ino":0}"#
+    }
+    let wb_gap = make_line(11, T_DAY1 + 11_000_000, .Gap, .Gap, r#"{"kind":"disk_gap","is":"fact","reason":"written_back"}"#)
+    let real_loss = make_line(12, T_DAY1 + 12_000_000, .Gap, .Gap, r#"{"kind":"disk_gap","is":"fact","reason":"journal"}"#)
+    let want_wb = "The computer's disk was left with changes in its log; they were written in place at its start"
+    assert ravine.workspace.Words.of(wb_engine, 0).summary == want_wb
+    assert ravine.workspace.Words.of(wb_gap, 0).summary == want_wb
+    assert ravine.workspace.Words.of(real_loss, 0).summary == "Changes on the disk may be missing: journal"
+
+    let wb_win = ravine.workspace.Window.of(0, 2, make_rows([wb_gap, wb_engine]), 0)
+    assert !wb_win.has_gap
+    let loss_win = ravine.workspace.Window.of(0, 1, make_rows([real_loss]), 0)
+    assert loss_win.has_gap
+
+    // 2. Blocker 6: `files_imported` with `outcome.kind == "failed"` + `data == "outcome_unknown"`.
+    let fi_unknown = make_line(20, T_DAY1 + 20_000_000, .Fact, .Control, r#"{"kind":"files_imported","is":"fact","spec":{"dest":"project"},"outcome":{"kind":"failed","data":"outcome_unknown"}}"#)
+    let fi_failed = make_line(21, T_DAY1 + 21_000_000, .Fact, .Control, r#"{"kind":"files_imported","is":"fact","spec":{"dest":"project"},"outcome":{"kind":"failed","data":"guest_disk_full"}}"#)
+    let fi_done = make_line(22, T_DAY1 + 22_000_000, .Fact, .Control, r#"{"kind":"files_imported","is":"fact","spec":{"dest":"project"},"outcome":{"kind":"done"}}"#)
+    assert ravine.workspace.Words.of(fi_unknown, 0).summary == "Copy to ~/project not known to be in place"
+    assert ravine.workspace.Words.of(fi_failed, 0).summary == "Copy to ~/project placed nothing"
+    assert ravine.workspace.Words.of(fi_done, 0).summary == "Copied from your Mac to ~/project"
+
+    // 3. Bonus: empty `name=` on boundary `tool_call` falls back to `kind` or `"a tool"` (NOT ambiguous).
+    let tc_empty_with_kind = make_line(30, T_DAY1 + 30_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","fact":"tool_call index=0 runs=program kind=tool_use id=1 name="}"#)
+    let tc_empty_no_kind = make_line(31, T_DAY1 + 31_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","fact":"tool_call index=0 runs=program kind= id=1 name="}"#)
+    let tc_ambig = make_line(32, T_DAY1 + 32_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","fact":"tool_call index=0 runs=program kind=a id=1 name=x name=y"}"#)
+    assert ravine.workspace.Words.of(tc_empty_with_kind, 0).summary == "calls tool_use"
+    assert ravine.workspace.Words.of(tc_empty_no_kind, 0).summary == "calls a tool"
+    assert ravine.workspace.Words.of(tc_ambig, 0).summary == "calls a tool whose name can be read two ways"
+
+    // 4. Blockers 1, 2 & 3: Traffic row `request 112·2` (110 pt sans), `"0 tool calls"`, simultaneous
+    //    `unread` + `tools`, pinned right-aligned `metric` across 0/N-tool/unread rows, and Inspector
+    //    `took == "—"` when `duration_ms` is `.None` even though `metric` holds tokens!
+    let ex_no_dur = ravine.workspace.Exchange {
+        call: "112·2", call_key: "1:0:112:2", seq: 146, time_ns: T_DAY1 + 58_000_000
+        model: "claude-opus-4-6", status: "200", reply_text: "reply 200"
+        request_label: "request 112·2", req_time_display: "12:00:58"
+        unread: "not read in full", tools: 0, metric: "5.1K in · 640 out"
+        computer: .Some(1), req_seq: .Some(141), rep_seq: .Some(146)
+        tokens_in: .Some(5120), tokens_out: .Some(640), duration_ms: .None
+        row_key: 146
+    }
+    let ex_with_dur = ravine.workspace.Exchange {
+        call: "14·1", call_key: "1:0:14:1", seq: 133, time_ns: T_DAY1 + 43_000_000
+        model: "claude-sonnet-4-6", status: "200", reply_text: "reply 200"
+        request_label: "request 14·1", req_time_display: "12:00:43"
+        unread: "", tools: 2, metric: "1.2K in · 410 out · 420 ms"
+        computer: .Some(1), req_seq: .Some(131), rep_seq: .Some(133)
+        tokens_in: .Some(1200), tokens_out: .Some(410), duration_ms: .Some(420)
+        row_key: 133
+    }
+    let empty_win = ravine.workspace.Window.of(0, 0, make_rows([]), 0)
+    let th = P2Harness.base(.Dark, empty_win)
+    let _ = ravine.state.reduce(mut th.s, .Lens(.Traffic))
+    if !th.s.shows_inspector() { let _ = ravine.state.reduce(mut th.s, .ToggleInspector) }
+    let _ = ravine.state.reduce(mut th.s, .Select(.Some(ravine.state.LineSelection.at(146))))
+    th.screen.selected_traffic = .Some((.Some(1), 146))
+    th.exchanges = [ex_no_dur, ex_with_dur]
+    th.screen.settle(th.s)
+    let (tw, _) = step_scene(th)
+    assert scene_lint_findings(tw, th.look) == ""
+    assert scene_has_text(tw, "request 112·2")
+    assert scene_has_text(tw, "0 tool calls")
+    assert scene_has_text(tw, "not read in full")
+    assert scene_has_text(tw, "2 tool calls")
+    // Verify both rows align their right-hand `metric` column to the exact same X right edge!
+    let tlist = ravine.workspace.list_id(ui.Id.root(), .Traffic)
+    let m0 = tw.rect_of(tlist.index(1u64).child("cells").child("metric"))
+    let m1 = tw.rect_of(tlist.index(0u64).child("cells").child("metric"))
+    assert m0 is .Some(r0) && m1 is .Some(r1) && (r0.x - r1.x).abs() < 0.01 && (r0.right() - r1.right()).abs() < 0.01
+    // Verify `request 112·2` box is 110 pt wide!
+    let req0 = tw.rect_of(tlist.index(1u64).child("cells").child("req"))
+    assert req0 is .Some(rr0) && (rr0.w - 110.0).abs() < 0.01
+    // Verify Inspector `took` field (index 25) displays `"—"`, NEVER `"5.1K in · 640 out"`,
+    // AND clicking `"took"` to copy (`CopyField { target: .TrafficDuration }`) copies nothing when duration is absent!
+    let facts = ravine.workspace.inspector_facts_id(ui.Id.root())
+    let took_id = facts.index(25u64).child("value")
+    let took_ix = tw.slab.v.decl.find(took_id)
+    assert th.s.shows_inspector()
+    assert tw.slab.v.decl.find(facts) is .Some(_)
+    assert tw.slab.v.decl.find(facts.index(25u64)) is .Some(_)
+    assert took_ix is .Some(ti) && spoken(tw, ti.to_u64()) == "—"
+    let _ = th.apply_event(.CopyField { target: .TrafficDuration })
+    assert th.copied.is_empty()
+
+    // Switch to `ex_with_dur` -> `took` displays `"420 ms"` and CopyField copies `"420 ms"`.
+    th.screen.selected_traffic = .Some((.Some(1), 133))
+    let _ = ravine.state.reduce(mut th.s, .Select(.Some(ravine.state.LineSelection.at(133))))
+    let (tw2, _) = step_scene(th)
+    let took_ix2 = tw2.slab.v.decl.find(took_id)
+    assert took_ix2 is .Some(ti2) && spoken(tw2, ti2.to_u64()) == "420 ms"
+    let _ = th.apply_event(.CopyField { target: .TrafficDuration })
+    assert th.copied.len() == 1 && th.copied[0] == "420 ms"
+
+    // 5. Blocker 5: Long refused hostname in Record lens at 960×620 with Inspector open -> 0 strict lint findings!
+    let long_ref = ravine.presenter.RecordLine {
+        seq: 50, sub: 0, computer: .Some(1)
+        row: .Some(ravine.presenter.RecordRow {
+            seq: 50, time_ns: T_DAY1 + 50_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Refused)
+        })
+        raw: r#"{"kind":"host_reached","is":"fact","host":"very-long-subdomain-of-telemetry.collector.us-east-1.example.com","outcome":"refused","rule":"unlisted-hosts-deny-all","denied":true}"#
+    }
+    let rw = ravine.workspace.Window.of(0, 1, make_rows([long_ref.clone()]), 0)
+    let rh = P2Harness.base(.Dark, rw)
+    rh.size = ui.Size { w: 960.0, h: 620.0 }
+    let _ = ravine.state.reduce(mut rh.s, .Resized(ui.WindowInfo { w: 960.0, h: 620.0, scale: 2.0, focused: true }))
+    let _ = ravine.state.reduce(mut rh.s, .ToggleInspector)
+    rh.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(long_ref, ""), 0))
+    let (rscene, _) = step_scene(rh)
+    assert scene_lint_findings(rscene, rh.look) == ""
+
+    // 6. Bonus (`own-DC`): click 2 of a double-click carried over from Overview/switcher at the same
+    //    window spot (within 500 ms) must NOT select a Workspace row via `guarded_pick_area`!
+    let dc_line = make_line(60, T_DAY1 + 60_000_000, .Fact, .FileChange, raw_fc("src/main.blood"))
+    let dch = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([dc_line]), 0))
+    let (dcw, dcshell) = step_scene(dch)
+    let row_pick_id = ravine.workspace.list_id(ui.Id.root(), .Record).index(0u64).child("pick")
+    let .Some(row_rect) = dcw.rect_of(row_pick_id) else {
+        assert false
+        return
+    }
+    let cx = row_rect.x + 40.0
+    let cy = row_rect.y + row_rect.h * 0.5
+    // Simulate click 1 on an Overview card (different owner) at `(cx, cy)` at t = 1s.
+    assert dch.look.clicks.takes_at(1u32, 1_000_000_000u64, ravine.parts.CLICK_SERIES_NS, 0x01020304u64, cx, cy)
+    // Click 2 lands 120 ms later on the newly-mounted Workspace row at `(cx, cy)` -> suppressed!
+    play_p2(mut dcw, mut dch, mut dcshell, [
+        ui.Input.Tick { now_ns: 1_120_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 2u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ])
+    assert dch.s.rows[0].selected is .None
+    // Same-spot click_count=1 carry-over 180 ms after click 1 is ALSO suppressed!
+    play_p2(mut dcw, mut dch, mut dcshell, [
+        ui.Input.Tick { now_ns: 1_180_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 1u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ])
+    assert dch.s.rows[0].selected is .None
+    // A subsequent clean single click 800 ms later DOES select the row!
+    play_p2(mut dcw, mut dch, mut dcshell, [
+        ui.Input.Tick { now_ns: 1_900_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 1u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ])
+    assert dch.s.rows[0].selected == .Some(ravine.state.LineSelection.at(60))
+}

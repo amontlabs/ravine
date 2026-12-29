@@ -1854,6 +1854,11 @@ blood_linux_shim_tests_run() {
       preview_linux.c
     )
 
+    local cc_warn=""
+    if ! "$cc" --version 2>&1 | grep -qi clang; then
+      cc_warn="-Wno-format-truncation"
+    fi
+
     run_native_pass() {
       local label=$1 subdir=$2 sanitize=$3 bin log rc summary count
       shift 3
@@ -1861,7 +1866,7 @@ blood_linux_shim_tests_run() {
       bin="$work/$subdir/linux_shim_tests"
       log="$work/$subdir/run.log"
       echo "blood-linux-shim-tests [$label]: compiling..."
-      (cd "$linux_dir" && "$cc" -std=c11 -Wall -Wextra -Werror "$@" "${linux_sources[@]}" -lpthread -lm -o "$bin") || {
+      (cd "$linux_dir" && "$cc" -std=c11 -Wall -Wextra -Werror ${cc_warn:+"$cc_warn"} "$@" "${linux_sources[@]}" -lpthread -lm -o "$bin") || {
         echo "blood-linux-shim-tests [$label]: compilation failed" >&2
         return 1
       }

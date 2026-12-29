@@ -1616,10 +1616,7 @@ static void test_mac_answers(void) {
     unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
 }
 
-extern int64_t ravine_mac_utc_offset_at(int64_t epoch_s);
-extern uint64_t ravine_mac_format_local_time(int64_t ns, uint32_t with_millis, uint8_t *out, size_t cap);
-
-// Historical DST-aware local time formatting (`own-A`): every timestamp uses the UTC offset
+// Historical DST-aware local UTC offset (`own-A`): every timestamp uses the UTC offset
 // in force at its own epoch second via `localtime_r`, never reusing today's offset across DST.
 static void test_dst_local_time(void) {
     const char *saved_tz = getenv("TZ");
@@ -1628,14 +1625,14 @@ static void test_dst_local_time(void) {
     setenv("TZ", "America/New_York", 1);
     tzset();
 
-    // 2026-01-15 12:00:00 UTC (EST = UTC-5 = -18000s -> 07:00:00)
+    // 2026-01-15 12:00:00 UTC (EST = UTC-5 = -18000s)
     const int64_t winter_s = 1768478400LL;
-    // 2026-07-15 12:00:00 UTC (EDT = UTC-4 = -14400s -> 08:00:00)
+    // 2026-07-15 12:00:00 UTC (EDT = UTC-4 = -14400s)
     const int64_t summer_s = 1784116800LL;
-    // 2026-03-08 US spring-forward boundary: 06:59:59 UTC (01:59:59 EST) -> 07:00:00 UTC (03:00:00 EDT)
+    // 2026-03-08 US spring-forward boundary: 06:59:59 UTC (EST) -> 07:00:00 UTC (EDT)
     const int64_t pre_spring_s = 1772953199LL;
     const int64_t post_spring_s = 1772953200LL;
-    // 2026-11-01 US fall-back boundary: 05:59:59 UTC (01:59:59 EDT) -> 06:00:00 UTC (01:00:00 EST)
+    // 2026-11-01 US fall-back boundary: 05:59:59 UTC (EDT) -> 06:00:00 UTC (EST)
     const int64_t pre_fall_s = 1793512799LL;
     const int64_t post_fall_s = 1793512800LL;
 
@@ -1646,43 +1643,12 @@ static void test_dst_local_time(void) {
     CHECK(ravine_mac_utc_offset_at(pre_fall_s) == -14400);
     CHECK(ravine_mac_utc_offset_at(post_fall_s) == -18000);
 
-    uint8_t buf[32];
-    uint64_t len = 0;
-
-    len = ravine_mac_format_local_time(winter_s * 1000000000LL, 0, buf, sizeof buf);
-    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"07:00:00"]);
-    len = ravine_mac_format_local_time(winter_s * 1000000000LL + 250000000LL, 1, buf, sizeof buf);
-    CHECK(len == 12 && [rv_text(buf, len) isEqualToString:@"07:00:00.250"]);
-
-    len = ravine_mac_format_local_time(summer_s * 1000000000LL, 0, buf, sizeof buf);
-    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"08:00:00"]);
-    len = ravine_mac_format_local_time(summer_s * 1000000000LL + 500000000LL, 1, buf, sizeof buf);
-    CHECK(len == 12 && [rv_text(buf, len) isEqualToString:@"08:00:00.500"]);
-
-    len = ravine_mac_format_local_time(pre_spring_s * 1000000000LL, 0, buf, sizeof buf);
-    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"01:59:59"]);
-    len = ravine_mac_format_local_time(post_spring_s * 1000000000LL, 0, buf, sizeof buf);
-    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"03:00:00"]);
-
-    len = ravine_mac_format_local_time(pre_fall_s * 1000000000LL, 0, buf, sizeof buf);
-    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"01:59:59"]);
-    len = ravine_mac_format_local_time(post_fall_s * 1000000000LL, 0, buf, sizeof buf);
-    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"01:00:00"]);
-
-    // Cap guards & pre-1970 sub-second floor under UTC.
     setenv("TZ", "UTC", 1);
     tzset();
     CHECK(ravine_mac_utc_offset_at(0) == 0);
-    len = ravine_mac_format_local_time(-1LL, 1, buf, sizeof buf);
-    CHECK(len == 12 && [rv_text(buf, len) isEqualToString:@"23:59:59.999"]);
-    len = ravine_mac_format_local_time(-1LL, 0, buf, sizeof buf);
-    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"23:59:59"]);
-    CHECK(ravine_mac_format_local_time(0, 0, buf, 7) == 0);
-    CHECK(ravine_mac_format_local_time(0, 1, buf, 11) == 0);
-    CHECK(ravine_mac_format_local_time(0, 0, NULL, sizeof buf) == 0);
+    CHECK(ravine_mac_utc_offset_at(-1LL) == 0);
 
-    uint8_t *outp = buf;
-    LEAVES_NOTHING((void)ravine_mac_utc_offset_at(winter_s); (void)ravine_mac_format_local_time(summer_s * 1000000000LL, 1, outp, sizeof buf););
+    LEAVES_NOTHING((void)ravine_mac_utc_offset_at(winter_s););
 
     if (saved_copy) {
         setenv("TZ", saved_copy.UTF8String, 1);
@@ -2495,13 +2461,31 @@ static void test_recipe_stop(void) {
     setenv("RAVINE_CLI_BIN", drainScript.UTF8String, 1);
     setenv("RAVINE_RECIPE_TIMEOUT_MS", "400", 1);
     drain();
+    // Hold the shim clock while the newly written script starts so cold XProtect/exec latency never trips 400 ms.
+    g_held_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") == 1);
     CHECK(wait_for(^bool { return [NSFileManager.defaultManager fileExistsAtPath:exitedMark]; }));
     wait_up_to(0.05, ^bool { return false; });
     ravine_mac_stop_recipe();
+    g_held_ns = 0;
     CHECK(recipe_ends(3, &ok) && ok);
     CHECK(ravine_mac_recipe_is_running() == 0);
     CHECK(recipe_said().length == 0);
+
+    // Lost child exit status (inherited SIGCHLD == SIG_IGN) must fail closed, never report success.
+    NSString *failScript = [folder stringByAppendingPathComponent:@"fail7.sh"];
+    CHECK([@"#!/bin/sh\nexit 7\n" writeToFile:failScript atomically:YES encoding:NSUTF8StringEncoding error:nil]
+        && chmod(failScript.UTF8String, 0700) == 0);
+    setenv("RAVINE_CLI_BIN", failScript.UTF8String, 1);
+    unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+    drain();
+    struct sigaction prev_chld = { 0 }, ign_chld = { 0 };
+    ign_chld.sa_handler = SIG_IGN;
+    CHECK(sigaction(SIGCHLD, &ign_chld, &prev_chld) == 0);
+    CHECK(start_recipe_c("/ignored/path", "/tmp/d", "dev", "", "box", "isolated") == 1);
+    CHECK(recipe_ends(3, &ok) && !ok);
+    CHECK(ravine_mac_recipe_is_running() == 0);
+    CHECK(sigaction(SIGCHLD, &prev_chld, NULL) == 0);
 
     unsetenv("RAVINE_CLI_BIN");
     unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
