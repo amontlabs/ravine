@@ -788,7 +788,7 @@ priv fn draw_question<Msg: std.Clone>(mut v: ui.View<Msg>, asked: ravine.state.C
         v.text_box("why", ravine.copy.CONSEQUENCES_STOP, .Fill, .Hug, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face))
         v.row("answers", keys()) { mut v =>
             ravine.parts.optical_key_first(mut v, "cancel", "Cancel", "Cancel", send(.Unasked), look)
-            ravine.parts.optical_button(mut v, "yes", "Stop", .Danger, .Ready, send(.Confirmed), look)
+            ravine.parts.optical_button_id(mut v, "yes", "Stop", .Danger, .Ready, "ravine.panel.confirm.stop", send(.Confirmed), look)
         }
     }
 }
@@ -1075,7 +1075,7 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
         ravine.parts.tip(mut v, "https", ravine.copy.IMPORTS_HTTPS_WHY, look)
     }
     v.row("keys", keys()) { mut v =>
-        ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Escape)), look)
+        ravine.parts.optical_button_id(mut v, "cancel", "Cancel", .Raised, .Ready, "ravine.panel.import.cancel", send(.State(.Escape)), look)
         let submit_state: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(is_ready) }
         ravine.parts.optical_button_id(mut v, "import", ravine.copy.IMPORTS_SUBMIT, .Primary, submit_state, "ravine.panel.import.submit", send(submit), look)
     }

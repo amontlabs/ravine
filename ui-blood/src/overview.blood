@@ -1252,13 +1252,17 @@ priv fn draw_welcome<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
     }
 }
 
+priv const MODE_NAMES: [str; 2] = ["Timeline", "History"]
+priv const MODE_IDS: [str; 2] = ["ravine.overview.mode.timeline", "ravine.overview.mode.history"]
+
 priv fn draw_header<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let quiet = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face) })
     let bar = ui.Box { h: .Fixed(HEADER), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }
     v.row("header", bar) { mut v =>
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, HEADER - 1.0, width, 1.0), look)
         let on: u64 = if data.screen.mode == .Timeline { 0 } else { 1 }
-        ravine.parts.optical_segments(mut v, "mode", ["Timeline", "History"], on, .None, look) { i =>
+        let no_keys: [str; 0] = []
+        ravine.parts.optical_segments_keys(mut v, "mode", MODE_NAMES, no_keys, MODE_IDS, on, .None, look) { i =>
             send(.Show(if i == 0 { .Timeline } else { .History }))
         }
         v.landmark("ravine.overview.mode", "Overview mode")
@@ -1346,6 +1350,7 @@ priv fn draw_filters<Msg: std.Clone>(mut v: ui.View<Msg>, data: OverviewData, lo
         ravine.parts.menu_rule(mut v, "rule", look)
         let state: ravine.parts.RowState = if data.screen.is_filtered() { .Ready } else { .Disabled }
         ravine.parts.menu_row(mut v, "clear", "Clear filters", state, send(.ClearFilters), look)
+        v.identify("ravine.overview.history.clearFilters")
     }
 }
 
@@ -1618,7 +1623,7 @@ priv fn draw_naming<Msg>(mut v: ui.View<Msg>, data: OverviewData, width: f32, lo
     v.row("naming", ui.Box { w: .Fixed(width), align: .Center, gap: 6.0 }) { mut v =>
         ravine.parts.text_input_id(mut v, "name", "New computer name", naming.name, width - 58.0, "ravine.overview.fork.name", .Some(send(.Fork)), .Some(send(.LetGo)), look) { move name => send(.Named(name)) }
         v.key(.Escape, ui.Mods {}, send(.LetGo))
-        ravine.parts.flat_button(mut v, "fork", "Fork", .On, send(.Fork), look)
+        ravine.parts.flat_button_id(mut v, "fork", "Fork", .On, "ravine.overview.fork.submit", send(.Fork), look)
     }
 }
 
@@ -1866,7 +1871,13 @@ priv fn draw_history<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Over
         v.col("history", ui.Box { h: tall, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
             v.landmark("ravine.overview.history", "History")
             v.text("none", empty_text, inks.quiet)
-            if data.screen.is_filtered() { ravine.parts.flat_button(mut v, "clear", "Clear filters", .On, send(.ClearFilters), look) }
+            if data.screen.is_filtered() {
+                if s.popover == .Some(.Menu(MENU_FILTERS)) {
+                    ravine.parts.flat_button(mut v, "clear", "Clear filters", .On, send(.ClearFilters), look)
+                } else {
+                    ravine.parts.flat_button_id(mut v, "clear", "Clear filters", .On, "ravine.overview.history.clearFilters", send(.ClearFilters), look)
+                }
+            }
         }
         return
     }

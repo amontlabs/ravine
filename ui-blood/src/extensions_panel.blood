@@ -746,6 +746,7 @@ priv fn draw_left_column<Msg>(
         v.field("filter", "Filter extensions", draft.filter, ui.FieldSpec {
             w: .Fill, h: .Fixed(26.0), style: filter_style
         }) { move text => send(.Filter(move text)) }
+        v.identify("ravine.panel.extensions.filter")
 
         match draft.import_status {
             .Idle | .Importing => {}
@@ -905,6 +906,17 @@ priv fn draw_service_presets<Msg>(
         draw_notice_box(mut v, "svc_prob", data.service_grant_problem, true, "", look)
     }
 }
+
+priv const FILE_TAB_IDS: [str; 8] = [
+    "ravine.panel.extensions.fileTab.0",
+    "ravine.panel.extensions.fileTab.1",
+    "ravine.panel.extensions.fileTab.2",
+    "ravine.panel.extensions.fileTab.3",
+    "ravine.panel.extensions.fileTab.4",
+    "ravine.panel.extensions.fileTab.5",
+    "ravine.panel.extensions.fileTab.6",
+    "ravine.panel.extensions.fileTab.7",
+]
 
 priv fn draw_detail_right<Msg>(
     mut v: ui.View<Msg>,
@@ -1091,7 +1103,11 @@ priv fn draw_detail_right<Msg>(
                                 for fi in 0..insp.files.len() {
                                     let held: ravine.parts.Held = if fi == active_fi { .On } else { .Off }
                                     v.row_ix(fi, ui.Box { w: .Hug }) { mut v =>
-                                        ravine.parts.flat_button(mut v, "tab", insp.files[fi].name, held, send(.SelectFile(fi)), look)
+                                        if fi < FILE_TAB_IDS.len() {
+                                            ravine.parts.flat_button_id(mut v, "tab", insp.files[fi].name, held, FILE_TAB_IDS[fi], send(.SelectFile(fi)), look)
+                                        } else {
+                                            ravine.parts.flat_button(mut v, "tab", insp.files[fi].name, held, send(.SelectFile(fi)), look)
+                                        }
                                     }
                                 }
                             }
@@ -1146,7 +1162,7 @@ priv fn draw_detail_right<Msg>(
                 }
             }
             if is_confirming_remove {
-                ravine.parts.optical_button(mut v, "cancel_rem", ravine.copy.HOSTS_SERVICE_CANCEL, .Raised, .Ready, send(.CancelRemove), look)
+                ravine.parts.optical_button_id(mut v, "cancel_rem", ravine.copy.HOSTS_SERVICE_CANCEL, .Raised, .Ready, "ravine.panel.extensions.remove.cancel", send(.CancelRemove), look)
                 ravine.parts.optical_button_guarded_id(
                     mut v, "confirm_rem", ravine.copy.EXTENSIONS_REMOVE, .Danger,
                     if is_busy { .InFlight } else { key_state(data.is_live) }, 0u8, "",

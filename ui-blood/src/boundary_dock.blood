@@ -981,7 +981,11 @@ priv fn host_changes(actions: ravine.presenter.Actions, computer: u64, host: str
     (revoking, reading)
 }
 
-priv const MODES: [(ravine.presenter.NetworkMode, str); 3] = [(.Closed, "Closed"), (.Limited, "Limited"), (.Open, "Open")]
+priv const MODES: [(ravine.presenter.NetworkMode, str, str); 3] = [
+    (.Closed, "Closed", "ravine.dock.boundary.mode.offline"),
+    (.Limited, "Limited", "ravine.dock.boundary.mode.limited"),
+    (.Open, "Open", "ravine.dock.boundary.mode.unrestricted"),
+]
 priv const RULE_ACTIONS: [ravine.presenter.RuleAction; 3] = [.Allow, .Hold, .Deny]
 priv const FIELD_OPS: [ravine.presenter.FieldOp; 3] = [.Equals, .Prefix, .Suffix]
 
@@ -1010,11 +1014,11 @@ priv fn draw_mode_and_hosts<Msg>(
         let mode_busy = data.actions.is_under_way(.NetworkMode, c.id, 0)
         let asked_mode = mode_asked(data.actions, c.id)
         v.row("mode_row", ui.Box { gap: 6.0 }) { mut v =>
-            for (mode, label) in MODES {
+            for (mode, label, ax_id) in MODES {
                 let st: ravine.parts.ButtonState = if asked_mode == .Some(mode) { .InFlight }
                     else if mode_busy && c.network_mode != mode { .Disabled }
                     else { key_state(data.is_live) }
-                ravine.parts.optical_choice(mut v, label, label, c.network_mode == mode, st, send(.SetMode { pin, mode }), look)
+                ravine.parts.optical_choice_id(mut v, label, label, c.network_mode == mode, st, ax_id, send(.SetMode { pin, mode }), look)
             }
         }
         if is_over(mut v, "mode_row") {
@@ -1040,7 +1044,7 @@ priv fn draw_mode_and_hosts<Msg>(
             ravine.parts.heading(mut v, "hosts_head", ravine.copy.HOSTS_TITLE, 3u32, h3_font, p.ink2)
             if !data.host_presets.is_empty() {
                 let held: ravine.parts.Held = if draft.preset_picker_open || draft.host_preset is .Some(_) { .Open } else { .Off }
-                ravine.parts.flat_button(mut v, "presets_btn", ravine.copy.PRESETS_PICK, held, send(.TogglePresetPicker), look)
+                ravine.parts.flat_button_id(mut v, "presets_btn", ravine.copy.PRESETS_PICK, held, "ravine.dock.boundary.presets", send(.TogglePresetPicker), look)
                 ravine.parts.tip(mut v, "presets_btn", ravine.copy.PRESETS_PICK_WHY, look)
             }
             if !data.host_rows.is_empty() {
@@ -1173,8 +1177,9 @@ priv fn draw_mode_and_hosts<Msg>(
                 send(.Text { field: .HostInput, text })
             }
             let btn_lbl = if is_open_mode { ravine.copy.HOSTS_READ_HOST } else { ravine.copy.HOSTS_ALLOW_HOST }
-            ravine.parts.optical_button(
+            ravine.parts.optical_button_id(
                 mut v, "submit", btn_lbl, .Primary, ask_state(is_asked, can_submit),
+                "ravine.dock.boundary.hostAdd",
                 send(.SubmitHost { pin, read: is_open_mode, confirmed: false }), look,
             )
         }
@@ -1492,7 +1497,7 @@ priv fn draw_ports_section<Msg>(
             responsive_field(mut v, TextFieldSpec { key: "range", placeholder: ravine.copy.PORTS_RANGE_PLACEHOLDER, value: draft.port_input, ax_id: "ravine.dock.boundary.ports.grantField" }, move enter, look) { move text =>
                 send(.Text { field: .PortInput, text })
             }
-            ravine.parts.optical_button(mut v, "pre_grant", ravine.copy.PORTS_PRE_GRANT, .Raised, key_state(can_grant), send(.SubmitPortGrant { pin }), look)
+            ravine.parts.optical_button_id(mut v, "pre_grant", ravine.copy.PORTS_PRE_GRANT, .Raised, key_state(can_grant), "ravine.dock.boundary.ports.preGrant", send(.SubmitPortGrant { pin }), look)
             ravine.parts.tip(mut v, "pre_grant", ravine.copy.PORTS_PRE_GRANT_WHY, look)
         }
         if !draft.port_problem.is_empty() {
@@ -1593,7 +1598,7 @@ priv fn draw_secrets_section<Msg>(
                 responsive_field(mut v, TextFieldSpec { key: "env_field", placeholder: "ENV_VAR", value: draft.attach_env_var }, move enter, look) { move text =>
                     send(.Text { field: .AttachEnvVar, text })
                 }
-                ravine.parts.optical_button(mut v, "attach", "Attach", .Primary, key_state(can_attach), send(.SubmitAttach { pin }), look)
+                ravine.parts.optical_button_id(mut v, "attach", "Attach", .Primary, key_state(can_attach), "ravine.dock.boundary.secret.attach", send(.SubmitAttach { pin }), look)
             }
             if !draft.attach_problem.is_empty() {
                 draw_notice(mut v, "aerr", draft.attach_problem, true, look)
@@ -1975,7 +1980,7 @@ pub fn draw<Msg>(
                 ravine.parts.heading(mut v, "title", "Boundary", 2u32, title_font, p.ink)
             }
             ravine.parts.text_line(mut v, "cname", c.name, name_font, p.ink2, .Middle)
-            ravine.parts.close_button(mut v, "close", "Close boundary", send(.State(.ToggleBoundary)), look)
+            ravine.parts.close_button_id(mut v, "close", "Close boundary", "ravine.dock.boundary.close", send(.State(.ToggleBoundary)), look)
             ravine.parts.tip(mut v, "close", "Close (B)", look)
         }
         ravine.parts.rule(mut v, "head_edge", p.line)

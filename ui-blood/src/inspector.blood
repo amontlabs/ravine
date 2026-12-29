@@ -398,6 +398,7 @@ priv fn draw_close_inspector_btn<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Lo
             bg: .Some(ui.Color.clear()), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
             pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, font: ravine.parts.unseen_font()
         }), send(.App(.ToggleInspector)))
+        v.identify("ravine.workspace.inspector.close")
         v.on_key(.Space, ui.Mods {}, send(.App(.ToggleInspector)))
         v.on_key(.Enter, ui.Mods {}, send(.App(.ToggleInspector)))
         v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
@@ -526,9 +527,9 @@ priv fn draw_raw_footer<Msg>(
     v.row("raw_head", ui.Box { h: .Fixed(26.0), align: .Center, gap: 6.0 }) { mut v =>
         ravine.parts.heading(mut v, "title", heading_title, 3u32, micro, look.palette.ink3, .End)
         if show_toggle {
-            ravine.parts.flat_button(mut v, "toggle_raw", if show_well { "Hide JSON" } else { "Show JSON" }, if show_well { .On } else { .Off }, send(move toggle_event), look)
+            ravine.parts.flat_button_id(mut v, "toggle_raw", if show_well { "Hide JSON" } else { "Show JSON" }, if show_well { .On } else { .Off }, "ravine.workspace.inspector.toggleJson", send(move toggle_event), look)
         }
-        ravine.parts.flat_button(mut v, "copy", if copied { "Copied" } else { ravine.copy.INSPECTOR_COPY_JSON }, .Off, send(.CopyRaw), look)
+        ravine.parts.flat_button_id(mut v, "copy", if copied { "Copied" } else { ravine.copy.INSPECTOR_COPY_JSON }, .Off, "ravine.workspace.inspector.copyJson", send(.CopyRaw), look)
     }
     if show_well {
         v.stack("raw", ui.Box { h: .Fixed(RAW_HEIGHT) }) { mut v =>
@@ -591,17 +592,17 @@ priv fn draw_inspected<Msg>(
         if has_jumps {
             v.row("jumps", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets { top: 4.0, bottom: 2.0 } }) { mut v =>
                 if !inspected.jump_diff_path.is_empty() {
-                    ravine.parts.flat_button(mut v, "diff", ravine.copy.INSPECTOR_SHOW_IN_DIFF, .Off, send(.JumpRecordToDiff), look)
+                    ravine.parts.flat_button_id(mut v, "diff", ravine.copy.INSPECTOR_SHOW_IN_DIFF, .Off, "ravine.workspace.inspector.showDiff", send(.JumpRecordToDiff), look)
                 }
                 if !inspected.jump_network_host.is_empty() {
-                    ravine.parts.flat_button(mut v, "network", ravine.copy.INSPECTOR_SHOW_IN_NETWORK, .Off, send(.JumpRecordToNetwork), look)
-                    ravine.parts.flat_button(mut v, "boundary", "Boundary", .Off, send(.OpenBoundaryForRecord), look)
+                    ravine.parts.flat_button_id(mut v, "network", ravine.copy.INSPECTOR_SHOW_IN_NETWORK, .Off, "ravine.workspace.inspector.showNetwork", send(.JumpRecordToNetwork), look)
+                    ravine.parts.flat_button_id(mut v, "boundary", "Boundary", .Off, "ravine.workspace.inspector.boundary", send(.OpenBoundaryForRecord), look)
                 }
                 if inspected.jump_traffic {
-                    ravine.parts.flat_button(mut v, "traffic", ravine.copy.INSPECTOR_SHOW_IN_TRAFFIC, .Off, send(.JumpToTraffic(inspected.line.seq)), look)
+                    ravine.parts.flat_button_id(mut v, "traffic", ravine.copy.INSPECTOR_SHOW_IN_TRAFFIC, .Off, "ravine.workspace.inspector.showTraffic", send(.JumpToTraffic(inspected.line.seq)), look)
                 }
                 if unfolded_info is .Some((anchor, count)) {
-                    ravine.parts.flat_button(mut v, "fold", "Fold ×${ravine.parts.grouped(count)}", .Off, send(.ToggleFold(anchor)), look)
+                    ravine.parts.flat_button_id(mut v, "fold", "Fold ×${ravine.parts.grouped(count)}", .Off, "ravine.workspace.inspector.fold", send(.ToggleFold(anchor)), look)
                 }
             }
         }
@@ -693,7 +694,7 @@ priv fn draw_folded_run<Msg>(
         draw_field(mut v, 2, "to", run.to_time, .FoldTo, true, false, data, inks, look, send)
         draw_field(mut v, 3, if run.is_uniform { "same" } else { "group" }, run.summary, .FoldSummary, !run.is_report, false, data, inks, look, send)
         v.row("fold_actions", ui.Box { pad: ui.Insets { top: 6.0, bottom: 4.0 } }) { mut v =>
-            ravine.parts.flat_button(mut v, "unfold", "Unfold", .On, send(.ToggleFold(anchor)), look)
+            ravine.parts.flat_button_id(mut v, "unfold", "Unfold", .On, "ravine.workspace.inspector.fold", send(.ToggleFold(anchor)), look)
         }
         draw_section_head(mut v, "members_head", "LINES", look)
         let member_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, if run.is_report { look.italic_face } else { look.mono_face })
@@ -838,7 +839,7 @@ priv fn draw_network_inspector<Msg>(
         draw_field(mut v, 5, "↓ in", ravine.workspace.network_bytes_text(net_gap, total.received, total.uncounted), .NetworkIn, true, false, data, inks, look, send)
         draw_field(mut v, 6, "connections", at_least_nonzero(net_gap, total_conns), .NetworkConnections, true, false, data, inks, look, send)
         v.row("net_actions", ui.Box { pad: ui.Insets { top: 6.0, bottom: 4.0 } }) { mut v =>
-            ravine.parts.flat_button(mut v, "boundary", "Boundary", .On, send(.OpenBoundaryForHost(idx)), look)
+            ravine.parts.flat_button_id(mut v, "boundary", "Boundary", .On, "ravine.workspace.inspector.boundary", send(.OpenBoundaryForHost(idx)), look)
         }
         if !total.lines.is_empty() {
             draw_section_head(mut v, "host_lines_head", "LINES", look)

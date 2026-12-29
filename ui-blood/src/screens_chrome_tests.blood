@@ -2775,9 +2775,10 @@ test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree acros
     let sec_form_ids = packed_ax_ids(sec_b.w)
     for want in [
         "ravine.panel.secrets.cancelAdd", "ravine.panel.secrets.nameField",
-        "ravine.panel.secrets.hostsField", "ravine.panel.secrets.valueField",
+        "ravine.panel.secrets.hostsField", "ravine.panel.secrets.valueWell",
         "ravine.panel.secrets.submitAdd",
     ] { assert has_ax_id(sec_form_ids, want) }
+    assert !has_ax_id(sec_form_ids, "ravine.panel.secrets.valueField")
 
     // 4. Jump to, the switcher and Import. What goes with an import shows once something is chosen.
     let jp = in_computer()
@@ -2946,4 +2947,451 @@ test "Wave B2: chro0 disconnected welcome, chro2 multi-host asks/cards, chro25 Q
     // Deliberate click after > 500ms DOES confirm Stop!
     dkb.play(mut dk, [.Tick { now_ns: 2_000_000_000 }, .Move { x: cx, y: cy }, .Down { x: cx, y: cy }, .Up { x: cx, y: cy }])
     assert dk.effects.len() == 1 && dk.s.confirm is .None
+}
+
+priv fn packed_ax_ids_of<M>(w: ui.Scene<M>) -> Vec<str> {
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(512u64)
+    let removed = Vec.with_capacity<u64>(16u64)
+    let bytes = Vec.with_capacity<u8>(8192u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let out: Vec<str> = []
+    for n in nodes {
+        if n.id_len == 0u16 { continue }
+        let from = n.id_at.to_u64()
+        let end = from + n.id_len.to_u64()
+        if end <= bytes.len() {
+            let s = ""
+            for i in from..end { s.push_char(std.text.Char(bytes[i].to_u32())) }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn duplicate_ax_id(ids: [str]) -> Option<str> {
+    for i in 0..ids.len() {
+        for j in (i + 1)..ids.len() {
+            if ids[i] == ids[j] { return .Some(ids[i].clone()) }
+        }
+    }
+    .None
+}
+
+priv struct OverviewAxHarness {
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    hosts: Vec<ravine.presenter.Engine>
+    lanes: Vec<ravine.parts.Lane>
+    counts: Vec<ravine.presenter.StratumCounts>
+    history: Vec<ravine.overview.Entry>
+    screen: ravine.overview.Screen
+}
+
+priv fn draw_overview_ax_harness(h: OverviewAxHarness, mut v: ui.View<ravine.overview.Event>) {
+    let look = ravine.parts.Look.of(.Dark)
+    let data = ravine.overview.OverviewData {
+        frame: ui.Rect.new(0.0, 0.0, 1200.0, 800.0)
+        fleet: h.fleet, hosts: h.hosts, lanes: h.lanes, counts: h.counts
+        from_ns: 0, to_ns: 1_000_000_000
+        history: h.history, screen: h.screen
+    }
+    v.stack("stage", ui.Box { w: .Fixed(1200.0), h: .Fixed(800.0) }) { mut v =>
+        ravine.overview.draw_overview(mut v, h.s, data, look) { move e => e }
+        ravine.overview.draw_overview_menus(mut v, h.s, data, look) { move e => e }
+    }
+}
+
+priv struct WorkspaceAxHarness {
+    s: ravine.state.State
+    host: ravine.presenter.FleetHost
+    computer: ravine.presenter.FleetComputer
+    row: ravine.presenter.ComputerRow
+    actions: ravine.presenter.Actions
+    meta: ravine.presenter.FeedMeta
+    chamber: ravine.workspace.Chamber
+    bench: ravine.workspace.Bench
+    columns: Vec<ravine.presenter.GrainColumn>
+    window: ravine.workspace.Window
+    inspected: ravine.workspace.Inspected
+    diff: ravine.presenter.Kept<ravine.presenter.Diff>
+    diff_gaps: Vec<ravine.workspace.DiffGap> = []
+    diff_lines: Vec<ravine.workspace.DiffFileLine>
+    hosts: Vec<ravine.workspace.HostTotal>
+    exchanges: Vec<ravine.workspace.Exchange>
+    panels: Vec<ravine.workspace.Panel>
+    ssh: str
+    screen: ravine.workspace.Screen
+}
+
+priv fn draw_workspace_ax_harness(h: WorkspaceAxHarness, mut v: ui.View<ravine.workspace.Event>) {
+    let look = ravine.parts.Look.of(.Dark)
+    let data = ravine.workspace.WorkspaceData {
+        frame: ui.Rect.new(0.0, 0.0, 1280.0, 800.0), width: 1280.0
+        host: h.host, computer: h.computer, row: h.row, actions: h.actions, meta: h.meta
+        chamber: h.chamber, bench: h.bench, columns: h.columns, window: h.window
+        inspected: .Some(h.inspected)
+        diff: h.diff, diff_gaps: h.diff_gaps, since: .None, diff_lines: .Some(h.diff_lines)
+        hosts: h.hosts, exchanges: h.exchanges, panels: h.panels, ssh: h.ssh, screen: h.screen
+    }
+    v.stack("stage", ui.Box { w: .Fixed(1280.0), h: .Fixed(800.0) }) { mut v =>
+        ravine.workspace.draw_workspace(mut v, h.s, data, look) { move e => e }
+        ravine.workspace.draw_workspace_menus(mut v, h.s, data, look) { move e => e }
+    }
+}
+
+priv struct ExtensionsAxHarness {
+    s: ravine.state.State
+    computers: Vec<ravine.extensions_panel.ComputerChoice>
+    rows: Vec<ravine.boundary_reads.ExtensionCatalogItem>
+    inspect: ravine.boundary_reads.InspectDisplay
+    actions: ravine.presenter.Actions
+    draft: ravine.extensions_panel.Draft
+}
+
+priv fn draw_extensions_ax_harness(h: ExtensionsAxHarness, mut v: ui.View<ravine.extensions_panel.Event>) {
+    let look = ravine.parts.Look.of(.Dark)
+    let data = ravine.extensions_panel.Data {
+        host: 0, remote_host: .None, computers: h.computers, active_computer: .Some((0, 7))
+        list_error: "", store_refused: "", counts_text: "1 shipped · 1 imported"
+        rows: h.rows, inspect: .Some(h.inspect)
+        inspect_error: "", target_row: .None, target_status_line: ""
+        rules: [], actions: h.actions, action_problem: "", service_grant_problem: ""
+        changed_since_shown: false, granting_kept_text: ""
+    }
+    v.stack("stage", ui.Box { w: .Fixed(1200.0), h: .Fixed(800.0) }) { mut v =>
+        let _ = ravine.extensions_panel.draw(mut v, h.s, data, h.draft, look) { move e => e }
+    }
+}
+
+test "Tier-1 ravine.* AXIdentifiers parity and zero duplicate explicit AX IDs across all scenes" {
+    // 1. Overview (Timeline, History, Fork naming, Empty filtered History, and Filters popover over Empty filtered History).
+    let base = fake()
+    let ov_lanes: Vec<ravine.parts.Lane> = [
+        ravine.parts.Lane { name: "api-refactor", from: 0.0, to: 1.0 }
+        ravine.parts.Lane { name: "api-fork", from: 0.2, to: 1.0 }
+        ravine.parts.Lane { name: "worker", from: 0.1, to: 0.8 }
+    ]
+    let ov_counts: Vec<ravine.presenter.StratumCounts> = [ravine.presenter.StratumCounts {}, ravine.presenter.StratumCounts {}, ravine.presenter.StratumCounts {}]
+    let ov_h = OverviewAxHarness {
+        s: base.s.clone(), fleet: base.fleet.clone(), hosts: base.engines.clone()
+        lanes: ov_lanes, counts: ov_counts, history: []
+        screen: ravine.overview.Screen {
+            naming: .Some(ravine.overview.Naming {
+                host: 0, pin: ravine.state.Pin.of(base.s, 0), computer: 7, checkpoint: .Some(3), name: "fork-ax"
+            })
+            search: "no-such-history-entry"
+        }
+    }
+    let ov_w = ui.Scene.open<ravine.overview.Event>(2048, 1200.0, 800.0)
+    ov_w.prefer(.Instant)
+    let _ = ov_w.step_with(ov_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_overview_ax_harness)
+    let ov_ids = packed_ax_ids_of(ov_w)
+    assert duplicate_ax_id(ov_ids) is .None
+    for want in [
+        "ravine.overview.mode", "ravine.overview.mode.timeline", "ravine.overview.mode.history",
+        "ravine.overview.fork.name", "ravine.overview.fork.submit",
+        "ravine.overview.history", "ravine.overview.history.clearFilters",
+    ] { assert has_ax_id(ov_ids, want) }
+
+    // Opening Filters popover while filtered History is empty MUST keep zero duplicate AX IDs and still expose clearFilters once!
+    ov_h.s.popover = .Some(.Menu(ravine.overview.MENU_FILTERS))
+    ov_w.invalidate()
+    let _ = ov_w.step_with(ov_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_overview_ax_harness)
+    let ov_pop_ids = packed_ax_ids_of(ov_w)
+    assert duplicate_ax_id(ov_pop_ids) is .None
+    assert has_ax_id(ov_pop_ids, "ravine.overview.history.clearFilters")
+
+    // History full mode also has zero duplicate AX IDs.
+    ov_h.s.popover = .None
+    ov_h.screen.mode = .History
+    ov_w.invalidate()
+    let _ = ov_w.step_with(ov_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_overview_ax_harness)
+    assert duplicate_ax_id(packed_ax_ids_of(ov_w)) is .None
+
+    // 2. Workspace across Record / Diff / Network / Traffic + Inspector + Naming popover.
+    let ws_page = in_computer()
+    let ws_host = ws_page.fleet.hosts[0].clone()
+    let ws_comp = ws_host.computers[0].clone()
+    let ws_row = ws_page.engines[0].projection.computers[0].clone()
+    let ws_actions = ws_page.engines[0].actions.clone()
+    let rec_line = ravine.presenter.RecordLine {
+        seq: 100, sub: 0, computer: .Some(7)
+        row: .Some(ravine.presenter.RecordRow { seq: 100, time_ns: 1_000_000_000, shown: .Fact, query: .HostReached })
+        raw: "{\"host\":\"api.example.com\",\"outcome\":\"reached\"}"
+    }
+    let rec_line_2 = ravine.presenter.RecordLine {
+        seq: 101, sub: 0, computer: .Some(7)
+        row: .Some(ravine.presenter.RecordRow { seq: 101, time_ns: 1_000_000_100, shown: .Fact, query: .HostReached })
+        raw: "{\"host\":\"api.example.com\",\"outcome\":\"reached\"}"
+    }
+    let rec_line_3 = ravine.presenter.RecordLine {
+        seq: 102, sub: 0, computer: .Some(7)
+        row: .Some(ravine.presenter.RecordRow { seq: 102, time_ns: 1_000_000_200, shown: .Fact, query: .HostReached })
+        raw: "{\"host\":\"api.example.com\",\"outcome\":\"reached\"}"
+    }
+    let rec_answer = ravine.presenter.RecordRows {
+        rows: [rec_line_3.clone(), rec_line_2, rec_line]
+        has_more: false, is_read: true, code: 0, held: 0, may_lack_lines: false
+        total_lines: 3, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }
+    let ws_window = ravine.workspace.Window.of(0, 3, move rec_answer, 0)
+    let ws_insp = ravine.workspace.Inspected {
+        line: rec_line_3
+        words: ravine.workspace.Words { kind: "Host reached", summary: "api.example.com" }
+        fields: [("host", "api.example.com")]
+        jump_diff_path: "src/app.ts"
+        jump_network_host: "api.example.com"
+        jump_traffic: true
+    }
+    let ws_diff = ravine.presenter.Kept<ravine.presenter.Diff> {
+        is_shown: true
+        value: .Some(ravine.presenter.Diff {
+            rows: [ravine.presenter.DiffRow { path: "src/app.ts", kind: .Changed, size_before: .Some(10), size_after: .Some(20) }]
+        })
+    }
+    let ws_diff_lines: Vec<ravine.workspace.DiffFileLine> = [ravine.workspace.DiffFileLine {
+        seq: 55, computer: .Some(7), path: "src/app.ts", op: "write", summary: "src/app.ts", time: "10:00:00", raw: "{\"path\":\"src/app.ts\"}"
+    }]
+    let ws_hosts: Vec<ravine.workspace.HostTotal> = [ravine.workspace.HostTotal {
+        host: "api.example.com", reached: 1, last_seq: 102, last_computer: .Some(7)
+        lines: [ravine.workspace.HostLine {
+            seq: 102, computer: .Some(7), word: "reached", trail: "10:00:00", raw: "{\"host\":\"api.example.com\"}"
+        }]
+    }]
+    let ws_exchanges: Vec<ravine.workspace.Exchange> = [ravine.workspace.Exchange {
+        call: "call-1", seq: 200, time_ns: 2_000_000_000, model: "claude", status: "200"
+        request_text: "1", req_seq: .Some(199), rep_seq: .Some(200), raw: "{\"id\":\"call-1\"}"
+        row_key: ravine.workspace.scoped_row_key(.Some(7), 200)
+    }]
+    let ws_s = ws_page.s.clone()
+    let _ = ravine.state.reduce(mut ws_s, .ToggleInspector)
+    let _ = ravine.state.reduce(mut ws_s, .Select(.Some(ravine.state.LineSelection.at(102))))
+    let ws_screen = ravine.workspace.Screen.new()
+    // Unfold the 3-line run so Record inspector shows the "Fold ×3" jump button.
+    for entry in ws_window.entries {
+        if entry is .Folded(run) {
+            ws_screen.unfolded.push(ravine.workspace.FoldAnchor { computer: run.computer, seq: run.anchor_seq })
+        }
+    }
+    assert !ws_screen.unfolded.is_empty()
+    ws_screen.sync_window(ws_window)
+    let ws_h = WorkspaceAxHarness {
+        s: ws_s, host: ws_host, computer: ws_comp, row: ws_row, actions: ws_actions
+        meta: ravine.presenter.FeedMeta {}, chamber: ravine.workspace.Chamber { counts: ravine.presenter.StratumCounts {} }
+        bench: ravine.workspace.Bench.of([ravine.workspace.Stretch { computer: 7, name: "api-refactor", from_ns: 0, to_ns: 10_000_000_000 }], .None), columns: [], window: ws_window
+        inspected: ws_insp, diff: ws_diff, diff_lines: ws_diff_lines
+        hosts: ws_hosts, exchanges: ws_exchanges, panels: [], ssh: "ssh api-refactor", screen: ws_screen
+    }
+    let ws_w = ui.Scene.open<ravine.workspace.Event>(4096, 1280.0, 800.0)
+    ws_w.prefer(.Instant)
+    let _ = ws_w.step_with(ws_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_workspace_ax_harness)
+    let rec_ids = packed_ax_ids_of(ws_w)
+    assert duplicate_ax_id(rec_ids) is .None
+    for want in [
+        "ravine.workspace.inspector", "ravine.workspace.inspector.close",
+        "ravine.workspace.inspector.toggleJson", "ravine.workspace.inspector.copyJson",
+        "ravine.workspace.inspector.showDiff", "ravine.workspace.inspector.showNetwork",
+        "ravine.workspace.inspector.boundary", "ravine.workspace.inspector.showTraffic",
+        "ravine.workspace.inspector.fold",
+    ] { assert has_ax_id(rec_ids, want) }
+
+    // Folded run inspector also exposes ravine.workspace.inspector.fold ("Unfold") without duplicates.
+    ws_h.screen.unfolded.clear()
+    ws_h.screen.sync_window(ws_h.window)
+    ws_w.invalidate()
+    let _ = ws_w.step_with(ws_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_workspace_ax_harness)
+    let folded_ids = packed_ax_ids_of(ws_w)
+    assert duplicate_ax_id(folded_ids) is .None
+    assert has_ax_id(folded_ids, "ravine.workspace.inspector.fold")
+
+    // Diff + Inspector.
+    ws_h.s.lens = .Diff
+    ws_h.s.rows[1].selected = .Some(ravine.state.LineSelection.at(0))
+    ws_w.invalidate()
+    let _ = ws_w.step_with(ws_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_workspace_ax_harness)
+    let diff_ids = packed_ax_ids_of(ws_w)
+    assert duplicate_ax_id(diff_ids) is .None
+    assert has_ax_id(diff_ids, "ravine.workspace.inspector.close")
+    assert has_ax_id(diff_ids, "ravine.workspace.inspector.toggleJson")
+    assert has_ax_id(diff_ids, "ravine.workspace.inspector.copyJson")
+
+    // Network + Inspector.
+    ws_h.s.lens = .Network
+    ws_h.s.rows[2].selected = .Some(ravine.state.LineSelection.at(0))
+    ws_w.invalidate()
+    let _ = ws_w.step_with(ws_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_workspace_ax_harness)
+    let net_ids = packed_ax_ids_of(ws_w)
+    assert duplicate_ax_id(net_ids) is .None
+    assert has_ax_id(net_ids, "ravine.workspace.inspector.close")
+    assert has_ax_id(net_ids, "ravine.workspace.inspector.boundary")
+
+    // Traffic + Inspector.
+    ws_h.s.lens = .Traffic
+    ws_h.s.rows[3].selected = .Some(ravine.state.LineSelection.at(200))
+    ws_w.invalidate()
+    let _ = ws_w.step_with(ws_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_workspace_ax_harness)
+    let tr_ids = packed_ax_ids_of(ws_w)
+    assert duplicate_ax_id(tr_ids) is .None
+    assert has_ax_id(tr_ids, "ravine.workspace.inspector.close")
+    assert has_ax_id(tr_ids, "ravine.workspace.inspector.toggleJson")
+    assert has_ax_id(tr_ids, "ravine.workspace.inspector.copyJson")
+
+    // Workspace Naming popover.
+    ws_h.s.popover = .Some(.Menu(ravine.workspace.MENU_NAMING))
+    ws_h.screen.naming = .Some(ravine.overview.Naming {
+        host: 0, pin: ravine.state.Pin.of(ws_h.s, 0), computer: 7, checkpoint: .Some(3), name: "ws-fork"
+    })
+    ws_w.invalidate()
+    let _ = ws_w.step_with(ws_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_workspace_ax_harness)
+    let nm_ids = packed_ax_ids_of(ws_w)
+    assert duplicate_ax_id(nm_ids) is .None
+    assert has_ax_id(nm_ids, "ravine.workspace.naming.field")
+    assert has_ax_id(nm_ids, "ravine.workspace.naming.submit")
+
+    // 3. Boundary dock with presets, hosts, ports, and unattached secret.
+    let bd = in_computer()
+    bd.no_presets = [ravine.presets.ExtensionPresetOption {
+        id: "preset.openai", name: "OpenAI", origin: .Shipped
+        hosts: ["api.openai.com"], read: ["api.openai.com"], secrets: []
+    }]
+    bd.secrets = [ravine.presenter.SecretSummary {
+        id: 42, name: "OPENAI_KEY", allowed_hosts: ["api.openai.com"], attached_computers: []
+    }]
+    let _ = ravine.state.reduce(mut bd.s, .ToggleBoundary)
+    bd.sync_docks()
+    let bd_ids = packed_ax_ids(open(bd).w)
+    assert duplicate_ax_id(bd_ids) is .None
+    for want in [
+        "ravine.dock.boundary", "ravine.dock.boundary.close",
+        "ravine.dock.boundary.mode.limited", "ravine.dock.boundary.mode.unrestricted",
+        "ravine.dock.boundary.mode.offline", "ravine.dock.boundary.hostAdd",
+        "ravine.dock.boundary.presets", "ravine.dock.boundary.ports.preGrant",
+        "ravine.dock.boundary.secret.attach",
+    ] { assert has_ax_id(bd_ids, want) }
+
+    // 4. Secrets dock: idle, Add Secret form (valueWell, NO valueField!), and inline Attach form.
+    let sec = in_computer()
+    sec.secrets = [ravine.presenter.SecretSummary {
+        id: 42, name: "OPENAI_KEY", allowed_hosts: ["api.openai.com"], attached_computers: []
+    }]
+    let _ = ravine.state.reduce(mut sec.s, .ToggleSecrets)
+    sec.sync_docks()
+    let sec_b = open(sec)
+    assert duplicate_ax_id(packed_ax_ids(sec_b.w)) is .None
+
+    let _ = ravine.state.reduce(mut sec.s, .Form(.Some(.AddSecret)))
+    sec_b.show(sec)
+    let sec_add_ids = packed_ax_ids(sec_b.w)
+    assert duplicate_ax_id(sec_add_ids) is .None
+    assert has_ax_id(sec_add_ids, "ravine.panel.secrets.valueWell")
+    assert !has_ax_id(sec_add_ids, "ravine.panel.secrets.valueField")
+
+    let _ = ravine.state.reduce(mut sec.s, .Form(.Some(.AttachToComputer { secret: 42 })))
+    sec_b.show(sec)
+    let sec_att_ids = packed_ax_ids(sec_b.w)
+    assert duplicate_ax_id(sec_att_ids) is .None
+    for want in [
+        "ravine.panel.secrets.attachEnvField", "ravine.panel.secrets.attachCancel",
+        "ravine.panel.secrets.attachSubmit",
+    ] { assert has_ax_id(sec_att_ids, want) }
+
+    // 5. Quit Confirm modal (question phase + stopping phase).
+    let qc = fake()
+    let _ = ravine.state.reduce(mut qc.s, .Quit)
+    let qc_b = open(qc)
+    let qc_ids = packed_ax_ids(qc_b.w)
+    assert duplicate_ax_id(qc_ids) is .None
+    for want in [
+        "ravine.panel.quitConfirm", "ravine.panel.quitConfirm.close",
+        "ravine.panel.quitConfirm.cancel", "ravine.panel.quitConfirm.keepRunning",
+        "ravine.panel.quitConfirm.stop", "ravine.panel.quitConfirm.remember",
+    ] { assert has_ax_id(qc_ids, want) }
+
+    qc.s.quit_phase = .Stopping
+    qc_b.show(qc)
+    let qc_stop_ids = packed_ax_ids(qc_b.w)
+    assert duplicate_ax_id(qc_stop_ids) is .None
+    for want in [
+        "ravine.panel.quitConfirm", "ravine.panel.quitConfirm.cancel",
+        "ravine.panel.quitConfirm.keepRunning",
+    ] { assert has_ax_id(qc_stop_ids, want) }
+
+    // 6. Menu Bar Deck (normal + empty live + disconnected).
+    let dk = deck()
+    let dk_ids = packed_ax_ids(open(dk).w)
+    assert duplicate_ax_id(dk_ids) is .None
+    for want in [
+        "ravine.menuBar.deck", "ravine.menuBar.deck.overview",
+        "ravine.menuBar.deck.open", "ravine.menuBar.deck.quit",
+    ] { assert has_ax_id(dk_ids, want) }
+
+    let dk_empty = deck()
+    dk_empty.fleet.hosts[0].computers.clear()
+    dk_empty.fleet.hosts[1].computers.clear()
+    let dk_empty_ids = packed_ax_ids(open(dk_empty).w)
+    assert duplicate_ax_id(dk_empty_ids) is .None
+    assert has_ax_id(dk_empty_ids, "ravine.menuBar.deck.newComputer")
+
+    let dk_disc = deck()
+    dk_disc.fleet.hosts[0].phase = .Disconnected
+    let dk_disc_ids = packed_ax_ids(open(dk_disc).w)
+    assert duplicate_ax_id(dk_disc_ids) is .None
+    assert has_ax_id(dk_disc_ids, "ravine.menuBar.deck.reconnect")
+
+    // 7. Extensions panel (filter, multiple fileTab.<n> buttons, remove.cancel).
+    let ext_s = ravine.state.State.new()
+    ext_s.overlay = .Some(.Extensions)
+    let ext_h = ExtensionsAxHarness {
+        s: ext_s
+        computers: [ravine.extensions_panel.ComputerChoice { host: 0, id: 7, name: "api-refactor", mode_word: "limited" }]
+        rows: [ravine.boundary_reads.ExtensionCatalogItem {
+            id: "org.team.helper", name: "Team Helper", origin: .Imported, about: "Helper", digest: "aaaa", can_remove: true
+        }]
+        inspect: ravine.boundary_reads.InspectDisplay {
+            id: "org.team.helper", origin: .Imported, digest: "aaaa", digest_short: "aaaa"
+            makes_no_computer: false, hosts_allow_text: "—", hosts_read_text: "—"
+            secret_templates: [], rules: [], services_text: "—", decoders_text: "—", panels_text: "—"
+            has_plan: false, plan_lines: [], sign_in_warning: "", service_presets: []
+            files: [
+                ravine.presenter.ExtensionFile { name: "manifest.json", text: "{}" }
+                ravine.presenter.ExtensionFile { name: "rules.rvn", text: "allow" }
+            ]
+            files_count_text: "2 files"
+        }
+        actions: ws_page.engines[0].actions.clone()
+        draft: ravine.extensions_panel.Draft { confirming_remove: .Some("org.team.helper") }
+    }
+    let ext_w = ui.Scene.open<ravine.extensions_panel.Event>(2048, 1200.0, 800.0)
+    ext_w.prefer(.Instant)
+    let _ = ext_w.step_with(ext_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_extensions_ax_harness)
+    let ext_ids = packed_ax_ids_of(ext_w)
+    assert duplicate_ax_id(ext_ids) is .None
+    for want in [
+        "ravine.panel.extensions", "ravine.panel.extensions.filter",
+        "ravine.panel.extensions.remove.cancel", "ravine.panel.extensions.remove.confirm",
+        "ravine.panel.extensions.fileTab.0", "ravine.panel.extensions.fileTab.1",
+    ] { assert has_ax_id(ext_ids, want) }
+
+    // 8. JumpTo (normal + stop confirmation) and Import.
+    let jp = in_computer()
+    let _ = ravine.state.reduce(mut jp.s, .Toggle(.JumpTo))
+    let jp_b = open(jp)
+    assert duplicate_ax_id(packed_ax_ids(jp_b.w)) is .None
+    jp.panel.confirming = .Some(ravine.state.Confirm {
+        title: "Stop api-refactor?", origin: .Window
+        action: ravine.presenter.Action { host: 0, do: .Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: 7 }))) }
+    })
+    jp_b.show(jp)
+    let jp_confirm_ids = packed_ax_ids(jp_b.w)
+    assert duplicate_ax_id(jp_confirm_ids) is .None
+    assert has_ax_id(jp_confirm_ids, "ravine.panel.confirm.stop")
+
+    let im = in_computer()
+    let _ = ravine.state.reduce(mut im.s, .Toggle(.Import))
+    im.panel.source = "/Users/me/site"
+    let im_ids = packed_ax_ids(open(im).w)
+    assert duplicate_ax_id(im_ids) is .None
+    for want in [
+        "ravine.panel.import", "ravine.panel.import.cancel", "ravine.panel.import.submit",
+    ] { assert has_ax_id(im_ids, want) }
 }

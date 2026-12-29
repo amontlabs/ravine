@@ -2710,12 +2710,8 @@ pub fn pick_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, held: Held, m
 }
 
 /// A line of text to type in, cut into its surface. `label` stands in it until something is typed, Return sends
-/// `enter` and Escape `escape`, each while the field has the keyboard.
-pub fn text_input<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, move enter: Option<Msg>, move escape: Option<Msg>, look: Look, send: |move str| -> Msg) {
-    text_input_id(mut v, key, label, value, width, "", move enter, move escape, look) { move text => send(move text) }
-}
-
-/// Like `text_input`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the text field node.
+/// `enter` and Escape `escape`, each while the field has the keyboard, and `ax_id` sets its explicit macOS
+/// `AXIdentifier` on the text field node when non-empty.
 pub fn text_input_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, width: f32, ax_id: str, move enter: Option<Msg>, move escape: Option<Msg>, look: Look, send: |move str| -> Msg) {
     let style = v.style(ui.Style {
         bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)

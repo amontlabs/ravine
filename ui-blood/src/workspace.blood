@@ -2308,10 +2308,10 @@ priv fn draw_naming<Msg: std.Clone>(mut v: ui.View<Msg>, data: WorkspaceData, at
         ravine.parts.menu_title(mut v, "title", if is_fork { "Fork" } else { "Checkpoint" }, look)
         v.row("line", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 2.0) }) { mut v =>
             let width = at.w - 34.0 - ravine.parts.button_width(mut v, act, look)
-            ravine.parts.text_input(mut v, "name", if is_fork { "New computer name" } else { "Name, if it needs one" }, naming.name, width, .Some(send(.Make)), .Some(send(.App(.Popover(.None)))), look) { move name =>
+            ravine.parts.text_input_id(mut v, "name", if is_fork { "New computer name" } else { "Name, if it needs one" }, naming.name, width, "ravine.workspace.naming.field", .Some(send(.Make)), .Some(send(.App(.Popover(.None)))), look) { move name =>
                 send(.Named(name))
             }
-            ravine.parts.optical_button(mut v, "make", act, .Primary, if (is_fork || data.computer.state.takes_checkpoint()) && naming.offer() is .Some(_) { .Ready } else { .Disabled }, send(.Make), look)
+            ravine.parts.optical_button_id(mut v, "make", act, .Primary, if (is_fork || data.computer.state.takes_checkpoint()) && naming.offer() is .Some(_) { .Ready } else { .Disabled }, "ravine.workspace.naming.submit", send(.Make), look)
         }
         if is_fork {
             v.row("why", ui.Box { pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>

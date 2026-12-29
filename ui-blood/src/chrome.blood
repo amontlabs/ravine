@@ -1871,7 +1871,7 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
             v.row("reconnect", ui.Box { h: .Fixed(DECK_RECONNECT), align: .Center, gap: 8.0, pad: ui.Insets.xy(DECK_PAD, 0.0), style: v.style(ui.Style { bg: .Some(p.amber_wash) }) }) { mut v =>
                 v.text("why", "Engine disconnected", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face))
                 v.spacer("room", .Fill, .Fixed(0.0))
-                ravine.parts.optical_button(mut v, "retry", "Reconnect now", .Raised, .Ready, send(.State(.Act(ravine.presenter.Action { host: h.index, do: .Reconnect }))), look)
+                ravine.parts.optical_button_id(mut v, "retry", "Reconnect now", .Raised, .Ready, "ravine.menuBar.deck.reconnect", send(.State(.Act(ravine.presenter.Action { host: h.index, do: .Reconnect }))), look)
             }
         }
         draw_deck_asks(mut v, s, data, inner, look, send)
@@ -1887,7 +1887,7 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
                             v.text("waiting", "Ravine is waiting for the engine.", quiet)
                         } else {
                             v.text("none", "No computers yet.", quiet)
-                            ravine.parts.optical_button(mut v, "new", "New computer", .Primary, .Ready, send(.DeckNewComputer), look)
+                            ravine.parts.optical_button_id(mut v, "new", "New computer", .Primary, .Ready, "ravine.menuBar.deck.newComputer", send(.DeckNewComputer), look)
                         }
                     }
                     return
@@ -1962,11 +1962,11 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
         }
         v.row("foot", ui.Box { h: .Fixed(DECK_FOOT), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, DECK_WIDTH, 1.0), look)
-            ravine.parts.flat_button(mut v, "overview", "Overview", .Off, send(.DeckOverview), look)
-            ravine.parts.flat_button(mut v, "open", "Open Ravine", .Off, send(.DeckOpen), look)
+            ravine.parts.flat_button_id(mut v, "overview", "Overview", .Off, "ravine.menuBar.deck.overview", send(.DeckOverview), look)
+            ravine.parts.flat_button_id(mut v, "open", "Open Ravine", .Off, "ravine.menuBar.deck.open", send(.DeckOpen), look)
             ravine.parts.tip(mut v, "open", "Open in window", look)
             v.spacer("room", .Fill, .Fixed(0.0))
-            ravine.parts.flat_button(mut v, "quit", "Quit Ravine", .Off, send(.State(.Quit)), look)
+            ravine.parts.flat_button_id(mut v, "quit", "Quit Ravine", .Off, "ravine.menuBar.deck.quit", send(.State(.Quit)), look)
         }
     }
 }
@@ -2186,6 +2186,7 @@ priv fn draw_quit_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.S
     let keys = ravine.parts.button_width(mut v, "Cancel", look) + ravine.parts.button_width(mut v, QUIT_KEEP, look) + ravine.parts.button_width(mut v, QUIT_STOP, look)
     let width = std.num.max<f32>(QUIT_WIDTH, keys + 2.0 * 8.0 + 2.0 * ravine.parts.CARD_PAD)
     ravine.parts.floating(mut v, "quit", title, width, look, send(.State(.Escape))) { mut v =>
+        v.landmark("ravine.panel.quitConfirm", title)
         if s.quit_phase == .Stopping { quit_wait(mut v, look, send) } else { quit_question(mut v, s, look, send) }
     }
 }
@@ -2196,8 +2197,8 @@ priv fn quit_wait<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look, send: |move
     let words = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_BODY, look.text_face)
     v.text_box("how", "Ravine quits once they have stopped.", .Fill, .Hug, words)
     v.row("keys", ui.Box { gap: 8.0, justify: .End }) { mut v =>
-        ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Escape)), look)
-        ravine.parts.optical_button(mut v, "keep", "Quit and Keep Running", .Raised, .Ready, send(.State(.Quit)), look)
+        ravine.parts.optical_button_id(mut v, "cancel", "Cancel", .Raised, .Ready, "ravine.panel.quitConfirm.cancel", send(.State(.Escape)), look)
+        ravine.parts.optical_button_id(mut v, "keep", "Quit and Keep Running", .Raised, .Ready, "ravine.panel.quitConfirm.keepRunning", send(.State(.Quit)), look)
     }
 }
 
@@ -2214,7 +2215,7 @@ priv fn quit_question<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: rav
     let words = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_BODY, look.text_face)
     v.row("head", ui.Box { align: .Center }) { mut v =>
         ravine.parts.heading(mut v, "title", "Quit Ravine?", 2, ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face), p.ink, .End)
-        ravine.parts.close_button(mut v, "close", "Close", send(.State(.QuitChoice(.Cancel))), look)
+        ravine.parts.close_button_id(mut v, "close", "Close", "ravine.panel.quitConfirm.close", send(.State(.QuitChoice(.Cancel))), look)
     }
     v.row("active", ui.Box { gap: 6.0 }) { mut v =>
         v.text("count", "${s.active} active", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
@@ -2239,13 +2240,13 @@ priv fn quit_question<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: rav
     // The card stands over the tips of the window, so why its Stop takes no press is part of it.
     let stops = !s.only_sets_up()
     if !stops && s.quit_failure != .Some(.SettingUp) { v.text_box("no_stop", QUIT_SETS_UP, .Fill, .Hug, words) }
-    ravine.parts.optical_check(mut v, "remember", "Don't ask again (make this the default)", s.quit_remember, send(.State(.QuitRemember(!s.quit_remember))), look)
+    ravine.parts.optical_check_with(mut v, "remember", "Don't ask again (make this the default)", ravine.parts.Ticked { is_on: s.quit_remember }, "ravine.panel.quitConfirm.remember", send(.State(.QuitRemember(!s.quit_remember))), look)
     v.text_box("later", "You can change this anytime in Settings (⌘,).", .Fill, .Hug, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
     let remember = s.quit_remember
     v.key(.Enter, ui.Mods {}, send(.State(.QuitChoice(.KeepRunning { remember }))))
     v.row("keys", ui.Box { gap: 8.0, justify: .End }) { mut v =>
-        ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.QuitChoice(.Cancel))), look)
-        ravine.parts.optical_button(mut v, "keep", QUIT_KEEP, .Primary, .Ready, send(.State(.QuitChoice(.KeepRunning { remember }))), look)
-        ravine.parts.optical_button(mut v, "stop", QUIT_STOP, .Raised, if stops { .Ready } else { .Disabled }, send(.State(.QuitChoice(.StopComputers { remember }))), look)
+        ravine.parts.optical_button_id(mut v, "cancel", "Cancel", .Raised, .Ready, "ravine.panel.quitConfirm.cancel", send(.State(.QuitChoice(.Cancel))), look)
+        ravine.parts.optical_button_id(mut v, "keep", QUIT_KEEP, .Primary, .Ready, "ravine.panel.quitConfirm.keepRunning", send(.State(.QuitChoice(.KeepRunning { remember }))), look)
+        ravine.parts.optical_button_id(mut v, "stop", QUIT_STOP, .Raised, if stops { .Ready } else { .Disabled }, "ravine.panel.quitConfirm.stop", send(.State(.QuitChoice(.StopComputers { remember }))), look)
     }
 }
