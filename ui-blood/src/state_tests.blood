@@ -2862,3 +2862,100 @@ test "a computer paused for its disk is told once, by the machine whose disk it 
     back.hosts[1].is_followed = false
     assert t.follow_pauses(back, 8 * S).is_empty() && t.shown.is_empty()
 }
+
+test "Wave B2: dism11 QuitConfirm preserves overlay, chro2 menus full_name, chro21 Deck close clears confirm, own-DC ConfirmClicked, over0/lens-M0/dock0/dock-M0/M18/multi-host preview" {
+    // 1. `dism11`: ⌘Q opening QuitConfirm then Cancel/Escape restores NewComputer overlay + search!
+    let s = ravine.state.State.new()
+    let _ = ravine.state.reduce(mut s, .Fleet([
+        ravine.state.HostSeen {
+            host: 0, history: .Some("a1"), is_local: true, is_live: true
+            computers: [ravine.state.ComputerSeen { host: 0, id: 7, name: "api", state: .Running }]
+        }
+        ravine.state.HostSeen {
+            host: 1, history: .Some("b1"), is_local: false, is_live: true
+            computers: [ravine.state.ComputerSeen { host: 1, id: 3, name: "api", state: .Stopped, full_name: "api on build-box" }]
+        }
+    ]))
+    let _ = ravine.state.reduce(mut s, .Toggle(.NewComputer))
+    assert s.overlay == .Some(.NewComputer)
+    let _ = ravine.state.reduce(mut s, .Quit)
+    assert s.overlay == .Some(.QuitConfirm)
+    let _ = ravine.state.reduce(mut s, .Escape)
+    assert s.overlay == .Some(.NewComputer)
+
+    // 2. `chro2`: macOS Go menu qualifies remote computer names ("api on build-box")!
+    let menus = s.menus()
+    assert menus.computers.len() == 2
+    assert menus.computers[0].name == "api"
+    assert menus.computers[1].name == "api on build-box"
+
+    // 3. `chro21`: closing Deck clears a Deck-origin pending confirm, leaves Window-origin confirm untouched.
+    let stop_act = ravine.presenter.Action { host: 0, history: .Some("a1"), do: .Call(.Computers(.Stop(ravine.presenter.OfComputer { computer: 7 }))) }
+    let _ = ravine.state.reduce(mut s, .Deck(true))
+    let _ = ravine.state.reduce(mut s, .Confirm(.Some(ravine.state.Confirm { title: "Stop api?", action: stop_act.clone(), origin: .Deck })))
+    assert s.confirm is .Some(_)
+    let _ = ravine.state.reduce(mut s, .Deck(false))
+    assert s.confirm is .None
+    let _ = ravine.state.reduce(mut s, .Deck(true))
+    let _ = ravine.state.reduce(mut s, .Confirm(.Some(ravine.state.Confirm { title: "Stop api?", action: stop_act.clone(), origin: .Window })))
+    let _ = ravine.state.reduce(mut s, .Deck(false))
+    assert s.confirm is .Some(_)
+
+    // 4. `own-DC`: Msg.ConfirmClicked blocks double-click (`clicks > 1`) and premature click within STANDING_NS!
+    s.confirm_opened_ns = 1_000_000_000
+    assert ravine.state.reduce(mut s, .ConfirmClicked { at_ns: 2_000_000_000, clicks: 2 }).is_empty() && s.confirm is .Some(_)
+    assert ravine.state.reduce(mut s, .ConfirmClicked { at_ns: 1_100_000_000, clicks: 1 }).is_empty() && s.confirm is .Some(_)
+    let ok_eff = ravine.state.reduce(mut s, .ConfirmClicked { at_ns: 2_000_000_000, clicks: 1 })
+    assert ok_eff.len() == 1 && s.confirm is .None
+
+    // 5. `over0`: unverified Reports (counts[4]) MUST NOT raise Overview ridge; facts [0..4] and refusals (flags & 1) DO!
+    let reports_only = ravine.presenter.GrainColumn { counts: [0, 0, 0, 0, 42], flags: 0 }
+    assert ravine.app.overview_ridge_count(reports_only) == 0
+    let refused_only = ravine.presenter.GrainColumn { counts: [0, 0, 0, 0, 99], flags: 1 }
+    assert ravine.app.overview_ridge_count(refused_only) == 1
+    let facts_and_refused = ravine.presenter.GrainColumn { counts: [2, 3, 1, 4, 50], flags: 1 }
+    assert ravine.app.overview_ridge_count(facts_and_refused) == 11
+
+    // 6. `lens-M0`: record_list_count uses actual rows when has_more == false (never `held`), keeps `held` when paged whole!
+    let ws_s = ravine.state.State.new()
+    ws_s.filter = ravine.presenter.Filter {}
+    let non_paged = ravine.presenter.RecordRows {
+        rows: [ravine.presenter.RecordLine { seq: 1, raw: "" }, ravine.presenter.RecordLine { seq: 2, raw: "" }], has_more: false, is_read: true, code: 0
+        held: 5, may_lack_lines: false, total_lines: 5, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }
+    assert ravine.app.record_list_count(ws_s, 0, non_paged) == 2
+    let paged_whole = ravine.presenter.RecordRows {
+        rows: [ravine.presenter.RecordLine { seq: 1, raw: "" }, ravine.presenter.RecordLine { seq: 2, raw: "" }], has_more: true, is_read: true, code: 0
+        held: 100_300, may_lack_lines: false, total_lines: 100_300, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }
+    assert ravine.app.record_list_count(ws_s, 0, paged_whole) == 100_300
+
+    // 7. `dock0`: Boundary in-flight ghost copy distinguishes revoke/read/unread/detach from allow/grant/attach!
+    let act_revoke = ravine.presenter.ActionRow { id: 1, key: ravine.presenter.ActionKey { what: .Host }, call: "{\"kind\":\"network\",\"data\":{\"kind\":\"revoke_host\",\"data\":{\"computer\":7,\"host\":\"a.com\"}}}", phase: .Sending }
+    let act_read = ravine.presenter.ActionRow { id: 2, key: ravine.presenter.ActionKey { what: .Host }, call: "{\"kind\":\"network\",\"data\":{\"kind\":\"read_host\",\"data\":{\"computer\":7,\"host\":\"a.com\"}}}", phase: .Sending }
+    let act_allow = ravine.presenter.ActionRow { id: 3, key: ravine.presenter.ActionKey { what: .Host }, call: "{\"kind\":\"network\",\"data\":{\"kind\":\"allow_host\",\"data\":{\"computer\":7,\"host\":\"a.com\"}}}", phase: .Sending }
+    let act_rev_svc = ravine.presenter.ActionRow { id: 4, key: ravine.presenter.ActionKey { what: .Service }, call: "{\"kind\":\"network\",\"data\":{\"kind\":\"revoke_service\",\"data\":{\"computer\":7,\"port\":8080}}}", phase: .Sending }
+    let act_detach = ravine.presenter.ActionRow { id: 5, key: ravine.presenter.ActionKey { what: .Attachment }, call: "{\"kind\":\"secrets\",\"data\":{\"kind\":\"detach\",\"data\":{\"secret\":1,\"computer\":7}}}", phase: .Sending }
+    assert ravine.app.host_ghost_progress(act_revoke) == "Revoking host…"
+    assert ravine.app.host_ghost_progress(act_read) == "Turning reading on…"
+    assert ravine.app.host_ghost_progress(act_allow) == "Allowing…"
+    assert ravine.app.service_ghost_progress(act_rev_svc) == "Revoking service…"
+    assert ravine.app.attachment_ghost_progress(act_detach) == "Detaching secret…"
+
+    // 8. `dock-M0`: read_error_message returns clear human copy for every engine error code (never "Ravine failed with code").
+    for code in [14i32, 19, 21, 22, 26, 27, 29, 31, 34, 46, 47, 48, 49, 50, 51] {
+        let msg = ravine.boundary_reads.read_error_message(code)
+        assert !msg.is_empty() && !msg.contains("failed with code")
+    }
+
+    // 9. M18 `is_default_data_dir` & multi-host `preview_handle` collision-freedom.
+    assert ravine.app.is_default_data_dir("/Users/alice/Library/Application Support/Ravine")
+    assert ravine.app.is_default_data_dir("/home/alice/.local/share/ravine")
+    assert !ravine.app.is_default_data_dir("/fake/data")
+    assert !ravine.app.is_default_data_dir("/tmp/ravine-test/Library/Application Support/Ravine")
+    assert !ravine.app.is_default_data_dir("/var/folders/ab/cd/Library/Application Support/Ravine")
+    let h0 = ravine.app.preview_handle(0, 9)
+    let h1 = ravine.app.preview_handle(1, 9)
+    let h2 = ravine.app.preview_handle(2, 9)
+    assert h0 == 9 && h1 != h0 && h2 != h0 && h2 != h1
+}

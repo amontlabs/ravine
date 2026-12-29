@@ -52,6 +52,8 @@ pub struct Draft {
     priv draft_for: Option<(u32, u64)> = .None
     // Hosts section
     pub host_input: str = ""
+    /// Last explicitly submitted host string so typing a prefix of an already-listed host never clears `host_input`.
+    priv sent_host: Option<str> = .None
     /// Pending sign-in read confirmation bound to `(computer, hostname)`.
     pub confirming_read_host: Option<(u64, str)> = .None
     pub preset_picker_open: bool = false
@@ -277,7 +279,7 @@ pub fn handle_event(
         .State(msg) => { out.msgs.push(msg); return out }
         .Text { field, text } => {
             match field {
-                .HostInput => d.host_input = text
+                .HostInput => { d.host_input = text; d.sent_host = .None }
                 .PortInput => { d.port_input = text; d.port_problem = "" }
                 .ServicePort => { d.service_port_input = text; d.service_problem = "" }
                 .ServiceName => { d.service_name_input = text; d.service_problem = "" }
@@ -307,7 +309,11 @@ pub fn handle_event(
         .ToggleListenersShowAll => { d.listeners_show_all = !d.listeners_show_all; return out }
         .CancelGrantService => { d.service_grant_confirm = .None; return out }
         .ToggleServiceDetail(port) => {
-            d.expanded_service = if d.expanded_service == .Some(port) { .None } else { .Some(port) }
+            let next: Option<u16> = if d.expanded_service == .Some(port) { .None } else { .Some(port) }
+            if next != d.expanded_service {
+                d.expanded_service = next
+                d.rule_draft = ravine.presets.ServiceRuleDraft.new()
+            }
             d.confirming_all_calls = .None
             d.rule_problem = ""
             return out
@@ -365,9 +371,10 @@ pub fn handle_event(
             if typed.is_empty() || !data.is_live { return out }
             if data.actions.is_named_under_way(.Host, c.id, typed) { return out }
             if !confirmed && ravine.presets.warns_before_reading(typed, read) { return out }
-            let change = ravine.presenter.HostChange { computer: c.id, host: typed }
+            let change = ravine.presenter.HostChange { computer: c.id, host: typed.clone() }
             let net: ravine.presenter.NetworkCall = if read { .ReadHost(move change) } else { .AllowHost(move change) }
             if pin.action(s, data.host, .Call(.Network(move net))) is .Some(action) {
+                d.sent_host = .Some(typed)
                 out.msgs.push(.Act(action))
             }
         }
@@ -791,10 +798,13 @@ pub fn Draft.settle(mut d: Draft, s: ravine.state.State, host: u32, computer: Op
         d.attach_reads = false
         d.attach_for = .Some(boundary)
     }
-    // Clear typed host once accepted into the computer's host/read lists.
+    // Clear typed host ONLY when it matches an explicitly submitted host now accepted into the computer's lists.
     let typed = d.host_input.trim()
-    if !typed.is_empty() && (c.hosts.contains(typed) || (c.network_mode == .Open && c.read_hosts.contains(typed))) {
+    if d.sent_host is .Some(sent) && typed == sent && !typed.is_empty()
+        && (c.hosts.contains(typed) || (c.network_mode == .Open && c.read_hosts.contains(typed)))
+    {
         d.host_input = ""
+        d.sent_host = .None
     }
 }
 
@@ -1043,15 +1053,30 @@ priv fn draw_mode_and_hosts<Msg>(
             }
         }
 
-        // Host Presets picker list
+        // Host Presets picker list (wrapped by measured width so presets never overlap or clip)
         if draft.preset_picker_open && !data.host_presets.is_empty() {
-            v.row("preset_list", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..data.host_presets.len() {
-                    let opt = data.host_presets[i]
-                    let is_picked = if draft.host_preset is .Some(pd) { pd.preset_id == opt.id } else { false }
-                    v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
-                        ravine.parts.optical_choice(mut v, "opt", opt.name, is_picked, key_state(data.is_live), send(.SelectHostPreset(i)), look)
+            let max_row_w = ravine.theme.LAYOUT_DOCK_WIDTH - 2.0 * PAD - 8.0
+            let choice_font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+            v.col("preset_list", ui.Box { gap: 4.0 }) { mut v =>
+                let idx: u64 = 0
+                let row_i: u64 = 0
+                while idx < data.host_presets.len() {
+                    v.row_ix(row_i, ui.Box { gap: 6.0 }) { mut v =>
+                        let used: f32 = 0.0
+                        while idx < data.host_presets.len() {
+                            let opt = data.host_presets[idx]
+                            let w = ravine.parts.control_width(mut v, opt.name, choice_font)
+                            if used > 0.0 && used + 6.0 + w > max_row_w { break }
+                            let is_picked = if draft.host_preset is .Some(pd) { pd.preset_id == opt.id } else { false }
+                            let cur = idx
+                            v.row_ix(cur, ui.Box { w: .Hug }) { mut v =>
+                                ravine.parts.optical_choice(mut v, "opt", opt.name, is_picked, key_state(data.is_live), send(.SelectHostPreset(cur)), look)
+                            }
+                            used += (if used > 0.0 { 6.0 } else { 0.0 }) + w
+                            idx += 1
+                        }
                     }
+                    row_i += 1
                 }
             }
         }
@@ -1090,11 +1115,13 @@ priv fn draw_mode_and_hosts<Msg>(
                     ravine.parts.tip(mut v, "read", if is_closed { ravine.copy.HOSTS_READ_CLOSED } else { ravine.copy.HOSTS_READ_COLUMN }, look)
                     let can_revoke = row.is_denied() || row.is_allowed()
                     if can_revoke {
-                        ravine.parts.optical_button_described(
-                            mut v, "revoke", "Revoke", .Raised, ask_state(is_revoking, data.is_live && !is_reading),
-                            0u8, row.host, send(.RevokeHostRow { pin, index: i }), look,
+                        let rev_lbl = if row.is_denied() { "Remove always-deny" } else { "Revoke" }
+                        let rev_owner = ravine.parts.identity_hash("bd_revoke_host") ^ ravine.parts.identity_hash(row.host)
+                        ravine.parts.optical_button_guarded(
+                            mut v, "revoke", rev_lbl, .Raised, ask_state(is_revoking, data.is_live && !is_reading),
+                            0u8, row.host, rev_owner, send(.RevokeHostRow { pin, index: i }), look,
                         )
-                        ravine.parts.tip(mut v, "revoke", if row.is_denied() { "Remove always-deny" } else { "Revoke" }, look)
+                        ravine.parts.tip(mut v, "revoke", rev_lbl, look)
                     }
                 }
                 if is_confirming_sign_in {
@@ -1117,9 +1144,10 @@ priv fn draw_mode_and_hosts<Msg>(
             v.row_at("hrule", i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 ravine.parts.optical_badge(mut v, "act", lbl, tone, look)
                 ravine.parts.copyable(mut v, "disp", r.display, mono_font, p.ink2, look, .Fill, .End)
-                ravine.parts.optical_button_described(
+                let rem_owner = ravine.parts.identity_hash("bd_rem_rule") ^ ravine.parts.identity_hash(r.id)
+                ravine.parts.optical_button_guarded(
                     mut v, "rem", "Remove", .Raised, ask_state(is_busy, data.is_live),
-                    0u8, r.display, send(.RemoveRuleRow { pin, index: i }), look,
+                    0u8, r.display, rem_owner, send(.RemoveRuleRow { pin, index: i }), look,
                 )
                 ravine.parts.tip(mut v, "disp", r.display, look)
                 ravine.parts.tip(mut v, "rem", ravine.copy.HOSTS_SERVICE_REMOVE_RULE, look)
@@ -1342,9 +1370,10 @@ priv fn draw_ports_section<Msg>(
                             ravine.parts.badge_with_tip(mut v, "gone", ravine.copy.PORTS_GONE, .Waiting, ravine.copy.PORTS_GONE_WHY, look)
                         }
                         v.spacer("room", .Fill, .Fixed(0.0))
-                        ravine.parts.optical_button_described(
+                        let close_owner = ravine.parts.identity_hash("bd_close_port") ^ port.id
+                        ravine.parts.optical_button_guarded(
                             mut v, "close", "Close", .Raised, key_state(data.is_live),
-                            0u8, pd.guest_text, send(.ClosePort { pin, port_id: port.id }), look,
+                            0u8, pd.guest_text, close_owner, send(.ClosePort { pin, port_id: port.id }), look,
                         )
                         ravine.parts.tip(mut v, "close", ravine.copy.PORTS_CLOSE, look)
                     }
@@ -1449,9 +1478,10 @@ priv fn draw_ports_section<Msg>(
             let is_busy = data.actions.is_under_way(.PortGrant, c.id, ravine.boundary_reads.port_grant_key(gd.range.first, gd.range.last))
             v.row_at("pgrant", i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 ravine.parts.copyable(mut v, "range", gd.range_text, mono_font, p.ink, look, .Fill, .End)
-                ravine.parts.optical_button_described(
+                let pgrant_owner = ravine.parts.identity_hash("bd_rev_pgrant") ^ ravine.boundary_reads.port_grant_key(gd.range.first, gd.range.last)
+                ravine.parts.optical_button_guarded(
                     mut v, "rev", "Remove", .Raised, ask_state(is_busy, data.is_live),
-                    0u8, gd.range_text, send(.RevokePortGrant { pin, index: i }), look,
+                    0u8, gd.range_text, pgrant_owner, send(.RevokePortGrant { pin, index: i }), look,
                 )
                 ravine.parts.tip(mut v, "rev", ravine.copy.PORTS_PRE_GRANT_REMOVE, look)
             }
@@ -1515,9 +1545,10 @@ priv fn draw_secrets_section<Msg>(
                 ravine.parts.text_line(mut v, "sname", a.secret_name, mono_font, p.ink, .Middle)
                 v.text("arrow", "→", quiet_ink)
                 ravine.parts.copyable(mut v, "env", a.env_var, mono_font, p.ink, look, .Fill, .Middle)
-                ravine.parts.optical_button_described(
+                let det_owner = ravine.parts.identity_hash("bd_detach") ^ a.secret
+                ravine.parts.optical_button_guarded(
                     mut v, "detach", "Detach", .Raised, key_state(data.is_live),
-                    0u8, a.secret_name, send(.DetachSecret { pin, secret_id: a.secret }), look,
+                    0u8, a.secret_name, det_owner, send(.DetachSecret { pin, secret_id: a.secret }), look,
                 )
             }
         }
@@ -1526,17 +1557,34 @@ priv fn draw_secrets_section<Msg>(
             draw_ghost_line(mut v, "aghost", i, g.progress, g.subject, look)
         }
 
-        // Unattached secret attach form
+        // Unattached secret attach form (wrapped by measured width so secrets never overlap)
         let has_free = data.secrets.any { sec => !sec.attached_computers.contains(c.id) }
         if has_free {
-            v.row("pick_sec", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..data.secrets.len() {
-                    let sec = data.secrets[i]
-                    if sec.attached_computers.contains(c.id) { continue }
-                    let picked = draft.attach_secret == .Some(sec.id)
-                    v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
-                        ravine.parts.optical_choice(mut v, "s", sec.name, picked, key_state(data.is_live), send(.PickAttachSecret(sec.id)), look)
+            let max_row_w = ravine.theme.LAYOUT_DOCK_WIDTH - 2.0 * PAD - 8.0
+            let choice_font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+            v.col("pick_sec", ui.Box { gap: 4.0 }) { mut v =>
+                let idx: u64 = 0
+                let row_i: u64 = 0
+                while idx < data.secrets.len() {
+                    while idx < data.secrets.len() && data.secrets[idx].attached_computers.contains(c.id) { idx += 1 }
+                    if idx >= data.secrets.len() { break }
+                    v.row_ix(row_i, ui.Box { gap: 6.0 }) { mut v =>
+                        let used: f32 = 0.0
+                        while idx < data.secrets.len() {
+                            let sec = data.secrets[idx]
+                            if sec.attached_computers.contains(c.id) { idx += 1; continue }
+                            let w = ravine.parts.control_width(mut v, sec.name, choice_font)
+                            if used > 0.0 && used + 6.0 + w > max_row_w { break }
+                            let picked = draft.attach_secret == .Some(sec.id)
+                            let cur = idx
+                            v.row_ix(cur, ui.Box { w: .Hug }) { mut v =>
+                                ravine.parts.optical_choice(mut v, "s", sec.name, picked, key_state(data.is_live), send(.PickAttachSecret(sec.id)), look)
+                            }
+                            used += (if used > 0.0 { 6.0 } else { 0.0 }) + w
+                            idx += 1
+                        }
                     }
+                    row_i += 1
                 }
             }
             v.row("env_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -1649,9 +1697,10 @@ priv fn draw_service_detail<Msg>(
             v.row_at("srule", ri, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 ravine.parts.optical_badge(mut v, "act", lbl, tone, look)
                 ravine.parts.copyable(mut v, "phrase", r.phrase, mono_font, p.ink, look, .Fill, .None)
-                ravine.parts.optical_button_described(
+                let srule_owner = ravine.parts.identity_hash("bd_rem_srule") ^ ravine.parts.identity_hash(r.id)
+                ravine.parts.optical_button_guarded(
                     mut v, "rem", "Remove", .Raised, ask_state(is_busy, data.is_live),
-                    0u8, r.phrase, send(.RemoveServiceRule { pin, service_index: svc_idx, rule_index: ri }), look,
+                    0u8, r.phrase, srule_owner, send(.RemoveServiceRule { pin, service_index: svc_idx, rule_index: ri }), look,
                 )
                 ravine.parts.tip(mut v, "rem", ravine.copy.HOSTS_SERVICE_REMOVE_RULE, look)
             }
@@ -1733,9 +1782,10 @@ priv fn draw_services_section<Msg>(
                     ravine.parts.flat_button(mut v, "toggle", svc.name, if is_open { .Open } else { .Off }, send(.ToggleServiceDetail(svc.port)), look)
                     ravine.parts.copyable(mut v, "addr", svc.address, mono_font, p.ink2, look, .Fill, .End)
                     v.text("cnt", svc.rules_count_text, quiet_ink)
-                    ravine.parts.optical_button_described(
+                    let svc_owner = ravine.parts.identity_hash("bd_rev_svc") ^ svc.port.to_u64()
+                    ravine.parts.optical_button_guarded(
                         mut v, "rev", ravine.copy.HOSTS_SERVICE_REVOKE, .Raised, ask_state(is_busy, data.is_live),
-                        0u8, svc.name, send(.RevokeService { pin, port: svc.port }), look,
+                        0u8, svc.name, svc_owner, send(.RevokeService { pin, port: svc.port }), look,
                     )
                     if is_over(mut v, "rev") {
                         ravine.parts.tip(mut v, "rev", ravine.presets.service_copy_on_host(data.remote_host, ravine.copy.HOSTS_SERVICE_REVOKE_WHY), look)

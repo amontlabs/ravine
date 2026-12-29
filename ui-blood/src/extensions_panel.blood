@@ -17,6 +17,12 @@ pub struct ComputerChoice {
     pub id: u64
     pub name: str
     pub mode_word: str
+    /// Qualified display name (e.g. `"api on build-box"` when multiple hosts are followed), pre-formatted for zero-alloc warm frames (`ext1`).
+    pub display_name: str = ""
+}
+
+priv fn choice_label(ch: ComputerChoice) -> view str {
+    if !ch.display_name.is_empty() { ch.display_name } else { ch.name }
 }
 
 /// Progress or outcome of the most recent manifest import in the panel.
@@ -108,6 +114,8 @@ pub struct Data {
     pub inspect_error: view str
     pub target_row: Option<view ravine.presenter.ComputerRow>
     pub target_status_line: view str
+    pub target_changes_heading: Option<view str> = .None
+    pub target_services_heading: Option<view str> = .None
     pub rules: [ravine.presenter.RuleRow]
     pub actions: view ravine.presenter.Actions
     pub action_problem: view str
@@ -627,7 +635,7 @@ priv fn draw_header<Msg>(
     let import_state: ravine.parts.ButtonState = if is_importing { .InFlight } else { key_state(data.is_live) }
     let comp_label: view str = if target is .Some((h, c)) {
         let found: view str = ""
-        for ch in data.computers { if ch.host == h && ch.id == c { found = ch.name; break } }
+        for ch in data.computers { if ch.host == h && ch.id == c { found = choice_label(ch); break } }
         if found.is_empty() { ravine.copy.EXTENSIONS_PICK_COMPUTER } else { found }
     } else {
         ravine.copy.EXTENSIONS_PICK_COMPUTER
@@ -659,17 +667,43 @@ priv fn draw_header<Msg>(
         ravine.parts.tip(mut v, "close", "Close (esc)", look)
     }
     if draft.computer_picker_open && !data.computers.is_empty() {
-        v.row("comp_bar", ui.Box {
-            gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0)
+        let chip_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+        let label_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+        let label_w = std.f32.ceil(v.measure_text(ravine.copy.EXTENSIONS_PICK_COMPUTER, label_font))
+        let max_row_w = PANEL_WIDTH - 28.0
+        v.col("comp_bar", ui.Box {
+            gap: 4.0, pad: ui.Insets.xy(14.0, 6.0)
             style: v.style(ui.Style { bg: .Some(p.e1) })
         }) { mut v =>
-            v.text("pick_lbl", ravine.copy.EXTENSIONS_PICK_COMPUTER, quiet_ink)
-            for i in 0..data.computers.len() {
-                let ch = data.computers[i]
-                let picked = target == .Some((ch.host, ch.id))
-                v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
-                    ravine.parts.optical_choice(mut v, "c", ch.name, picked, .Ready, send(.SelectComputer(i)), look)
+            let cursor: u64 = 0
+            let row_ix: u64 = 0
+            while cursor < data.computers.len() {
+                let row_start = cursor
+                let used: f32 = if row_ix == 0 { label_w } else { 0.0 }
+                let count_in_row: u64 = 0
+                while cursor < data.computers.len() {
+                    let lbl = choice_label(data.computers[cursor])
+                    let w = std.f32.ceil(v.measure_text(lbl, chip_font)) + 24.0
+                    let next_used = if row_ix == 0 && count_in_row == 0 { used + 6.0 + w } else if count_in_row == 0 { w } else { used + 6.0 + w }
+                    if count_in_row > 0 && next_used > max_row_w { break }
+                    used = next_used
+                    count_in_row += 1
+                    cursor += 1
                 }
+                let row_end = cursor
+                v.row_ix(row_ix, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    if row_ix == 0 {
+                        v.text("pick_lbl", ravine.copy.EXTENSIONS_PICK_COMPUTER, quiet_ink)
+                    }
+                    for i in row_start..row_end {
+                        let ch = data.computers[i]
+                        let picked = target == .Some((ch.host, ch.id))
+                        v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                            ravine.parts.optical_choice(mut v, "c", choice_label(ch), picked, .Ready, send(.SelectComputer(i)), look)
+                        }
+                    }
+                }
+                row_ix += 1
             }
         }
         ravine.parts.rule(mut v, "comp_bar_edge", p.line_on_e2)
@@ -826,7 +860,8 @@ priv fn draw_service_presets<Msg>(
     let mono_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let is_enabled = row.status == .Some(.Installed)
 
-    ravine.parts.heading(mut v, "svc_head", ravine.copy.EXTENSIONS_SERVICES, 4u32, sec_font, p.ink2)
+    let svc_head: view str = data.target_services_heading ?? ravine.copy.EXTENSIONS_SERVICES
+    ravine.parts.heading(mut v, "svc_head", svc_head, 4u32, sec_font, p.ink2)
     for i in 0..inspect.service_presets.len() {
         let preset = inspect.service_presets[i]
         let port = preset.port
@@ -1009,7 +1044,8 @@ priv fn draw_detail_right<Msg>(
                         }
 
                         // Computed Change Plan + SubscriptionSignIn OAuth MITM warning
-                        ravine.parts.heading(mut v, "plan_head", ravine.copy.EXTENSIONS_CHANGES, 4u32, h4_font, p.ink2)
+                        let plan_head: view str = data.target_changes_heading ?? ravine.copy.EXTENSIONS_CHANGES
+                        ravine.parts.heading(mut v, "plan_head", plan_head, 4u32, h4_font, p.ink2)
                         v.col("plan_box", ui.Box { gap: 4.0 }) { mut v =>
                             if target_comp is .None {
                                 v.text_box("pick_c", ravine.copy.EXTENSIONS_PICK_COMPUTER, .Fill, .Hug, quiet_ink)
@@ -1111,10 +1147,11 @@ priv fn draw_detail_right<Msg>(
             }
             if is_confirming_remove {
                 ravine.parts.optical_button(mut v, "cancel_rem", ravine.copy.HOSTS_SERVICE_CANCEL, .Raised, .Ready, send(.CancelRemove), look)
-                ravine.parts.optical_button_id(
+                ravine.parts.optical_button_guarded_id(
                     mut v, "confirm_rem", ravine.copy.EXTENSIONS_REMOVE, .Danger,
-                    if is_busy { .InFlight } else { key_state(data.is_live) },
-                    "ravine.panel.extensions.remove.confirm", send(.ConfirmRemove { pin, index: row_idx }), look,
+                    if is_busy { .InFlight } else { key_state(data.is_live) }, 0u8, "",
+                    "ravine.panel.extensions.remove.confirm", ravine.parts.identity_hash(foot_row.id),
+                    send(.ConfirmRemove { pin, index: row_idx }), look,
                 )
                 ravine.parts.tip(mut v, "confirm_rem", ravine.copy.EXTENSIONS_REMOVE_WHY, look)
             } else {

@@ -19,6 +19,10 @@ pub struct LinkPlainCheck {
 @derive(Copy, Eq, Show)
 pub struct ToolUnnamed { pub host: u32, pub computer: u64, pub line: u32 }
 
+/// Pre-formatted sidebar status badge for a host (`"Connecting"`, `"Updating…"`, `"Update Mac app"`, `"Offline"`).
+@derive(Eq, Show)
+pub struct HostBadge { pub host: u32, pub text: str, pub tone: ravine.parts.BadgeTone }
+
 /// Decoded query component of a sign-in URL and its raw decoded UTF-8 byte length.
 @derive(Eq, Show)
 pub struct QuerySummary {
@@ -58,6 +62,8 @@ pub struct ChromeData {
     pub natives: [Option<ui.Rect>; 2] = [Option.None, Option.None]
     /// Window height in points for capping expanded non-plain link strips (0 uses default 1/3 cap).
     pub window_h: f32 = 0.0
+    /// Optional per-host status badges for the Overview host sidebar (updating, version mismatch, offline).
+    pub host_badges: Option<[HostBadge]> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -119,6 +125,8 @@ pub enum Event {
     CopyToast(u64)
     /// The pointer came on the notice of this id, or left the one it was on.
     HoldToast(Option<u64>)
+    /// Steps keyboard focus inside an open popover menu (+1 = Down, -1 = Up).
+    MenuStep(i32)
 }
 
 /// Checks whether `url` names a plain host via the canonical engine check (`MacShellApi.text_check(.Link, ...)`).
@@ -467,7 +475,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
             if s.overlay != .Some(.NewComputer) { msgs.push(.Toggle(.NewComputer)) }
             msgs
         }
-        .Bar(_) => []
+        .Bar(_) | .MenuStep(_) => []
     }
 }
 
@@ -586,6 +594,10 @@ pub fn draw_window<Msg: std.Clone>(
             }
         }
         floats(mut v)
+        if s.popover is .Some(.Menu(_)) {
+            v.key(.Down, ui.Mods {}, send(.MenuStep(1)))
+            v.key(.Up, ui.Mods {}, send(.MenuStep(-1)))
+        }
         draw_toasts(mut v, s, data, at.window, look, send)
         draw_quit_overlay(mut v, s, look, send)
     }
@@ -635,7 +647,7 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                 let quiet = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_BODY, look.text_face)
                 v.text("chevron", "›", quiet)
                 v.decorative()
-                let name = s.computer_name(host, computer)
+                let name = s.full_name(host, computer)
                 let waiting = others_waiting(data, host, computer)
                 let badge: f32 = if waiting > 0 { 96.0 } else { 0.0 }
                 let pill: f32 = if data.ssh_command.is_empty() { 0.0 } else { std.num.min<f32>(ravine.parts.pill_width(mut v, data.ssh_command, look), SSH_MAX) }
@@ -1207,7 +1219,8 @@ priv fn draw_confirm<Msg>(mut v: ui.View<Msg>, confirm: ravine.state.Confirm, lo
             }
         }
         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Confirm(.None))), look)
-        ravine.parts.optical_button(mut v, "yes", yes, if is_danger { .Danger } else { .Primary }, .Ready, send(.State(.Confirmed)), look)
+        let yes_owner = ravine.parts.identity_hash("strip_confirm") ^ (confirm.action.host.to_u64() << 32) ^ ravine.parts.identity_hash(confirm.title)
+        ravine.parts.optical_button_guarded(mut v, "yes", yes, if is_danger { .Danger } else { .Primary }, .Ready, 0u8, "", yes_owner, send(.State(.Confirmed)), look)
         v.key(.Enter, ui.Mods { cmd: true }, send(.State(.Confirmed)))
     }
 }
@@ -1298,7 +1311,7 @@ priv fn draw_link<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeD
 priv fn draw_link_shown<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, engine: ravine.presenter.Engine, link: ravine.presenter.LinkRow, safe_url: str, surface: ravine.state.AskSurface, pin: ravine.state.Pin, width: f32, show_whole: bool, inks: AskInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     let ask = link_key(engine.host, link)
-    let who = s.computer_name(engine.host, link.computer)
+    let who = s.full_name(engine.host, link.computer)
     let is_busy = engine.actions.under_way.any { a => a.key.what == .Link && a.key.id == link.id }
     let opens = is_local(data.fleet, engine.host)
     let is_open = s.ask_read == .Some(ask)
@@ -1400,7 +1413,7 @@ priv const READ_ALL: str = "Read all"
 priv fn draw_line<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, engine: ravine.presenter.Engine, line: ravine.presenter.AskLineRow, surface: ravine.state.AskSurface, pin: ravine.state.Pin, width: f32, inks: AskInks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     let ask = line_key(engine.host, line)
-    let who = s.computer_name(engine.host, line.computer)
+    let who = s.full_name(engine.host, line.computer)
     let revision = engine.projection.ask_revision(line)
     let is_busy = engine.actions.is_under_way(.AskLine, line.computer, line.line.to_u64())
     let is_open = s.ask_read == .Some(ask)
@@ -1585,14 +1598,25 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chrome
             // The server Overview shows, of which it makes a new computer and lists the secrets.
             let is_on = host.index == s.overview_host
             let is_live = host.phase == .Live
+            let custom_badge: Option<(view str, ravine.parts.BadgeTone)> = if data.host_badges is .Some(badges) {
+                for b in badges { if b.host == host.index { break .Some((b.text, b.tone)) } } else { .None }
+            } else { .None }
+            let (phase_text, phase_tone): (view str, ravine.parts.BadgeTone) = match custom_badge {
+                .Some((t, tone)) => (t, tone)
+                .None => match host.phase {
+                    .Live => ("", .Quiet)
+                    .Connecting | .Resyncing => ("Connecting", .Quiet)
+                    .Disconnected => if host.code == 2 { ("Update", .Waiting) } else { ("Offline", .Quiet) }
+                }
+            }
             v.stack_at("host", host.index.to_u64(), ui.Box { h: .Fixed(STRIP_HEIGHT) }) { mut v =>
                 v.button_box("open", host_label, .Fill, .Fill, if is_on { held } else { lane }, send(.State(.OpenHost(host.index))))
                 v.first_click(.Acts)
-                v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if is_live { "" } else { "offline" })
+                v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, phase_text)
                 v.row("shown", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                     v.decorative()
                     ravine.parts.text_line(mut v, "name", host_label, heading_font, if is_on { p.ink } else { p.ink2 }, .End)
-                    if !is_live { ravine.parts.optical_badge(mut v, "phase", "offline", .Quiet, look) }
+                    if !phase_text.is_empty() { ravine.parts.optical_badge(mut v, "phase", phase_text, phase_tone, look) }
                 }
                 ravine.parts.tip(mut v, "open", host_label, look)
             }
@@ -1857,30 +1881,45 @@ pub fn draw_deck_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
                         let full = s.full_name(host.index, c.id)
                         let server: view str = if host.name is .Some(n) { n } else { "" }
                         let who_w = std.num.max<f32>(name_w, std.num.min<f32>(std.f32.ceil(v.measure_text(server, word_font)), 96.0))
-                        v.row_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(ASK_HEIGHT), gap: 8.0, align: .Center }) { mut v =>
-                            ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
-                            let name_style = v.style(ui.Style { color: .Some(p.ink), font: named, text_cut: .End })
-                            let server_style = v.style(ui.Style { color: .Some(p.ink2), font: word_font, text_cut: .End })
-                            if !server.is_empty() {
-                                // Two servers can each have a computer of this name: the row says whose this one is.
-                                v.col("who", ui.Box { w: .Fixed(who_w) }) { mut v =>
-                                    v.text_box("name", c.name, .Fill, .Hug, name_style)
-                                    v.text_box("server", server, .Fill, .Hug, server_style)
+                        let row_id = (host.index.to_u64() << 32) | c.id
+                        let ask_owner = ravine.parts.identity_hash("deck_stop_ask") ^ row_id
+                        let confirm_owner = ravine.parts.identity_hash("deck_stop_confirm") ^ row_id
+                        let first_owner = ravine.parts.identity_hash("deck_first") ^ row_id
+                        v.col_at("computer", row_id, ui.Box { gap: 4.0 }) { mut v =>
+                            v.row("line", ui.Box { h: .Fixed(ASK_HEIGHT), gap: 8.0, align: .Center }) { mut v =>
+                                ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
+                                let name_style = v.style(ui.Style { color: .Some(p.ink), font: named, text_cut: .End })
+                                let server_style = v.style(ui.Style { color: .Some(p.ink2), font: word_font, text_cut: .End })
+                                if !server.is_empty() {
+                                    // Two servers can each have a computer of this name: the row says whose this one is.
+                                    v.col("who", ui.Box { w: .Fixed(who_w) }) { mut v =>
+                                        v.text_box("name", c.name, .Fill, .Hug, name_style)
+                                        v.text_box("server", server, .Fill, .Hug, server_style)
+                                    }
+                                } else { v.text_box("name", c.name, .Fixed(name_w), .Hug, name_style) }
+                                ravine.parts.text_line(mut v, "state", status, word_font, p.ink2, .End)
+                                if !asking_stop {
+                                    if first is .Some(to) {
+                                        let label = match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
+                                        ravine.parts.optical_button_guarded(mut v, "first", label, .Raised, ready, 0u8, full, first_owner, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
+                                        if v.hover_within(v.scope_id().child("first")) { ravine.parts.tip(mut v, "first", "$label $full", look) }
+                                    }
+                                    if has_stop {
+                                        ravine.parts.optical_button_guarded(mut v, "stop", "Stop", .Raised, ready, 0u8, full, ask_owner, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
+                                        if v.hover_within(v.scope_id().child("stop")) { ravine.parts.tip(mut v, "stop", "Stop $full", look) }
+                                    }
                                 }
-                            } else { v.text_box("name", c.name, .Fixed(name_w), .Hug, name_style) }
-                            ravine.parts.text_line(mut v, "state", status, word_font, p.ink2, .End)
+                            }
                             if asking_stop {
-                                ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, full, send(.State(.Confirm(.None))), look)
-                                ravine.parts.optical_button_described(mut v, "stop", "Stop", .Danger, .Ready, 0u8, full, send(.State(.Confirmed)), look)
-                            } else {
-                                if first is .Some(to) {
-                                    let label = match to { .Start => "Start", .Pause => "Pause", .Resume => "Resume", .Stop => "Stop" }
-                                    ravine.parts.optical_button_described(mut v, "first", label, .Raised, ready, 0u8, full, send(.Power { host: host.index, computer: c.id, pin, to, origin: .Deck }), look)
-                                    if v.hover_within(v.scope_id().child("first")) { ravine.parts.tip(mut v, "first", "$label $full", look) }
-                                }
-                                if has_stop {
-                                    ravine.parts.optical_button_described(mut v, "stop", "Stop", .Raised, ready, 0u8, full, send(.Power { host: host.index, computer: c.id, pin, to: .Stop, origin: .Deck }), look)
-                                    if v.hover_within(v.scope_id().child("stop")) { ravine.parts.tip(mut v, "stop", "Stop $full", look) }
+                                v.col("confirm", ui.Box {
+                                    gap: 6.0, pad: ui.Insets.xy(10.0, 6.0)
+                                    style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+                                }) { mut v =>
+                                    v.text_box("why", ravine.copy.CONSEQUENCES_STOP, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+                                    v.row("keys", ui.Box { gap: 6.0, align: .Center, justify: .End }) { mut v =>
+                                        ravine.parts.optical_button_described(mut v, "cancel", "Cancel", .Raised, .Ready, 0u8, full, send(.State(.Confirm(.None))), look)
+                                        ravine.parts.optical_button_guarded(mut v, "stop", "Stop", .Danger, .Ready, 0u8, full, confirm_owner, send(.State(.Confirmed)), look)
+                                    }
                                 }
                             }
                         }
@@ -1942,7 +1981,7 @@ priv fn draw_deck_asks<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Ch
             if n >= DECK_ASKS { continue }
             n += 1
             let ask = line_key(engine.host, line)
-            let who = s.computer_name(engine.host, line.computer)
+            let who = s.full_name(engine.host, line.computer)
             let who_w = std.num.min<f32>(std.f32.ceil(v.measure_text(who, who_font)) + 2.0, half)
             let host_w = ui.nonneg_f32(inner - who_w - 8.0)
             let revision = engine.projection.ask_revision(line)
@@ -2007,7 +2046,7 @@ priv fn draw_deck_link_shown<Msg>(
 ) {
     let p = look.palette
     let ask = link_key(engine.host, link)
-    let who = s.computer_name(engine.host, link.computer)
+    let who = s.full_name(engine.host, link.computer)
     let who_w = std.num.min<f32>(std.f32.ceil(v.measure_text(who, who_font)) + 2.0, half)
     let is_busy = engine.actions.under_way.any { a => a.key.what == .Link && a.key.id == link.id }
     let opens = is_local(data.fleet, engine.host)
@@ -2170,10 +2209,11 @@ priv fn quit_question<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: rav
     if !stops && s.quit_failure != .Some(.SettingUp) { v.text_box("no_stop", QUIT_SETS_UP, .Fill, .Hug, words) }
     ravine.parts.optical_check(mut v, "remember", "Don't ask again (make this the default)", s.quit_remember, send(.State(.QuitRemember(!s.quit_remember))), look)
     v.text_box("later", "You can change this anytime in Settings (⌘,).", .Fill, .Hug, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+    let remember = s.quit_remember
+    v.key(.Enter, ui.Mods {}, send(.State(.QuitChoice(.KeepRunning { remember }))))
     v.row("keys", ui.Box { gap: 8.0, justify: .End }) { mut v =>
-        let remember = s.quit_remember
         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.QuitChoice(.Cancel))), look)
-        ravine.parts.optical_button(mut v, "keep", QUIT_KEEP, .Raised, .Ready, send(.State(.QuitChoice(.KeepRunning { remember }))), look)
-        ravine.parts.optical_button(mut v, "stop", QUIT_STOP, .Danger, if stops { .Ready } else { .Disabled }, send(.State(.QuitChoice(.StopComputers { remember }))), look)
+        ravine.parts.optical_button(mut v, "keep", QUIT_KEEP, .Primary, .Ready, send(.State(.QuitChoice(.KeepRunning { remember }))), look)
+        ravine.parts.optical_button(mut v, "stop", QUIT_STOP, .Raised, if stops { .Ready } else { .Disabled }, send(.State(.QuitChoice(.StopComputers { remember }))), look)
     }
 }

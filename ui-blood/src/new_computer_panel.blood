@@ -446,9 +446,9 @@ priv const PANEL_W: f32 = 500.0
 
 priv fn mode_summary(mode: ravine.presenter.NetworkMode) -> str {
     match mode {
-        .Closed => "Reaches no hosts on the network."
-        .Limited => "Reaches only hosts you allow."
-        .Open => "Reaches any host on the network."
+        .Closed => "No network access"
+        .Limited => "Only listed hosts; no LAN"
+        .Open => "Public internet; no LAN or Mac"
     }
 }
 
@@ -641,14 +641,40 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
         v.col("server_pick", ui.Box { gap: 4.0 }) { mut v =>
             v.landmark("ravine.panel.newComputer.hostPicker", "Server")
             ravine.parts.small_caps_label(mut v, "label", "Server", look)
-            v.row("choices", ui.Box { gap: 6.0 }) { mut v =>
-                for h in data.fleet.hosts {
-                    if !h.is_followed { continue }
-                    let hname: view str = if h.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
-                    let st: ravine.parts.ButtonState = if is_open && h.phase == .Live { .Ready } else { .Disabled }
-                    v.row_at("h", h.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
-                        ravine.parts.optical_choice(mut v, "pick", hname, data.drafts.server == h.index, st, send(.Server(h.index)), look)
+            v.col("choices", ui.Box { gap: 4.0 }) { mut v =>
+                let chip_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+                let max_row_w = PANEL_W - 32.0
+                let cursor: u64 = 0
+                let row_ix: u64 = 0
+                while cursor < data.fleet.hosts.len() {
+                    while cursor < data.fleet.hosts.len() && !data.fleet.hosts[cursor].is_followed { cursor += 1 }
+                    if cursor >= data.fleet.hosts.len() { break }
+                    let row_start = cursor
+                    let used: f32 = 0.0
+                    let count_in_row: u64 = 0
+                    while cursor < data.fleet.hosts.len() {
+                        if !data.fleet.hosts[cursor].is_followed { cursor += 1; continue }
+                        let hname: view str = if data.fleet.hosts[cursor].name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
+                        let w = std.f32.ceil(v.measure_text(hname, chip_font)) + 24.0
+                        let next_used = if count_in_row == 0 { w } else { used + 6.0 + w }
+                        if count_in_row > 0 && next_used > max_row_w { break }
+                        used = next_used
+                        count_in_row += 1
+                        cursor += 1
                     }
+                    let row_end = cursor
+                    v.row_ix(row_ix, ui.Box { gap: 6.0 }) { mut v =>
+                        for idx in row_start..row_end {
+                            let h = data.fleet.hosts[idx]
+                            if !h.is_followed { continue }
+                            let hname: view str = if h.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
+                            let st: ravine.parts.ButtonState = if is_open && h.phase == .Live { .Ready } else { .Disabled }
+                            v.row_at("h", h.index.to_u64(), ui.Box { w: .Hug }) { mut v =>
+                                ravine.parts.optical_choice(mut v, "pick", hname, data.drafts.server == h.index, st, send(.Server(h.index)), look)
+                            }
+                        }
+                    }
+                    row_ix += 1
                 }
             }
         }
@@ -662,14 +688,27 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
             ravine.parts.small_caps_label(mut v, "label", "Starts from", look)
             if !data.recipes.is_empty() {
                 v.col("choices_wrap", ui.Box { gap: 6.0 }) { mut v =>
-                    let per_row: u64 = 3
+                    let chip_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+                    let max_row_w = PANEL_W - 32.0
                     let total_items = 1 + data.recipes.len()
-                    let row_count = (total_items + per_row - 1) / per_row
-                    for r in 0..row_count {
-                        v.row_ix(r, ui.Box { gap: 6.0 }) { mut v =>
-                            let first_slot = r * per_row
-                            let end_slot = std.num.min(first_slot + per_row, total_items)
-                            for slot in first_slot..end_slot {
+                    let cursor: u64 = 0
+                    let row_ix: u64 = 0
+                    while cursor < total_items {
+                        let row_start = cursor
+                        let used: f32 = 0.0
+                        let count_in_row: u64 = 0
+                        while cursor < total_items && count_in_row < 3 {
+                            let label: view str = if cursor == 0 { "Blank computer" } else { data.recipes[cursor - 1].name }
+                            let w = std.f32.ceil(v.measure_text(label, chip_font)) + 24.0
+                            let next_used = if count_in_row == 0 { w } else { used + 6.0 + w }
+                            if count_in_row > 0 && next_used > max_row_w { break }
+                            used = next_used
+                            count_in_row += 1
+                            cursor += 1
+                        }
+                        let row_end = cursor
+                        v.row_ix(row_ix, ui.Box { gap: 6.0 }) { mut v =>
+                            for slot in row_start..row_end {
                                 if slot == 0 {
                                     ravine.parts.optical_choice(mut v, "blank", "Blank computer", data.drafts.recipe is .None, ready, send(.Recipe(.None)), look)
                                 } else {
@@ -681,6 +720,7 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
                                 }
                             }
                         }
+                        row_ix += 1
                     }
                 }
                 if data.drafts.recipe is .Some(ix) && ix < data.recipes.len() {

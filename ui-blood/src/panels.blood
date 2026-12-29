@@ -27,11 +27,16 @@ pub struct JumpComputer {
     pub is_waiting: bool = false
 }
 
+/// A server or This Mac action launched from Jump to.
+@derive(Copy, Eq, Show)
+pub enum JumpServerAction { AddServer, ThisMac, EnableSsh, InstallCli }
+
 /// Where Jump to goes, or what it does.
 @derive(Copy, Eq, Show)
 pub enum Jump {
     Place(ravine.state.Place)
     Panel(ravine.state.Overlay)
+    ServerAction(JumpServerAction)
     Lens(ravine.presenter.Lens)
     Boundary
     Secrets
@@ -73,7 +78,9 @@ pub enum SwitcherCursor { Computer { host: u32, computer: u64 }, NewComputer }
 pub struct Drafts {
     /// The row of Jump to that Return opens.
     pub cursor: u64 = 0
-    /// Whether the person has manually stepped Jump to's cursor with Up/Down since the search text changed.
+    /// Target identity of the stepped/hovered Jump to row so live list updates keep selection anchored (`srv35`).
+    pub cursor_go: Option<Jump> = .None
+    /// Whether the person has manually stepped Jump to's cursor with Up/Down or hover since the search text changed.
     pub cursor_moved: bool = false
     /// Vertical scroll offset of Jump to's list, updated by Up/Down keyboard stepping and wheel input.
     pub jump_scroll: f32 = 0.0
@@ -95,6 +102,10 @@ pub struct Drafts {
     pub include_ignored: bool = false
     pub include_env: bool = false
     pub https_remotes: bool = false
+    /// Engine refusal shown inline while Import stays open (`ext10`), and in-flight import action id.
+    pub import_problem: str = ""
+    pub import_pending_id: Option<u64> = .None
+    priv import_open: bool = false
 }
 
 /// `words` say of a computer of the switcher its state, its network, what of it needs the person, and its server.
@@ -125,6 +136,8 @@ pub enum Event {
     State(ravine.state.Msg)
     Tick(Tick)
     Cursor(u64)
+    /// Pointer hovered over row `u64` in Jump to: moves selection without scrolling (`srv36`).
+    HoverCursor(u64)
     /// The wheel moved Jump to's list `dy` points, of the `most` it can move, at `at_ns` on the window's clock.
     JumpScroll { dy: f32, most: f32, at_ns: u64 }
     /// What the pointer did on the bar of that list.
@@ -157,6 +170,10 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
             match item.go {
                 .Place(place) => [.Open(place)]
                 .Panel(panel) => [.Toggle(panel)]
+                .ServerAction(act) => match act {
+                    .AddServer | .ThisMac => [.Toggle(.Servers)]
+                    .EnableSsh | .InstallCli => closed
+                }
                 .Lens(lens) => {
                     closed.push(.Lens(lens))
                     closed
@@ -205,12 +222,13 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
             if s.overlay == .Some(.JumpTo) { [.Toggle(.JumpTo), act] } else { [act] }
         }
         .Import { pin } => {
+            if data.drafts.import_pending_id is .Some(_) { return [] }
             let .Some(call) = import_call(data) else { return [] }
             let .Some(action) = pin.action(s, data.host, .Call(move call)) else { return [] }
-            // The panel closes only when it is the one open: a message never opens it again.
-            if s.overlay == .Some(.Import) { [.Act(action), .Toggle(.Import)] } else { [.Act(action)] }
+            // Keep Import open until the engine confirms or refuses (`ext10`).
+            [.Act(action)]
         }
-        .Dest(_) | .Tick(_) | .Cursor(_) | .JumpScroll { .. } | .JumpBar(_) | .Bar(_) | .SwitcherCursor(_) | .Unasked | .ChooseSource | .ClearSource => []
+        .Dest(_) | .Tick(_) | .Cursor(_) | .HoverCursor(_) | .JumpScroll { .. } | .JumpBar(_) | .Bar(_) | .SwitcherCursor(_) | .Unasked | .ChooseSource | .ClearSource => []
     }
 }
 
@@ -279,11 +297,11 @@ priv fn can_import(data: PanelsData) -> bool {
 /// drawn, with whether the first gave any message and with what the second gave, then `settle`.
 pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool, move asks: Option<ravine.state.Confirm>) {
     match e {
-        .Dest(text) => { d.dest = text.clone(); d.dest_edited = !d.dest.is_empty() }
-        .Tick(.IncludeIgnored) => d.include_ignored = !d.include_ignored
-        .Tick(.IncludeEnv) => d.include_env = !d.include_env
-        .Tick(.HttpsRemotes) => d.https_remotes = !d.https_remotes
-        .Cursor(at) => {
+        .Dest(text) => { d.dest = text.clone(); d.dest_edited = !d.dest.is_empty(); d.import_problem = "" }
+        .Tick(.IncludeIgnored) => { d.include_ignored = !d.include_ignored; d.import_problem = "" }
+        .Tick(.IncludeEnv) => { d.include_env = !d.include_env; d.import_problem = "" }
+        .Tick(.HttpsRemotes) => { d.https_remotes = !d.https_remotes; d.import_problem = "" }
+        .Cursor(at) | .HoverCursor(at) => {
             d.cursor = at
             d.cursor_moved = true
         }
@@ -299,18 +317,30 @@ pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool, move asks: Option<ravin
         .Go(_) => if asks is .Some(_) { d.confirming = move asks } else { d.restart_jump() }
         .Confirmed => if sent { d.restart_jump() } else { d.confirming = .None }
         .Unasked => d.confirming = .None
-        .ClearSource => forget_source(mut d)
-        .Import { .. } => if sent { forget_source(mut d) }
-        .ChooseSource | .State(_) | .Bar(_) => {}
+        .ClearSource => { forget_source(mut d); d.import_problem = "" }
+        .Import { .. } => { d.import_problem = "" }
+        .ChooseSource => { d.import_problem = "" }
+        .State(_) | .Bar(_) => {}
     }
 }
 
 /// Jump to as it is before an arrow was pressed or anything picked.
 pub fn Drafts.restart_jump(mut d: Drafts) {
     d.cursor = 0
+    d.cursor_go = .None
     d.cursor_moved = false
     d.jump_scroll = 0.0
     d.confirming = .None
+}
+
+/// Clears Import form fields and in-flight state after completion or dismissal.
+pub fn Drafts.clear_import(mut d: Drafts) {
+    forget_source(mut d)
+    d.include_ignored = false
+    d.include_env = false
+    d.https_remotes = false
+    d.import_problem = ""
+    d.import_pending_id = .None
 }
 
 priv fn forget_source(mut d: Drafts) {
@@ -336,12 +366,23 @@ pub fn Drafts.settle(mut d: Drafts, s: ravine.state.State, fleet: ravine.present
         }
     }
     if s.overlay != .Some(.Import) {
-        d.include_ignored = false
-        d.include_env = false
+        if d.import_open {
+            d.clear_import()
+            d.import_open = false
+        } else {
+            d.include_ignored = false
+            d.include_env = false
+            d.https_remotes = false
+            d.import_problem = ""
+            d.import_pending_id = .None
+        }
         d.import_title = ""
-    } else if s.place is .Workspace { host, computer } {
-        let title = "${ravine.copy.IMPORTS_TITLE} · ${s.computer_name(host, computer)}"
-        if d.import_title != title { d.import_title = move title }
+    } else {
+        d.import_open = true
+        if s.place is .Workspace { host, computer } {
+            let title = "${ravine.copy.IMPORTS_TITLE} · ${s.computer_name(host, computer)}"
+            if d.import_title != title { d.import_title = move title }
+        }
     }
 }
 
@@ -446,6 +487,11 @@ priv fn key_state(is_ready: bool) -> ravine.parts.ButtonState { if is_ready { .R
 pub fn jump_cursor(items: [JumpItem], search: str, d: Drafts) -> u64 {
     if items.is_empty() { return 0 }
     if d.cursor_moved || search.trim().is_empty() {
+        if d.cursor_moved && d.cursor_go is .Some(target) {
+            for i in 0..items.len() {
+                if !items[i].is_disabled && items[i].go == target { return i }
+            }
+        }
         if d.cursor < items.len() && !items[d.cursor].is_disabled { return d.cursor }
         for i in 0..items.len() { if !items[i].is_disabled { return i } }
         return 0
@@ -609,6 +655,10 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
             let damaged_w = jump_badge_width(mut v, "damaged", look)
             let waiting_w = jump_badge_width(mut v, "waiting", look)
             let items = items_of(mut v, look)
+            let jump_plain = v.style(ui.Style {
+                pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e2), pressed_bg: .Some(p.e4)
+                font: ravine.parts.unseen_font()
+            })
             let row_inner = JUMP_INNER - 20.0
             for i in 0..data.jump.len() {
                 let it = data.jump[i]
@@ -619,7 +669,7 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
                 }
                 let is_picked = !it.is_disabled && i == cursor
                 let spoken: view str = if !it.spoken.is_empty() { it.spoken } else { it.detail }
-                let btn_style = if it.is_disabled { items.disabled } else if is_picked { items.picked } else { items.plain }
+                let btn_style = if it.is_disabled { items.disabled } else if is_picked { items.picked } else { jump_plain }
                 let flags: u8 = if it.is_disabled { ui.DISABLED } else if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
                 let left_w: f32 = if it.computer is .Some(_) { 28.0 } else { 0.0 }
                 let has_damaged = it.computer is .Some(comp) && comp.is_damaged
@@ -634,6 +684,12 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
                 v.stack_at("item", i, ui.Box { h: .Fixed(ROW) }) { mut v =>
                     v.button_box("pick", it.title, .Fill, .Fill, btn_style, send(.Go(i)))
                     v.describe(flags, spoken)
+                    if !it.is_disabled && !is_picked {
+                        v.on_input { move e => match e.kind {
+                            .Move { .. } => .Send(send(.HoverCursor(i)))
+                            _ => .Pass
+                        } }
+                    }
                     v.row("words", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                         v.decorative()
                         if it.computer is .Some(comp) {
@@ -909,9 +965,10 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
     let p = look.palette
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let d = data.drafts
+    let is_busy = d.import_pending_id is .Some(_)
     let (source_is_set, ignored, env, https) = (!d.source.is_empty(), d.include_ignored, d.include_env, d.https_remotes)
     let problem = if source_is_set { dest_problem(d.dest) } else { "" }
-    let is_ready = source_is_set && problem.is_empty() && can_import(data)
+    let is_ready = !is_busy && source_is_set && problem.is_empty() && can_import(data)
     let submit = Event.Import { pin: ravine.state.Pin.of(s, data.host) }
     let title: view str = if d.import_title.is_empty() { ravine.copy.IMPORTS_TITLE } else { d.import_title }
     modal_head(mut v, title, .None, send(.State(.Escape)), look)
@@ -940,6 +997,15 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
         ravine.parts.field_with(mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.dest, source_is_set, move enter, look, "ravine.panel.import.destField") { move text => send(.Dest(text)) }
     }
     if !problem.is_empty() { v.text_box("problem", problem, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face)) }
+    if !data.drafts.import_problem.is_empty() {
+        let err_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
+        v.col("import_err", ui.Box {
+            pad: ui.Insets.all(8.0)
+            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+        }) { mut v =>
+            v.text_box("text", data.drafts.import_problem, .Fill, .Hug, err_ink)
+        }
+    }
     if source_is_set {
         ravine.parts.optical_toggle_id(mut v, "ignored", ravine.copy.IMPORTS_IGNORED, "", INNER, ravine.parts.Setting { done: ignored, sent: ignored }, "ravine.panel.import.includeIgnored", send(.Tick(.IncludeIgnored)), look)
         ravine.parts.tip(mut v, "ignored", ravine.copy.IMPORTS_IGNORED_WHY, look)
@@ -950,6 +1016,7 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
     }
     v.row("keys", keys()) { mut v =>
         ravine.parts.optical_button(mut v, "cancel", "Cancel", .Raised, .Ready, send(.State(.Escape)), look)
-        ravine.parts.optical_button_id(mut v, "import", ravine.copy.IMPORTS_SUBMIT, .Primary, key_state(is_ready), "ravine.panel.import.submit", send(submit), look)
+        let submit_state: ravine.parts.ButtonState = if is_busy { .InFlight } else { key_state(is_ready) }
+        ravine.parts.optical_button_id(mut v, "import", ravine.copy.IMPORTS_SUBMIT, .Primary, submit_state, "ravine.panel.import.submit", send(submit), look)
     }
 }

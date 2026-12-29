@@ -1697,3 +1697,80 @@ test "Fix 4: clip_file_pane_rect clips Extensions RavineTextPane strictly to det
         assert c.x >= vpr.x && c.y >= vpr.y && c.right() <= vpr.right() && c.bottom() <= vpr.bottom()
     }
 }
+
+test "Wave B2: Boundary dock1 preset wrapping, dock8 typing prefix preserved, dock19 always-deny label, dock22 service rule draft reset, and Extensions ext1/ext5/ext8" {
+    // 1. `dock1` + `dock8` + `dock19` + `dock22`:
+    let h = build_dock_harness(.Dark, 340.0)
+    // Add 6 presets to exercise multi-row wrapping with zero overlap/clipping!
+    h.host_presets = [
+        ravine.presets.ExtensionPresetOption { id: "p1", name: "Anthropic API", origin: .Shipped, hosts: ["api.anthropic.com"], read: [], secrets: [] }
+        ravine.presets.ExtensionPresetOption { id: "p2", name: "OpenAI API", origin: .Shipped, hosts: ["api.openai.com"], read: [], secrets: [] }
+        ravine.presets.ExtensionPresetOption { id: "p3", name: "GitHub API", origin: .Shipped, hosts: ["api.github.com"], read: [], secrets: [] }
+        ravine.presets.ExtensionPresetOption { id: "p4", name: "NPM Registry", origin: .Shipped, hosts: ["registry.npmjs.org"], read: [], secrets: [] }
+        ravine.presets.ExtensionPresetOption { id: "p5", name: "PyPI Packages", origin: .Shipped, hosts: ["pypi.org"], read: [], secrets: [] }
+        ravine.presets.ExtensionPresetOption { id: "p6", name: "Crates IO", origin: .Shipped, hosts: ["crates.io"], read: [], secrets: [] }
+    ]
+    // Add an always-deny host row (`dock19`).
+    h.host_rows.push(ravine.boundary_reads.BoundaryHostRow {
+        host: "blocked.example", deny_rules: ["deny-1"]
+    })
+    let w = ui.Scene.open<HarnessMsg>(1024, 340.0, 840.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
+    assert lint_all(w, .Dark) == ""
+
+    // `dock8`: typing "example.co" (already in computer.hosts) does NOT clear host_input during settle!
+    h.computer.hosts.push("example.co")
+    h.draft.settle(h.state, 0, .Some(h.computer))
+    h.draft.host_input = "example.co"
+    h.draft.settle(h.state, 0, .Some(h.computer))
+    assert h.draft.host_input == "example.co"
+    // Once explicitly submitted via SubmitHost and accepted into computer.hosts, settle clears it!
+    let dock_data = ravine.boundary_dock.Data {
+        host: 0, is_live: true, remote_host: .None, offline_text: "", held_text: ""
+        computer: .Some(h.computer), highlighted_host: .None
+        host_rows: h.host_rows, rule_rows: h.rule_rows, pending_host_ghosts: []
+        host_presets: h.host_presets, hosts_problem: "", seen: h.seen
+        ports: h.ports, port_grants: h.port_grants, listeners: h.listeners
+        listeners_more_label: "", opening_port_ghosts: [], ports_problem: ""
+        services_title: ravine.copy.HOSTS_SERVICE_TITLE, services_none: ravine.copy.HOSTS_SERVICE_NONE
+        services: h.services, service_ghosts: [], services_problem: "", rules: h.rules
+        secrets: h.secrets, attachments: h.attachments, attachment_ghosts: []
+        attach_needs: .None, attach_allow_label: "", attach_read_label: ""
+        all_attachments: [], extension_list: .None, secrets_problem: ""
+        installed_extensions: h.installed, preset_grant_kept_text: "", preset_grant_kept_all_calls: false
+        extensions_problem: "", actions: h.actions
+    }
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let _ = ravine.boundary_dock.handle_event(
+            mut h.draft, h.state, dock_data,
+            .SubmitHost { pin: ravine.state.Pin.of(h.state, 0), read: false, confirmed: true },
+        )
+    }
+    h.draft.settle(h.state, 0, .Some(h.computer))
+    assert h.draft.host_input == ""
+
+    // `dock22`: switching expanded_service resets rule_draft!
+    h.draft.expanded_service = .Some(11434)
+    h.draft.rule_draft.path = "/api/generate"
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let _ = ravine.boundary_dock.handle_event(mut h.draft, h.state, dock_data, .ToggleServiceDetail(8080))
+    }
+    assert h.draft.expanded_service == .Some(8080) && h.draft.rule_draft.path == ""
+
+    // 2. `ext1` + `ext5` + `ext8`: Extensions panel wraps 6+ qualified computer chips with zero layout lint findings!
+    let eh = build_ext_harness(.Dark, .Wide)
+    eh.computers = [
+        ravine.extensions_panel.ComputerChoice { host: 0, id: 7, name: "api", mode_word: "limited", display_name: "api" }
+        ravine.extensions_panel.ComputerChoice { host: 1, id: 3, name: "api", mode_word: "limited", display_name: "api on build-box" }
+        ravine.extensions_panel.ComputerChoice { host: 1, id: 4, name: "worker-alpha", mode_word: "open", display_name: "worker-alpha on build-box" }
+        ravine.extensions_panel.ComputerChoice { host: 1, id: 5, name: "worker-beta", mode_word: "open", display_name: "worker-beta on build-box" }
+        ravine.extensions_panel.ComputerChoice { host: 1, id: 6, name: "worker-gamma", mode_word: "open", display_name: "worker-gamma on build-box" }
+        ravine.extensions_panel.ComputerChoice { host: 1, id: 7, name: "worker-delta", mode_word: "open", display_name: "worker-delta on build-box" }
+    ]
+    eh.draft.computer_picker_open = true
+    let ew = ui.Scene.open<HarnessMsg>(1024, 960.0, 640.0)
+    ew.prefer(.Instant)
+    let _ = ew.step_with(eh, mut ui.FakeShell {}, ui.OutlineText {}, draw_ext_harness)
+    assert lint_all(ew, .Dark) == ""
+}

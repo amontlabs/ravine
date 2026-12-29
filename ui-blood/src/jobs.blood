@@ -12,10 +12,16 @@ priv enum Purpose {
     CliLink
     Servers
     Recipes
+    /// `srv3`: validates server name/address/folders via `hosts_change` `"check"` before `server_check`.
+    PreCheck { entry: HostEntry, version: str }
+    /// `srv3`: validates server name/address/folders via `hosts_change` `"check"` before `server_install`.
+    PreInstallCheck { entry: HostEntry, already_installed: bool }
     Check
     Install { entry: HostEntry }
     Register { entry: HostEntry }
     Update { name: str }
+    /// `srv1`/`srv2`: probes a followed remote server's release version and platform.
+    VersionProbe { host: u32, name: str }
     Uninstall { host: u32 }
     /// A server was taken off the list of this Mac.
     Delisted
@@ -29,13 +35,44 @@ priv enum Purpose {
     PreviewKey { of: PreviewAsk }
 }
 
+/// Known release relationship and platform metadata for a followed remote server (`srv1`, `srv2`, `srv6`).
+@derive(Eq)
+priv enum ServerVersionState {
+    Unknown
+    Same { remote_version: str }
+    Older { remote_version: str, cut_install: bool = false, update_error: str = "", no_command: bool = false }
+    Newer { remote_version: str }
+    NoSharedProtocol
+}
+
+priv struct ServerMeta {
+    name: str
+    os: str = ""
+    arch: str = ""
+    version: ServerVersionState = .Unknown
+    probed_for_disconnect: bool = false
+    auto_updated_for: str = ""
+}
+
 priv struct Waited { id: u64, what: Purpose }
 
 /// A preview asked for: of the port `guest_port` of `computer` in `history`, once the ports it takes are open.
-priv struct PreviewAsk { host: u32, history: str, computer: u64, guest_port: u16, sequence: u64, proxy: u64 = 0 }
+/// `reopened` prevents an infinite loop if the proxy key is forgotten twice (`dock4`).
+priv struct PreviewAsk { host: u32, history: str, computer: u64, guest_port: u16, sequence: u64, proxy: u64 = 0, reopened: bool = false }
 
-/// A preview whose window is open, by the number of its proxy's port, with the forwards its page may load.
-priv struct OpenPreview { id: u64, host: u32, history: str, computer: u64, ports: Vec<u32> }
+/// Encodes `(host, engine_port_id)` into a collision-free preview window handle so two hosts
+/// exposing the same engine port id never overwrite or close each other's preview window.
+/// Host 0 maps to `port_id` unchanged for single-host compatibility.
+pub fn preview_handle(host: u32, port_id: u64) -> u64 {
+    if host == 0 { port_id } else { (host.to_u64() << 48) | (port_id & 0x0000_FFFF_FFFF_FFFF) }
+}
+
+/// A preview whose window is open, keyed by `(host, id)` and routed to the shell via `handle`.
+priv struct OpenPreview { id: u64, host: u32, history: str, computer: u64, ports: Vec<u32>, handle: u64 = 0 }
+
+priv fn OpenPreview.window_handle(p: OpenPreview) -> u64 {
+    if p.handle != 0 { p.handle } else { preview_handle(p.host, p.id) }
+}
 
 /// The links of this Mac, its servers and its previews.
 pub struct Links {
@@ -49,9 +86,12 @@ pub struct Links {
     pub uninstalling: Option<u32> = .None
     /// What keeps the list of servers from being read or saved. Servers shows it until that ends.
     pub list_problem: Option<ravine.servers_panel.ListProblem> = .None
+    /// Sticky flag (`dock23`): true if `hosts.json` failed to read at any point, preventing `sweep_previews` from deleting remote logins.
+    pub list_was_unreadable: bool = false
     /// Active Add Server Check/Install/Register job id so cancelling ignores any stale completion.
     pub active_server_job_id: Option<u64> = .None
     priv servers: Vec<Server> = []
+    priv server_metas: Vec<ServerMeta> = []
     priv waited: Vec<Waited> = []
     /// The server the last check was of, which is the one that is added, and whether it runs this release already.
     priv checked: Option<HostEntry> = .None
@@ -105,6 +145,10 @@ priv struct HostEntry {
     remote_data_dir: Option<str> = .None
     @std.Json(omit_empty: true)
     remote_ravine_path: Option<str> = .None
+    @std.Json(omit_empty: true)
+    os: Option<str> = .None
+    @std.Json(omit_empty: true)
+    arch: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -158,15 +202,27 @@ priv struct InstallPathsWire {
 priv struct ServerCheck {
     outcome: str
     platform: str = ""
+    os: str = ""
+    arch: str = ""
+    data_dir: str = ""
     kvm_ok: bool = false
+    kvm_detail: str = ""
     cow_ok: bool = false
+    cow_detail: str = ""
     linger_ok: bool = false
+    linger_detail: str = ""
     installed_version: Option<str> = .None
+    installed_protocol: Option<u16> = .None
     installed_ravine_path: Option<str> = .None
     kept_data_dir: Option<str> = .None
+    left_data_dir: Option<str> = .None
     root_command: Option<str> = .None
     refusal: Option<str> = .None
     serves_data_dir: bool = true
+    tells_running_engine: bool = true
+    engine_unknown: bool = false
+    relation: Option<str> = .None
+    cut_install: bool = false
     install_paths: Option<InstallPathsWire> = .None
 }
 
@@ -294,11 +350,64 @@ priv fn set_cli_link(mut app: App, is_on: bool) needs { Outside } {
     let _ = ask_job(mut app, if is_on { "cli_link_install" } else { "cli_link_remove" }, cli, .CliLink)
 }
 
+priv fn server_meta_of(links: Links, name: str) -> Option<view ServerMeta> {
+    for m in links.server_metas { if m.name == name { return .Some(m) } }
+    .None
+}
+
+priv fn ensure_server_meta(mut links: Links, name: str) -> u64 {
+    for i in 0..links.server_metas.len() {
+        if links.server_metas[i].name == name { return i }
+    }
+    links.server_metas.push(ServerMeta { name: name.clone() })
+    links.server_metas.len() - 1
+}
+
+/// Probes followed remote servers that failed to connect with a protocol mismatch (`code == 2`)
+/// so the UI distinguishes server-older from app-older (`srv1`) and auto-updates older Linux servers (`srv2`).
+priv fn check_remote_versions(mut app: App) needs { Outside } {
+    let local_ver = ravine.servers_panel.local_app_version()
+    let local_opt: Option<str> = if local_ver.is_empty() { .None } else { .Some(local_ver) }
+    for h in app.fleet.hosts {
+        if !h.is_followed { continue }
+        let .Some(hname) = h.name else { continue }
+        let .Some(entry) = server_of(app.links, h.index) else { continue }
+        let idx = ensure_server_meta(mut app.links, hname)
+        if app.links.server_metas[idx].os.is_empty() && entry.os is .Some(o) { app.links.server_metas[idx].os = o.clone() }
+        if app.links.server_metas[idx].arch.is_empty() && entry.arch is .Some(a) { app.links.server_metas[idx].arch = a.clone() }
+        if h.phase == .Live {
+            app.links.server_metas[idx].probed_for_disconnect = false
+            continue
+        }
+        if h.phase == .Disconnected && h.code == 2 && !app.links.server_metas[idx].probed_for_disconnect {
+            let busy = app.links.waited.any { w =>
+                (w.what is .VersionProbe { name, .. } && name == hname) || (w.what is .Update { name } && name == hname)
+            }
+            if busy { continue }
+            app.links.server_metas[idx].probed_for_disconnect = true
+            let args_json = server_check_args_json(entry.ssh_target, entry.remote_data_dir, local_opt)
+            let _ = ask_job_raw(mut app, "server_check", args_json, .VersionProbe { host: h.index, name: hname.clone() })
+        }
+    }
+}
+
 priv fn update_server(mut app: App, host: u32) needs { Outside } {
     let .Some(entry) = server_of(app.links, host) else { return }
+    // `srv15`: never dispatch concurrent duplicate updates for the same server.
+    if (app.links.waited.any { w => w.what is .Update { name } && name == entry.name }) { return }
+    let meta = server_meta_of(app.links, entry.name)
+    let os_str = if meta is .Some(m) && !m.os.is_empty() { m.os.clone() } else if entry.os is .Some(o) { o.clone() } else { "" }
+    if is_mac_os(os_str) {
+        say(mut app, .Warning, "Update Ravine on ${entry.name}: this Mac cannot do it over ssh.")
+        return
+    }
     let args = InstallArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone(), bundle_dir: app.bundle_dir() }
     let words = "Updating Ravine on ${entry.name}…"
-    if ask_job(mut app, "server_update", args, .Update { name: entry.name.clone() }) { say(mut app, .Info, words) }
+    if ask_job(mut app, "server_update", args, .Update { name: entry.name.clone() }) {
+        say(mut app, .Info, words)
+        // `srv15`: immediately refresh servers cache so the button reflects `.InFlight`!
+        build_servers_cache(mut app)
+    }
 }
 
 priv fn uninstall_server(mut app: App, host: u32) needs { Outside } {
@@ -332,14 +441,13 @@ priv fn ask_servers_command(mut app: App, move cmd: ravine.servers_panel.LocalCo
         .SetSsh(on) => set_ssh_link(mut app, on)
         .SetCli(on) => set_cli_link(mut app, on)
         .StartCheck { ssh_target, name, remote_data_dir, remote_ravine_path, version } => {
-            let local_version: Option<str> = if version.is_empty() { .None } else { .Some(version) }
-            let args_json = server_check_args_json(ssh_target, remote_data_dir, local_version)
+            // `srv3`: validate server name/target/paths via `hosts_change` `"check"` BEFORE probing over SSH!
             let entry = HostEntry { name, ssh_target, remote_data_dir, remote_ravine_path }
+            let check_args = EditArgs { data_dir: app.data.clone(), change: HostEdit { change: "check", host: entry.clone() } }
             app.links.active_server_job_id = .None
-            if ask_job_raw(mut app, "server_check", args_json, .Check) is .Some(id) {
+            if ask_job_id(mut app, "hosts_change", check_args, .PreCheck { entry, version }) is .Some(id) {
                 app.links.active_server_job_id = .Some(id)
                 app.servers_draft.begin_job(id)
-                app.links.checked = .Some(entry)
             } else {
                 app.servers_draft.finish_check_failed("Could not start server check.")
                 fail_server(mut app, "Could not start server check.")
@@ -350,7 +458,10 @@ priv fn ask_servers_command(mut app: App, move cmd: ravine.servers_panel.LocalCo
                 let (merged_data, merged_ravine) = merge_server_paths(
                     remote_data_dir, c.remote_data_dir, remote_ravine_path, c.remote_ravine_path,
                 )
-                HostEntry { name, ssh_target, remote_data_dir: merged_data, remote_ravine_path: merged_ravine }
+                HostEntry {
+                    name, ssh_target, remote_data_dir: merged_data, remote_ravine_path: merged_ravine
+                    os: c.os.clone(), arch: c.arch.clone()
+                }
             } else {
                 HostEntry { name, ssh_target, remote_data_dir, remote_ravine_path }
             }
@@ -365,8 +476,9 @@ priv fn ask_servers_command(mut app: App, move cmd: ravine.servers_panel.LocalCo
                 }
                 return
             }
-            let args = InstallArgs { ssh_target: base.ssh_target.clone(), remote_data_dir: base.remote_data_dir.clone(), bundle_dir: app.bundle_dir() }
-            if ask_job_id(mut app, "server_install", args, .Install { entry: base }) is .Some(id) {
+            // `srv3`: re-validate `hosts_change` `"check"` before running `server_install` so nothing is installed for a taken/invalid name!
+            let check_args = EditArgs { data_dir: app.data.clone(), change: HostEdit { change: "check", host: base.clone() } }
+            if ask_job_id(mut app, "hosts_change", check_args, .PreInstallCheck { entry: base, already_installed }) is .Some(id) {
                 app.links.active_server_job_id = .Some(id)
                 app.servers_draft.begin_job(id)
             } else {
@@ -376,7 +488,11 @@ priv fn ask_servers_command(mut app: App, move cmd: ravine.servers_panel.LocalCo
         }
         .CancelActiveJob(_) => cancel_server_job(mut app)
         .UpdateServer(host) => update_server(mut app, host)
-        .RemoveFromMac(host) => tell(mut app, .Act(ravine.presenter.Action { host, do: .UnfollowHost }))
+        .RemoveFromMac(host) => {
+            // `srv0`: This Mac (host 0) can never be unfollowed!
+            if host == 0 || server_of(app.links, host) is .None { return }
+            tell(mut app, .Act(ravine.presenter.Action { host, do: .UnfollowHost }))
+        }
         .UninstallAndRemove(host) => uninstall_server(mut app, host)
     }
 }
@@ -615,6 +731,15 @@ priv fn follow_up(mut app: App, action: ravine.presenter.Action, id: u64) needs 
         .Call(.Computers(.Setup(setup))) => if app.new_comp.pending_open_host == .Some(action.host) && app.new_comp.pending_open_name == setup.name {
             app.new_comp.sent = .Some(id)
         }
+        .Call(.Secrets(.Add(_))) => if app.s.dock_form == .Some(.AddSecret) {
+            app.secrets_draft.pending_add_id = .Some(id)
+        }
+        .Call(.Secrets(.Attach(_))) => if app.s.dock_form is .Some(.AttachSecret { .. }) {
+            app.secrets_draft.pending_attach_id = .Some(id)
+        }
+        .Call(.Computers(.Import(_))) => if app.s.overlay == .Some(.Import) {
+            app.panel.import_pending_id = .Some(id)
+        }
         .Preview(of) => if action.history is .Some(history) {
             app.links.asked_previews.push(PreviewAsk { host: action.host, history: history.clone(), computer: of.computer, guest_port: of.guest_port, sequence: id })
         }
@@ -713,17 +838,27 @@ priv fn finish(mut app: App, job_id: u64, move what: Purpose, code: i32, result:
         } else { say(mut app, .Error, "Ravine could not read or change the link to its command.") }
         .Servers => if move answered<HostList>(code, result) is .Some(list) {
             if list.error is .Some(why) {
+                app.links.list_was_unreadable = true
                 note_list_problem(mut app, list_problem_of(why))
             } else {
                 if app.links.list_problem is .Some(.Unread(_)) { app.links.list_problem = .None }
+                for e in list.hosts {
+                    let idx = ensure_server_meta(mut app.links, e.name)
+                    if e.os is .Some(o) && !o.is_empty() { app.links.server_metas[idx].os = o.clone() }
+                    if e.arch is .Some(a) && !a.is_empty() { app.links.server_metas[idx].arch = a.clone() }
+                }
                 if list.whole {
                     reconcile_servers(mut app, move list.hosts)
                 } else {
                     for entry in move list.hosts { let _ = follow_server(mut app, move entry) }
                 }
                 build_servers_cache(mut app)
+                sweep_previews(mut app)
             }
-        } else { note_list_problem(mut app, .Unread(LIST_NOT_READ)) }
+        } else {
+            app.links.list_was_unreadable = true
+            note_list_problem(mut app, .Unread(LIST_NOT_READ))
+        }
         .Recipes => if move answered<RecipeList>(code, result) is .Some(list) {
             if list.error is .Some(_) {
                 app.recipes_error = "Recipes could not be read."
@@ -751,10 +886,84 @@ priv fn finish(mut app: App, job_id: u64, move what: Purpose, code: i32, result:
             app.recipes_error = "Recipes could not be read."
             if app.s.overlay == .Some(.NewComputer) { app.pending_announcements.push(app.recipes_error.clone()) }
         }
+        .PreCheck { entry, version } => {
+            if app.links.active_server_job_id != .Some(job_id) { return }
+            app.links.active_server_job_id = .None
+            if answered<Edited>(code, result) is .Some(done) && done.error is .Some(why) {
+                if is_list_problem(why) { note_list_problem(mut app, list_problem_of(why)) }
+                let err = server_refusal_message(why, entry.name, entry.ssh_target)
+                let open_options = why != "invalid_ssh_target"
+                let _ = app.servers_draft.finish_precheck_failed(job_id, err.clone(), open_options)
+                return fail_server(mut app, err)
+            }
+            // Name and options passed `hosts_change` `"check"` — now run `server_check` over SSH.
+            let local_version: Option<str> = if version.is_empty() { .None } else { .Some(version) }
+            let args_json = server_check_args_json(entry.ssh_target, entry.remote_data_dir, local_version)
+            if ask_job_raw(mut app, "server_check", args_json, .Check) is .Some(check_id) {
+                app.links.active_server_job_id = .Some(check_id)
+                app.servers_draft.begin_job(check_id)
+                app.links.checked = .Some(entry)
+            } else {
+                app.servers_draft.finish_check_failed("Could not start server check.")
+                fail_server(mut app, "Could not start server check.")
+            }
+        }
+        .PreInstallCheck { entry, already_installed } => {
+            let _ = already_installed
+            if app.links.active_server_job_id != .Some(job_id) { return }
+            app.links.active_server_job_id = .None
+            if answered<Edited>(code, result) is .Some(done) && done.error is .Some(why) {
+                if is_list_problem(why) { note_list_problem(mut app, list_problem_of(why)) }
+                let err = server_refusal_message(why, entry.name, entry.ssh_target)
+                let open_options = why != "invalid_ssh_target"
+                let _ = app.servers_draft.finish_precheck_failed(job_id, err.clone(), open_options)
+                return fail_server(mut app, err)
+            }
+            let args = InstallArgs { ssh_target: entry.ssh_target.clone(), remote_data_dir: entry.remote_data_dir.clone(), bundle_dir: app.bundle_dir() }
+            if ask_job_id(mut app, "server_install", args, .Install { entry }) is .Some(inst_id) {
+                app.links.active_server_job_id = .Some(inst_id)
+                app.servers_draft.begin_job(inst_id)
+            } else {
+                app.servers_draft.finish_install_start_failed(.Failed { detail: "Could not start server install." })
+                fail_server(mut app, "Could not start server install.")
+            }
+        }
         .Check => {
             if app.links.active_server_job_id != .Some(job_id) { return }
             app.links.active_server_job_id = .None
             finish_check(mut app, job_id, answered<ServerCheck>(code, result))
+        }
+        .VersionProbe { host, name } => {
+            let idx = ensure_server_meta(mut app.links, name)
+            let local_ver = ravine.servers_panel.local_app_version()
+            if answered<ServerCheck>(code, result) is .Some(check) {
+                if !check.os.is_empty() { app.links.server_metas[idx].os = check.os.clone() }
+                if !check.arch.is_empty() { app.links.server_metas[idx].arch = check.arch.clone() }
+                let remote_ver = if check.installed_version is .Some(v) { v.clone() } else { "" }
+                let is_linux = check.platform != "mac" && !is_mac_os(check.os)
+                if check.outcome == "newer_installed" {
+                    app.links.server_metas[idx].version = .Newer { remote_version: remote_ver }
+                } else if check.outcome == "older_installed" || check.cut_install || (check.outcome == "root_needed" && check.relation == .Some("older")) {
+                    let (missing, has_cmd) = server_need_missing(check)
+                    let no_command = !is_linux || (check.outcome == "root_needed" && !has_cmd)
+                    app.links.server_metas[idx].version = .Older {
+                        remote_version: remote_ver, cut_install: check.cut_install
+                        update_error: if !missing.is_empty() { missing } else { "" }, no_command
+                    }
+                    // `srv2`: auto-update older Linux servers once per local release (matching Swift FleetStore).
+                    if check.outcome == "older_installed" && is_linux && !no_command
+                        && app.links.server_metas[idx].auto_updated_for != local_ver
+                    {
+                        app.links.server_metas[idx].auto_updated_for = local_ver
+                        update_server(mut app, host)
+                    }
+                } else if check.outcome == "installed" {
+                    app.links.server_metas[idx].version = .Same { remote_version: remote_ver }
+                } else if check.outcome == "unreachable" {
+                    app.links.server_metas[idx].version = .NoSharedProtocol
+                }
+            }
+            build_servers_cache(mut app)
         }
         .Install { entry } => {
             if app.links.active_server_job_id != .Some(job_id) { return }
@@ -817,6 +1026,25 @@ priv fn finish(mut app: App, job_id: u64, move what: Purpose, code: i32, result:
             let done = answered<ServerDone>(code, result)
             let is_done = done is .Some(of) && of.outcome == "ok"
             let detail = if done is .Some(of) && of.detail is .Some(detail) { detail.clone() } else { "Ravine could not be updated on $name." }
+            let idx = ensure_server_meta(mut app.links, name)
+            if is_done {
+                app.links.server_metas[idx].version = .Same { remote_version: ravine.servers_panel.local_app_version() }
+                app.links.server_metas[idx].probed_for_disconnect = false
+                for srv in app.links.servers {
+                    if srv.entry.name == name && srv.host is .Some(h) {
+                        tell(mut app, .Act(ravine.presenter.Action { host: h, do: .Reconnect }))
+                        break
+                    }
+                }
+            } else {
+                let prev_ver = match app.links.server_metas[idx].version {
+                    .Older { remote_version, .. } => remote_version.clone()
+                    _ => ""
+                }
+                app.links.server_metas[idx].version = .Older {
+                    remote_version: prev_ver, cut_install: false, update_error: detail.clone(), no_command: false
+                }
+            }
             say(mut app, if is_done { .Success } else { .Error }, if is_done { "Ravine is up to date on $name." } else { detail })
             build_servers_cache(mut app)
         }
@@ -845,7 +1073,13 @@ priv fn finish(mut app: App, job_id: u64, move what: Purpose, code: i32, result:
             if code == 0 {
                 let parsed = (try std.json.decode<ImportJobWire>(result)).ok()
                 let (id, digest) = if parsed is .Some(w) { (w.id, w.digest) } else { ("", "") }
-                app.ext_draft.import_status = .Imported { id, digest }
+                app.ext_draft.import_status = .Imported { id: id.clone(), digest }
+                // `ext6`: select newly imported extension and clear filter so it appears right away.
+                if !id.is_empty() {
+                    app.ext_draft.filter = ""
+                    app.ext_draft.selected_id = .Some(id.clone())
+                    tell(mut app, .SelectExtension(.Some(id)))
+                }
                 say(mut app, .Success, ravine.copy.EXTENSIONS_IMPORTED)
             } else if code == ravine.boundary_reads.MANIFEST_REFUSED_CODE {
                 let parsed = (try std.json.decode<ImportJobWire>(result)).ok()
@@ -941,6 +1175,60 @@ pub fn merge_server_paths(
     (data, ravine_path)
 }
 
+/// Formats the data-folder warning when `left_data_dir` or `kept_data_dir` is returned by `server_check` (`srv4`).
+pub fn data_dir_warning_of(host_name: str, data_dir: str, kept_data_dir: Option<str>, left_data_dir: Option<str>) -> str {
+    if left_data_dir is .Some(left) && !left.is_empty() {
+        let dest = if data_dir.is_empty() { "~/.local/share/ravine" } else { data_dir }
+        return "The engine on $host_name uses $left. After this it uses $dest, and the computers in $left stay on disk but are no longer listed."
+    }
+    if kept_data_dir is .Some(kept) && !kept.is_empty() {
+        return "Its data is in $kept, as before."
+    }
+    ""
+}
+
+/// Ports `FleetStore.swift:ServerNeed.init`: describes what is missing on a Linux server when
+/// `outcome == "root_needed"`, and returns `(missing_sentences, has_runnable_root_command)` (`srv5`).
+priv fn server_need_missing(check: ServerCheck) -> (str, bool) {
+    if check.outcome != "root_needed" { return ("", false) }
+    let no_virt = !check.kvm_ok && check.kvm_detail.starts_with("/dev/kvm not found")
+    let said: Vec<str> = []
+    if no_virt {
+        said.push("Virtualization must be turned on for this server: it has no /dev/kvm.")
+    } else if !check.kvm_ok {
+        said.push("Your user there may not use /dev/kvm.")
+    }
+    if !check.cow_ok {
+        let cow_head = if check.cow_detail.starts_with("XFS without reflink") {
+            "The XFS disk of the data directory was made without a feature Ravine needs (reflink), and must be made again, which erases it. "
+        } else {
+            "The data directory must be on an XFS or Btrfs disk. "
+        }
+        said.push("${cow_head}The script that makes one is engine/scripts/linux-setup-xfs-store.sh, at github.com/amontlabs/ravine.")
+    }
+    if !check.linger_ok {
+        said.push("Ravine would stop there as you log out: lingering is off for your user.")
+    }
+    let has_cmd = !no_virt && check.cow_ok && check.root_command is .Some(c) && !c.is_empty()
+    (std.text.join(said, " "), has_cmd)
+}
+
+priv fn protocol_compatible(installed_protocol: Option<u16>, ver_json: str) -> bool {
+    let .Some(proto) = installed_protocol else { return false }
+    let max_p: u16 = match try std.json.Cursor.new(ver_json).opt_u64("protocol") {
+        .Ok(.Some(v)) => v.to_u16()
+        _ => match try std.json.Cursor.new(ver_json).opt_u64("v") {
+            .Ok(.Some(v)) => v.to_u16()
+            _ => 0
+        }
+    }
+    let min_p: u16 = match try std.json.Cursor.new(ver_json).opt_u64("min_protocol") {
+        .Ok(.Some(v)) => v.to_u16()
+        _ => max_p
+    }
+    max_p > 0 && proto >= min_p && proto <= max_p
+}
+
 /// What the check of a server found, and whether it can be added.
 priv fn finish_check(mut app: App, job_id: u64, found: Option<ServerCheck>) needs { ravine.presenter.MacShellApi } {
     let .Some(check) = found else {
@@ -948,49 +1236,87 @@ priv fn finish_check(mut app: App, job_id: u64, found: Option<ServerCheck>) need
         return fail_server(mut app, "The check could not run.")
     }
     let local_ver = ravine.servers_panel.local_app_version()
+    let ver_json = ravine.presenter.MacShellApi.version_info()
     let remote_ver = if check.installed_version is .Some(v) { v.clone() } else { "" }
     let runs = if !remote_ver.is_empty() { "Ravine $remote_ver runs there." } else { "" }
+    let host_name = app.servers_draft.effective_name()
+    let data_warning = data_dir_warning_of(host_name, check.data_dir, check.kept_data_dir, check.left_data_dir)
+    let is_mac_target = check.platform == "mac" || is_mac_os(check.os)
     let (lib_dir, bin_link, service_unit) = match check.install_paths {
         .Some(ip) => (ip.lib_dir.clone(), ip.bin_link.clone(), ip.service_unit.clone())
         .None => ("~/.local/lib/ravine/", "~/.local/bin/ravine", "~/.config/systemd/user/ravine-engine.service")
     }
-    let outcome: ravine.servers_panel.CheckOutcome = match check.outcome {
-        "ready" => .PlanReady {
-            local_version: local_ver.clone(), platform: if check.platform.is_empty() { "linux-x86_64" } else { check.platform.clone() }
-            kvm_ok: check.kvm_ok, cow_ok: check.cow_ok, linger_ok: check.linger_ok
-            lib_dir, bin_link, service_unit
-        }
-        "installed" => if check.serves_data_dir {
-            .PlanInstalled { version: remote_ver.clone() }
-        } else {
+    let (missing_need, has_root_cmd) = server_need_missing(check)
+    let effective_root_cmd = if has_root_cmd && check.root_command is .Some(c) { c.clone() } else { "" }
+    let (outcome, is_ready, is_installed, says): (ravine.servers_panel.CheckOutcome, bool, bool, str) = match check.outcome {
+        "ready" => (
             .PlanReady {
                 local_version: local_ver.clone(), platform: if check.platform.is_empty() { "linux-x86_64" } else { check.platform.clone() }
                 kvm_ok: check.kvm_ok, cow_ok: check.cow_ok, linger_ok: check.linger_ok
-                lib_dir, bin_link, service_unit
-            }
+                lib_dir, bin_link, service_unit, data_dir_warning: data_warning.clone()
+            },
+            true, false, "Ravine will be installed there.",
+        )
+        "installed" => if check.serves_data_dir {
+            (.PlanInstalled { version: remote_ver.clone() }, true, true, runs.clone())
+        } else {
+            (
+                .PlanReady {
+                    local_version: local_ver.clone(), platform: if check.platform.is_empty() { "linux-x86_64" } else { check.platform.clone() }
+                    kvm_ok: check.kvm_ok, cow_ok: check.cow_ok, linger_ok: check.linger_ok
+                    lib_dir, bin_link, service_unit, data_dir_warning: data_warning.clone()
+                },
+                true, false, "Ravine will be installed there.",
+            )
         }
-        "older_installed" => .VersionMismatch { remote_version: remote_ver.clone(), local_version: local_ver.clone() }
-        "newer_installed" => .ServerNewer { remote_version: remote_ver.clone(), local_version: local_ver.clone() }
-        "root_needed" => .PlanRoot { root_command: if check.root_command is .Some(c) { c.clone() } else { "" } }
-        "unsupported_platform" => .UnsupportedPlatform { detail: if check.refusal is .Some(r) { r.clone() } else { "Ravine installs on Linux x86_64 servers only." } }
-        _ => .Unreachable { detail: if check.refusal is .Some(r) { r.clone() } else { "The server did not answer. Check its address and your SSH keys." } }
+        "older_installed" => if is_mac_target {
+            // `srv7`: never send Linux install bundle to an older macOS server!
+            if protocol_compatible(check.installed_protocol, ver_json) {
+                (.PlanInstalled { version: remote_ver.clone() }, true, true, runs.clone())
+            } else {
+                let msg = "Update Ravine on $host_name: this Mac cannot do it over ssh."
+                (.UnsupportedPlatform { detail: msg.clone() }, false, false, msg)
+            }
+        } else {
+            (
+                .VersionMismatch { remote_version: remote_ver.clone(), local_version: local_ver.clone(), data_dir_warning: data_warning.clone() },
+                true, false, "$runs It will be updated.",
+            )
+        }
+        "newer_installed" => (
+            .ServerNewer { remote_version: remote_ver.clone(), local_version: local_ver.clone() },
+            false, false, "$runs Update Ravine on this Mac first.",
+        )
+        "root_needed" => {
+            let announcement = if !effective_root_cmd.is_empty() {
+                "Run this on the server, then check again: $effective_root_cmd"
+            } else if !missing_need.is_empty() {
+                missing_need.clone()
+            } else {
+                std.text.replace(ravine.copy.ONBOARDING_CHANGE_STEP_TITLE, "{host}", host_name)
+            }
+            (.PlanRoot { root_command: effective_root_cmd, detail: missing_need }, false, false, announcement)
+        }
+        "unsupported_platform" => {
+            let msg = if check.refusal is .Some(r) { r.clone() } else { "Ravine installs on Linux x86_64 servers only." }
+            (.UnsupportedPlatform { detail: msg.clone() }, false, false, msg)
+        }
+        _ => {
+            let msg = if check.refusal is .Some(r) { r.clone() } else { "The server did not answer. Check its address and your SSH keys." }
+            (.Unreachable { detail: msg.clone() }, false, false, msg)
+        }
     }
     let _ = app.servers_draft.finish_check(job_id, outcome)
-    let (is_ready, is_installed, says): (bool, bool, str) = match check.outcome {
-        "ready" => (true, false, "Ravine will be installed there.")
-        "installed" => (true, check.serves_data_dir, runs)
-        "older_installed" => (true, false, "$runs It will be updated.")
-        "newer_installed" => (false, false, "$runs Update Ravine on this Mac first.")
-        "root_needed" => (false, false, "Run this on the server, then check again: ${if check.root_command is .Some(command) { command } else { "" }}")
-        "unsupported_platform" => (false, false, "Ravine installs on Linux x86_64 servers only.")
-        _ => (false, false, "The server did not answer. Check its address and your SSH keys.")
-    }
     if !is_ready { return fail_server(mut app, says) }
     if app.links.checked is .Some(entry) {
         let (kept, ravine_path) = merge_server_paths(
             entry.remote_data_dir, check.kept_data_dir, entry.remote_ravine_path, check.installed_ravine_path,
         )
-        app.links.checked = .Some(HostEntry { remote_data_dir: kept, remote_ravine_path: ravine_path, ..entry.clone() })
+        let next_os: Option<str> = if !check.os.is_empty() { .Some(check.os.clone()) } else { entry.os.clone() }
+        let next_arch: Option<str> = if !check.arch.is_empty() { .Some(check.arch.clone()) } else { entry.arch.clone() }
+        app.links.checked = .Some(HostEntry {
+            remote_data_dir: kept, remote_ravine_path: ravine_path, os: next_os, arch: next_arch, ..entry.clone()
+        })
     }
     app.links.is_installed = is_installed
     if app.s.overlay == .Some(.Servers) { app.pending_announcements.push(says) }
@@ -1117,21 +1443,36 @@ priv fn hold_previews(mut app: App) needs { Outside } {
             } else { .None }
         } else { .None }
         let .Some(now) = ports else {
-            ravine.presenter.MacShellApi.preview_close(preview.id)
+            ravine.presenter.MacShellApi.preview_close(preview.window_handle())
             continue
         }
         if now != preview.ports {
-            ravine.presenter.MacShellApi.preview_allow(preview.id, now)
+            ravine.presenter.MacShellApi.preview_allow(preview.window_handle(), now)
             preview.ports = now
         }
         app.links.open_previews.push(move preview)
     }
 }
 
+/// Whether `data_dir` is Ravine's standard production application-support folder (`M18`).
+/// Custom `RAVINE_DATA` / temp test directories MUST NEVER sweep the owner's saved preview logins.
+pub fn is_default_data_dir(data_dir: str) -> bool {
+    if data_dir.is_empty() || data_dir.starts_with("/tmp/") || data_dir.starts_with("/private/tmp/") || data_dir.starts_with("/var/folders/") {
+        return false
+    }
+    data_dir.ends_with("/Library/Application Support/Ravine") || data_dir.ends_with("/.local/share/ravine")
+}
+
 /// Removes the web data of the computers that are gone, once: when every host has said which it has.
+/// Never sweeps when `hosts.json` failed to read (`dock23`) or when using a custom/test `RAVINE_DATA` (`M18`).
 priv fn sweep_previews(mut app: App) needs { Outside } {
     let is_known = !app.fleet.hosts.is_empty() && app.fleet.hosts.all { host => !host.is_followed || host.history is .Some(_) }
-    if app.has_swept || !is_known || app.links.waited.any({ job => job.what is .Servers }) { return }
+    if app.has_swept || !is_known || app.links.waited.any({ job => job.what is .Servers })
+        || app.links.list_was_unreadable || app.links.list_problem is .Some(.Unread(_))
+        || !is_default_data_dir(app.data)
+    {
+        return
+    }
     app.has_swept = true
     let stores: Vec<str> = []
     for host in app.fleet.hosts {
@@ -1151,6 +1492,29 @@ priv fn open_preview(mut app: App, move of: PreviewAsk, job: u64) needs { Outsid
             return
         }
         .Ok(.Forgotten) => {
+            // `dock4` (`PreviewRequests.swift:159,172`): if the proxy is still the open preview proxy on
+            // the current history and we haven't retried yet, auto-close it and open a fresh proxy once!
+            let proxy_still_open = current && of.proxy != 0
+                && ravine.presenter.engine_of(app.engines, of.host) is .Some(e)
+                && open_preview_port(e.projection, of.computer, of.proxy) is .Some(_)
+            if proxy_still_open && !of.reopened {
+                let reopen = ravine.presenter.Action {
+                    host: of.host
+                    history: .Some(of.history.clone())
+                    do: .Sequence([
+                        .Ports(.Close(ravine.presenter.PortRef { port: of.proxy })),
+                        .Ports(.Open(ravine.presenter.PortOpen { computer: of.computer, guest_port: 0, kind: .Preview })),
+                    ])
+                }
+                let none: [u8; 0] = []
+                if (try ravine.presenter.act(reopen, mut none)).ok() is .Some(seq_id) {
+                    app.links.asked_previews.push(PreviewAsk {
+                        host: of.host, history: of.history, computer: of.computer
+                        guest_port: of.guest_port, sequence: seq_id, proxy: 0, reopened: true
+                    })
+                    return
+                }
+            }
             if current { say(mut app, .Warning, "The engine started again since this preview opened. Open it again.") }
             return
         }
@@ -1164,21 +1528,24 @@ priv fn open_preview(mut app: App, move of: PreviewAsk, job: u64) needs { Outsid
         return
     }
     let preview = preview_of(app, of)
-    let is_open = if preview is .Some(found) {
+    let is_open = if preview is .Some((found, _)) {
         ravine.secret.SecretBytes.open_preview(move key, found)
     } else {
         ravine.secret.SecretBytes.wipe(move key)
         false
     }
     if !is_open { return say(mut app, .Error, "The preview could not be opened.") }
-    if preview is .Some(found) {
-        app.links.open_previews.retain { other => other.id != found.id }
-        app.links.open_previews.push(OpenPreview { id: found.id, host: of.host, history: of.history, computer: of.computer, ports: found.ports.clone() })
+    if preview is .Some((found, proxy_id)) {
+        // Multi-host preview tracking: deduplicate by `(host, engine_port_id)`, never by port id alone!
+        app.links.open_previews.retain { other => !(other.host == of.host && other.id == proxy_id) }
+        app.links.open_previews.push(OpenPreview {
+            handle: found.id, id: proxy_id, host: of.host, history: of.history, computer: of.computer, ports: found.ports.clone()
+        })
     }
 }
 
-/// The window of a preview, from the ports as they are now.
-priv fn preview_of(app: App, of: PreviewAsk) -> Option<ravine.presenter.Preview> needs { ravine.presenter.MacShellApi } {
+/// The window of a preview, from the ports as they are now, paired with its raw engine proxy port id.
+priv fn preview_of(app: App, of: PreviewAsk) -> Option<(ravine.presenter.Preview, u64)> needs { ravine.presenter.MacShellApi } {
     if of.guest_port == 0 || of.history.is_empty() { return .None }
     let .Some(engine) = ravine.presenter.engine_of(app.engines, of.host) else { return .None }
     if engine.projection.history != of.history { return .None }
@@ -1187,20 +1554,21 @@ priv fn preview_of(app: App, of: PreviewAsk) -> Option<ravine.presenter.Preview>
     if proxy.host_port == 0 || forward.host_port == 0 { return .None }
     let ports = forwards(engine.projection, of.computer)
     let store = ravine.presenter.MacShellApi.preview_store(engine.projection.history, of.computer)
-    let name = app.s.computer_name(of.host, of.computer).to_owned()
+    let name = app.s.full_name(of.host, of.computer).to_owned()
     let url = "http://${of.guest_port}.c${of.computer}.localhost:${forward.host_port}/"
-    .Some(ravine.presenter.Preview { id: proxy.id, computer: of.computer, store, proxy_port: proxy.host_port, ports, name, url })
+    let handle = preview_handle(of.host, proxy.id)
+    .Some((ravine.presenter.Preview { id: handle, computer: of.computer, store, proxy_port: proxy.host_port, ports, name, url }, proxy.id))
 }
 
 /// Safety Bug S1: when the user closes an open preview window (`MacEvent.PreviewClosed`), take the
-/// matching `OpenPreview` out of `links.open_previews` and close its proxy port on the engine ONLY
-/// when the host is live, its current history still matches `preview.history`, and the proxy port
-/// is still open in its projection. Never fires after rebuild or app-side `preview_close`.
-priv fn close_preview_by_user(mut app: App, id: u64) needs { Outside } {
+/// matching `OpenPreview` out of `links.open_previews` (by unique multi-host `handle`) and close its
+/// engine proxy port `preview.id` on `preview.host` ONLY when the host is live, its current history
+/// still matches `preview.history`, and the proxy port is still open in its projection.
+priv fn close_preview_by_user(mut app: App, handle: u64) needs { Outside } {
     let taken: Option<OpenPreview> = .None
     let keep: Vec<OpenPreview> = []
     for preview in move std.mem.take(mut app.links.open_previews) {
-        if taken is .None && preview.id == id { taken = .Some(move preview) }
+        if taken is .None && preview.window_handle() == handle { taken = .Some(move preview) }
         else { keep.push(move preview) }
     }
     app.links.open_previews = move keep
@@ -1212,13 +1580,13 @@ priv fn close_preview_by_user(mut app: App, id: u64) needs { Outside } {
     let .Some(engine) = ravine.presenter.engine_of(app.engines, preview.host) else { return }
     if engine.projection.history != preview.history { return }
     let port_open = engine.projection.ports.any { p =>
-        p.id == id && p.computer == preview.computer && p.kind == .Preview && p.state == .Open
+        p.id == preview.id && p.computer == preview.computer && p.kind == .Preview && p.state == .Open
     }
     if !port_open { return }
     let action = ravine.presenter.Action {
         host: preview.host
         history: .Some(preview.history)
-        do: .Call(.Ports(.Close(ravine.presenter.PortRef { port: id })))
+        do: .Call(.Ports(.Close(ravine.presenter.PortRef { port: preview.id })))
     }
     tell(mut app, .Act(action))
 }
@@ -1257,8 +1625,8 @@ pub fn restore_open_previews_meta(mut app: App, previews: [ravine.hot.OpenPrevie
     let out: Vec<OpenPreview> = []
     for p in previews {
         if p.id == 0 || p.history.is_empty() { continue }
-        if (out.any { existing => existing.id == p.id }) { continue }
-        out.push(OpenPreview { id: p.id, host: p.host, history: p.history.clone(), computer: p.computer, ports: [] })
+        if (out.any { existing => existing.host == p.host && existing.id == p.id }) { continue }
+        out.push(OpenPreview { handle: preview_handle(p.host, p.id), id: p.id, host: p.host, history: p.history.clone(), computer: p.computer, ports: [] })
     }
     app.links.open_previews = move out
 }

@@ -220,7 +220,9 @@ test "the windows follow an engine that runs by its descriptor alone, add a secr
         ravine.presenter.MacShellApi.FakeControl.type_secret("ghp_0123456789ab")
         ravine.presenter.MacShellApi.FakeControl.tell(.SecretKey(.Return))
         send(mut r, mut w, .Woken)
-        assert w.app.s.dock_form is .None && w.app.secrets_draft.secret_name == "" && w.app.secrets_draft.all_hosts().is_empty()
+        // `dism8`: Add Secret waits for engine confirmation before clearing and closing!
+        assert turns_until(mut r, mut w, { w => w.app.s.dock_form is .None })
+        assert w.app.secrets_draft.secret_name == "" && w.app.secrets_draft.all_hosts().is_empty()
         assert turns_until(mut r, mut w, { w => !w.app.secrets.is_empty() })
         assert w.app.secrets.len() == 1 && w.app.secrets[0].name == "GITHUB_TOKEN" && w.app.secrets[0].allowed_hosts == ["api.github.com", "github.com"]
         assert ravine.presenter.MacShellApi.FakeControl.calls().contains("secret_hide")
@@ -286,7 +288,7 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
         // The fork's lane leaves its parent's, and every lane is on the axis.
         assert w.app.lanes.lanes[1].fork is .Some(fork) && fork.parent == 0 && w.app.lanes.lanes[0].crest.len() > 0
         let calls = ravine.presenter.MacShellApi.FakeControl.calls()
-        assert calls.contains("set_menus 0:api-refactor,1:api-refactor-try,2:docs-site") && calls.contains("set_status_item 2 true")
+        assert calls.contains("set_menus 0:api-refactor,1:api-refactor-try,2:docs-site on build-box") && calls.contains("set_status_item 2 true")
         assert w.app.look.materials && w.app.look.label_face == ui.FACE_USER + 1
         assert w.app.links.ssh == .On && w.app.links.cli == .Off && w.app.toasts.shown.is_empty()
         assert w.app.links.ssh_include_line == "Include \"/fake/data/ssh/ravine.conf\"" && w.app.links.ssh_error == ""
@@ -1036,10 +1038,16 @@ test "open_preview failure paths: sequence stop, job refusal, empty key, forgott
         send(mut r, mut w, .Woken)
         assert ravine.presenter.PresenterApi.FakeControl.acts().len() == acts_2
 
-        // 3. PreviewKey job returns `forgotten` -> clean engine-restarted toast, no preview opened, no pending job.
+        // 3. PreviewKey job returns `forgotten` -> `dock4` auto-closes & reopens proxy once, then if STILL forgotten, toasts cleanly with no loop!
         ravine.presenter.PresenterApi.FakeControl.set_preview_key_override(.Some("{\"v\":10,\"id\":1,\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"forgotten\"}}"))
         w.app.toasts.shown.clear()
         send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        // First forgotten triggers one Sequence([Close(9), Open(Preview)]) reopen without error toast!
+        assert ravine.presenter.PresenterApi.FakeControl.acts().any({ a => a.contains("\"sequence\"") && a.contains("\"close\"") && a.contains("\"preview\"") })
+        assert w.app.toasts.shown.is_empty()
+        // Second forgotten stops retrying and shows the clean toast with no pending job.
         send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
@@ -1460,6 +1468,7 @@ test "LOW 4: closed overlays suppress background recipes_list and server_check V
         send(mut r, mut w, .ServersPanel(.Target("me@example.com")))
         ravine.presenter.MacShellApi.FakeControl.clear_announcements()
         send(mut r, mut w, .ServersPanel(.StartCheck))
+        send(mut r, mut w, .Woken)
         send(mut r, mut w, .Woken)
         assert ravine.presenter.MacShellApi.FakeControl.announcements().any({ a => a.polite && a.text == "The check could not run." })
     }
@@ -2312,9 +2321,11 @@ test "Return in the address of a server checks that server, once" {
         for ch in word { typed(mut r, mut w, ch) }
         assert w.app.servers_draft.target == "box"
         press_return(mut r, mut w)
+        send(mut r, mut w, .Woken)
         assert times_asked("server_check") == 1
         // A second one does not start while the first is under way.
         press_return(mut r, mut w)
+        send(mut r, mut w, .Woken)
         assert times_asked("server_check") == 1
     }
 }
@@ -3037,5 +3048,213 @@ test "a jump to a report or to a line that does not read lists it, though the re
             } else { .None }
             assert at is .Some(row) && row.y >= w.app.frame().stage.y && row.bottom() <= w.app.size.h
         }
+    }
+}
+
+test "Wave B2: srv0-srv5 & srv9 live server flows, dism11 QuitConfirm Cancel keeps New Computer form, and dism8/ext10 refusal keeps forms open" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // 1. `srv0`: This Mac (host 0) is NEVER in servers_model.servers, and RemoveFromMac(0) NEVER unfollows host 0!
+        assert !(w.app.servers_model.servers.any { srv => srv.host == 0 || srv.name == ravine.copy.ONBOARDING_THIS_MAC })
+        assert w.app.servers_model.servers.len() == 1 && w.app.servers_model.servers[0].name == "build-box"
+        let acts_before = ravine.presenter.PresenterApi.FakeControl.acts().len()
+        send(mut r, mut w, .ServersPanel(.RemoveFromMac(0)))
+        assert ravine.presenter.PresenterApi.FakeControl.acts().len() == acts_before
+
+        // 2. `srv3`: `me@10.0.0.7` (no name) is rejected by hosts_change "check" BEFORE server_check or server_install!
+        send(mut r, mut w, .State(.Toggle(.Servers)))
+        send(mut r, mut w, .ServersPanel(.OpenAdd))
+        ravine.presenter.MacShellApi.FakeControl.set_inferred_host_name(.Some(""))
+        send(mut r, mut w, .ServersPanel(.Target("me@10.0.0.7")))
+        send(mut r, mut w, .ServersPanel(.StartCheck))
+        send(mut r, mut w, .Woken)
+        assert w.app.servers_draft.step == .Address && w.app.servers_draft.show_options
+        assert !w.app.servers_draft.address_error.is_empty()
+        assert times_asked("server_check") == 0 && times_asked("server_install") == 0
+        ravine.presenter.MacShellApi.FakeControl.set_inferred_host_name(.None)
+
+        // 3. `srv4`: server_check returning left_data_dir warns about old data folder!
+        ravine.presenter.PresenterApi.FakeControl.set_server_check_result(.Some(
+            r#"{"v":10,"outcome":"older_installed","platform":"linux","os":"Linux","arch":"x86_64","data_dir":"/new/ravine","left_data_dir":"/old/ravine","installed_version":"0.8.0","kvm_ok":true,"cow_ok":true,"linger_ok":true,"serves_data_dir":false}"#
+        ))
+        send(mut r, mut w, .ServersPanel(.Target("ops@newbox.internal")))
+        send(mut r, mut w, .ServersPanel(.StartCheck))
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        assert w.app.servers_draft.step == .Check
+        assert w.app.servers_draft.plan_warning.contains("/old/ravine") && w.app.servers_draft.plan_warning.contains("/new/ravine")
+        assert w.app.servers_draft.plan_warning.contains("no longer listed")
+
+        // 4. `srv5`: server_check returning root_needed with no /dev/kvm omits root_command and never says "Run as root"!
+        ravine.presenter.PresenterApi.FakeControl.set_server_check_result(.Some(
+            r#"{"v":10,"outcome":"root_needed","platform":"linux","os":"Linux","arch":"x86_64","kvm_ok":false,"kvm_detail":"/dev/kvm not found","cow_ok":true,"linger_ok":true,"root_command":""}"#
+        ))
+        send(mut r, mut w, .ServersPanel(.EditAddress))
+        send(mut r, mut w, .ServersPanel(.StartCheck))
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        assert w.app.servers_draft.check_outcome is .PlanRoot { root_command: "", .. }
+        assert !w.app.servers_draft.plan_title.contains("Root needed") && !w.app.servers_draft.plan_detail.contains("Run as root")
+
+        // 5. `srv9`: Escape on Add page returns to List before closing Servers!
+        send(mut r, mut w, .Escape)
+        assert w.app.s.overlay == .Some(.Servers) && w.app.servers_draft.page == .List
+        send(mut r, mut w, .Escape)
+        assert w.app.s.overlay is .None
+
+        // 6. `dism11`: ⌘Q then Cancel keeps New Computer form intact!
+        send(mut r, mut w, .State(.Toggle(.NewComputer)))
+        send(mut r, mut w, .NewComputerPanel(.Name("keep-me")))
+        send(mut r, mut w, .NewComputerPanel(.Mode(.Open)))
+        send(mut r, mut w, .State(.Quit))
+        assert w.app.s.overlay == .Some(.QuitConfirm)
+        send(mut r, mut w, .State(.Escape))
+        assert w.app.s.overlay == .Some(.NewComputer)
+        assert w.app.new_comp.name == "keep-me" && w.app.new_comp.mode == .Open
+        send(mut r, mut w, .State(.Escape))
+
+        // 7. `dism8`: Refused Add Secret keeps form open with typed name & hosts and inline error!
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .SecretsDock(.OpenAdd))
+        send(mut r, mut w, .SecretsDock(.SecretName("DUP_SECRET")))
+        send(mut r, mut w, .SecretsDock(.HostInput("api.example.com")))
+        ravine.presenter.MacShellApi.FakeControl.type_secret("secret-val-123")
+        ravine.presenter.PresenterApi.FakeControl.set_fail_act_code(.Some(21))
+        send(mut r, mut w, .SecretsDock(.AddSecret { pin: ravine.state.Pin.of(w.app.s, 0) }))
+        ravine.presenter.PresenterApi.FakeControl.set_fail_act_code(.None)
+        assert w.app.s.dock_form == .Some(.AddSecret)
+        assert w.app.secrets_draft.secret_name == "DUP_SECRET"
+        assert !w.app.secrets_draft.add_problem.is_empty()
+    }
+}
+
+test "Wave B2: dock4 happy reopen on Forgotten, multi-host preview port non-collision, and M18/dock23 sweep_previews guards" {
+    // 1. M18: custom RAVINE_DATA ("/fake/data") NEVER calls preview_sweep!
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        assert !ravine.presenter.MacShellApi.FakeControl.calls().any({ c => c.starts_with("preview_sweep") })
+
+        // 2. `dock4` happy reopen: first PreviewKey returns Forgotten -> auto-sends Sequence([Close(9), Open(Preview)]) -> second key succeeds and opens!
+        ravine.presenter.PresenterApi.FakeControl.set_preview_ports(.Some(
+            r#"[{"id":2,"computer":7,"guest_port":3000,"host_port":3000,"kind":"forward","state":"open","expires_awake_ns":0,"granted_by":"you"},{"id":9,"computer":7,"guest_port":0,"host_port":49152,"kind":"preview","state":"open","expires_awake_ns":0,"granted_by":"you"}]"#
+        ), false)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        ravine.presenter.PresenterApi.FakeControl.set_preview_key_override(.Some(
+            "{\"v\":10,\"id\":1,\"host\":0,\"what\":\"preview_key\",\"state\":\"ended\",\"code\":0,\"result\":{\"v\":10,\"kind\":\"forgotten\"}}"
+        ))
+        w.app.toasts.shown.clear()
+        send(mut r, mut w, .BoundaryDock(.PreviewPort { pin: ravine.state.Pin.of(w.app.s, 0), guest_port: 3000 }))
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        // Reopen sequence dispatched cleanly with zero error toast!
+        assert w.app.toasts.shown.is_empty() && ravine.presenter.MacShellApi.FakeControl.preview_opens().is_empty()
+        // Clear override so reopened proxy key succeeds!
+        ravine.presenter.PresenterApi.FakeControl.set_preview_key_override(.None)
+        ravine.presenter.MacShellApi.FakeControl.expect_preview_key(ravine.presenter.FAKE_PREVIEW_KEY)
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        assert ravine.presenter.MacShellApi.FakeControl.preview_opens().len() == 1
+        assert w.app.toasts.shown.is_empty()
+
+        // 3. Multi-host preview port collision: Host 1 ALSO exposes proxy port id=9 -> BOTH stay open with distinct handles,
+        //    and closing Host 1's handle closes port 9 on Host 1 ONLY while Host 0's preview stays open!
+        ravine.presenter.PresenterApi.FakeControl.set_host1_preview_ports(.Some(
+            r#"[{"id":2,"computer":3,"guest_port":3000,"host_port":3001,"kind":"forward","state":"open","expires_awake_ns":0,"granted_by":"you"},{"id":9,"computer":3,"guest_port":0,"host_port":49153,"kind":"preview","state":"open","expires_awake_ns":0,"granted_by":"you"}]"#
+        ))
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .State(.Open(.Workspace { host: 1, computer: 3 })))
+        let .Some(h1_prev) = w.app.s.action(1, .Preview(ravine.presenter.PreviewPort { computer: 3, guest_port: 3000 })) else { assert false; return }
+        send(mut r, mut w, .State(.Act(h1_prev)))
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        let opens = ravine.presenter.MacShellApi.FakeControl.preview_opens()
+        assert opens.len() == 2 && opens[0].id == 9 && opens[1].id == ravine.app.preview_handle(1, 9) && opens[1].id != opens[0].id
+        assert ravine.app.open_previews_meta(w.app).len() == 2
+        // Closing Host 1's preview handle sends Ports.Close(9) on host 1 and leaves Host 0's preview open!
+        ravine.presenter.PresenterApi.FakeControl.clear_acts()
+        ravine.presenter.MacShellApi.FakeControl.tell(.PreviewClosed(opens[1].id))
+        send(mut r, mut w, .Woken)
+        let rem = ravine.app.open_previews_meta(w.app)
+        assert rem.len() == 1 && rem[0].host == 0 && rem[0].id == 9
+        assert ravine.presenter.PresenterApi.FakeControl.acts().any({ a => a.contains("\"host\":1") && a.contains("\"close\"") && a.contains("\"port\":9") })
+    }
+
+    // 4. `dock23`: Default data directory with unreadable hosts.json MUST NOT call preview_sweep!
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        ravine.presenter.MacShellApi.FakeControl.set_data("/Users/owner/Library/Application Support/Ravine")
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some("{\"v\":10,\"whole\":false,\"hosts\":[],\"error\":\"damaged\"}"))
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        assert w.app.links.list_was_unreadable
+        assert !ravine.presenter.MacShellApi.FakeControl.calls().any({ c => c.starts_with("preview_sweep") })
+    }
+
+    // 5. Default data directory with clean hosts.json DOES sweep once!
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        ravine.presenter.MacShellApi.FakeControl.set_data("/Users/owner/Library/Application Support/Ravine")
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        assert !w.app.links.list_was_unreadable && w.app.has_swept
+        assert ravine.presenter.MacShellApi.FakeControl.calls().any({ c => c.starts_with("preview_sweep ") })
+    }
+}
+
+test "Wave B2: srv1 distinguishes server-older vs app-older, and srv2/srv15 enables Update Ravine when disconnected + auto-updates older Linux once" {
+    // 1. Server-older (`code == 2`, `engine_version == 8 < local_proto 10`): badge says "Update Ravine on server", NOT "Update Mac app", and can_update is true even while disconnected!
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some(
+            r#"{"v":10,"whole":true,"hosts":[{"name":"build-box","ssh_target":"ops@build-box","os":"Linux","arch":"x86_64"}],"error":null}"#
+        ))
+        ravine.presenter.PresenterApi.FakeControl.set_server_check_result(.Some(
+            r#"{"v":10,"outcome":"older_installed","platform":"linux","os":"Linux","arch":"x86_64","installed_version":"0.8.0","kvm_ok":true,"cow_ok":true,"linger_ok":true}"#
+        ))
+        ravine.presenter.PresenterApi.FakeControl.hold_local_jobs(false)
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        ravine.presenter.PresenterApi.FakeControl.set_host1_mismatch(.Some((2, .Some(8))))
+        ravine.presenter.PresenterApi.FakeControl.hold_local_jobs(true)
+        send(mut r, mut w, .Woken)
+        // Before VersionProbe finishes: engine_version 8 < 10 already reports server-older and enables Update Ravine while disconnected!
+        assert w.app.servers_model.servers.len() == 1
+        let srv_before = w.app.servers_model.servers[0]
+        assert !srv_before.is_live && !srv_before.is_newer_than_mac && srv_before.can_update
+        assert srv_before.status_badge == "Update Ravine on server"
+        // Release VersionProbe -> learns older_installed -> automatically dispatches server_update ONCE and turns is_updating=true!
+        ravine.presenter.PresenterApi.FakeControl.release_local_jobs()
+        send(mut r, mut w, .Woken)
+        assert times_asked("server_update") == 1
+        assert w.app.servers_model.servers[0].is_updating
+        // Duplicate manual UpdateServer while updating is deduplicated (`srv15`)!
+        send(mut r, mut w, .ServersPanel(.UpdateServer(1)))
+        assert times_asked("server_update") == 1
+    }
+
+    // 2. App-older (`code == 2`, `engine_version == 99 > local_proto 10` + `newer_installed`): says "Update Mac app" and disables Update Ravine!
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        ravine.presenter.PresenterApi.FakeControl.set_hosts_read_result(.Some(
+            r#"{"v":10,"whole":true,"hosts":[{"name":"build-box","ssh_target":"ops@build-box","os":"Linux","arch":"x86_64"}],"error":null}"#
+        ))
+        ravine.presenter.PresenterApi.FakeControl.set_server_check_result(.Some(
+            r#"{"v":10,"outcome":"newer_installed","platform":"linux","os":"Linux","arch":"x86_64","installed_version":"9.0.0","kvm_ok":true,"cow_ok":true,"linger_ok":true}"#
+        ))
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        ravine.presenter.PresenterApi.FakeControl.set_host1_mismatch(.Some((2, .Some(99))))
+        send(mut r, mut w, .Woken)
+        send(mut r, mut w, .Woken)
+        let srv_newer = w.app.servers_model.servers[0]
+        assert srv_newer.is_newer_than_mac && !srv_newer.can_update
+        assert srv_newer.status_badge == ravine.copy.ONBOARDING_UPDATE_MAC_BADGE
+        assert times_asked("server_update") == 0
     }
 }

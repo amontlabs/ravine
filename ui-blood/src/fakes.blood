@@ -112,11 +112,25 @@ priv fn mac_history(rebuilds: u64) -> str { "000000000000000000000000000000a${1 
 priv struct FakeJob { id: u64, what: JobWhat, answer: str = "", state: JobState = .Ended, host: u32 = 0 }
 
 /// What the fake's Mac answers to a `Do.Local`: SSH knows its computers, and its command and its servers are none.
-priv fn fake_local(op: str) -> str {
+priv fn fake_local(op: str, args: str) -> str {
     match op {
         "ssh_include_state" => "{\"v\":10,\"state\":\"first\",\"is_symlink\":false,\"include_line\":\"Include \\\"/fake/data/ssh/ravine.conf\\\"\",\"ravine_conf_path\":\"/fake/data/ssh/ravine.conf\"}"
         "cli_link_state" => "{\"v\":10,\"status\":\"absent\"}"
         "hosts_read" => "{\"v\":10,\"whole\":true,\"hosts\":[],\"error\":null}"
+        "hosts_change" => {
+            let parsed: Result<Option<str>, std.json.Bad> = try {
+                std.json.Cursor.new(args).field("change")?.field("host")?.opt_str("name")?
+            }
+            let name = match parsed {
+                .Ok(.Some(n)) => n
+                .Ok(.None) | .Err(_) => "invalid@"
+            }
+            if name.is_empty() || name.contains("@") || name.contains(".") || name == "local" || name == "localhost" {
+                "{\"v\":10,\"error\":\"invalid_name\"}"
+            } else {
+                "{\"v\":10,\"error\":null}"
+            }
+        }
         "recipes_list" => "{\"v\":10,\"recipes\":[{\"name\":\"web\",\"system\":\"ubuntu-26.04\",\"packages\":[{\"name\":\"git\",\"version\":\"2.49.0\"}],\"allowed_hosts\":[\"api.github.com\"],\"required_secrets\":[\"GITHUB_TOKEN\"]}],\"earlier_ravine\":[],\"error\":null}"
         _ => ""
     }
@@ -145,8 +159,16 @@ priv struct FakePresenter {
     priv panel_view_override: Option<str> = .None
     /// Optional override for the `ssh_include_state`, `ssh_include_install` and `ssh_include_uninstall` local job results.
     priv ssh_include_override: Option<str> = .None
-    /// Optional override for `hosts_read` local job result (for BecameActive server sync tests).
+    /// Optional override for `hosts_read`, `hosts_change`, `server_check`, `server_install`, `server_update` local job results.
     priv hosts_read_override: Option<str> = .None
+    priv hosts_change_override: Option<str> = .None
+    priv server_check_override: Option<str> = .None
+    priv server_install_override: Option<str> = .None
+    priv server_update_override: Option<str> = .None
+    /// Optional custom ports array on host 1 (for multi-host preview port tests).
+    priv host1_preview_ports: Option<str> = .None
+    /// Optional host 1 disconnected protocol mismatch override `(code, engine_version)` for `srv1`/`srv2` tests.
+    priv host1_mismatch: Option<(i32, Option<u16>)> = .None
     /// When set, `act()` fails synchronously with this engine error code.
     priv fail_act_code: Option<i32> = .None
     /// When true, `HistoryRows` on host 0 reports `has_more: true` (for scroll-to-bottom paging tests).
@@ -459,7 +481,7 @@ priv fn with_ports(projection: str, ports_json: str) -> str {
 /// What the fake answers to `q`, a job's result apart.
 priv fn fake_answer(
     q: Query, held: Held, rebuilds: u64, jobs: Vec<FakeJob>, poll_fleet: bool,
-    preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>, computer_busy: bool,
+    preview_ports: Option<str>, host1_preview_ports: Option<str>, keep_ports_on_rebuild: bool, sequences: Vec<SequenceRow>, computer_busy: bool,
     extensions_override: Option<str>, extension_inspect_override: Option<str>,
     host1_extensions_override: Option<str>, host1_extension_inspect_override: Option<str>,
     panel_view_override: Option<str>, history_has_more: bool, mac_empty_computers: bool,
@@ -489,7 +511,12 @@ priv fn fake_answer(
                     with_ports(base, ports_json)
                 } else { base }
             }
-            1 => bare_projection(SERVER_HISTORY, 3, "docs-site")
+            1 => {
+                let base = bare_projection(SERVER_HISTORY, 3, "docs-site")
+                if host1_preview_ports is .Some(ports_json) {
+                    with_ports(base, ports_json)
+                } else { base }
+            }
             _ => fail Error { code: INVALID_ARGUMENT }
         }
         .Actions(of) => {
@@ -575,6 +602,15 @@ pub service PresenterApi.FakeControl {
     fn set_ssh_include_result(raw: Option<str>)
     /// Overrides the JSON result returned for a `hosts_read` local job.
     fn set_hosts_read_result(raw: Option<str>)
+    /// Overrides the JSON result returned for `hosts_change`, `server_check`, `server_install`, `server_update`.
+    fn set_hosts_change_result(raw: Option<str>)
+    fn set_server_check_result(raw: Option<str>)
+    fn set_server_install_result(raw: Option<str>)
+    fn set_server_update_result(raw: Option<str>)
+    /// Overrides the `ports` array returned for host 1 (for multi-host preview port tests).
+    fn set_host1_preview_ports(ports_json: Option<str>)
+    /// Forces host 1 in `Fleet` to disconnected with `(code, engine_version)` and raises `TOPIC_FLEET`.
+    fn set_host1_mismatch(mismatch: Option<(i32, Option<u16>)>)
     /// Forces `act()` to fail synchronously with `code` until cleared.
     fn set_fail_act_code(code: Option<i32>)
     /// Forces host 0 `HistoryRows` to report `has_more: true` and raises `TOPIC_HISTORY`.
@@ -678,6 +714,24 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
     }
     fn set_hosts_read_result(raw: Option<str>) {
         state.with_mutex { s => s.hosts_read_override = raw.clone() }
+    }
+    fn set_hosts_change_result(raw: Option<str>) {
+        state.with_mutex { s => s.hosts_change_override = raw.clone() }
+    }
+    fn set_server_check_result(raw: Option<str>) {
+        state.with_mutex { s => s.server_check_override = raw.clone() }
+    }
+    fn set_server_install_result(raw: Option<str>) {
+        state.with_mutex { s => s.server_install_override = raw.clone() }
+    }
+    fn set_server_update_result(raw: Option<str>) {
+        state.with_mutex { s => s.server_update_override = raw.clone() }
+    }
+    fn set_host1_preview_ports(ports_json: Option<str>) {
+        state.with_mutex { s => s.host1_preview_ports = ports_json.clone(); s.moved(TOPIC_PROJECTION) }
+    }
+    fn set_host1_mismatch(mismatch: Option<(i32, Option<u16>)>) {
+        state.with_mutex { s => s.host1_mismatch = mismatch; s.moved(TOPIC_FLEET) }
     }
     fn set_fail_act_code(code: Option<i32>) {
         state.with_mutex { s => s.fail_act_code = code }
@@ -814,14 +868,26 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
         let answer = match asked.do {
             .Local(local) => if local.op == "recipes_list" {
                 let over = state.with_mutex { s => s.recipes_override.clone() }
-                over ?? fake_local(local.op)
+                over ?? fake_local(local.op, local.args)
             } else if local.op.starts_with("ssh_include_") {
                 let over = state.with_mutex { s => s.ssh_include_override.clone() }
-                over ?? fake_local(local.op)
+                over ?? fake_local(local.op, local.args)
             } else if local.op == "hosts_read" {
                 let over = state.with_mutex { s => s.hosts_read_override.clone() }
-                over ?? fake_local(local.op)
-            } else { fake_local(local.op) }
+                over ?? fake_local(local.op, local.args)
+            } else if local.op == "hosts_change" {
+                let over = state.with_mutex { s => s.hosts_change_override.clone() }
+                over ?? fake_local(local.op, local.args)
+            } else if local.op == "server_check" {
+                let over = state.with_mutex { s => s.server_check_override.clone() }
+                over ?? fake_local(local.op, local.args)
+            } else if local.op == "server_install" {
+                let over = state.with_mutex { s => s.server_install_override.clone() }
+                over ?? fake_local(local.op, local.args)
+            } else if local.op == "server_update" {
+                let over = state.with_mutex { s => s.server_update_override.clone() }
+                over ?? fake_local(local.op, local.args)
+            } else { fake_local(local.op, local.args) }
             .ExportReceipt(export) => if export.dest_path is .Some(path) {
                 // An engine writes on the disk of its own machine, where a server's is not the person's.
                 if asked.host != 0 { fail Error { code: NOT_ALLOWED } }
@@ -885,21 +951,21 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             out.push_str("${row[0..row.len() - 1]}$result}")
             return
         }
-        let (held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty) = state.with_mutex { s =>
+        let (held, rebuilds, jobs, poll_fleet, preview_ports, host1_preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty) = state.with_mutex { s =>
             (
                 Held { lines: s.arrived, is_call: s.is_call }, s.rebuilds,
                 [FakeJob { id: job.id, what: job.what, state: job.state, host: job.host } for job in s.jobs],
                 s.shown.contains("\"poll_fleet\":true"),
-                s.preview_ports.clone(), s.keep_ports_on_rebuild,
+                s.preview_ports.clone(), s.host1_preview_ports.clone(), s.keep_ports_on_rebuild,
                 [seq for seq in s.preview_sequences], s.computer_busy,
                 s.extensions_override.clone(), s.extension_inspect_override.clone(),
                 s.host1_extensions_override.clone(), s.host1_extension_inspect_override.clone(),
                 s.panel_view_override.clone(), s.history_has_more, s.mac_empty_computers,
             )
         }
-        let answer = fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?
-        let (computer, image, ended, under_way, is_disk_full, is_server_left) = state.with_mutex { s =>
-            (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone(), s.more_under_way.clone(), s.is_disk_full, s.is_server_left)
+        let answer = fake_answer(q, held, rebuilds, jobs, poll_fleet, preview_ports, host1_preview_ports, keep_ports, sequences, computer_busy, ext_list, ext_inspect, h1_ext_list, h1_ext_inspect, panel_view, hist_more, mac_empty)?
+        let (computer, image, ended, under_way, is_disk_full, is_server_left, host1_mismatch) = state.with_mutex { s =>
+            (s.one_more_computer.clone(), s.image.clone(), s.one_more_ended.clone(), s.more_under_way.clone(), s.is_disk_full, s.is_server_left, s.host1_mismatch)
         }
         if is_disk_full {
             let runs = "\"name\":\"api-refactor\",\"state\":\"running\""
@@ -911,6 +977,14 @@ pub layer PresenterApi.Fake: PresenterApi, PresenterApi.FakeControl {
             }
         }
         if q is .Fleet {
+            if host1_mismatch is .Some((mcode, mver)) {
+                let ver_json = if mver is .Some(v) { "$v" } else { "null" }
+                answer = std.text.replace(
+                    answer,
+                    "\"index\":1,\"name\":\"build-box\",\"is_followed\":true,\"phase\":\"live\",\"reason\":\"none\",\n\"code\":0,\"engine_version\":10",
+                    "\"index\":1,\"name\":\"build-box\",\"is_followed\":true,\"phase\":\"disconnected\",\"reason\":\"none\",\n\"code\":$mcode,\"engine_version\":$ver_json",
+                )
+            }
             if is_server_left { answer = std.text.replace(answer, "\"name\":\"build-box\",\"is_followed\":true", "\"name\":\"build-box\",\"is_followed\":false") }
             if computer is .Some(raw) { answer = std.text.replace(answer, "\"damaged_above\":7}]", "\"damaged_above\":7},$raw]") }
             if !image.is_empty() { answer = std.text.replace(answer, "{\"v\":10,\"hosts\":", "{\"v\":10,\"image\":$image,\"hosts\":") }

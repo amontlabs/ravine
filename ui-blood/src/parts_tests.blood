@@ -1747,3 +1747,76 @@ test "scroller and scroller_rubber_band page on track click and respect look.red
     let _ = w.step_with(page, mut ui.FakeShell {}, ui.OutlineText {}, draw_responsive)
     assert w.rect_of(track_id) is .None
 }
+
+priv fn draw_pop_menu(lk: ravine.parts.Look, mut v: ui.View<u32>) {
+    v.stack("page", ui.Box { w: .Fixed(800.0), h: .Fixed(800.0) }) { mut v =>
+        ravine.parts.popover(mut v, "menu", "Menu", ui.Rect.new(100.0, 40.0, 200.0, 0.0), 0u32, lk) { mut v =>
+            ravine.parts.menu_row(mut v, "a", "First", .Ready, 1u32, lk)
+            ravine.parts.menu_row(mut v, "b", "Second", .Picked, 2u32, lk)
+        }
+    }
+}
+
+test "Wave B2: ClickSeries double-click guard (own-DC), MenuNav + popover cap/no-Tab-stop (own-B/spin8/dism15), and checkpoint click (spin0)" {
+    // 1. `own-DC`: ClickSeries rejects second click of a double-click on a different owner (e.g. confirm Stop or next list row).
+    let cs = ravine.parts.ClickSeries {}
+    let owner_a = ravine.parts.identity_hash("api.github.com")
+    let owner_b = ravine.parts.identity_hash("registry.npmjs.org")
+    assert owner_a != owner_b
+    // First click on owner_a succeeds; double-click (clicks == 2) on owner_b within 500ms is BLOCKED!
+    assert cs.takes_at(1, 1_000_000_000, 500_000_000, owner_a, 100.0, 100.0)
+    assert !cs.takes_at(2, 1_150_000_000, 500_000_000, owner_b, 100.0, 100.0)
+    // Same-spot list-shift guard: even if clickCount resets to 1, rapid click at same spot on shifted owner is BLOCKED!
+    let cs2 = ravine.parts.ClickSeries {}
+    assert cs2.takes_at(1, 2_000_000_000, 500_000_000, owner_a, 200.0, 120.0)
+    assert !cs2.takes_at(1, 2_200_000_000, 500_000_000, owner_b, 201.0, 121.0)
+    // Deliberate click after 500ms window (> 500ms after the rejected 2.2s click) OR at a different spot (> 4pt away) IS accepted!
+    assert cs2.takes_at(1, 2_800_000_000, 500_000_000, owner_b, 201.0, 121.0)
+    assert cs2.takes_at(1, 2_900_000_000, 500_000_000, owner_a, 300.0, 121.0)
+
+    // 2. `own-B` + `spin8` + `dism15`: popover beside is decorative (no invisible Tab stop), popover caps height, MenuNav steps Up/Down.
+    let (top, cap) = ravine.parts.popover_top_and_cap(500.0, 600.0)
+    assert cap > 0.0 && top + cap <= 600.0
+    let (top_full, cap_full) = ravine.parts.popover_top_and_cap(40.0, 900.0)
+    assert top_full == 40.0 && cap_full == ravine.parts.POPOVER_MAX_H
+
+    let nav = ravine.parts.MenuNav {}
+    let card_id = ui.key("menu").child("card")
+    nav.begin(card_id)
+    let id0 = card_id.child("a")
+    let id1 = card_id.child("b")
+    let id2 = card_id.child("c")
+    nav.record(id0, false); nav.record(id1, false); nav.record(id2, false)
+    assert nav.step(ui.Id.none(), 1) == .Some(id0)
+    assert nav.step(ui.Id.none(), -1) == .Some(id2)
+    assert nav.step(id0, 1) == .Some(id1)
+    assert nav.step(id2, 1) == .Some(id0)
+    assert nav.step(id0, -1) == .Some(id2)
+
+    // Verify popover's "beside" node is decorative (excluded from Tab loop) and "card" records picked item in look.menu!
+    let pop_look = ravine.parts.Look.of(.Dark)
+    pop_look.window_h = 800.0
+    let pop_w = ui.Scene.open<u32>(1024, 800.0, 800.0)
+    pop_w.prefer(.Instant)
+    let _ = pop_w.step_with(pop_look, mut ui.FakeShell {}, ui.OutlineText {}, draw_pop_menu)
+    let beside_id = ui.key("page").child("menu").child("beside")
+    assert pop_w.rect_of(beside_id) is .Some(_)
+    assert pop_w.a11y.node(beside_id) is .None
+    let pop_card = ui.key("page").child("menu").child("place").child("card")
+    assert pop_look.menu.step(ui.Id.none(), 1) == .Some(pop_card.child("b"))
+
+    // 3. `spin0` half: Span.click_checkpoint selects receipt on click, extends with Shift, ignores empty space!
+    let cps: [ravine.parts.Checkpoint; 3] = [
+        ravine.parts.Checkpoint { number: 1, at: 0.2, is_inherited: false, parent: .None }
+        ravine.parts.Checkpoint { number: 2, at: 0.5, is_inherited: false, parent: .Some(1) }
+        ravine.parts.Checkpoint { number: 3, at: 0.8, is_inherited: false, parent: .Some(2) }
+    ]
+    let w_bench: f32 = 800.0
+    let hit_cp2 = ravine.parts.Span.click_checkpoint(.None, 400.0, false, cps, w_bench)
+    assert hit_cp2 == .Some(ravine.parts.Span { from: 1, to: 2 })
+    // Shift-clicking checkpoint 3 extends from 1..2 to 1..3!
+    let ext_cp3 = ravine.parts.Span.click_checkpoint(.Some(ravine.parts.Span { from: 1, to: 2 }), 640.0, true, cps, w_bench)
+    assert ext_cp3 == .Some(ravine.parts.Span { from: 1, to: 3 })
+    // Clicking empty space far from any checkpoint returns .None (no hit).
+    assert ravine.parts.Span.click_checkpoint(.None, 10.0, false, cps, w_bench) is .None
+}

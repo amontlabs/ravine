@@ -24,6 +24,124 @@ pub struct Look {
     pub tips: Tips = Tips {}
     /// Where the parts that scroll are, for the bar over each.
     pub bars: Bars = Bars {}
+    /// Double-click / list-shift guard shared across destructive controls and dismiss backdrops.
+    pub clicks: ClickSeries = ClickSeries {}
+    /// Focusable rows inside the currently open popover menu, for Up/Down keyboard navigation.
+    pub menu: MenuNav = MenuNav {}
+    /// Current window height in points (0 when unspecified) so popovers cap and scroll inside the viewport.
+    pub window_h: f32 = 0.0
+}
+
+/// Default double-click / accidental-repeat guard window (500 ms, matching macOS double-click interval).
+pub const CLICK_SERIES_NS: u64 = 500_000_000
+/// Spatial radius (points) within which a rapid click on a different newly-mounted/shifted control counts as a double-click.
+priv const CLICK_SERIES_SLOP: f32 = 4.0
+
+/// Deterministic zero-allocation 64-bit FNV-1a hash of `s`, identifying a control or row by its logical
+/// identity (such as hostname or rule id) rather than its transient list index.
+pub fn identity_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(0x100000001b3)
+    }
+    h
+}
+
+/// Guards destructive or layout-shifting clicks against an accidental second click of a double-click
+/// (ported from `DesignSystem/ClickSeries.swift`):
+/// - Rejects any continuation of an OS click series (`count > last.count` within `interval_ns`) that lands
+///   on a different control (`owner != last.owner`) than the control that took click 1.
+/// - Also rejects a rapid click at the same window position (within 4 pt and `interval_ns`) landing on a
+///   different control when a backend resets `clicks` to 1 after a row shifts or a confirm button mounts.
+pub struct ClickSeries {
+    last_count: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    last_at_ns: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    last_owner: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    last_x: std.cell.Cell<f32> = std.cell.Cell.new(0.0)
+    last_y: std.cell.Cell<f32> = std.cell.Cell.new(0.0)
+    has_last: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    last_shift: std.cell.Cell<bool> = std.cell.Cell.new(false)
+}
+
+/// Pointer decision combining `ClickSeries.swift` with same-spot list-shift protection: rejects both
+/// `count > 1` (click 2+ of any double-click) and rapid same-spot clicks (`<= 4 pt`, `<= interval_ns`)
+/// landing on a different logical control `owner` even if `count` reset to 1.
+pub fn ClickSeries.takes_at(cs: ClickSeries, count: u32, at_ns: u64, interval_ns: u64, owner: u64, wx: f32, wy: f32) -> bool {
+    if count == 0 { return true }
+    if cs.has_last.get() {
+        let prev_count = cs.last_count.get()
+        let prev_at = cs.last_at_ns.get()
+        let prev_owner = cs.last_owner.get()
+        let in_window = at_ns >= prev_at && at_ns - prev_at <= interval_ns
+        if count > prev_count && in_window && prev_owner != owner {
+            cs.last_count.set(count)
+            cs.last_at_ns.set(at_ns)
+            return false
+        }
+        let same_spot = (wx - cs.last_x.get()).abs() <= CLICK_SERIES_SLOP && (wy - cs.last_y.get()).abs() <= CLICK_SERIES_SLOP
+        if prev_owner != owner && at_ns > 0 && prev_at > 0 && in_window && same_spot {
+            cs.last_count.set(std.num.max(count, prev_count + 1))
+            cs.last_at_ns.set(at_ns)
+            return false
+        }
+    }
+    if count > 1 {
+        cs.last_count.set(count)
+        cs.last_at_ns.set(at_ns)
+        return false
+    }
+    cs.last_count.set(count)
+    cs.last_at_ns.set(at_ns)
+    cs.last_owner.set(owner)
+    cs.last_x.set(wx)
+    cs.last_y.set(wy)
+    cs.has_last.set(true)
+    true
+}
+
+priv const MENU_ITEMS_MAX: u64 = 48
+
+/// Zero-allocation list of focusable `menu_row` ids rendered in the current `popover`, for Up/Down arrow navigation.
+pub struct MenuNav {
+    card: std.cell.Cell<ui.Id> = std.cell.Cell.new(ui.Id.none())
+    len: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    picked: std.cell.Cell<u64> = std.cell.Cell.new(std.u64.MAX)
+    items: std.cell.Cell<[ui.Id; 48]> = std.cell.Cell.new([ui.Id.none(); 48])
+}
+
+pub fn MenuNav.begin(m: MenuNav, card: ui.Id) {
+    m.card.set(card)
+    m.len.set(0)
+    m.picked.set(std.u64.MAX)
+}
+
+pub fn MenuNav.record(m: MenuNav, id: ui.Id, is_picked: bool) {
+    let n = m.len.get()
+    if n >= MENU_ITEMS_MAX { return }
+    let arr = m.items.get()
+    arr[n] = id
+    m.items.set(arr)
+    if is_picked && m.picked.get() == std.u64.MAX { m.picked.set(n) }
+    m.len.set(n + 1)
+}
+
+/// Steps keyboard focus across recorded menu items by `delta` (+1 = Down, -1 = Up), wrapping at ends.
+/// When nothing in the menu is focused yet, starts on the checked item if one exists, else the first/last item.
+pub fn MenuNav.step(m: MenuNav, focused: ui.Id, delta: i32) -> Option<ui.Id> {
+    let n = m.len.get()
+    if n == 0 { return .None }
+    let arr = m.items.get()
+    let cur: Option<u64> = for i in 0..n { if arr[i] == focused { break .Some(i) } } else { .None }
+    match cur {
+        .Some(i) => {
+            let next = if delta >= 0 { (i + 1) % n } else if i == 0 { n - 1 } else { i - 1 }
+            .Some(arr[next])
+        }
+        .None => {
+            let p = m.picked.get()
+            if p < n { .Some(arr[p]) } else { .Some(if delta >= 0 { arr[0] } else { arr[n - 1] }) }
+        }
+    }
 }
 
 pub fn Look.of(appearance: ravine.theme.Appearance) -> Look { Look { appearance, palette: appearance.palette() } }
@@ -286,7 +404,34 @@ pub fn optical_button_described<Msg>(mut v: ui.View<Msg>, key: str, label: str, 
 
 /// Like `optical_button_described`, also attaching an explicit macOS `AXIdentifier` (`ax_id`).
 pub fn optical_button_described_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
-    button(mut v, key, label, tone, state, flags, value, ax_id, move msg, look)
+    button_with_guard(mut v, key, label, tone, state, flags, value, ax_id, .None, move msg, look)
+}
+
+/// Like `optical_button_described`, guarding pointer clicks through `look.clicks` under logical `owner`
+/// so an accidental double-click never immediately fires a newly-mounted confirm button or the next shifted row.
+pub fn optical_button_guarded<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, owner: u64, move msg: Msg, look: Look) {
+    button_with_guard(mut v, key, label, tone, state, flags, value, "", .Some(owner), move msg, look)
+}
+
+/// Like `optical_button_guarded`, also attaching an explicit macOS `AXIdentifier` (`ax_id`).
+pub fn optical_button_guarded_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, owner: u64, move msg: Msg, look: Look) {
+    button_with_guard(mut v, key, label, tone, state, flags, value, ax_id, .Some(owner), move msg, look)
+}
+
+/// Attaches a `ClickSeries` double-click guard to the last declared interactive node (`owner` is a logical identity hash).
+pub fn guard_double_click<Msg>(mut v: ui.View<Msg>, owner: u64, look: Look) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => {
+                if look.clicks.takes_at(clicks, e.time_ns, CLICK_SERIES_NS, owner, e.rect.x + e.x, e.rect.y + e.y) {
+                    .Pass
+                } else {
+                    .Take
+                }
+            }
+            _ => .Pass
+        }
+    }
 }
 
 /// One of a few things to pick from, as a button: the one picked rises cleanly on an elevated surface,
@@ -440,6 +585,10 @@ priv fn optical_key_with<Msg>(mut v: ui.View<Msg>, key: str, shown: str, label: 
 
 /// `flags` and `value` say more of the button to VoiceOver, such as that it is checked or which target it acts on.
 priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, move msg: Msg, look: Look) {
+    button_with_guard(mut v, key, label, tone, state, flags, value, ax_id, .None, move msg, look)
+}
+
+priv fn button_with_guard<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone, state: ButtonState, flags: u8, value: str, ax_id: str, guard_owner: Option<u64>, move msg: Msg, look: Look) {
     let radius = ravine.theme.RADIUS_CONTROL
     let font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
     let width = control_width(mut v, label, font)
@@ -459,6 +608,7 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
         }), move msg)
         if flags != 0 || !value.is_empty() { v.describe(flags, value) }
         if !ax_id.is_empty() { v.identify(ax_id) }
+        if guard_owner is .Some(owner) { guard_double_click(mut v, owner, look) }
         return
     }
     let at = ui.Rect.new(0.0, 0.0, width, CONTROL_HEIGHT)
@@ -478,6 +628,7 @@ priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, tone: ButtonTone,
             .Ready => {
                 if flags != 0 || !value.is_empty() { v.describe(flags, value) }
                 if !ax_id.is_empty() { v.identify(ax_id) }
+                if guard_owner is .Some(owner) { guard_double_click(mut v, owner, look) }
             }
             .Disabled => {
                 v.describe(ui.DISABLED | flags, value)
@@ -1461,6 +1612,52 @@ pub fn Span.step(span: Span, key: ui.KeyIn, checkpoints: [Checkpoint]) -> Option
     }
 }
 
+/// Hit-test radius in points for clicking a checkpoint tick on the grain bench rail.
+priv const CHECKPOINT_HIT_RADIUS: f32 = 6.0
+
+/// Resolves a click at `x` in the checkpoint rail of `grain_bench` (matching `SpineCanvas.swift:receipt(pressing:at:shift:on:)`).
+pub fn Span.click_checkpoint(held: Option<Span>, x: f32, shift: bool, checkpoints: [Checkpoint], width: f32) -> Option<Span> {
+    let best: Option<u64> = .None
+    let best_d = std.f32.INFINITY
+    for i in 0..checkpoints.len() {
+        let d = (bench_x(checkpoints[i].at, width) - x).abs()
+        if d <= CHECKPOINT_HIT_RADIUS && d < best_d {
+            best = .Some(i)
+            best_d = d
+        }
+    }
+    let mark_ix = best?
+    let mark = checkpoints[mark_ix]
+    if shift {
+        if held is .Some(shown) {
+            if shown.jaws(checkpoints, width) is .Some((xa, xb)) {
+                if (x - xa).abs() < (x - xb).abs() {
+                    if checkpoint_index(checkpoints, shown.to) is .Some(to_ix) {
+                        return Span.between(checkpoints, mark_ix, to_ix)
+                    }
+                } else if !mark.is_inherited {
+                    if shown.from != 0 {
+                        if checkpoint_index(checkpoints, shown.from) is .Some(from_ix) {
+                            if Span.between(checkpoints, from_ix, mark_ix) is .Some(sp) { return .Some(sp) }
+                        }
+                    }
+                    return .Some(Span { from: mark.parent ?? 0, to: mark.number })
+                }
+                return .None
+            }
+        }
+    }
+    if !mark.is_inherited {
+        return .Some(Span { from: mark.parent ?? 0, to: mark.number })
+    }
+    let target_to: Option<u64> = match held {
+        .Some(shown) => checkpoint_index(checkpoints, shown.to)
+        .None => for i in 0..checkpoints.len() { if !checkpoints[i].is_inherited { break .Some(i) } } else { .None }
+    }
+    let to_ix = target_to?
+    Span.between(checkpoints, mark_ix, to_ix)
+}
+
 /// The receipt from one of `checkpoints` to a causal descendant, when it can end there.
 priv fn Span.between(checkpoints: [Checkpoint], from: u64, to: u64) -> Option<Span> {
     if from >= checkpoints.len() || to >= checkpoints.len() || checkpoints[to].is_inherited { return .None }
@@ -1561,6 +1758,10 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
             }
         }
         v.on_input { move e =>
+            if e.kind is .Down { .. } {
+                look.clicks.last_shift.set(e.mods.shift)
+                return .Pass
+            }
             let .Key { key: pressed, .. } = e.kind else { return .Pass }
             if pressed is .Escape && receipt.preview is .Some(_) { return .Send(send(.Release)) }
             if !(pressed is .Left | .Right | .Up | .Down) { return .Pass }
@@ -1571,8 +1772,9 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
             if next is .Some(span) { .Send(send(.Preview { span })) } else { .Take }
         }
         v.on_drag { ev =>
-            // Back where it began, a drag asks for nothing.
-            let span: Option<Span> = if ev.dx.abs() > DRAG_SLOP {
+            // Back where it began, a drag asks for nothing; a click on a checkpoint tick in the rail opens its receipt.
+            let is_drag = ev.dx.abs() > DRAG_SLOP
+            let span: Option<Span> = if is_drag {
                 Span.drag(receipt.held, ev.start_x - ev.rect.x, ev.x - ev.rect.x, checkpoints, width)
             } else {
                 .None
@@ -1583,7 +1785,21 @@ pub fn grain_bench<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, c
                     .Some(span) => if receipt.preview == .Some(span) { .None } else { .Some(send(.Preview { span })) }
                     .None => if receipt.preview is .Some(_) { .Some(send(.Release)) } else { .None }
                 }
-                .End => .Some(send(if span is .Some(span) { .Hold { span } } else { .Release }))
+                .End => {
+                    if is_drag {
+                        .Some(send(if span is .Some(span) { .Hold { span } } else { .Release }))
+                    } else if ev.start_y - ev.rect.y < ravine.geometry.GRAIN_BENCH_STRATA_TOP {
+                        let click_x = ev.start_x - ev.rect.x
+                        let shift = look.clicks.last_shift.get()
+                        if Span.click_checkpoint(receipt.held, click_x, shift, checkpoints, width) is .Some(cp_span) {
+                            .Some(send(.Hold { span: cp_span }))
+                        } else {
+                            .Some(send(.Release))
+                        }
+                    } else {
+                        .Some(send(.Release))
+                    }
+                }
                 .Cancel => .Some(send(.Release))
             }
         }
@@ -2520,20 +2736,53 @@ pub fn optical_check_with<Msg>(mut v: ui.View<Msg>, key: str, label: str, ticked
     }
 }
 
-/// What hangs over the window at `at`, as tall as what `body` draws. A press beside it and Escape send
-/// `close`. It is mounted in a stack that fills the window, over everything else: `at` is in that stack's
-/// points. VoiceOver reads it as a dialog named `label`.
+/// Maximum popover card height before scrolling vertically (matching `MenuSurface.swift`).
+pub const POPOVER_MAX_H: f32 = 420.0
+priv const POPOVER_MIN_H: f32 = 120.0
+
+pub fn popover_top_and_cap(y: f32, window_h: f32) -> (f32, f32) {
+    let raw_top = ui.nonneg_f32(y)
+    if window_h <= 0.0 { return (raw_top, POPOVER_MAX_H) }
+    let top = if window_h > POPOVER_MIN_H + 8.0 {
+        std.num.min<f32>(raw_top, window_h - POPOVER_MIN_H - 8.0)
+    } else {
+        raw_top
+    }
+    let avail = std.num.max<f32>(window_h - top - 8.0, POPOVER_MIN_H)
+    (top, std.num.min<f32>(POPOVER_MAX_H, avail))
+}
+
+/// What hangs over the window at `at`, as tall as what `body` draws up to the viewport cap, scrolling
+/// vertically when taller. A press beside it and Escape send `close`, without adding a Tab stop or
+/// letting the second click of an opening double-click immediately dismiss it. VoiceOver reads it as a
+/// dialog named `label`.
 @inline
 pub fn popover<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, at: ui.Rect, move close: Msg, look: Look, body: |mut ui.View<Msg>| -> ()) {
     let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true }) })
     defer v.end(move over)
+    let beside_owner = identity_hash(key) ^ 0x506f704265736964u64
     v.rect("beside", ui.Box.fill())
-    v.on_click(close.clone())
     v.decorative()
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => {
+                if !look.clicks.takes_at(clicks, e.time_ns, CLICK_SERIES_NS, beside_owner, e.rect.x + e.x, e.rect.y + e.y) {
+                    return .Take
+                }
+                .Send(close.clone())
+            }
+            .Up { button: .Left } => .Take
+            _ => .Pass
+        }
+    }
     let left = ui.nonneg_f32(at.x)
-    let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top: ui.nonneg_f32(at.y) } })
+    let (top, max_h) = popover_top_and_cap(at.y, look.window_h)
+    let place: ui.Group = v.open_col("place", ui.Box { h: .Fill, pad: ui.Insets { left, top } })
     defer v.end(move place)
-    let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(at.w), gap: 1.0, style: v.style(card_style(look)) })
+    let card_id = v.scope_id().child("card")
+    let _ = look.bars.take(card_id)
+    look.menu.begin(card_id)
+    let card: ui.Group = v.open_scroll("card", ui.Box { w: .Fixed(at.w), max_h, gap: 1.0, style: v.style(card_style(look)) })
     defer v.end(move card)
     v.describe_dialog()
     v.describe(ui.EXPANDED, label)
@@ -2591,9 +2840,21 @@ pub fn floating<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, width
     let scrim = ui.Color.from_rgb(0x000000, if is_dark { SCRIM_DARK } else { SCRIM_LIGHT })
     let over: ui.Group = v.open_stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(scrim) }) })
     defer v.end(move over)
+    let scrim_owner = identity_hash(key) ^ 0x466c74536372696du64
     v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
-    v.on_click(close.clone())
     v.decorative()
+    v.on_input { move e =>
+        match e.kind {
+            .Down { button: .Left, clicks } => {
+                if !look.clicks.takes_at(clicks, e.time_ns, CLICK_SERIES_NS, scrim_owner, e.rect.x + e.x, e.rect.y + e.y) {
+                    return .Take
+                }
+                .Send(close.clone())
+            }
+            .Up { button: .Left } => .Take
+            _ => .Pass
+        }
+    }
     let middle: ui.Group = v.open_col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center })
     defer v.end(move middle)
     let card: ui.Group = v.open_col("card", ui.Box { w: .Fixed(width), gap: 12.0, style: v.style(ui.Style {
@@ -2627,6 +2888,7 @@ pub fn menu_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: RowState,
         color: .Some(ink), radius: ravine.theme.RADIUS_CONTROL, pad: ui.Insets.xy(8.0, 0.0)
         font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     })
+    if state != .Disabled { look.menu.record(v.scope_id().child(key), state == .Picked) }
     v.button_box(key, label, .Fill, .Fixed(CONTROL_HEIGHT), style, move msg)
     match state {
         .Ready | .Danger => {}

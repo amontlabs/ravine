@@ -529,9 +529,9 @@ test "a computer of a server is named with its server wherever computers of seve
 
     let menu = deck()
     let d = open(menu)
-    let who = deck_row(1, 3).child("who")
+    let who = deck_row(1, 3).child("line").child("who")
     assert spoken(d, who.child("name")) == "docs-site" && spoken(d, who.child("server")) == "build-box"
-    assert !is_drawn(d, deck_row(0, 7).child("who")) && spoken(d, deck_row(0, 7).child("name")) == "api-refactor"
+    assert !is_drawn(d, deck_row(0, 7).child("line").child("who")) && spoken(d, deck_row(0, 7).child("line").child("name")) == "api-refactor"
 
     // The secrets listed are of one server, which the head of their dock names.
     let title = dock("secrets").child("head").child("title")
@@ -950,21 +950,22 @@ test "the deck answers asks under the same guard, Deny first, from rows of its o
 test "the deck starts, pauses and resumes a computer, asks before a stop in its row, and opens Ravine" {
     let page = deck()
     let b = open(page)
-    assert spoken(b, deck_row(0, 7).child("first").child("action")) == "Pause"
-    assert spoken(b, deck_row(0, 8).child("first").child("action")) == "Resume"
-    assert spoken(b, deck_row(0, 8).child("state")) == "Paused"
-    b.play(mut page, click(rect(b, deck_row(1, 3).child("first"))))
+    assert spoken(b, deck_row(0, 7).child("line").child("first").child("action")) == "Pause"
+    assert spoken(b, deck_row(0, 8).child("line").child("first").child("action")) == "Resume"
+    assert spoken(b, deck_row(0, 8).child("line").child("state")) == "Paused"
+    b.play(mut page, click(rect(b, deck_row(1, 3).child("line").child("first"))))
     let start = ravine.presenter.OfComputer { computer: 3 }
     let on_server = ravine.presenter.Action {
         host: 1, history: .Some("000000000000000000000000000000b1"), do: .Call(.Computers(.Start(start)))
     }
-    assert page.effects == [ravine.state.Effect.Act(on_server)] && !is_drawn(b, deck_row(1, 3).child("stop"))
+    assert page.effects == [ravine.state.Effect.Act(on_server)] && !is_drawn(b, deck_row(1, 3).child("line").child("stop"))
 
-    b.play(mut page, click(rect(b, deck_row(0, 7).child("stop"))))
+    b.play(mut page, click(rect(b, deck_row(0, 7).child("line").child("stop"))))
     assert page.effects.len() == 1 && page.s.confirm is .Some(_)
-    assert is_drawn(b, deck_row(0, 7).child("cancel")) && !is_drawn(b, deck_row(0, 7).child("first"))
-    assert !is_drawn(b, deck_row(0, 8).child("cancel")) && fills(b, ravine.theme.DARK.danger_bg)
-    b.play(mut page, click(rect(b, deck_row(0, 7).child("stop"))))
+    assert is_drawn(b, deck_row(0, 7).child("confirm").child("keys").child("cancel")) && !is_drawn(b, deck_row(0, 7).child("line").child("first"))
+    assert !is_drawn(b, deck_row(0, 8).child("confirm")) && fills(b, ravine.theme.DARK.danger_bg)
+    assert spoken(b, deck_row(0, 7).child("confirm").child("why")) == ravine.copy.CONSEQUENCES_STOP
+    b.play(mut page, click(rect(b, deck_row(0, 7).child("confirm").child("keys").child("stop"))))
     assert page.effects.len() == 2 && page.s.confirm is .None
 
     page.s.window_visible = false
@@ -1600,9 +1601,12 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     b.play(mut page, click(rect(b, import.child("keys").child("import"))))
     let spec = ravine.presenter.ImportSpec { source: "/Users/me/site", dest: "work/site", include_ignored: false, include_env: true, https_remotes: false }
     assert page.effects == [asked(.Call(.Computers(.Import(ravine.presenter.ImportFiles { computer: 7, spec }))))]
+    // `ext10`: Import stays open awaiting the engine's answer; closing clears source, dest, and all ticks (`ext11`).
+    assert page.s.overlay == .Some(.Import) && page.panel.source == "/Users/me/site" && page.panel.dest == "work/site"
+    b.play(mut page, [.Key { key: .Escape }])
     assert page.s.overlay is .None && !is_drawn(b, import) && page.panel.source == "" && page.panel.dest == ""
     // What goes with the files is asked each time: a tick does not outlive the panel it was given in.
-    assert !page.panel.include_env && !page.panel.include_ignored
+    assert !page.panel.include_env && !page.panel.include_ignored && !page.panel.https_remotes
 
     take(mut page, [ravine.state.Msg.ToggleBoundary, .Toggle(.Import)])
     page.panel.source = "/Users/me/site"
@@ -1637,7 +1641,8 @@ test "Return in Import's own field copies what is ready to go, and nothing else"
     b.play(mut page, [.Focus { id: dest }, .Key { key: .Enter }])
     assert page.effects.is_empty() && page.s.overlay == .Some(.Import)
     b.play(mut page, [.Commit { text: "site" }, .Key { key: .Enter }])
-    assert page.effects.len() == 1 && page.s.overlay is .None
+    // `ext10`: Return dispatches Import and keeps the form open until the engine confirms or refuses.
+    assert page.effects.len() == 1 && page.s.overlay == .Some(.Import)
 }
 
 test "Import sends nothing while its computer takes no files" {
@@ -1912,12 +1917,12 @@ test "a stop asked in the deck is answered in the deck: the window's strip neith
     assert page.effects.is_empty() && page.s.confirm is .Some(_)
     let small = Page { shown: .Deck, size: DECK, ..page }
     let d = open(small)
-    assert is_drawn(d, deck_row(0, 7).child("cancel")) && fills(d, ravine.theme.DARK.danger_bg)
+    assert is_drawn(d, deck_row(0, 7).child("confirm").child("keys").child("cancel")) && fills(d, ravine.theme.DARK.danger_bg)
     // A stop asked in the window is not the deck's to answer.
     let other = in_computer()
     take(mut other, ravine.chrome.Event.Power { host: 0, computer: 7, pin: ravine.state.Pin.of(other.s, 0), to: .Stop, origin: .Window }.msgs(other.s, other.chrome()))
     let asked_in_window = Page { shown: .Deck, size: DECK, ..other }
-    assert !is_drawn(open(asked_in_window), deck_row(0, 7).child("cancel"))
+    assert !is_drawn(open(asked_in_window), deck_row(0, 7).child("confirm"))
 }
 
 test "a restore says that a checkpoint is taken first, and a key of the strips waits while its computer is busy" {
@@ -2602,10 +2607,10 @@ test "VoiceOver accessibility hygiene: named dialogs, download %, computer statu
 
     let dk = deck()
     let dkb = open(dk)
-    assert mark_value(dkb, deck_row(0, 7).child("first").child("action")) == "api-refactor"
-    assert mark_value(dkb, deck_row(0, 7).child("stop").child("action")) == "api-refactor"
-    assert mark_value(dkb, deck_row(0, 8).child("first").child("action")) == "api-refactor-try"
-    assert mark_value(dkb, deck_row(1, 3).child("first").child("action")) == "docs-site on build-box"
+    assert mark_value(dkb, deck_row(0, 7).child("line").child("first").child("action")) == "api-refactor"
+    assert mark_value(dkb, deck_row(0, 7).child("line").child("stop").child("action")) == "api-refactor"
+    assert mark_value(dkb, deck_row(0, 8).child("line").child("first").child("action")) == "api-refactor-try"
+    assert mark_value(dkb, deck_row(1, 3).child("line").child("first").child("action")) == "docs-site on build-box"
 }
 
 test "HIGH 1: Jump to resolves multi-host #A #B receipts by causal ancestry from Overview and Workspace" {
@@ -2789,4 +2794,142 @@ test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree acros
         "ravine.settings", "ravine.settings.appearance.system", "ravine.settings.appearance.light", "ravine.settings.appearance.dark"
         "ravine.settings.quitBehavior.ask", "ravine.settings.quitBehavior.keep_running", "ravine.settings.quitBehavior.stop_computers"
     ] { assert has_ax_id(st_ids, want) }
+}
+
+priv struct DiscOverviewHarness {
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    screen: ravine.overview.Screen
+}
+
+priv fn draw_disc_overview(st: DiscOverviewHarness, mut v: ui.View<ravine.overview.Event>) {
+    let look = ravine.parts.Look.of(.Dark)
+    let data = ravine.overview.OverviewData {
+        frame: ui.Rect.new(0.0, 0.0, 1000.0, 680.0)
+        fleet: st.fleet, hosts: [], lanes: [], counts: [], from_ns: 0, to_ns: 1_000_000_000
+        history: [], screen: st.screen
+    }
+    v.stack("stage", ui.Box { w: .Fixed(1000.0), h: .Fixed(680.0) }) { mut v =>
+        ravine.overview.draw_overview(mut v, st.s, data, look) { move e => e }
+    }
+}
+
+test "Wave B2: chro0 disconnected welcome, chro2 multi-host asks/cards, chro25 QuitConfirm Return=Keep, over1/over2 History double-click, over18 empty state, srv34/srv35/srv36 Jump To" {
+    // 1. `chro0`: Disconnected local Mac host shows real disconnected state + Reconnect now, NEVER "Reading Ravine's state"!
+    let disc_fleet = ravine.presenter.Fleet {
+        hosts: [ravine.presenter.FleetHost {
+            index: 0, is_followed: true, phase: .Disconnected, reason: .None, code: 1
+            computers: [], held_asks: []
+        }]
+    }
+    let disc_s = ravine.state.State.new()
+    let _ = ravine.state.reduce(mut disc_s, .Fleet(ravine.state.seen(disc_fleet)))
+    let disc_h = DiscOverviewHarness { s: disc_s, fleet: disc_fleet, screen: ravine.overview.Screen {} }
+    let disc_w = ui.Scene.open<ravine.overview.Event>(1024, 1000.0, 680.0)
+    disc_w.prefer(.Instant)
+    let _ = disc_w.step_with(disc_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_disc_overview)
+    let wel = ui.key("stage").child("overview").child("welcome")
+    let d_wel = disc_w.slab.v.decl
+    let wel_title = if d_wel.find(wel.child("title")) is .Some(ix) {
+        let at = d_wel.text_at[ix.to_u64()].to_u64()
+        std.text.from_utf8_lossy(d_wel.bytes[at..at + d_wel.text_len[ix.to_u64()].to_u64()])
+    } else { "" }
+    assert wel_title != "Reading Ravine's state" && !wel_title.is_empty()
+    assert disc_w.rect_of(wel.child("reconnect")) is .Some(_)
+
+    // 2. `chro2`: Two computers with the SAME name ("api") on local vs remote server are distinguished in strip & deck asks!
+    let dup = fake()
+    dup.fleet.hosts[0].computers[0].name = "api"
+    dup.fleet.hosts[1].computers[0].name = "api"
+    dup.fleet.hosts[1].computers[0].waiting_asks = 1
+    dup.fleet.hosts[1].held_asks = [ravine.presenter.AskLineRow {
+        computer: 3, fingerprint: "aaaa", line: 10, host: "evil.example", port: 443
+        method: "POST", path: "/steal", status: .Held, copies: 1, revision: 1
+    }]
+    dup.engines[0].projection.computers[0].name = "api"
+    dup.engines[1].projection.computers[0].name = "api"
+    dup.engines[1].projection.ask_lines = dup.fleet.hosts[1].held_asks.clone()
+    let _ = ravine.state.reduce(mut dup.s, .Fleet(ravine.state.seen(dup.fleet)))
+    assert dup.s.full_name(0, 7) == "api" && dup.s.full_name(1, 3) == "api on build-box"
+    let dup_b = open(dup)
+    let ask_ix = (1u64 << 56) ^ (3u64 << 32) ^ 10u64
+    let ask_row = strips().child("ask").index(ask_ix)
+    assert spoken(dup_b, ask_row.child("line").child("who")) == "api on build-box"
+    // Also verify Deck asks show full_name!
+    let dup_deck = Page { shown: .Deck, size: DECK, ..dup }
+    let ddb = open(dup_deck)
+    let deck_ask = ui.key("deck").child("ask").index(ask_ix)
+    assert spoken(ddb, deck_ask.child("who").child("name")) == "api on build-box"
+
+    // 3. `chro25`: QuitConfirm Return triggers KeepRunning (safe default), never Stop!
+    let q = fake()
+    let _ = ravine.state.reduce(mut q.s, .Quit)
+    assert q.s.overlay == .Some(.QuitConfirm)
+    let qb = open(q)
+    qb.play(mut q, [.Key { key: .Enter }])
+    assert q.s.overlay is .None && q.s.quit_phase == .Running
+
+    // 4. `over1` & `over2`: History single click selects without deselecting; double-click opens checkpoint receipt!
+    let ov_page = fake()
+    let ov_hist = ov_page.engines[0].projection.history.clone()
+    ov_page.engines[0].history.rows = [ravine.presenter.HistoryRow {
+        seq: 31, history: .Some(ov_hist), computer: .Some(7), time_ns: .Some(5_000_000_000), title: "Checkpoint #3", category: .Checkpoint
+    }]
+    let ov_screen = ravine.overview.Screen {}
+    let row_cp = ravine.overview.RowId { host: 0, seq: 31, time_ns: .Some(5_000_000_000) }
+    // Click 1 selects row 31.
+    let m1 = ov_screen.apply(ov_page.s, ov_page.fleet, ov_page.engines, .PickClick { row: row_cp, at_ns: 1_000_000_000, clicks: 1 })
+    assert m1.is_empty() && ov_screen.picked == .Some(row_cp)
+    // Slow second click (> 500ms later) keeps row 31 selected (never toggles off!).
+    let m2 = ov_screen.apply(ov_page.s, ov_page.fleet, ov_page.engines, .PickClick { row: row_cp, at_ns: 2_000_000_000, clicks: 1 })
+    assert m2.is_empty() && ov_screen.picked == .Some(row_cp)
+    // Double-click (clicks == 2) opens computer 7 at Receipt { from: 0, to: 3 }!
+    let m3 = ov_screen.apply(ov_page.s, ov_page.fleet, ov_page.engines, .PickClick { row: row_cp, at_ns: 2_150_000_000, clicks: 2 })
+    assert m3.any({ msg => msg is .Open(.Workspace { host: 0, computer: 7 }) })
+    assert m3.any({ msg => msg is .Span(.Receipt { from: 0, to: 3 }) })
+    // `over2`: checkpoint_id_of extracts checkpoint id from title "#5" / "Checkpoint 5" / revert!
+    assert ravine.overview.checkpoint_id_of(ravine.presenter.HistoryRow { seq: 1, title: "Checkpoint #5", category: .Checkpoint }) == .Some(5)
+    assert ravine.overview.checkpoint_id_of(ravine.presenter.HistoryRow { seq: 2, title: "Restored to checkpoint #9", category: .Restore }) == .Some(9)
+
+    // 5. `srv34` + `srv35`: Jump To finds Add server / This Mac / Enable SSH / Install CLI, and keeps picked item anchored across list changes!
+    let clk = ravine.presenter.Clock { now_ns: 10_000_000_000, utc_offset_s: 0 }
+    let jp = fake()
+    jp.s.search = "add server"
+    assert ravine.app.jump_items_from(jp.s, jp.fleet, jp.engines, [], false, clk).any({ it => it.go == .ServerAction(.AddServer) })
+    jp.s.search = "this mac"
+    assert ravine.app.jump_items_from(jp.s, jp.fleet, jp.engines, [], false, clk).any({ it => it.go == .ServerAction(.ThisMac) })
+    jp.s.search = "enable ssh"
+    assert ravine.app.jump_items_from(jp.s, jp.fleet, jp.engines, [], false, clk).any({ it => it.go == .ServerAction(.EnableSsh) })
+    jp.s.search = "install cli"
+    assert ravine.app.jump_items_from(jp.s, jp.fleet, jp.engines, [], false, clk).any({ it => it.go == .ServerAction(.InstallCli) })
+    // `srv35`: pick item at index 1, then prepend a new item -> jump_cursor stays on the picked Jump target!
+    let items_before = [
+        ravine.panels.JumpItem { title: "Overview", detail: "", go: .Place(.Overview) },
+        ravine.panels.JumpItem { title: "Secrets", detail: "", go: .Secrets },
+    ]
+    let d_jump = ravine.panels.Drafts.new()
+    d_jump.cursor = 1
+    d_jump.cursor_moved = true
+    d_jump.cursor_go = .Some(.Secrets)
+    assert ravine.panels.jump_cursor(items_before, "", d_jump) == 1
+    let items_after = [
+        ravine.panels.JumpItem { title: "Receipt", detail: "", go: .Live },
+        ravine.panels.JumpItem { title: "Overview", detail: "", go: .Place(.Overview) },
+        ravine.panels.JumpItem { title: "Secrets", detail: "", go: .Secrets },
+    ]
+    assert ravine.panels.jump_cursor(items_after, "", d_jump) == 2
+
+    // 6. `own-DC` + `chro22`: Deck Stop opens 2-row confirm with CONSEQUENCES_STOP; double-click NEVER confirms; deliberate click confirms!
+    let dk = deck()
+    let dkb = open(dk)
+    let stop_r = rect(dkb, deck_row(0, 7).child("line").child("stop"))
+    let (sx, sy) = (stop_r.x + stop_r.w / 2.0, stop_r.y + stop_r.h / 2.0)
+    dkb.play(mut dk, [.Tick { now_ns: 1_000_000_000 }, .Move { x: sx, y: sy }, .Down { x: sx, y: sy }, .Up { x: sx, y: sy }])
+    assert dk.effects.len() == 0 && dk.s.confirm is .Some(_)
+    assert spoken(dkb, deck_row(0, 7).child("confirm").child("why")) == ravine.copy.CONSEQUENCES_STOP
+    let confirm_stop_r = rect(dkb, deck_row(0, 7).child("confirm").child("keys").child("stop"))
+    let (cx, cy) = (confirm_stop_r.x + confirm_stop_r.w / 2.0, confirm_stop_r.y + confirm_stop_r.h / 2.0)
+    // Deliberate click after > 500ms DOES confirm Stop!
+    dkb.play(mut dk, [.Tick { now_ns: 2_000_000_000 }, .Move { x: cx, y: cy }, .Down { x: cx, y: cy }, .Up { x: cx, y: cy }])
+    assert dk.effects.len() == 1 && dk.s.confirm is .None
 }

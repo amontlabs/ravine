@@ -34,10 +34,11 @@ pub enum CheckOutcome {
         lib_dir: str
         bin_link: str
         service_unit: str
+        data_dir_warning: str = ""
     }
     PlanInstalled { version: str }
-    VersionMismatch { remote_version: str, local_version: str }
-    PlanRoot { root_command: str }
+    VersionMismatch { remote_version: str, local_version: str, data_dir_warning: str = "" }
+    PlanRoot { root_command: str, detail: str = "" }
     ServerNewer { remote_version: str, local_version: str }
     UnsupportedPlatform { detail: str }
     Unreachable { detail: str }
@@ -201,11 +202,18 @@ pub struct ServerSummary {
     pub remote_data_dir: Option<str> = .None
     pub remote_ravine_path: Option<str> = .None
     pub is_live: bool = true
+    pub is_connecting: bool = false
     pub is_linux: bool = true
     pub system_label: str = "Linux x86_64"
     pub ravine_version: str = ""
     pub is_updating: bool = false
     pub is_newer_than_mac: bool = false
+    pub can_update: bool = false
+    pub status_badge: str = ""
+    pub status_tone: ravine.parts.BadgeTone = .Quiet
+    pub status_note: str = ""
+    pub update_button_label: str = "Update Ravine"
+    pub quick_action_label: str = ""
     pub computers_count: u64 = 0
     pub computers_label: str = "0 computers"
     pub secrets_note: str = ""
@@ -281,16 +289,44 @@ pub struct ServerSpec {
     pub remote_data_dir: Option<str> = .None
     pub remote_ravine_path: Option<str> = .None
     pub is_live: bool = true
+    pub is_connecting: bool = false
     pub is_linux: bool = true
+    pub system_label: str = ""
     pub ravine_version: str = ""
     pub computers_count: u64 = 0
     pub is_updating: bool = false
     pub is_newer_than_mac: bool = false
+    pub can_update: Option<bool> = .None
+    pub status_badge: str = ""
+    pub status_tone: ravine.parts.BadgeTone = .Quiet
+    pub status_note: str = ""
+    pub update_button_label: str = "Update Ravine"
+    pub quick_action_label: str = ""
 }
 
 /// Builds `ServerSummary` with all copy strings pre-substituted.
 pub fn build_server_summary(spec: ServerSpec) -> ServerSummary {
     let secrets_tpl = if spec.is_linux { ravine.copy.ONBOARDING_SECRETS_ROOT } else { ravine.copy.ONBOARDING_SECRETS_KEYCHAIN }
+    let sys_label = if !spec.system_label.is_empty() {
+        spec.system_label.clone()
+    } else if spec.is_linux { "Linux x86_64" } else { "macOS" }
+    let can_update = match spec.can_update {
+        .Some(v) => v
+        .None => spec.is_linux && spec.is_live && !spec.is_updating && !spec.is_newer_than_mac
+    }
+    let (badge, tone): (str, ravine.parts.BadgeTone) = if !spec.status_badge.is_empty() {
+        (spec.status_badge.clone(), spec.status_tone)
+    } else if spec.is_updating {
+        (ravine.copy.ONBOARDING_UPDATING_BADGE.clone(), .Waiting)
+    } else if spec.is_newer_than_mac {
+        (ravine.copy.ONBOARDING_UPDATE_MAC_BADGE.clone(), .Waiting)
+    } else if spec.is_connecting {
+        ("Connecting", .Quiet)
+    } else if !spec.is_live {
+        ("Offline", .Quiet)
+    } else {
+        ("", .Quiet)
+    }
     ServerSummary {
         host: spec.host
         name: spec.name.clone()
@@ -298,11 +334,18 @@ pub fn build_server_summary(spec: ServerSpec) -> ServerSummary {
         remote_data_dir: spec.remote_data_dir.clone()
         remote_ravine_path: spec.remote_ravine_path.clone()
         is_live: spec.is_live
+        is_connecting: spec.is_connecting
         is_linux: spec.is_linux
-        system_label: if spec.is_linux { "Linux x86_64" } else { "macOS" }
+        system_label: sys_label
         ravine_version: spec.ravine_version.clone()
         is_updating: spec.is_updating
         is_newer_than_mac: spec.is_newer_than_mac
+        can_update
+        status_badge: badge
+        status_tone: tone
+        status_note: spec.status_note.clone()
+        update_button_label: spec.update_button_label.clone()
+        quick_action_label: spec.quick_action_label.clone()
         computers_count: spec.computers_count
         computers_label: if spec.computers_count == 1 { "1 computer" } else { "${spec.computers_count} computers" }
         secrets_note: std.text.replace(secrets_tpl, "{host}", spec.name)
@@ -334,9 +377,11 @@ pub struct Drafts {
     pub ready_host_index: Option<u32> = .None
     pub ready_host_name: str = ""
     /// Pre-formatted dynamic strings for zero-alloc warm wizard frames.
+    pub address_error: str = ""
     pub checking_title: str = ""
     pub plan_title: str = ""
     pub plan_detail: str = ""
+    pub plan_warning: str = ""
     pub installing_title: str = ""
     pub ready_title: str = ""
     pub ready_detail: str = ""
@@ -388,6 +433,17 @@ pub fn Drafts.finish_check(mut d: Drafts, job_id: u64, outcome: CheckOutcome) ->
     true
 }
 
+/// Rejects an invalid or duplicate server name/address before `server_check` runs (`srv3`), returning
+/// to Step 1 with the refusal inline and opening Options when a name or folder field needs editing.
+pub fn Drafts.finish_precheck_failed(mut d: Drafts, job_id: u64, error: str, open_options: bool) -> bool {
+    if !d.accept_job_completion(job_id) { return false }
+    d.step = .Address
+    d.check_outcome = .Pending
+    d.address_error = error.clone()
+    if open_options { d.show_options = true }
+    true
+}
+
 /// Records a synchronous dispatch failure before a `server_check` job id was issued, preventing
 /// Step 2 from spinning on `.Pending` forever.
 pub fn Drafts.finish_check_failed(mut d: Drafts, detail: str) {
@@ -398,27 +454,44 @@ pub fn Drafts.finish_check_failed(mut d: Drafts, detail: str) {
 priv fn apply_check_outcome(mut d: Drafts, outcome: CheckOutcome) {
     let host = d.effective_name()
     d.check_outcome = outcome.clone()
+    d.plan_warning = ""
     match outcome {
         .Pending => {}
-        .PlanReady { local_version, .. } => {
+        .PlanReady { local_version, data_dir_warning, .. } => {
             d.plan_title = std.text.replace(ravine.copy.ONBOARDING_PLAN_READY_TITLE, "{host}", host)
             let d1 = std.text.replace(ravine.copy.ONBOARDING_PLAN_READY_DETAIL, "{version}", local_version)
             d.plan_detail = std.text.replace(d1, "{host}", host)
+            d.plan_warning = data_dir_warning.clone()
         }
         .PlanInstalled { version } => {
             let t1 = std.text.replace(ravine.copy.ONBOARDING_PLAN_INSTALLED_TITLE, "{version}", version)
             d.plan_title = std.text.replace(t1, "{host}", host)
             d.plan_detail = ravine.copy.ONBOARDING_PLAN_INSTALLED_DETAIL
         }
-        .VersionMismatch { remote_version, local_version } => {
+        .VersionMismatch { remote_version, local_version, data_dir_warning } => {
             let t1 = std.text.replace(ravine.copy.ONBOARDING_PLAN_OTHER_VERSION_TITLE, "{host}", host)
             d.plan_title = std.text.replace(t1, "{remoteVersion}", remote_version)
-            let d1 = std.text.replace(ravine.copy.ONBOARDING_PLAN_OTHER_VERSION_DETAIL, "{host}", host)
-            d.plan_detail = std.text.replace(d1, "{localVersion}", local_version)
+            if data_dir_warning.is_empty() {
+                let d1 = std.text.replace(ravine.copy.ONBOARDING_PLAN_OTHER_VERSION_DETAIL, "{host}", host)
+                d.plan_detail = std.text.replace(d1, "{localVersion}", local_version)
+            } else {
+                d.plan_detail = ""
+            }
+            d.plan_warning = data_dir_warning.clone()
         }
-        .PlanRoot { .. } => {
-            d.plan_title = std.text.replace(ravine.copy.ONBOARDING_ROOT_STEP_TITLE, "{host}", host)
-            d.plan_detail = std.text.replace(ravine.copy.ONBOARDING_ROOT_STEP_WHY, "{host}", host)
+        .PlanRoot { root_command, detail } => {
+            if root_command.is_empty() {
+                d.plan_title = std.text.replace(ravine.copy.ONBOARDING_CHANGE_STEP_TITLE, "{host}", host)
+                d.plan_detail = if !detail.is_empty() {
+                    "$detail ${ravine.copy.ONBOARDING_CHANGE_STEP_THEN}"
+                } else {
+                    ravine.copy.ONBOARDING_CHANGE_STEP_THEN
+                }
+            } else {
+                d.plan_title = std.text.replace(ravine.copy.ONBOARDING_ROOT_STEP_TITLE, "{host}", host)
+                let why = std.text.replace(ravine.copy.ONBOARDING_ROOT_STEP_WHY, "{host}", host)
+                d.plan_detail = if !detail.is_empty() { "$detail $why" } else { why }
+            }
         }
         .ServerNewer { remote_version, local_version } => {
             let t1 = std.text.replace(ravine.copy.ONBOARDING_PLAN_NEWER_TITLE, "{host}", host)
@@ -513,6 +586,8 @@ pub fn Drafts.reset_wizard(mut d: Drafts) {
     d.show_checked = false
     d.show_files = false
     d.check_outcome = .Pending
+    d.address_error = ""
+    d.plan_warning = ""
     d.install_progress = InstallProgress {}
     d.install_failure = .None
     d.active_job_id = .None
@@ -616,11 +691,17 @@ pub fn Drafts.apply(
             Applied { msgs: [.Escape] }
         }
         .OpenList => {
+            let cancel: Option<u64> = if d.page == .Add {
+                let job = std.mem.take(mut d.active_job_id)
+                if d.step == .Check && d.check_outcome == .Pending { d.step = .Address }
+                else if d.step == .Install && d.install_failure is .None { d.step = .Address }
+                job
+            } else { .None }
             d.page = .List
             d.grow_open = false
             d.confirm_remove = false
             d.error_banner = ""
-            Applied {}
+            Applied { command: if cancel is .Some(id) { .Some(.CancelActiveJob(id)) } else { .None } }
         }
         .OpenDetail(host) => {
             d.page = .Detail(host)
@@ -633,7 +714,8 @@ pub fn Drafts.apply(
             Applied {}
         }
         .OpenAdd => {
-            d.reset_wizard()
+            if d.step == .Ready { d.reset_wizard() }
+            else if d.step == .Check && d.check_outcome == .Pending && d.active_job_id is .None { d.step = .Address }
             d.page = .Add
             Applied {}
         }
@@ -646,11 +728,12 @@ pub fn Drafts.apply(
         .Target(text) => {
             d.target = text.clone()
             d.inferred_name = infer_server_name(text)
+            d.address_error = ""
             Applied {}
         }
-        .Label(text) => { d.label = text; Applied {} }
-        .RemoteData(text) => { d.remote_data = text; Applied {} }
-        .RemoteRavine(text) => { d.remote_ravine = text; Applied {} }
+        .Label(text) => { d.label = text; d.address_error = ""; Applied {} }
+        .RemoteData(text) => { d.remote_data = text; d.address_error = ""; Applied {} }
+        .RemoteRavine(text) => { d.remote_ravine = text; d.address_error = ""; Applied {} }
         .ToggleOptions => { d.show_options = !d.show_options; Applied {} }
         .StartCheck => {
             let target = d.target.trim()
@@ -658,15 +741,19 @@ pub fn Drafts.apply(
             if d.inferred_name.is_empty() { d.inferred_name = infer_server_name(target) }
             let version = local_app_version()
             d.active_job_id = .None
+            d.address_error = ""
+            d.plan_warning = ""
             d.step = .Check
             d.check_outcome = .Pending
             d.show_checked = false
             d.show_files = false
             d.checking_title = std.text.replace(ravine.copy.ONBOARDING_CHECKING_HOST, "{target}", target)
+            let explicit = d.label.trim()
+            let chosen_name = if !explicit.is_empty() { explicit } else { d.inferred_name.clone() }
             Applied {
                 command: .Some(.StartCheck {
                     ssh_target: target
-                    name: d.effective_name()
+                    name: chosen_name
                     remote_data_dir: opt_trimmed(d.remote_data)
                     remote_ravine_path: opt_trimmed(d.remote_ravine)
                     version
@@ -683,7 +770,7 @@ pub fn Drafts.apply(
         .ToggleChecked => { d.show_checked = !d.show_checked; Applied {} }
         .ToggleFiles => { d.show_files = !d.show_files; Applied {} }
         .CopyRootCommand => {
-            if d.check_outcome is .PlanRoot { root_command } {
+            if d.check_outcome is .PlanRoot { root_command, .. } && !root_command.is_empty() {
                 return Applied { msgs: [.Copy(root_command.clone())] }
             }
             Applied {}
@@ -710,8 +797,14 @@ pub fn Drafts.apply(
         }
         .CancelWizard => {
             let cancel = std.mem.take(mut d.active_job_id)
-            d.reset_wizard()
-            d.page = .List
+            if d.step == .Address {
+                d.page = .List
+            } else {
+                // Cancel mid-check/install returns to Step 1 keeping typed address/options (`srv12`).
+                d.step = .Address
+                d.check_outcome = .Pending
+                d.install_failure = .None
+            }
             Applied { command: if cancel is .Some(id) { .Some(.CancelActiveJob(id)) } else { .None } }
         }
         .CopyJournalCommand => {
@@ -857,7 +950,7 @@ priv fn draw_head<Msg>(mut v: ui.View<Msg>, data: ServersData, look: ravine.part
             .Detail(host) => if server_of(data.model.servers, host) is .Some(srv) { srv.name } else { ravine.copy.ONBOARDING_HOSTS_TITLE }
             .Add => ravine.copy.ONBOARDING_ADD_HOST
         }
-        if data.drafts.page is .Detail(_) {
+        if data.drafts.page != .List {
             ravine.parts.flat_button_id(mut v, "back", BACK, .Off, "ravine.panel.hosts.back", send(.OpenList), look)
             if !is_free { v.describe(ui.DISABLED, "") }
         }
@@ -951,12 +1044,12 @@ priv fn draw_list<Msg>(mut v: ui.View<Msg>, data: ServersData, look: ravine.part
                     style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
                 }) { mut v =>
                     ravine.parts.text_line(mut v, "name", srv.name, body_font, p.ink, .End)
-                    if srv.is_updating {
-                        ravine.parts.optical_badge(mut v, "upd", ravine.copy.ONBOARDING_UPDATING_BADGE, .Waiting, look)
-                    } else if srv.is_newer_than_mac {
-                        ravine.parts.optical_badge(mut v, "newer", ravine.copy.ONBOARDING_UPDATE_MAC_BADGE, .Waiting, look)
-                    } else if !srv.is_live {
-                        ravine.parts.optical_badge(mut v, "off", "offline", .Quiet, look)
+                    if !srv.status_badge.is_empty() {
+                        ravine.parts.optical_badge(mut v, "status", srv.status_badge, srv.status_tone, look)
+                    }
+                    if !srv.quick_action_label.is_empty() {
+                        let qst: ravine.parts.ButtonState = if srv.is_updating { .InFlight } else { .Ready }
+                        ravine.parts.optical_button(mut v, "quick_upd", srv.quick_action_label, .Raised, qst, send(.UpdateServer(srv.host)), look)
                     }
                     v.text("count", srv.computers_label, quiet)
                     ravine.parts.optical_button_described(mut v, "open", "Details", .Raised, .Ready, 0u8, srv.name, send(.OpenDetail(srv.host)), look)
@@ -1006,12 +1099,20 @@ priv fn draw_detail<Msg>(mut v: ui.View<Msg>, data: ServersData, host: u32, look
             v.text_box("v", srv.access_note, .Fill, .Hug, quiet)
         }
     }
-    if !srv.is_live {
+    if !srv.is_live && !srv.is_connecting {
         v.row("offline_hint", ui.Box {
             pad: ui.Insets.all(8.0)
             style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
         }) { mut v =>
             ravine.parts.copyable(mut v, "hint", srv.unreachable_hint, mono, p.ink, look, .Fill, .None)
+        }
+    }
+    if !srv.status_note.is_empty() {
+        v.row("status_note", ui.Box {
+            pad: ui.Insets.all(8.0)
+            style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+        }) { mut v =>
+            v.text_box("note", srv.status_note, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
         }
     }
     // Grow store section (Linux servers only) with numeric GiB input & live shell-safe command substitution.
@@ -1023,9 +1124,16 @@ priv fn draw_detail<Msg>(mut v: ui.View<Msg>, data: ServersData, host: u32, look
                     "ravine.panel.hosts.growStore", send(.ToggleGrow), look,
                 )
             }
-            ravine.parts.optical_button(mut v, "update", "Update Ravine", .Raised, if srv.is_live && !srv.is_updating { .Ready } else { .Disabled }, send(.UpdateServer(srv.host)), look)
+            let upd_state: ravine.parts.ButtonState = if srv.is_updating { .InFlight }
+                else if srv.can_update { .Ready } else { .Disabled }
+            let upd_label: view str = if srv.update_button_label.is_empty() { "Update Ravine" } else { srv.update_button_label }
+            ravine.parts.optical_button(mut v, "update", upd_label, .Raised, upd_state, send(.UpdateServer(srv.host)), look)
             v.spacer("room", .Fill, .Fixed(0.0))
-            ravine.parts.optical_button_id(mut v, "remove", ravine.copy.ONBOARDING_REMOVE_HOST, .Danger, if d.uninstalling_host is .None { .Ready } else { .Disabled }, "ravine.panel.hosts.remove", send(.AskRemove), look)
+            ravine.parts.optical_button_guarded_id(
+                mut v, "remove", ravine.copy.ONBOARDING_REMOVE_HOST, .Danger,
+                if d.uninstalling_host is .None { .Ready } else { .Disabled }, 0u8, "",
+                "ravine.panel.hosts.remove", srv.host.to_u64(), send(.AskRemove), look,
+            )
         }
         if srv.is_linux && d.grow_open {
             v.col("grow_box", ui.Box {
@@ -1070,9 +1178,15 @@ priv fn draw_detail<Msg>(mut v: ui.View<Msg>, data: ServersData, host: u32, look
             v.text_box("why", srv.remove_why, .Fill, .Hug, quiet)
             v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
                 ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelRemove), look)
-                ravine.parts.optical_button_id(mut v, "mac_only", ravine.copy.ONBOARDING_REMOVE_FROM_MAC, .Raised, .Ready, "ravine.panel.hosts.removeFromMac", send(.RemoveFromMac(srv.host)), look)
+                ravine.parts.optical_button_guarded_id(
+                    mut v, "mac_only", ravine.copy.ONBOARDING_REMOVE_FROM_MAC, .Raised, .Ready, 0u8, "",
+                    "ravine.panel.hosts.removeFromMac", srv.host.to_u64(), send(.RemoveFromMac(srv.host)), look,
+                )
                 if srv.is_linux {
-                    ravine.parts.optical_button_id(mut v, "uninstall", ravine.copy.ONBOARDING_REMOVE_AND_UNINSTALL, .Danger, .Ready, "ravine.panel.hosts.uninstall", send(.UninstallAndRemove(srv.host)), look)
+                    ravine.parts.optical_button_guarded_id(
+                        mut v, "uninstall", ravine.copy.ONBOARDING_REMOVE_AND_UNINSTALL, .Danger, .Ready, 0u8, "",
+                        "ravine.panel.hosts.uninstall", srv.host.to_u64(), send(.UninstallAndRemove(srv.host)), look,
+                    )
                 }
             }
         }
@@ -1139,6 +1253,14 @@ priv fn draw_step_address<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.part
             }
         }
     }
+    if !d.address_error.is_empty() {
+        v.col("address_err", ui.Box {
+            pad: ui.Insets.all(8.0)
+            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+        }) { mut v =>
+            v.text_box("text", d.address_error, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+        }
+    }
     v.text_box("note", ravine.copy.ONBOARDING_CHECK_CHANGES_NOTHING, .Fill, .Hug, quiet)
 }
 
@@ -1152,7 +1274,15 @@ priv fn draw_step_check<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.
         }
         .PlanReady { platform, kvm_ok, cow_ok, linger_ok, lib_dir, bin_link, service_unit, .. } => {
             v.text_box("plan_title", d.plan_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
-            v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet)
+            if !d.plan_detail.is_empty() { v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet) }
+            if !d.plan_warning.is_empty() {
+                v.col("plan_warning", ui.Box {
+                    pad: ui.Insets.all(8.0)
+                    style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+                }) { mut v =>
+                    v.text_box("text", d.plan_warning, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+                }
+            }
             v.row("toggles", ui.Box { gap: 8.0 }) { mut v =>
                 ravine.parts.flat_button(mut v, "checked", ravine.copy.ONBOARDING_PLAN_CHECKED, if d.show_checked { .On } else { .Off }, send(.ToggleChecked), look)
                 ravine.parts.flat_button(mut v, "files", ravine.copy.ONBOARDING_PLAN_ADDS, if d.show_files { .On } else { .Off }, send(.ToggleFiles), look)
@@ -1185,17 +1315,27 @@ priv fn draw_step_check<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.
         }
         .VersionMismatch { .. } => {
             v.text_box("plan_title", d.plan_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
-            v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet)
+            if !d.plan_detail.is_empty() { v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet) }
+            if !d.plan_warning.is_empty() {
+                v.col("plan_warning", ui.Box {
+                    pad: ui.Insets.all(8.0)
+                    style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+                }) { mut v =>
+                    v.text_box("text", d.plan_warning, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+                }
+            }
         }
-        .PlanRoot { root_command } => {
+        .PlanRoot { root_command, .. } => {
             v.text_box("plan_title", d.plan_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
-            v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet)
-            v.row("root_cmd", ui.Box {
-                gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0)
-                style: v.style(ui.Style { bg: .Some(p.e0), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line_on_e0) })
-            }) { mut v =>
-                ravine.parts.copyable(mut v, "cmd", root_command, mono, p.ink, look, .Fill, .None)
-                ravine.parts.flat_button(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Off, send(.CopyRootCommand), look)
+            if !d.plan_detail.is_empty() { v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet) }
+            if !root_command.is_empty() {
+                v.row("root_cmd", ui.Box {
+                    gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0)
+                    style: v.style(ui.Style { bg: .Some(p.e0), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line_on_e0) })
+                }) { mut v =>
+                    ravine.parts.copyable(mut v, "cmd", root_command, mono, p.ink, look, .Fill, .None)
+                    ravine.parts.flat_button(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Off, send(.CopyRootCommand), look)
+                }
             }
         }
         .ServerNewer { .. } | .UnsupportedPlatform { .. } | .Unreachable { .. } => {

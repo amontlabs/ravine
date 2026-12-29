@@ -206,7 +206,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
             out.lanes.push(ravine.parts.Lane {
                 name: computer.name.clone(), host: life.host, from: share(life.from_ns, out.from_ns, now), to: share(life.to_ns, out.from_ns, now)
                 lifecycle: ravine.parts.aperture_of(host, computer, counts).lifecycle
-                crest: if is_counted { ravine.parts.ridge_crest([sum(column) for column in columns]) } else { [] }
+                crest: if is_counted { ravine.parts.ridge_crest([overview_ridge_count(column) for column in columns]) } else { [] }
                 fork: if above is .Some(lane) { .Some(ravine.parts.Fork { parent: lane, at: share(life.forked_ns ?? life.from_ns, out.from_ns, now) }) } else { .None }
                 checkpoints, checkpoint_names, gap_ats
             })
@@ -243,10 +243,12 @@ priv fn checkpoint_name(row: ravine.presenter.CheckpointRow) -> str {
     match row.trigger { .Asked => "asked", .Scheduled => "scheduled", .BeforeRestore => "before restore", .BeforeDrop => "before drop" }
 }
 
-priv fn sum(column: ravine.presenter.GrainColumn) -> u64 {
-    let n: u64 = 0
-    for count in column.counts { n += count }
-    n
+/// Recorded activity contributing to an Overview lane's ridge (`OverviewWorkbenchModel.swift:580-594`):
+/// counts verified strata `[0..4]` (Model, Tool, File, Host — NEVER `[4]` unverified Report)
+/// and includes denied/refused activity (`RAVINE_GRAIN_DENIED`, flag bit 1).
+pub fn overview_ridge_count(column: ravine.presenter.GrainColumn) -> u64 {
+    let n = column.counts[0] + column.counts[1] + column.counts[2] + column.counts[3]
+    if (column.flags & 1u8) != 0 { n + 1 } else { n }
 }
 
 // A computer
@@ -469,11 +471,18 @@ priv fn read_chamber(host: u32, computer: u64, span: ravine.state.Span, now: i64
     ravine.workspace.Chamber { counts: ravine.presenter.StratumCounts {} }
 }
 
-/// How many lines the list that `answer` is of holds, from the first of those asked for: the whole record says it,
-/// and any other goes on for as long as lines come after those read.
-priv fn count_of(s: ravine.state.State, first: u64, answer: ravine.presenter.RecordRows) -> u64 {
+/// How many lines the list that `answer` is of holds, from the first of those asked for: when
+/// `has_more` is false, ALWAYS uses `first + answer.rows.len()` (never `held`, which counts omitted
+/// `checkpoint_moment` marks and would falsely flip the window into paged mode, `lens-M0`). When
+/// `has_more` is true on a paged whole record, uses `answer.held` so End jumps to the true end.
+pub fn record_list_count(s: ravine.state.State, first: u64, answer: ravine.presenter.RecordRows) -> u64 {
+    if !answer.has_more { return first + answer.rows.len() }
     let is_whole = s.span == .Live && s.filter == ravine.presenter.Filter {}
-    if is_whole { answer.held } else { first + answer.rows.len() + (if answer.has_more { LINES_BEYOND } else { 0 }) }
+    if is_whole { answer.held } else { first + answer.rows.len() + LINES_BEYOND }
+}
+
+priv fn count_of(s: ravine.state.State, first: u64, answer: ravine.presenter.RecordRows) -> u64 {
+    record_list_count(s, first, answer)
 }
 
 /// Whether `window` holds every line that the list draws where it is scrolled to.
@@ -588,6 +597,8 @@ pub struct ExtensionsCache {
     pub inspect_loading: bool = false
     pub inspect_error: str = ""
     pub target_status_line: str = ""
+    pub target_changes_heading: str = ""
+    pub target_services_heading: str = ""
     pub action_problem: str = ""
     pub service_grant_problem: str = ""
     pub changed_since_shown: bool = false
@@ -616,6 +627,26 @@ priv fn latest_action_problem(actions: ravine.presenter.Actions, computer: u64, 
 priv fn secret_name_by_id(secrets: [ravine.presenter.SecretSummary], id: u64) -> str {
     for s in secrets { if s.id == id { return s.name.clone() } }
     "secret #$id"
+}
+
+/// In-flight progress wording for a Boundary host action (`dock0`).
+pub fn host_ghost_progress(action: ravine.presenter.ActionRow) -> str {
+    if action.sends("revoke_host") { "${ravine.copy.PROGRESS_REVOKE}…" }
+    else if action.sends("read_host") { "${ravine.copy.PROGRESS_READ}…" }
+    else if action.sends("unread_host") { "${ravine.copy.PROGRESS_UNREAD}…" }
+    else { "Allowing…" }
+}
+
+/// In-flight progress wording for a Boundary service action (`dock0`).
+pub fn service_ghost_progress(action: ravine.presenter.ActionRow) -> str {
+    if action.sends("revoke_service") { "${ravine.copy.PROGRESS_REVOKE_SERVICE}…" }
+    else { "${ravine.copy.PROGRESS_GRANT_SERVICE}…" }
+}
+
+/// In-flight progress wording for a Boundary secret attachment action (`dock0`).
+pub fn attachment_ghost_progress(action: ravine.presenter.ActionRow) -> str {
+    if action.sends("detach") { "${ravine.copy.PROGRESS_DETACH}…" }
+    else { "${ravine.copy.PROGRESS_ATTACH}…" }
 }
 
 priv fn build_boundary_cache(mut app: App) {
@@ -657,19 +688,19 @@ priv fn build_boundary_cache(mut app: App) {
         if u.key.computer != id { continue }
         match u.key.what {
             .Host => if !(cache.host_rows.any { r => r.host == u.key.name }) {
-                cache.pending_host_ghosts.push(ravine.boundary_dock.GhostItem { progress: "Allowing…", subject: u.key.name.clone() })
+                cache.pending_host_ghosts.push(ravine.boundary_dock.GhostItem { progress: host_ghost_progress(u), subject: u.key.name.clone() })
             }
             .NewPort => cache.opening_port_ghosts.push(ravine.boundary_dock.GhostItem {
                 progress: "Opening port…", subject: if u.key.id > 0 { "${u.key.id}" } else { "" }
             })
             .Service => if !(row.services.any { sv => sv.port.to_u64() == u.key.id }) {
                 cache.service_ghosts.push(ravine.boundary_dock.GhostItem {
-                    progress: "Granting service…", subject: if u.key.id > 0 { "port ${u.key.id}" } else { u.key.name.clone() }
+                    progress: service_ghost_progress(u), subject: if u.key.id > 0 { "port ${u.key.id}" } else { u.key.name.clone() }
                 })
             }
             .Attachment => if !(engine.projection.attachments.any { a => a.computer == id && a.secret == u.key.id }) {
                 cache.attachment_ghosts.push(ravine.boundary_dock.GhostItem {
-                    progress: "Attaching…", subject: secret_name_by_id(app.secrets, u.key.id)
+                    progress: attachment_ghost_progress(u), subject: secret_name_by_id(app.secrets, u.key.id)
                 })
             }
             _ => {}
@@ -766,12 +797,17 @@ priv fn build_extensions_cache(mut app: App) {
         detail_scroll_metrics: app.ext_cache.detail_scroll_metrics
         file_pane_rect: app.ext_cache.file_pane_rect
     }
+    let followed_hosts: u64 = 0
+    for h in app.fleet.hosts { if h.is_followed { followed_hosts += 1 } }
     let computers: Vec<ravine.extensions_panel.ComputerChoice> = []
     for h in app.fleet.hosts {
         if !h.is_followed { continue }
         for c in h.computers {
+            let display_name = if followed_hosts > 1 && h.name is .Some(hn) {
+                "${c.name} on $hn"
+            } else { c.name.clone() }
             computers.push(ravine.extensions_panel.ComputerChoice {
-                host: h.index, id: c.id, name: c.name.clone(), mode_word: mode_word(c.network_mode)
+                host: h.index, id: c.id, name: c.name.clone(), mode_word: mode_word(c.network_mode), display_name
             })
         }
     }
@@ -816,6 +852,9 @@ priv fn build_extensions_cache(mut app: App) {
     cache.counts_text = ravine.boundary_reads.extension_counts_text(cache.rows)
 
     let target_name = if target is .Some((th, tc)) { app.s.computer_name(th, tc).to_owned() } else { "" }
+    let target_full = if target is .Some((th, tc)) { app.s.full_name(th, tc).to_owned() } else { "" }
+    cache.target_changes_heading = if !target_full.is_empty() { "Changes on $target_full" } else { ravine.copy.EXTENSIONS_CHANGES.clone() }
+    cache.target_services_heading = if !target_full.is_empty() { "Services on $target_full" } else { ravine.copy.EXTENSIONS_SERVICES.clone() }
     let remote = remote_host_of(app.fleet, target_host)
     if kept_matches_host && app.ext_inspect_kept.value is .Some(insp) {
         cache.inspect = .Some(ravine.boundary_reads.format_extension_inspect(insp, target_name, remote))
@@ -924,31 +963,180 @@ priv fn build_spine_cache(mut app: App) {
     }
 }
 
+/// Formats `(os, arch)` for display (`OnboardingCopy.systemDisplay`).
+pub fn system_display(os: str, arch: str) -> str {
+    let os_trim = os.trim()
+    let os_disp = match std.text.lower(os_trim) {
+        "linux" => "Linux"
+        "darwin" | "mac" | "macos" => "macOS"
+        "freebsd" => "FreeBSD"
+        "openbsd" => "OpenBSD"
+        "netbsd" => "NetBSD"
+        _ => os_trim
+    }
+    let arch_trim = arch.trim()
+    if os_disp.is_empty() && arch_trim.is_empty() { return "" }
+    if os_disp.is_empty() { return arch_trim }
+    if arch_trim.is_empty() { return os_disp }
+    "$os_disp $arch_trim"
+}
+
+priv fn is_mac_os(os: str) -> bool {
+    match std.text.lower(os.trim()) {
+        "darwin" | "mac" | "macos" => true
+        _ => false
+    }
+}
+
+priv fn update_mac_note(host_name: str, local_ver: str, remote_ver: str) -> str {
+    if !remote_ver.is_empty() && remote_ver != local_ver {
+        let s1 = std.text.replace(ravine.copy.ONBOARDING_HOST_NEWER, "{localVersion}", local_ver)
+        return std.text.replace(s1, "{remoteVersion}", remote_ver)
+    }
+    "Update Ravine on this Mac ($local_ver → newer). ssh still works."
+}
+
 priv fn build_servers_cache(mut app: App) needs { ravine.presenter.MacShellApi } {
     let local_ver = ravine.servers_panel.local_app_version()
     let ver_json = ravine.presenter.MacShellApi.version_info()
-    let local_proto: u16 = match try std.json.Cursor.new(ver_json).opt_u64("v") {
+    let local_proto: u16 = match try std.json.Cursor.new(ver_json).opt_u64("protocol") {
         .Ok(.Some(v)) => v.to_u16()
-        _ => 0
+        _ => match try std.json.Cursor.new(ver_json).opt_u64("v") {
+            .Ok(.Some(v)) => v.to_u16()
+            _ => 0
+        }
     }
     let summaries: Vec<ravine.servers_panel.ServerSummary> = []
+    let badges: Vec<ravine.chrome.HostBadge> = []
     for h in app.fleet.hosts {
         if !h.is_followed { continue }
-        let is_remote = h.name is .Some(_)
-        let hname = if h.name is .Some(n) { n.clone() } else { ravine.copy.ONBOARDING_THIS_MAC }
+        // `srv0`: This Mac is never listed as a removable remote server!
+        let .Some(hname) = h.name else { continue }
         let entry = server_of(app.links, h.index)
+        let meta = server_meta_of(app.links, hname)
         let ssh_target = if entry is .Some(e) { e.ssh_target.clone() } else { "" }
         let remote_data_dir: Option<str> = if entry is .Some(e) { e.remote_data_dir.clone() } else { .None }
         let remote_ravine_path: Option<str> = if entry is .Some(e) { e.remote_ravine_path.clone() } else { .None }
+        let os_str = if meta is .Some(m) && !m.os.is_empty() {
+            m.os.clone()
+        } else if entry is .Some(e) && e.os is .Some(o) { o.clone() } else { "" }
+        let arch_str = if meta is .Some(m) && !m.arch.is_empty() {
+            m.arch.clone()
+        } else if entry is .Some(e) && e.arch is .Some(a) { a.clone() } else { "" }
+        let is_linux = !is_mac_os(os_str)
+        let sys_label = system_display(os_str, arch_str)
+        let is_live = h.phase == .Live
+        let is_connecting = h.phase is .Connecting | .Resyncing
         let is_updating = app.links.waited.any { w => w.what is .Update { name } && name == hname }
-        let ravine_version = if h.engine_version is .Some(v) { "v$v" } else if !is_remote { local_ver.clone() } else { "" }
-        let is_newer = h.code == 2 || (h.engine_version is .Some(v) && local_proto > 0 && v > local_proto)
+        let version_state: ServerVersionState = if meta is .Some(m) { m.version.clone() } else { .Unknown }
+        let ravine_version = ""
+        let is_newer = false
+        let can_update = false
+        let status_badge = ""
+        let status_tone: ravine.parts.BadgeTone = .Quiet
+        let status_note = ""
+        let update_button_label = "Update Ravine"
+        let quick_action_label = ""
+        if is_updating {
+            status_badge = ravine.copy.ONBOARDING_UPDATING_BADGE.clone()
+            status_tone = .Waiting
+            status_note = std.text.replace(ravine.copy.ONBOARDING_UPDATING_NOTE, "{version}", local_ver)
+            if version_state is .Older { remote_version, .. } && !remote_version.is_empty() {
+                ravine_version = "$remote_version → $local_ver"
+            } else if !local_ver.is_empty() {
+                ravine_version = local_ver.clone()
+            }
+            can_update = false
+        } else {
+            match version_state {
+                .Newer { remote_version } => {
+                    is_newer = true
+                    status_badge = ravine.copy.ONBOARDING_UPDATE_MAC_BADGE.clone()
+                    status_tone = .Waiting
+                    status_note = update_mac_note(hname, local_ver, remote_version)
+                    if !remote_version.is_empty() && remote_version != local_ver { ravine_version = remote_version }
+                    can_update = false
+                }
+                .Older { remote_version, cut_install, update_error, no_command } => {
+                    is_newer = false
+                    can_update = is_linux && !no_command
+                    if !update_error.is_empty() {
+                        status_badge = "Update failed"
+                        status_tone = .Damaged
+                        status_note = update_error.clone()
+                        update_button_label = "Try again"
+                        if can_update { quick_action_label = "Try again" }
+                        if !remote_version.is_empty() { ravine_version = "$remote_version → $local_ver" }
+                    } else if cut_install {
+                        status_badge = "Update Ravine on server"
+                        status_tone = .Waiting
+                        status_note = "An update was cut on $hname. Finish it to run Ravine there again."
+                        update_button_label = "Finish"
+                        if can_update && !is_live { quick_action_label = "Finish" }
+                        ravine_version = remote_version
+                    } else {
+                        status_badge = "Update Ravine on server"
+                        status_tone = .Waiting
+                        status_note = if !remote_version.is_empty() {
+                            "Ravine on $hname ($remote_version) is older than this Mac ($local_ver). Update Ravine on the server."
+                        } else {
+                            "Ravine on $hname is older than this Mac ($local_ver). Update Ravine on the server."
+                        }
+                        ravine_version = remote_version
+                    }
+                }
+                .NoSharedProtocol => {
+                    status_badge = "No shared protocol"
+                    status_tone = .Waiting
+                    status_note = "The Ravine on $hname and the one on this Mac ($local_ver) share no protocol, and which release runs there could not be read. ssh still works."
+                    can_update = is_linux
+                }
+                .Same { remote_version } => {
+                    ravine_version = remote_version
+                    can_update = is_linux && is_live
+                    if is_connecting { status_badge = "Connecting"; status_tone = .Quiet }
+                    else if !is_live { status_badge = "Offline"; status_tone = .Damaged }
+                }
+                .Unknown => {
+                    if h.code == 2 {
+                        // `srv1`: Distinguish server-older vs app-older instead of claiming "Update Mac app" for every protocol mismatch!
+                        if h.engine_version is .Some(v) && local_proto > 0 && v > local_proto {
+                            is_newer = true
+                            status_badge = ravine.copy.ONBOARDING_UPDATE_MAC_BADGE.clone()
+                            status_tone = .Waiting
+                            status_note = update_mac_note(hname, local_ver, "")
+                            can_update = false
+                        } else if h.engine_version is .Some(v) && local_proto > 0 && v < local_proto {
+                            is_newer = false
+                            status_badge = "Update Ravine on server"
+                            status_tone = .Waiting
+                            status_note = "Ravine on $hname is older than this Mac ($local_ver). Update Ravine on the server."
+                            can_update = is_linux
+                        } else {
+                            status_badge = "Needs an update"
+                            status_tone = .Waiting
+                            can_update = is_linux
+                        }
+                    } else {
+                        can_update = is_linux && is_live
+                        if is_connecting { status_badge = "Connecting"; status_tone = .Quiet }
+                        else if !is_live { status_badge = "Offline"; status_tone = .Damaged }
+                    }
+                }
+            }
+        }
+        if !status_badge.is_empty() {
+            badges.push(ravine.chrome.HostBadge { host: h.index, text: status_badge.clone(), tone: status_tone })
+        }
         summaries.push(ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
-            host: h.index, name: hname, ssh_target, remote_data_dir, remote_ravine_path
-            is_live: h.phase == .Live, is_linux: is_remote, ravine_version
+            host: h.index, name: hname.clone(), ssh_target, remote_data_dir, remote_ravine_path
+            is_live, is_connecting, is_linux, system_label: sys_label, ravine_version
             computers_count: h.computers.len(), is_updating, is_newer_than_mac: is_newer
+            can_update: .Some(can_update), status_badge, status_tone, status_note
+            update_button_label, quick_action_label
         }))
     }
+    app.host_badges = move badges
     app.servers_model = ravine.servers_panel.ServersModel {
         servers: summaries
         ssh_link: to_servers_mac_link(app.links.ssh)
@@ -1369,6 +1557,34 @@ pub fn jump_items_from(
     offered.push(Candidate {
         search_only: in_workspace
         item: ravine.panels.JumpItem { title: ravine.copy.ONBOARDING_HOSTS_TITLE, detail: "", section: .GoTo, go: .Panel(.Servers) }
+    })
+    offered.push(Candidate {
+        search_only: true
+        item: ravine.panels.JumpItem {
+            title: ravine.copy.ONBOARDING_ADD_HOST, detail: ravine.copy.ONBOARDING_HOSTS_TITLE
+            section: .GoTo, go: .ServerAction(.AddServer)
+        }
+    })
+    offered.push(Candidate {
+        search_only: true
+        item: ravine.panels.JumpItem {
+            title: ravine.copy.ONBOARDING_THIS_MAC, detail: "SSH and CLI"
+            section: .GoTo, go: .ServerAction(.ThisMac)
+        }
+    })
+    offered.push(Candidate {
+        search_only: true
+        item: ravine.panels.JumpItem {
+            title: ravine.copy.ONBOARDING_ENABLE_SSH, detail: ravine.copy.ONBOARDING_THIS_MAC
+            section: .GoTo, go: .ServerAction(.EnableSsh)
+        }
+    })
+    offered.push(Candidate {
+        search_only: true
+        item: ravine.panels.JumpItem {
+            title: ravine.copy.ONBOARDING_INSTALL_CLI, detail: ravine.copy.ONBOARDING_THIS_MAC
+            section: .GoTo, go: .ServerAction(.InstallCli)
+        }
     })
 
     // 2. COMPUTERS

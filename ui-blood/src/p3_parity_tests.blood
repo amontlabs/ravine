@@ -96,6 +96,7 @@ priv struct SecretsHarness {
     s: ravine.state.State
     host: u32 = 0
     is_host_live: bool = true
+    is_host_read: bool = true
     model: ravine.secrets_dock.SecretsModel
     computers: Vec<ravine.presenter.ComputerRow>
     attachments: Vec<ravine.presenter.AttachmentRow>
@@ -108,7 +109,7 @@ priv struct SecretsHarness {
 
 priv fn SecretsHarness.data(h: SecretsHarness) -> ravine.secrets_dock.SecretsData {
     ravine.secrets_dock.SecretsData {
-        host: h.host, is_host_live: h.is_host_live, model: h.model, computers: h.computers
+        host: h.host, is_host_live: h.is_host_live, is_host_read: h.is_host_read, model: h.model, computers: h.computers
         attachments: h.attachments, rules: h.rules, actions: h.actions, drafts: h.drafts
         now_ns: 1_000_000_000, viewport_height: 600.0
     }
@@ -1680,5 +1681,82 @@ test "all new Lane P3 surfaces pass strict layout lint and contrast in all 4 app
             warm_servers(mut srv_scene, srv_h, mut shell3)
             warm_new_computer(mut nc_scene, nc_h, mut shell4)
         }
+    }
+}
+
+test "Wave B2: ext0 Open network description, dock3 no pre-selected attach computer, dock12 unread secrets, srv4 left_data_dir warning, srv5 empty root_command" {
+    // 1. `ext0`: New Computer Open mode accurately states "Public internet; no LAN or Mac" (never "Reaches any host on the network.")!
+    let (s, fleet, _) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Toggle(.NewComputer))
+    let nh = NewCompHarness { s: s.clone(), fleet: fleet.clone(), recipes: [] }
+    nh.drafts.mode = .Open
+    let nc_scene = ui.Scene.open<ravine.new_computer_panel.Event>(1024, 1280.0, 800.0)
+    nc_scene.prefer(.Instant)
+    let shell_nc = ui.FakeShell {}
+    let _ = nc_scene.step_with(nh, mut shell_nc, ui.OutlineText {}, draw_new_comp_harness)
+    let why_id = ui.key("win").child("new_computer").child("middle").child("card").child("form").child("scroll").child("network").child("why")
+    assert spoken(nc_scene, why_id) == "Public internet; no LAN or Mac"
+    assert strict_findings(nc_scene) == ""
+
+    // 2. `dock3` + `dock12`: Secrets Attach starts with NO computer pre-selected, and unread secrets do not say "No secrets yet."!
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let exts = secrets_sample_extensions()
+        let sec_s = s.clone()
+        let _ = ravine.state.reduce(mut sec_s, .Open(.Workspace { host: 0, computer: 7 }))
+        let _ = ravine.state.reduce(mut sec_s, .ToggleSecrets)
+        let comp7 = sample_computer(7, "api-refactor", .Limited)
+        let comp8 = sample_computer(8, "other-box", .Limited)
+        let one = ravine.presenter.SecretSummary { id: 1, name: "Anthropic", allowed_hosts: ["api.anthropic.com"], attached_computers: [] }
+        let sec_model = ravine.secrets_dock.build_model([one], [], [comp7.clone(), comp8.clone()], exts, .None, "api-refactor")
+        let sd = ravine.secrets_dock.Drafts {}
+        let _ = sd.apply(sec_s, 0, sec_model, [comp7.clone(), comp8.clone()], [], [], .OpenAttach(1))
+        assert sd.attach_secret == .Some(1) && sd.attach_computer is .None
+
+        let unread_model = ravine.secrets_dock.build_model([], [], [comp7.clone()], exts, .None, "api-refactor")
+        let unread_h = SecretsHarness {
+            s: sec_s.clone(), host: 0, is_host_live: true, is_host_read: false, model: unread_model
+            computers: [comp7.clone()], attachments: [], rules: [], actions: empty_actions(), drafts: sd
+        }
+        let unread_scene = ui.Scene.open<ravine.secrets_dock.Event>(1024, ravine.theme.LAYOUT_DOCK_WIDTH, 720.0)
+        unread_scene.prefer(.Instant)
+        let _ = unread_scene.step_with(unread_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_secrets_harness)
+        assert spoken(unread_scene, ui.key("root").child("secrets").child("list").child("scroll").child("none")) == "Reading secrets…"
+
+        // 3. `srv4` + `srv5` + `srv12`: left_data_dir warning renders on VersionMismatch without "in place"; empty root_command omits root_cmd box & copies nothing!
+        let srv_s = s.clone()
+        let _ = ravine.state.reduce(mut srv_s, .Toggle(.Servers))
+        let srv_model = ravine.servers_panel.ServersModel { servers: [], ssh_link: .On, cli_link: .On, local_version: "0.9.0" }
+        let sh = ServersHarness { s: srv_s, model: srv_model }
+        let _ = sh.drafts.apply(sh.model, .OpenAdd)
+        let _ = sh.drafts.apply(sh.model, .Target("ops@box.example"))
+        let _ = sh.drafts.apply(sh.model, .StartCheck)
+        sh.drafts.begin_job(50)
+        let warn = "The engine on box uses /old/ravine. After this it uses /new/ravine, and the computers in /old/ravine stay on disk but are no longer listed."
+        assert sh.drafts.finish_check(50, .VersionMismatch { remote_version: "0.8.0", local_version: "0.9.0", data_dir_warning: warn.clone() })
+        assert sh.drafts.plan_warning == warn && !sh.drafts.plan_detail.contains("in place")
+
+        let srv_scene = ui.Scene.open<ravine.servers_panel.Event>(1024, 1280.0, 800.0)
+        srv_scene.prefer(.Instant)
+        let shell_srv = ui.FakeShell {}
+        let _ = srv_scene.step_with(sh, mut shell_srv, ui.OutlineText {}, draw_servers_harness)
+        let add_scroll = ui.key("win").child("servers_panel").child("middle").child("card").child("add").child("scroll")
+        assert spoken(srv_scene, add_scroll.child("plan_warning").child("text")) == warn
+        assert strict_findings(srv_scene) == ""
+
+        // `srv5`: PlanRoot with empty root_command omits root_cmd box, never says "Run as root", and CopyRootCommand emits nothing!
+        sh.drafts.begin_job(51)
+        assert sh.drafts.finish_check(51, .PlanRoot { root_command: "", detail: "Virtualization must be turned on for this server: it has no /dev/kvm." })
+        assert !sh.drafts.plan_title.contains("Root needed") && !sh.drafts.plan_detail.contains("Run as root")
+        assert sh.drafts.apply(sh.model, .CopyRootCommand).msgs.is_empty()
+        srv_scene.invalidate()
+        let _ = srv_scene.step_with(sh, mut shell_srv, ui.OutlineText {}, draw_servers_harness)
+        assert srv_scene.rect_of(add_scroll.child("root_cmd")) is .None
+        assert strict_findings(srv_scene) == ""
+
+        // `srv12`: going back to list and reopening Add preserves typed target!
+        let _ = sh.drafts.apply(sh.model, .OpenList)
+        assert sh.drafts.page == .List && sh.drafts.target == "ops@box.example"
+        let _ = sh.drafts.apply(sh.model, .OpenAdd)
+        assert sh.drafts.page == .Add && sh.drafts.target == "ops@box.example"
     }
 }

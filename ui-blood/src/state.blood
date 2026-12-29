@@ -214,6 +214,11 @@ pub struct State {
     pub uninstalling: bool = false
     pub popover: Option<Popover> = .None
     pub confirm: Option<Confirm> = .None
+    /// When `confirm` was opened on the window's monotonic clock (0 when unspecified), to guard pointer clicks.
+    pub confirm_opened_ns: u64 = 0
+    /// Overlay & search preserved while `QuitConfirm` interrupts another panel (e.g. a filled New Computer form).
+    priv saved_overlay: Option<Overlay> = .None
+    priv saved_search: str = ""
     /// What is typed in Jump to.
     pub search: str = ""
     pub breakpoint: Breakpoint = .Wide
@@ -289,8 +294,10 @@ pub enum Msg {
     RecipeEnded
     Popover(Option<Popover>)
     Confirm(Option<Confirm>)
-    /// Yes to what `confirm` asks.
+    /// Yes to what `confirm` asks (keyboard / VoiceOver / confirmed directly).
     Confirmed
+    /// Pointer click on `confirm`'s primary/danger button, guarded against accidental double-clicks.
+    ConfirmClicked { at_ns: u64, clicks: u32 }
     Search(str)
     /// A key pressed with no modifier, outside any field, by its hardware code.
     Key(u32)
@@ -515,7 +522,11 @@ pub fn holds(s: State, action: ravine.presenter.Action) -> bool {
 pub fn State.menus(s: State) -> ravine.presenter.Menus {
     ravine.presenter.Menus {
         computers: [
-            ravine.presenter.MenuComputer { id: i, name: s.computers[i].name.clone() } for i in 0..s.computers.len()
+            ravine.presenter.MenuComputer {
+                id: i
+                name: if !s.computers[i].full_name.is_empty() { s.computers[i].full_name.clone() } else { s.computers[i].name.clone() }
+            }
+            for i in 0..s.computers.len()
         ]
         can_inspect: s.place != .Overview, can_reconnect: !s.unreached.is_empty()
         quit_stops: s.quit_policy == .StopComputers
@@ -568,14 +579,26 @@ priv fn on_local_computer(s: State) -> bool {
 /// quit question any other way than by an answer to it keeps the app open. While Ravine is uninstalled
 /// from a server, Servers is what floats, whatever was asked for.
 priv fn float(mut s: State, next: Option<Overlay>) -> Vec<Effect> {
-    let shown: Option<Overlay> = if s.uninstalling && next != .Some(.QuitConfirm) { .Some(.Servers) } else { next }
+    let leaves_quit = s.overlay == .Some(.QuitConfirm) && next != .Some(.QuitConfirm)
+    let saved: Option<Overlay> = if leaves_quit { std.mem.take(mut s.saved_overlay) } else { .None }
+    let saved_search = if leaves_quit { std.mem.take(mut s.saved_search) } else { "" }
+    let restored = leaves_quit && next is .None && saved is .Some(_)
+    let target: Option<Overlay> = if restored { saved } else { next }
+    let shown: Option<Overlay> = if s.uninstalling && target != .Some(.QuitConfirm) { .Some(.Servers) } else { target }
     if shown == .Some(.Import) && !on_local_computer(s) { return [] }
-    let leaves_quit = s.overlay == .Some(.QuitConfirm) && shown != .Some(.QuitConfirm)
     let leaves_extensions = s.overlay == .Some(.Extensions) && shown != .Some(.Extensions)
-    if s.overlay != shown { s.search = "" }
+    if restored {
+        s.search = saved_search
+    } else if s.overlay != shown {
+        s.search = ""
+    }
     if leaves_extensions {
         s.selected_extension = .None
         s.extension_computer = .None
+    }
+    if !leaves_quit && shown != .Some(.QuitConfirm) {
+        s.saved_overlay = .None
+        s.saved_search = ""
     }
     s.overlay = shown
     s.popover = .None
@@ -863,6 +886,8 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
 /// Leaves: closes the presenter as `mode` says, and lets the Mac go on with what it waits for.
 priv fn leave(mut s: State, mode: ravine.presenter.QuitMode) -> Vec<Effect> {
     s.overlay = .None
+    s.saved_overlay = .None
+    s.saved_search = ""
     s.popover = .None
     s.selected_extension = .None
     s.extension_computer = .None
@@ -892,14 +917,20 @@ priv fn refuse(mut s: State, why: QuitFailure) -> Vec<Effect> {
 }
 
 /// Opens the quit question, in a window that shows: the Mac may wait on it, and a window closed to the
-/// menu bar would leave it waiting on a question nobody sees.
+/// menu bar would leave it waiting on a question nobody sees. Any open overlay (such as a filled New Computer
+/// form) is preserved so cancelling the quit restores it intact.
 priv fn ask(mut s: State) {
     if s.overlay != .Some(.QuitConfirm) {
-        s.search = ""
+        if s.overlay is .Some(_) {
+            s.saved_overlay = s.overlay
+            s.saved_search = std.mem.take(mut s.search)
+        } else {
+            s.saved_overlay = .None
+            s.saved_search = ""
+            s.search = ""
+        }
         s.quit_remember = false
     }
-    s.selected_extension = .None
-    s.extension_computer = .None
     s.overlay = .Some(.QuitConfirm)
     s.popover = .None
     s.window_visible = true
@@ -997,7 +1028,12 @@ priv fn told(mut s: State, event: ravine.presenter.MacEvent) -> Vec<Effect> {
         .Reopen => s.window_visible = true
         .StatusItem => {
             s.deck_open = !s.deck_open
-            if s.deck_open { unsettle(mut s) }
+            if s.deck_open {
+                unsettle(mut s)
+            } else if s.confirm is .Some(c) && c.origin == .Deck {
+                s.confirm = .None
+                s.confirm_opened_ns = 0
+            }
         }
         .SecretKey(key) | .PaneKey(key) => if key == .Escape { return unwind(mut s) }
         .Quit { .. } => {
@@ -1118,9 +1154,23 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         .Confirm(confirm) => {
             s.popover = .None
             s.confirm = confirm
+            if s.confirm is .None { s.confirm_opened_ns = 0 }
         }
-        .Confirmed => if std.mem.take(mut s.confirm) is .Some(confirm) && holds(s, confirm.action) {
-            return [.Act(confirm.action)]
+        .Confirmed => {
+            s.confirm_opened_ns = 0
+            if std.mem.take(mut s.confirm) is .Some(confirm) && holds(s, confirm.action) {
+                return [.Act(confirm.action)]
+            }
+        }
+        .ConfirmClicked { at_ns, clicks } => {
+            if clicks > 1 { return [] }
+            if at_ns > 0 && s.confirm_opened_ns > 0 && at_ns < s.confirm_opened_ns.saturating_add(STANDING_NS) {
+                return []
+            }
+            s.confirm_opened_ns = 0
+            if std.mem.take(mut s.confirm) is .Some(confirm) && holds(s, confirm.action) {
+                return [.Act(confirm.action)]
+            }
         }
         .Search(text) => s.search = text
         .Key(code) => if takes_keys(s) && lens_of_key(code) is .Some(lens) { s.lens = lens }
@@ -1182,12 +1232,19 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         }
         .WindowClosed => {
             s.window_visible = false
+            s.saved_overlay = .None
+            s.saved_search = ""
             // The quit question goes with the window: nothing is left waiting on it.
             if s.overlay == .Some(.QuitConfirm) { return float(mut s, .None) }
         }
         .Deck(open) => {
             s.deck_open = open
-            if open { unsettle(mut s) }
+            if open {
+                unsettle(mut s)
+            } else if s.confirm is .Some(c) && c.origin == .Deck {
+                s.confirm = .None
+                s.confirm_opened_ns = 0
+            }
         }
         .Settings(open) => s.settings_open = open
         .Mac(event) => return told(mut s, event)

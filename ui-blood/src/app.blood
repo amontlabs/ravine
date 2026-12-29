@@ -101,6 +101,12 @@ pub struct App {
     /// Pre-computed plain-host verdicts for sign-in links in Chrome strips.
     pub link_plain_checks: Vec<ravine.chrome.LinkPlainCheck> = []
     pub tools_unnamed: Vec<ravine.chrome.ToolUnnamed> = []
+    /// Pre-computed server status badges for Chrome host pills (`chro17`).
+    pub host_badges: Vec<ravine.chrome.HostBadge> = []
+    /// True when `MacShellApi.start_engine` returned false for this Mac (`chro0`).
+    pub local_start_failed: bool = false
+    /// Live focused node id from `SceneMetrics`, used by menu Up/Down navigation (`dism15`).
+    priv scene_focused: ui.Id = ui.Id.none()
     /// The secrets of the host shown and the extensions its engine holds.
     pub secrets: Vec<ravine.presenter.SecretSummary> = []
     /// The host `secrets` was read of, and the history its engine was in. None while nothing is read of the host shown.
@@ -211,7 +217,7 @@ priv fn keep_engine(mut app: App) needs { Outside } {
     let is_there = app.fleet.hosts.any { host => host.name is .None && host.phase is .Live | .Resyncing }
     if is_there || app.leaving is .Some(_) || app.clock.now_ns.saturating_sub(app.engine_asked_ns) < ENGINE_AGAIN_NS { return }
     app.engine_asked_ns = app.clock.now_ns
-    let _ = ravine.presenter.MacShellApi.start_engine(app.data)
+    app.local_start_failed = !ravine.presenter.MacShellApi.start_engine(app.data)
 }
 
 /// Closes the presenter as `leaving` says, stops any unconnected app-launched engine, and answers the Mac.
@@ -270,6 +276,7 @@ pub fn App.chrome(app: App) -> ravine.chrome.ChromeData {
         now_ns: app.clock.now_ns, awake_ns: app.host_ns, utc_offset_s: app.clock.utc_offset_s
         link_plain_checks: .Some(app.link_plain_checks), tools_unnamed: .Some(app.tools_unnamed), window_h: app.size.h
         natives: [app.natives.pane, app.natives.secret]
+        host_badges: .Some(app.host_badges)
     }
 }
 
@@ -277,12 +284,16 @@ pub fn App.chrome(app: App) -> ravine.chrome.ChromeData {
 pub fn App.frame(app: App) -> ravine.chrome.Frame { ravine.chrome.frame(app.s, app.chrome(), app.size) }
 
 pub fn App.overview_data(app: App) -> ravine.overview.OverviewData {
+    let local_starting = !app.local_start_failed && app.engine_asked_ns != std.i64.MIN
+        && !app.fleet.hosts.any({ h => h.name is .None && h.phase == .Live })
     ravine.overview.OverviewData {
         frame: app.frame().stage, utc_offset_s: app.clock.utc_offset_s, fleet: app.fleet, hosts: app.engines, lanes: app.lanes.lanes
         counts: app.lanes.counts, from_ns: app.lanes.from_ns, to_ns: app.lanes.to_ns, history: app.entries, screen: app.overview
         preview_chamber: if app.overview_chamber is .Some(chamber) { .Some(chamber) } else { .None }
         now_ns: app.host_ns
         image_words: if app.image.compact.is_empty() { .None } else { .Some(app.image.compact) }
+        local_start_failed: app.local_start_failed
+        local_engine_starting: local_starting
     }
 }
 
@@ -448,8 +459,9 @@ pub fn App.boundary_dock_data(app: App) -> ravine.boundary_dock.Data {
 /// Data for `ravine.secrets_dock.draw_secrets_dock`.
 pub fn App.secrets_dock_data(app: App) -> ravine.secrets_dock.SecretsData {
     let host = app.host()
+    let is_host_read = app.secrets_scope is .Some((sh, _)) && sh == host
     ravine.secrets_dock.SecretsData {
-        host, is_host_live: app.host_is_live(host)
+        host, is_host_live: app.host_is_live(host), is_host_read
         model: app.secrets_model, computers: app.computers()
         attachments: app.attachments(), rules: app.rules_raw(), actions: app.actions()
         drafts: app.secrets_draft, now_ns: app.host_ns, viewport_height: app.frame().dock.h
@@ -491,6 +503,8 @@ priv fn ext_data_of(
         inspect: if ext_cache.inspect is .Some(i) { .Some(i) } else { .None }
         inspect_loading: ext_cache.inspect_loading, inspect_error: ext_cache.inspect_error
         target_row, target_status_line: ext_cache.target_status_line
+        target_changes_heading: if !ext_cache.target_changes_heading.is_empty() { .Some(ext_cache.target_changes_heading) } else { .None }
+        target_services_heading: if !ext_cache.target_services_heading.is_empty() { .Some(ext_cache.target_services_heading) } else { .None }
         rules, actions, action_problem: ext_cache.action_problem
         service_grant_problem: ext_cache.service_grant_problem
         changed_since_shown: ext_cache.changed_since_shown
@@ -637,6 +651,10 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if opens_jump { focus_jump(mut app) }
         }
         .Chrome(event) => {
+            if event is .MenuStep(delta) {
+                if app.look.menu.step(app.scene_focused, delta) is .Some(next) { app.focus = .Some(next) }
+                return
+            }
             if event is .Bar(did) { app.look.bars.apply(did) }
             if event is .CloseToast(id) { app.toasts.close(id) }
             if event is .HoldToast(id) { app.toasts.hold(id, app.host_ns) }
@@ -662,9 +680,14 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             app.overview.now_ns = app.host_ns
             let msgs = app.overview.apply(app.s, app.fleet, app.engines, move event)
             let moved = !msgs.is_empty()
-            for told in move msgs { tell(mut app, move told) }
+            let selected_from_open: Option<ravine.state.LineSelection> = .None
+            for told in move msgs {
+                if told is .Select(.Some(sel)) { selected_from_open = .Some(sel) }
+                tell(mut app, move told)
+            }
             if height_changed { app.overview.save_persisted_height() }
             if moved && jump_seq is .Some(seq) { app.scroll_to_line = .Some(ravine.state.LineSelection.at(seq)) }
+            else if selected_from_open is .Some(sel) { app.scroll_to_line = .Some(sel) }
             if is_filter || app.overview.history_limit != old_limit { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
             if names && app.overview.naming is .Some(naming) { app.focus = ravine.overview.naming_field(stage(), app.fleet, app.engines, naming) }
             if stepped_history is .Some(row) && app.overview.picked == .Some(row) {
@@ -750,10 +773,25 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
         }
         .Panels(event) => {
             let cursor_to: Option<u64> = if event is .Cursor(at) { .Some(at) } else { .None }
+            let hover_to: Option<u64> = if event is .HoverCursor(at) { .Some(at) } else { .None }
+            let server_action: Option<ravine.panels.JumpServerAction> = if event is .Go(at) && at < app.jump.len() && !app.jump[at].is_disabled {
+                if app.jump[at].go is .ServerAction(sa) { .Some(sa) } else { .None }
+            } else { .None }
             let asks = event.asks(app.s, app.panels_data())
             let msgs = event.msgs(app.s, app.panels_data())
             let sent = !msgs.is_empty()
             for told in move msgs { tell(mut app, move told) }
+            if server_action is .Some(sa) {
+                match sa {
+                    .AddServer => {
+                        let _ = app.servers_draft.apply(app.servers_model, .OpenAdd)
+                        app.focus = .Some(ravine.servers_panel.target_field(floats()))
+                    }
+                    .ThisMac => app.servers_draft.page = .List
+                    .EnableSsh => set_ssh_link(mut app, true)
+                    .InstallCli => set_cli_link(mut app, true)
+                }
+            }
             if event is .Bar(did) { app.look.bars.apply(did) }
             if event is .SwitcherCursor(to) && ravine.panels.switcher_row(app.fleet, to) is .Some(at) {
                 app.look.bars.reveal(ravine.panels.switcher_list(floats()), at.to_f32() * ravine.panels.SWITCHER_ROW, ravine.panels.SWITCHER_ROW)
@@ -764,8 +802,11 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             app.panel.apply(event, sent, move asks)
             if refocuses { app.focus = .Some(jump_field()) }
             if cursor_to is .Some(at) {
+                app.panel.cursor_go = if at < app.jump.len() { .Some(app.jump[at].go) } else { .None }
                 app.panel.scroll_jump_to(app.jump, at)
                 app.panel.jump_bar.on_scroll(app.host_ns)
+            } else if hover_to is .Some(at) {
+                app.panel.cursor_go = if at < app.jump.len() { .Some(app.jump[at].go) } else { .None }
             }
         }
         .Escape => handle_escape(mut app)
@@ -824,6 +865,19 @@ priv fn handle_escape(mut app: App) needs { Outside } {
         if app.s.overlay == .Some(.Extensions) && app.ext_draft.handle_escape() {
             build_extensions_cache(mut app)
             return
+        }
+        // `srv9`: Escape inside Servers cancels remove confirmation, then returns to the list before closing.
+        if app.s.overlay == .Some(.Servers) {
+            if app.servers_draft.uninstalling_host is .Some(_) { return }
+            if app.servers_draft.confirm_remove {
+                app.servers_draft.confirm_remove = false
+                return
+            }
+            if app.servers_draft.page != .List {
+                let applied = app.servers_draft.apply(app.servers_model, .OpenList)
+                if applied.command is .Some(cmd) { ask_servers_command(mut app, move cmd) }
+                return
+            }
         }
         // Escape takes back what Jump to asks before it closes it.
         if app.s.overlay == .Some(.JumpTo) && app.panel.confirming is .Some(_) {
@@ -999,16 +1053,22 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
 priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     let was_asking = app.s.overlay == .Some(.QuitConfirm)
     let was_new = app.s.overlay == .Some(.NewComputer)
+    let prev_confirm = app.s.confirm.clone()
     if msg is .Mac(.Reopen) { app.comes_forward = true }
     for effect in move ravine.state.reduce(mut app.s, move msg) { carry_out(mut app, move effect) }
+    if app.s.confirm != prev_confirm && app.s.confirm is .Some(_) {
+        app.s.confirm_opened_ns = app.host_ns
+    }
     let is_new = app.s.overlay == .Some(.NewComputer)
     if !was_new && is_new {
-        // The recipes may have changed since it was last open, and the host is the one looked at.
-        ask_recipes(mut app)
-        app.new_comp.server = app.s.host()
+        // `dism11`: returning from QuitConfirm Cancel restores New Computer intact without wiping the server pick.
+        if !was_asking {
+            ask_recipes(mut app)
+            app.new_comp.server = app.s.host()
+        }
         app.focus = .Some(ravine.new_computer_panel.name_field(floats()))
     }
-    if was_new && !is_new {
+    if was_new && !is_new && app.s.overlay != .Some(.QuitConfirm) {
         app.new_comp.leave()
         app.recipe_failure = ""
     }
@@ -1101,6 +1161,18 @@ priv fn started(mut app: App, action: ravine.presenter.Action, sent: Result<u64,
                 if action.do is .ImportExtension(_) {
                     app.ext_draft.import_status = .Failed { message: msg.clone() }
                 }
+                if action.do is .Call(.Secrets(.Add(_))) && app.s.dock_form == .Some(.AddSecret) {
+                    app.secrets_draft.pending_add_id = .None
+                    app.secrets_draft.add_problem = msg.clone()
+                }
+                if action.do is .Call(.Secrets(.Attach(_))) && app.s.dock_form is .Some(.AttachSecret { .. }) {
+                    app.secrets_draft.pending_attach_id = .None
+                    app.secrets_draft.attach_problem = msg.clone()
+                }
+                if action.do is .Call(.Computers(.Import(_))) && app.s.overlay == .Some(.Import) {
+                    app.panel.import_pending_id = .None
+                    app.panel.import_problem = msg.clone()
+                }
                 if action.do is .Call(.Computers(.Setup(_))) && app.new_comp.is_busy() && app.new_comp.sent is .None {
                     fail_new_computer(mut app, msg)
                 } else {
@@ -1133,24 +1205,24 @@ priv fn open_new_computer(mut app: App) needs { Outside } {
 }
 
 /// Adds the secret typed: `action` asks for it and holds no value, which the Mac's own field gives here, straight to
-/// the engine. With nothing typed there nothing is asked, and the form closes only once the engine was asked.
+/// the engine. With nothing typed there nothing is asked, and the form stays open until the engine confirms (`dism8`).
 priv fn add_secret_action(mut app: App, action: ravine.presenter.Action) needs { Outside } {
+    if app.secrets_draft.pending_add_id is .Some(_) { return }
     let .Some(value) = ravine.secret.SecretBytes.take_from_mac(app.window) else {
-        say(mut app, .Warning, "A secret's value is 1 to 4096 bytes long. Type it again.")
+        let msg = "A secret's value is 1 to 4096 bytes long. Type it again."
+        app.secrets_draft.add_problem = msg.clone()
+        say(mut app, .Warning, msg)
         ravine.presenter.MacShellApi.secret_focus(app.window)
         return
     }
+    app.secrets_draft.add_problem = ""
     // The state is asked as of any action: it starts none in a history its host has left.
     let held = ravine.state.reduce(mut app.s, .Act(action.clone()))
-    let is_taken = if held.is_empty() {
+    if held.is_empty() {
         ravine.secret.SecretBytes.wipe(move value)
-        false
+        app.secrets_draft.add_problem = refusal(1011)
     } else {
-        started(mut app, action, try ravine.secret.SecretBytes.send_secret(move value, action))
-    }
-    if is_taken {
-        app.secrets_draft.clear_add()
-        tell(mut app, .Form(.None))
+        let _ = started(mut app, action, try ravine.secret.SecretBytes.send_secret(move value, action))
     }
 }
 
@@ -1165,10 +1237,14 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         let has_live_local = app.fleet.hosts.any { h => h.name is .None && h.phase == .Live }
         if !has_live_local {
             app.local_answered = false
-        } else if !app.local_answered {
-            app.local_answered = note_local_engine_answered(app.fleet)
+        } else {
+            app.local_start_failed = false
+            if !app.local_answered {
+                app.local_answered = note_local_engine_answered(app.fleet)
+            }
         }
         keep_engine(mut app)
+        check_remote_versions(mut app)
         build_servers_cache(mut app)
     }
     let of_engines = ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_HISTORY | ravine.presenter.TOPIC_JOBS
@@ -1236,6 +1312,8 @@ priv fn tell_ends(mut app: App) needs { Outside } {
     let told: Vec<(i32, bool)> = []
     let notices: Vec<ravine.toasts.Toast> = []
     let unmade: Option<str> = .None
+    let close_secret_form = false
+    let close_import_overlay = false
     for engine in app.engines {
         // What ended before the window was there is not told.
         let is_first = app.ended.get_view(engine.host) is .None
@@ -1251,6 +1329,38 @@ priv fn tell_ends(mut app: App) needs { Outside } {
                 } else { refusal(row.code) })
                 continue
             }
+            // `dism8`: Add Secret / Attach Secret wait for engine confirmation before closing, keeping typed fields on refusal.
+            if engine.host == app.host() && app.secrets_draft.pending_add_id == .Some(row.id) && row.end is .Some(end) {
+                if end == .Done {
+                    app.secrets_draft.clear_add()
+                    if app.s.dock_form == .Some(.AddSecret) { close_secret_form = true }
+                } else {
+                    app.secrets_draft.pending_add_id = .None
+                    app.secrets_draft.add_problem = if end == .Unknown { ravine.toasts.UNKNOWN_OUTCOME.clone() } else { refusal(row.code) }
+                    continue
+                }
+            }
+            if engine.host == app.host() && app.secrets_draft.pending_attach_id == .Some(row.id) && row.end is .Some(end) {
+                if end == .Done {
+                    app.secrets_draft.clear_attach()
+                    if app.s.dock_form is .Some(.AttachSecret { .. }) { close_secret_form = true }
+                } else {
+                    app.secrets_draft.pending_attach_id = .None
+                    app.secrets_draft.attach_problem = if end == .Unknown { ravine.toasts.UNKNOWN_OUTCOME.clone() } else { refusal(row.code) }
+                    continue
+                }
+            }
+            // `ext10`: Import waits for engine confirmation before closing, keeping typed fields on refusal.
+            if engine.host == app.host() && app.panel.import_pending_id == .Some(row.id) && row.end is .Some(end) {
+                if end == .Done {
+                    app.panel.clear_import()
+                    if app.s.overlay == .Some(.Import) { close_import_overlay = true }
+                } else {
+                    app.panel.import_pending_id = .None
+                    app.panel.import_problem = if end == .Unknown { ravine.toasts.UNKNOWN_OUTCOME.clone() } else { refusal(row.code) }
+                    continue
+                }
+            }
             if row.id <= last || is_first || row.is_past { continue }
             match row.end {
                 .Some(.Refused) | .Some(.Failed) => told.push((row.code, row.sends("stop")))
@@ -1261,6 +1371,8 @@ priv fn tell_ends(mut app: App) needs { Outside } {
         }
         app.ended.insert(engine.host, newest)
     }
+    if close_secret_form { tell(mut app, .Form(.None)) }
+    if close_import_overlay && app.s.overlay == .Some(.Import) { tell(mut app, .Toggle(.Import)) }
     if unmade is .Some(why) { fail_new_computer(mut app, why) }
     for (code, stops) in told {
         if stops && app.s.quit_phase == .Stopping { tell(mut app, .StopFailed(code)) } else { say_refusal(mut app, code) }
@@ -1743,6 +1855,7 @@ priv fn settle(mut app: App) needs { Outside } {
         let picked = ravine.panels.jump_cursor(app.jump, app.s.search, app.panel)
         app.panel.scroll_jump_to(app.jump, picked)
     }
+    app.look.window_h = app.size.h
     app.look.reduce_motion = app.s.reduced_motion
     app.look.appearance = app.s.appearance()
     app.look.palette = app.look.appearance.palette()
@@ -1809,6 +1922,7 @@ priv fn look_again(mut app: App) needs { ravine.presenter.PresenterApi } {
 pub fn sync_scene_metrics(mut app: App, metrics: SceneMetrics, at_ns: u64) -> bool {
     let changed = false
     let prev_text_focused = app.any_text_focused()
+    app.scene_focused = metrics.focused
     app.scene_text_focused = metrics.focused_is_text
     app.workspace.sync_focus(metrics.focused, stage(), metrics.focused_is_text)
     if app.any_text_focused() != prev_text_focused { changed = true }
