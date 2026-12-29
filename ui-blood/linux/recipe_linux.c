@@ -260,11 +260,14 @@ static size_t timed_out_text(int limit_ms, Tail *tail, uint8_t *out) {
     return header_len + said_len;
 }
 
-/* Non-destructive check whether child `pid` has exited, even before output closes. */
-static bool has_exited(pid_t pid) {
+/* Non-destructive check whether child `pid` has exited, keeping it as a zombie (WNOWAIT) so its
+ * PID/PGID cannot be reused while the process group is still being swept. */
+static bool has_exited_info(pid_t pid, siginfo_t *out_info, bool *out_lost) {
     siginfo_t info;
     memset(&info, 0, sizeof info);
     int rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    if (out_info) *out_info = info;
+    if (out_lost) *out_lost = (rc < 0 && errno == ECHILD);
     if (rc == 0) return info.si_pid == pid;
     return errno == ECHILD;
 }
@@ -439,10 +442,12 @@ static RecipeEnd run_bounded(
     enum { RUNNING = 0, ASKED_TO_END = 1, KILLED = 2 } stage = RUNNING;
     bool has_ended = false;
     bool ended_before_stop = false;
+    bool leader_exit_zero = false;
     bool is_ending = false;
     bool stopped_by_app = false;
     bool timed_out = false;
     bool reaped = false;
+    bool child_lost = false;
     int wstatus = 0;
 
     /* From here on a stop finds the pipe. One asked for while the program started is seen now. */
@@ -459,17 +464,24 @@ static RecipeEnd run_bounded(
     }
 
     while (!has_ended || (out_pipe[0] >= 0 && stage == RUNNING)) {
-        if (!has_ended && has_exited(pid)) {
-            has_ended = true;
-            if (!reaped) {
-                pid_t r = waitpid(pid, &wstatus, WNOHANG);
-                if (r == pid || (r < 0 && errno == ECHILD)) reaped = true;
+        if (!has_ended) {
+            siginfo_t si;
+            if (has_exited_info(pid, &si, &child_lost)) {
+                has_ended = true;
+                leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+                if (stage == RUNNING) {
+                    ended_before_stop = true;
+                    /* A recipe that naturally exited 0 will never have -pid signaled, so reap
+                     * immediately while draining any remaining output; otherwise keep it as a
+                     * zombie (WNOWAIT) to pin PGID == pid throughout the group sweep. */
+                    if (leader_exit_zero && !reaped) {
+                        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+                        reaped = true;
+                    }
+                    deadline = recipe_awake_ms() + RECIPE_DRAIN_MS;
+                }
+                if (out_pipe[0] < 0 || stage != RUNNING) break;
             }
-            if (stage == RUNNING) {
-                ended_before_stop = true;
-                deadline = recipe_awake_ms() + RECIPE_DRAIN_MS;
-            }
-            if (out_pipe[0] < 0 || stage != RUNNING) break;
         }
 
         uint64_t now = recipe_awake_ms();
@@ -484,9 +496,22 @@ static RecipeEnd run_bounded(
         if (now >= deadline) {
             if (has_ended || stage == KILLED) break;
             if (stage == RUNNING && !is_ending) {
-                bool is_gone = has_exited(pid);
-                is_ending = is_gone || out_pipe[0] < 0;
-                deadline = now + (uint64_t)(is_gone ? stop_ms : RECIPE_DRAIN_MS);
+                siginfo_t si;
+                bool is_gone = has_exited_info(pid, &si, &child_lost);
+                if (is_gone) {
+                    has_ended = true;
+                    leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+                    ended_before_stop = true;
+                    if (leader_exit_zero && !reaped) {
+                        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+                        reaped = true;
+                    }
+                    deadline = now + RECIPE_DRAIN_MS;
+                    is_ending = true;
+                    continue;
+                }
+                is_ending = out_pipe[0] < 0;
+                deadline = now + RECIPE_DRAIN_MS;
                 if (is_ending) continue;
             }
             if (stage == RUNNING) {
@@ -553,15 +578,19 @@ static RecipeEnd run_bounded(
             }
         }
         if (pid_idx >= 0 && pfds[pid_idx].revents != 0) {
-            has_ended = true;
-            if (!reaped) {
-                pid_t r = waitpid(pid, &wstatus, WNOHANG);
-                if (r == pid || (r < 0 && errno == ECHILD)) reaped = true;
-            }
-            close_fd_if_open(&pidfd);
-            if (stage == RUNNING) {
-                ended_before_stop = true;
-                deadline = recipe_awake_ms() + RECIPE_DRAIN_MS;
+            siginfo_t si;
+            if (has_exited_info(pid, &si, &child_lost)) {
+                has_ended = true;
+                leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+                close_fd_if_open(&pidfd);
+                if (stage == RUNNING) {
+                    ended_before_stop = true;
+                    if (leader_exit_zero && !reaped) {
+                        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+                        reaped = true;
+                    }
+                    deadline = recipe_awake_ms() + RECIPE_DRAIN_MS;
+                }
             }
         }
     }
@@ -591,13 +620,16 @@ static RecipeEnd run_bounded(
     close_fd_if_open(&stop_pipe[0]);
     close_fd_if_open(&stop_pipe[1]);
 
-    /* One that has ended is a zombie until it is waited for: this does not block. */
-    if (has_ended && !reaped) {
-        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
-        reaped = true;
+    if (!has_ended) {
+        siginfo_t si;
+        if (has_exited_info(pid, &si, &child_lost)) {
+            has_ended = true;
+            leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+            if (stage == RUNNING) ended_before_stop = true;
+        }
     }
     /* A recipe that ended well before it was asked to stop succeeded, whatever it left running. */
-    bool natural_exit_zero = ended_before_stop && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+    bool natural_exit_zero = ended_before_stop && leader_exit_zero;
     /* A stop that came as the leader ended was not seen in the loop: the group is still swept. */
     if (stage == RUNNING && stop_was_asked && !natural_exit_zero) {
         stopped_by_app = true;
@@ -606,47 +638,49 @@ static RecipeEnd run_bounded(
     }
 
     if (stage == RUNNING) {
-        if (!reaped) {
+        if (!reaped && !child_lost) {
             while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
         }
         *out_wstatus = wstatus;
         return RECIPE_ENDED;
     }
 
-    /* Asked once more, so that a child forked as the first SIGTERM went out does not sit through the
-     * whole grace. A group that is gone is left alone: its number may be another's by now. */
-    if (!reaped || kill(-pid, 0) == 0) (void)kill(-pid, SIGTERM);
+    /* Leader is still unwaited-for (running or zombie via WNOWAIT), pinning PGID == pid against
+     * PID reuse for the entire process-group signal sweep. Only reap via waitpid() at the very end. */
+    if (!reaped && !child_lost) {
+        (void)kill(-pid, SIGTERM);
+        uint64_t kill_end = 0;
+        for (;;) {
+            if (!has_ended && has_exited_info(pid, NULL, &child_lost)) {
+                has_ended = true;
+                if (child_lost) break;
+            }
+            if (has_ended && !rv_linux_pgrp_has_live_members(pid, pid)) break;
 
-    /* Repeatedly SIGKILL the process group until every fork-racing survivor is gone. */
-    uint64_t kill_end = 0;
-    for (;;) {
-        if (!reaped) {
-            pid_t r = waitpid(pid, &wstatus, WNOHANG);
-            if (r == pid || (r < 0 && errno == ECHILD)) reaped = true;
+            uint64_t now = recipe_awake_ms();
+            if (now >= kill_at) {
+                (void)kill(-pid, SIGKILL);
+                if (!has_ended && has_exited_info(pid, NULL, &child_lost)) {
+                    has_ended = true;
+                    if (child_lost) break;
+                }
+                if (has_ended && !rv_linux_pgrp_has_live_members(pid, pid)) break;
+                if (kill_end == 0) {
+                    kill_end = now + RECIPE_DRAIN_MS;
+                } else if (now >= kill_end) {
+                    break;
+                }
+            }
+            rv_linux_sleep_ms(20);
         }
-        if (reaped && kill(-pid, 0) != 0) break;
 
-        uint64_t now = recipe_awake_ms();
-        if (now >= kill_at) {
+        if (!has_ended && !child_lost) {
             (void)kill(-pid, SIGKILL);
-            if (!reaped) {
-                pid_t r = waitpid(pid, &wstatus, WNOHANG);
-                if (r == pid || (r < 0 && errno == ECHILD)) reaped = true;
-            }
-            if (reaped && kill(-pid, 0) != 0) break;
-            if (kill_end == 0) {
-                kill_end = now + RECIPE_DRAIN_MS;
-            } else if (now >= kill_end) {
-                break;
-            }
+            (void)kill(pid, SIGKILL);
         }
-        rv_linux_sleep_ms(20);
-    }
-
-    if (!reaped) {
-        (void)kill(-pid, SIGKILL);
-        (void)kill(pid, SIGKILL);
-        while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+        if (!child_lost) {
+            while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+        }
     }
     *out_wstatus = wstatus;
     if (natural_exit_zero) return RECIPE_ENDED;
@@ -666,6 +700,11 @@ static void free_job(RecipeJob *job) {
 }
 
 static void *recipe_worker(void *arg) {
+    sigset_t usr1_set;
+    sigemptyset(&usr1_set);
+    sigaddset(&usr1_set, SIGUSR1);
+    (void)pthread_sigmask(SIG_BLOCK, &usr1_set, NULL);
+
     RecipeJob *job = (RecipeJob *)arg;
     char *argv[13];
     size_t argc = 0;
@@ -796,7 +835,12 @@ uint32_t ravine_linux_run_recipe(
     bool started = false;
     if (pthread_attr_init(&attr) == 0) {
         (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        sigset_t usr1_set, old_set;
+        sigemptyset(&usr1_set);
+        sigaddset(&usr1_set, SIGUSR1);
+        bool blocked = (pthread_sigmask(SIG_BLOCK, &usr1_set, &old_set) == 0);
         started = (pthread_create(&thr, &attr, recipe_worker, job) == 0);
+        if (blocked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
         pthread_attr_destroy(&attr);
     }
     if (!started) {

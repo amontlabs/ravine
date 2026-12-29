@@ -36,7 +36,18 @@ static int g_checks, g_failed;
 #define CHECK(...) (g_checks++, (__VA_ARGS__) ? (void)0 : (g_failed++, (void)printf("  FAILED %s:%d: %s\n", __func__, __LINE__, #__VA_ARGS__)))
 
 // A sanitizer reserves far more memory than can be searched.
-enum { SANITIZED = __has_feature(address_sanitizer) };
+#if defined(__has_feature)
+#  define RV_MAC_ASAN __has_feature(address_sanitizer)
+#  define RV_MAC_TSAN __has_feature(thread_sanitizer)
+#else
+#  define RV_MAC_ASAN 0
+#  define RV_MAC_TSAN 0
+#endif
+#if RV_MAC_ASAN || RV_MAC_TSAN || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+enum { SANITIZED = 1 };
+#else
+enum { SANITIZED = 0 };
+#endif
 
 static uint64_t g_host;
 static NSWindow *window(void) { return (__bridge NSWindow *)blood_mac_nswindow(g_host); }
@@ -2885,6 +2896,163 @@ static void test_preview_ui_delegate(void) {
     CHECK(!find(12));
 }
 
+static void test_wave_c_mac_regressions(void) {
+    // L2: ravine_mac_key_char rejects codes > UINT16_MAX instead of truncating to CGKeyCode.
+    CHECK(ravine_mac_key_char(0x10000u) == 0);
+    CHECK(ravine_mac_key_char(0x10012u) == 0);
+    CHECK(ravine_mac_key_char(UINT32_MAX) == 0);
+
+    // M8: Zero-width/zero-height rounded quads and zero-height ridges must produce 0 lit pixels.
+    {
+        static Shot bare, shot;
+        uint64_t host = open_canvas();
+        shoot(host, &bare, 0.0f, NULL, 0, NULL, 0);
+        QuadInst zero_quads[] = {
+            quad(20.25f, 10, 0, 30, RAISED, 6, 0.5f, 0.8f, 0.5f),
+            quad(20.25f, 10, 0, 30, RECESS, 6, 0.9f, 0.8f, 0.5f),
+            quad(10, 20.25f, 50, 0, RAISED, 6, 0.5f, 0.8f, 0.5f),
+            quad(10, 20.25f, 50, 0, RIDGE, 20, 20, 1, 0),
+        };
+        for (size_t i = 0; i < sizeof zero_quads / sizeof *zero_quads; i++) {
+            shoot(host, &shot, 0.0f, &zero_quads[i], 1, NULL, 0);
+            CHECK(apart(&shot, &bare) == 0);
+        }
+        blood_ui_close(host);
+    }
+
+    // H7: content_rules skips zero ports, blocks localhost.., *.local, 169.254.*, and compiles in WebKit.
+    {
+        NSSet<NSNumber *> *ports = [NSSet setWithObjects:
+            @(0u << 16 | 8080u), @(3000u << 16 | 0u), @(0u), @(3000u << 16 | 49152u), nil];
+        NSString *rules = content_rules(7, ports);
+        NSData *json_data = [rules dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = [NSJSONSerialization JSONObjectWithData:json_data options:0 error:nil];
+        CHECK([parsed isKindOfClass:NSArray.class]);
+        NSMutableArray<NSString *> *filters = [NSMutableArray new];
+        for (NSDictionary *entry in [parsed isKindOfClass:NSArray.class] ? parsed : @[]) {
+            NSString *f = entry[@"trigger"][@"url-filter"];
+            if ([f isKindOfClass:NSString.class]) [filters addObject:f];
+        }
+        NSString *joined = [filters componentsJoinedByString:@"\n"];
+        CHECK([joined containsString:@"localhost\\.*[:/]"]);
+        CHECK([joined containsString:@"\\.local\\.*[:/]"]);
+        CHECK([joined containsString:@"169\\.254\\."]);
+        CHECK(![joined containsString:@"://0\\.c7\\.localhost"]);
+        CHECK(![joined containsString:@":0[/?#]"]);
+
+        __block bool done = false, ok_compile = false;
+        [WKContentRuleListStore.defaultStore
+            compileContentRuleListForIdentifier:@"ravine.test.wavec.rules"
+            encodedContentRuleList:rules
+            completionHandler:^(WKContentRuleList *list, NSError *err) {
+                ok_compile = (list != nil && err == nil);
+                done = true;
+            }];
+        CHECK(wait_for(^bool { return done; }) && ok_compile);
+        __block bool removed = false;
+        [WKContentRuleListStore.defaultStore removeContentRuleListForIdentifier:@"ravine.test.wavec.rules"
+            completionHandler:^(NSError *err) { (void)err; removed = true; }];
+        CHECK(wait_for(^bool { return removed; }));
+    }
+
+    // H6 + M7: Preview reuse rejects mismatched computer/store/proxy_port/key; compiled:nil blanks page;
+    // sweep protects active open previews and deletes swept rule lists.
+    {
+        const char *keyA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const char *keyB = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        const char *otherStore = "00000000-0000-8000-8000-000000000099";
+        uint32_t ports[] = { 3000u << 16 | 49152u };
+        const char *url = "http://3000.c7.localhost:49152/";
+        @autoreleasepool {
+            CHECK(ravine_mac_preview_open(50, 7, (const uint8_t *)STORE.UTF8String, STORE.length, 49152,
+                (const uint8_t *)keyA, 64, ports, 1, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 1);
+            RavinePreview *p = find(50);
+            CHECK(p != nil);
+            // Mismatched computer, store, proxy_port, key, and empty-vs-key must all fail closed (return 0).
+            CHECK(ravine_mac_preview_open(50, 99, (const uint8_t *)STORE.UTF8String, STORE.length, 49152,
+                (const uint8_t *)keyA, 64, ports, 1, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+            CHECK(ravine_mac_preview_open(50, 7, (const uint8_t *)otherStore, strlen(otherStore), 49152,
+                (const uint8_t *)keyA, 64, ports, 1, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+            CHECK(ravine_mac_preview_open(50, 7, (const uint8_t *)STORE.UTF8String, STORE.length, 49153,
+                (const uint8_t *)keyA, 64, ports, 1, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+            CHECK(ravine_mac_preview_open(50, 7, (const uint8_t *)STORE.UTF8String, STORE.length, 49152,
+                (const uint8_t *)keyB, 64, ports, 1, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+            CHECK(ravine_mac_preview_open(50, 7, (const uint8_t *)STORE.UTF8String, STORE.length, 49152,
+                (const uint8_t *)"", 0, ports, 1, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+            CHECK(p && p->_computer == 7);
+
+            // Wait for rules to compile, then verify sweep with empty keep-list protects active preview STORE (M7).
+            CHECK(p && wait_for(^bool { return p->_ready; }));
+            ravine_mac_preview_sweep(NULL, 0);
+            CHECK(wait_for(^bool { return !g_sweeping; }));
+            CHECK([stores() containsObject:STORE]);
+
+            // Recompile failure (compiled:nil) clears _shows, blanks page to about:blank, keeps _failure visible (H6).
+            if (p) {
+                p->_shows = YES;
+                [p compiled:nil];
+                CHECK(!p->_shows && p->_failure != nil);
+                CHECK(wait_for(^bool { return [p->_web.URL.absoluteString isEqualToString:@"about:blank"]; }));
+                CHECK(!p->_shows && p->_failure != nil);
+            }
+
+            ravine_mac_preview_close(50);
+            CHECK(!find(50));
+        }
+
+        // Sweeping after close removes both the data store AND its WKContentRuleList identifier (M7).
+        CHECK(wait_up_to(20, ^bool {
+            ravine_mac_preview_sweep(NULL, 0);
+            wait_up_to(0.4, ^bool { return false; });
+            return ![stores() containsObject:STORE];
+        }));
+        __block bool looked_up = false, rule_gone = false;
+        [WKContentRuleListStore.defaultStore
+            lookUpContentRuleListForIdentifier:[@"ravine.preview." stringByAppendingString:STORE]
+            completionHandler:^(WKContentRuleList *list, NSError *err) {
+                (void)err;
+                rule_gone = (list == nil);
+                looked_up = true;
+            }];
+        CHECK(wait_for(^bool { return looked_up; }) && rule_gone);
+    }
+
+    // M5: Recipe timeout signals the entire process group (-pid), so a grandchild gets SIGTERM even if leader ignores SIGTERM.
+    {
+        NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *gcTerm = [folder stringByAppendingPathComponent:@"gc_term"];
+        bool ok = false;
+        g_held_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CHECK(begun_recipe(folder, "300",
+            @"trap ':' TERM\n"
+             "(sh -c 'trap \"touch gc_term; exit 0\" TERM; touch begun; i=0; while [ $i -lt 300 ]; do sleep 0.05; i=$((i + 1)); done') &\n"
+             "wait\n"
+             "sleep 30\n"));
+        g_held_ns = 0;
+        CHECK(recipe_ends(4, &ok) && !ok);
+        CHECK([NSFileManager.defaultManager fileExistsAtPath:gcTerm]);
+        unsetenv("RAVINE_CLI_BIN");
+        unsetenv("RAVINE_RECIPE_TIMEOUT_MS");
+        [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+    }
+
+    // L1: Tracked deck window does not rely on fragile NSWindow KVO registration for visibility.
+    {
+        follow_monitors();
+        uint64_t deck_host = open_deck();
+        NSWindow *deck = (__bridge NSWindow *)blood_mac_nswindow(deck_host);
+        void *obs_before = deck.observationInfo;
+        CHECK(ravine_mac_configure_deck(deck_host) == 1);
+        CHECK(deck.observationInfo == obs_before);
+        [deck orderFrontRegardless];
+        CHECK(g_monitors.count == 2);
+        [deck orderOut:nil];
+        CHECK(g_monitors.count == 0);
+        blood_ui_close(deck_host);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 4 && !strcmp(argv[1], "--ask")) return ask(atoi(argv[2]), (AEEventID)strtoul(argv[3], NULL, 10));
@@ -2943,6 +3111,7 @@ int main(int argc, char **argv) {
         RUN(test_preview());
         RUN(test_preview_sweep());
         RUN(test_preview_reopened());
+        RUN(test_wave_c_mac_regressions());
         RUN(test_open_events());
         blood_ui_close(g_host);
         NSString *name = NSProcessInfo.processInfo.processName;

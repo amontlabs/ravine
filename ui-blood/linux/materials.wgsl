@@ -201,9 +201,14 @@ struct RvSlab {
 }
 
 fn rv_slab_of(pos: vec4<f32>, q: QuadInst) -> RvSlab {
+    var s: RvSlab;
+    if (!(q.rect.z > 0.0 && q.rect.w > 0.0)) {
+        s.cov = 0.0;
+        s.clip = 0.0;
+        return s;
+    }
     let pt = rv_frag_pt(pos);
     let end = q.rect.xy + q.rect.zw;
-    var s: RvSlab;
     s.aa = 0.5 / max(u.scale, 1.0);
     s.clip = rv_clip_of(q, pt, s.aa);
     s.h = q.rect.zw * 0.5;
@@ -267,7 +272,7 @@ fn rv_ridge(in: QuadVOut) -> @location(0) vec4<f32> {
     let pt = rv_frag_pt(in.pos);
     let w = q.rect.z;
     let y = q.rect.y + q.rect.w - pt.y;
-    if (w <= 0.0 || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0 || y > q.rect.w) {
+    if (!(w > 0.0 && q.rect.w > 0.0) || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0 || y > q.rect.w) {
         discard;
     }
     let aa = 0.5 / max(u.scale, 1.0);

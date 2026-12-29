@@ -260,8 +260,10 @@ size_t ravine_linux_preview_content_rules(
     bool ok = rv_linux_json_append_raw(out, cap, &pos, "[");
 
     static const char *const LOCAL_BLOCKS[] = {
-        "^[^:]+://[^/:]*localhost\\.?[:/]",
+        "^[^:]+://[^/:]*localhost\\.*[:/]",
+        "^[^:]+://[^/:]*\\.local\\.*[:/]",
         "^[^:]+://127\\.",
+        "^[^:]+://169\\.254\\.",
         "^[^:]+://0\\.0\\.0\\.0[:/]",
         "^[^:]+://\\["
     };
@@ -466,7 +468,8 @@ static bool ensure_dir_private(const char *path) {
     }
     if (mkdir(tmp, 0700) != 0 && errno != EEXIST) return false;
     struct stat st;
-    return lstat(tmp, &st) == 0 && S_ISDIR(st.st_mode);
+    if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    return st.st_uid == geteuid() && (st.st_mode & 0077) == 0;
 }
 
 /* --------------------------------------------------------------------------
@@ -578,31 +581,51 @@ static void stop_preview_slot(LinuxPreview *p, bool by_app) {
 
     if (p->pid > 1) {
         pid_t pid = p->pid;
-        bool reaped = false;
+        bool leader_exited = false;
+        bool child_lost = false;
         (void)kill(-pid, SIGTERM);
         uint64_t kill_at = rv_linux_awake_ms() + PREVIEW_STOP_MS;
         uint64_t kill_end = 0;
         for (;;) {
-            if (!reaped) {
-                pid_t r = waitpid(pid, NULL, WNOHANG);
-                if (r == pid || (r < 0 && errno == ECHILD)) reaped = true;
+            if (!leader_exited) {
+                siginfo_t si;
+                memset(&si, 0, sizeof si);
+                int wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+                if (wr == 0 && si.si_pid == pid) {
+                    leader_exited = true;
+                } else if (wr < 0 && errno == ECHILD) {
+                    leader_exited = true;
+                    child_lost = true;
+                    break;
+                }
             }
-            if (reaped && kill(-pid, 0) != 0) break;
+            if (leader_exited && !rv_linux_pgrp_has_live_members(pid, pid)) break;
             uint64_t now = rv_linux_awake_ms();
             if (now >= kill_at) {
                 (void)kill(-pid, SIGKILL);
-                if (!reaped) {
-                    pid_t r = waitpid(pid, NULL, WNOHANG);
-                    if (r == pid || (r < 0 && errno == ECHILD)) reaped = true;
+                if (!leader_exited) {
+                    siginfo_t si;
+                    memset(&si, 0, sizeof si);
+                    int wr = waitid(P_PID, (id_t)pid, &si, WEXITED | WNOHANG | WNOWAIT);
+                    if (wr == 0 && si.si_pid == pid) {
+                        leader_exited = true;
+                    } else if (wr < 0 && errno == ECHILD) {
+                        leader_exited = true;
+                        child_lost = true;
+                        break;
+                    }
                 }
-                if (reaped && kill(-pid, 0) != 0) break;
+                if (leader_exited && !rv_linux_pgrp_has_live_members(pid, pid)) break;
                 if (kill_end == 0) kill_end = now + PREVIEW_KILL_DRAIN_MS;
                 else if (now >= kill_end) break;
             }
             rv_linux_sleep_ms(15);
         }
-        if (!reaped) {
-            (void)kill(-pid, SIGKILL);
+        if (!child_lost) {
+            if (!leader_exited) {
+                (void)kill(-pid, SIGKILL);
+                (void)kill(pid, SIGKILL);
+            }
             while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         }
     }
@@ -620,12 +643,26 @@ void rv_linux_preview_poll_exits(void) {
     for (size_t i = 0; i < PREVIEW_MAX_OPEN; i++) {
         LinuxPreview *p = &g_previews[i];
         if (!p->in_use || p->pid <= 1) continue;
-        pid_t r = waitpid(p->pid, NULL, WNOHANG);
-        if (r == p->pid || (r < 0 && errno == ECHILD)) {
+        siginfo_t si;
+        memset(&si, 0, sizeof si);
+        int wr = waitid(P_PID, (id_t)p->pid, &si, WEXITED | WNOHANG | WNOWAIT);
+        bool exited = (wr == 0 && si.si_pid == p->pid);
+        bool lost = (wr < 0 && errno == ECHILD);
+        if (exited || lost) {
             uint64_t id = p->preview;
             bool by_app = p->closed_by_app;
+            pid_t pid = p->pid;
             release_preview_watch(p);
-            (void)kill(-p->pid, SIGKILL);
+            if (exited) {
+                /* Hold leader as zombie (WNOWAIT) so PGID == pid cannot be reused while sweeping survivors. */
+                uint64_t end_at = rv_linux_awake_ms() + PREVIEW_KILL_DRAIN_MS;
+                while (rv_linux_pgrp_has_live_members(pid, pid)) {
+                    (void)kill(-pid, SIGKILL);
+                    if (rv_linux_awake_ms() >= end_at) break;
+                    rv_linux_sleep_ms(10);
+                }
+                while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+            }
             if (p->ctrl_fd >= 0) close(p->ctrl_fd);
             memset(p, 0, sizeof *p);
             p->pid = -1;
@@ -729,7 +766,7 @@ static bool send_open_or_nav_cmd(
     }
 
     ok = ok && rv_linux_json_append_raw(msg, cap, &pos, ",\"title\":")
-            && rv_linux_json_append_str(msg, cap, &pos, name ? (const char *)name : "", name_len)
+            && rv_linux_json_append_str(msg, cap, &pos, (const char *)name, name_len)
             && rv_linux_json_append_raw(msg, cap, &pos, ",\"url\":")
             && rv_linux_json_append_str(msg, cap, &pos, (const char *)url, url_len)
             && append_ports_and_schemes(msg, cap, &pos, ports, port_count)
@@ -754,7 +791,7 @@ uint32_t ravine_linux_preview_open(
     const uint8_t *name, size_t name_len, const uint8_t *url, size_t url_len) {
     rv_linux_preview_poll_exits();
 
-    if (proxy_port == 0 || !is_valid_uuid(store, store_len) ||
+    if (proxy_port == 0 || (!name && name_len > 0) || !is_valid_uuid(store, store_len) ||
         !is_valid_key(key, key_len) ||
         !url_allowed_for_ports(url, url_len, computer, ports, port_count)) {
         return 0;
@@ -768,9 +805,13 @@ uint32_t ravine_linux_preview_open(
         if (it->computer != computer || strcmp(it->store, uuid) != 0) {
             return 0;
         }
-        return send_open_or_nav_cmd(
-            it->ctrl_fd, "navigate", preview, it->computer, it->store, "",
-            proxy_port, NULL, 0, ports, port_count, name, name_len, url, url_len) ? 1u : 0u;
+        if (!send_open_or_nav_cmd(
+                it->ctrl_fd, "navigate", preview, it->computer, it->store, "",
+                proxy_port, NULL, 0, ports, port_count, name, name_len, url, url_len)) {
+            stop_preview_slot(it, false);
+            return 0u;
+        }
+        return 1u;
     }
 
     /* Close any prior preview for the same computer store (reopened with a rotated proxy key). */
@@ -857,9 +898,15 @@ uint32_t ravine_linux_preview_open(
     close(exec_pipe[1]);
 
     int child_err = 0;
-    ssize_t rn = read(exec_pipe[0], &child_err, sizeof child_err);
+    size_t got_err = 0;
+    while (got_err < sizeof child_err) {
+        ssize_t rn = read(exec_pipe[0], ((uint8_t *)&child_err) + got_err, sizeof child_err - got_err);
+        if (rn > 0) got_err += (size_t)rn;
+        else if (rn < 0 && errno == EINTR) continue;
+        else break;
+    }
     close(exec_pipe[0]);
-    if (rn > 0) {
+    if (got_err > 0) {
         close(ctrl_pipe[1]);
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         return 0;
@@ -900,6 +947,7 @@ void ravine_linux_preview_allow(uint64_t preview, const uint32_t *ports, size_t 
 
     char *rules = calloc(1, 16384);
     char *msg = calloc(1, 20480);
+    bool ok = false;
     if (rules && msg) {
         size_t rlen = ravine_linux_preview_content_rules(p->computer, ports, port_count, rules, 16384);
         size_t pos = 0;
@@ -909,11 +957,14 @@ void ravine_linux_preview_allow(uint64_t preview, const uint32_t *ports, size_t 
             rv_linux_json_append_raw(msg, 20480, &pos, ",\"content_rules\":") &&
             rv_linux_json_append_raw(msg, 20480, &pos, rules) &&
             rv_linux_json_append_raw(msg, 20480, &pos, "}\n")) {
-            (void)rv_linux_write_nosigpipe_timed(p->ctrl_fd, (const uint8_t *)msg, pos, 100);
+            ok = rv_linux_write_nosigpipe_timed(p->ctrl_fd, (const uint8_t *)msg, pos, 100);
         }
     }
     free(rules);
     free(msg);
+    if (!ok) {
+        stop_preview_slot(p, false);
+    }
 }
 
 void ravine_linux_preview_close(uint64_t preview) {
@@ -963,27 +1014,29 @@ static bool is_store_active(const char *uuid) {
 }
 
 /* Descriptor-pinned recursive removal: never follows symlinks and eliminates path TOCTOU races. */
-static void remove_tree_at(int parent_fd, const char *name, int depth) {
-    if (depth > 32) return;
+static bool remove_tree_at(int parent_fd, const char *name, int depth) {
+    if (depth > 128) return false;
     int sub_fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (sub_fd < 0) {
         if (depth > 0 && (errno == ENOTDIR || errno == ELOOP)) {
-            (void)unlinkat(parent_fd, name, 0);
+            return unlinkat(parent_fd, name, 0) == 0 || errno == ENOENT;
         }
-        return;
+        return errno == ENOENT;
     }
     DIR *d = fdopendir(sub_fd);
     if (!d) {
         close(sub_fd);
-        return;
+        return false;
     }
+    bool ok = true;
     struct dirent *ent = NULL;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        remove_tree_at(dirfd(d), ent->d_name, depth + 1);
+        if (!remove_tree_at(dirfd(d), ent->d_name, depth + 1)) ok = false;
     }
     closedir(d);
-    (void)unlinkat(parent_fd, name, AT_REMOVEDIR);
+    if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) ok = false;
+    return ok;
 }
 
 void ravine_linux_preview_sweep(const uint8_t *stores, size_t stores_len) {
@@ -1005,7 +1058,7 @@ void ravine_linux_preview_sweep(const uint8_t *stores, size_t stores_len) {
         if (!is_valid_uuid((const uint8_t *)ent->d_name, nlen)) continue;
         if (is_store_active(ent->d_name)) continue;
         if (keep_list_contains(stores, stores_len, ent->d_name)) continue;
-        remove_tree_at(dirfd(d), ent->d_name, 0);
+        (void)remove_tree_at(dirfd(d), ent->d_name, 0);
     }
     closedir(d);
 }

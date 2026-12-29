@@ -241,6 +241,53 @@ bool rv_linux_write_nosigpipe(int fd, const uint8_t *buf, size_t len) {
     return rv_linux_write_nosigpipe_timed(fd, buf, len, 0);
 }
 
+bool rv_linux_pgrp_has_live_members(pid_t pgid, pid_t zombie_leader) {
+    if (pgid <= 1) return false;
+    if (kill(-pgid, 0) != 0) return false;
+#if defined(__linux__)
+    if (zombie_leader > 1) {
+        /* On Linux, kill(-pgid, 0) returns 0 while the unreaped zombie leader remains in pgid.
+         * Scan /proc for any OTHER non-zombie process in pgid so teardown completes promptly
+         * while keeping zombie_leader pinned against PID reuse until final waitpid(). */
+        DIR *d = opendir("/proc");
+        if (!d) return true;
+        bool any = false;
+        struct dirent *ent = NULL;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] < '1' || ent->d_name[0] > '9') continue;
+            char *end = NULL;
+            long pid = strtol(ent->d_name, &end, 10);
+            if (!end || *end != '\0' || pid <= 1 || (pid_t)pid == zombie_leader) continue;
+            char spath[64];
+            snprintf(spath, sizeof spath, "/proc/%ld/stat", pid);
+            int fd = open(spath, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            char buf[512];
+            ssize_t n = read(fd, buf, sizeof buf - 1);
+            close(fd);
+            if (n <= 0) continue;
+            buf[n] = '\0';
+            char *rparen = strrchr(buf, ')');
+            if (!rparen || rparen[1] != ' ') continue;
+            char state = rparen[2];
+            long ppid = 0, pgrp = 0;
+            if (sscanf(rparen + 3, " %ld %ld", &ppid, &pgrp) == 2) {
+                if ((pid_t)pgrp == pgid && state != 'Z' && state != 'X') {
+                    any = true;
+                    break;
+                }
+            }
+        }
+        closedir(d);
+        return any;
+    }
+#else
+    /* On macOS/BSD, kill(-pgid, 0) returns -1 (EPERM/ESRCH) once only the zombie leader remains. */
+    (void)zombie_leader;
+#endif
+    return true;
+}
+
 static size_t json_utf8_len(const uint8_t *p, size_t left) {
     if (left == 0) return 0;
     uint8_t lead = p[0];
@@ -272,6 +319,7 @@ bool rv_linux_json_append_raw(char *buf, size_t cap, size_t *pos, const char *ra
 }
 
 bool rv_linux_json_append_str(char *buf, size_t cap, size_t *pos, const char *s, size_t len) {
+    if (!s && len > 0) return false;
     if (!rv_linux_json_append_raw(buf, cap, pos, "\"")) return false;
     static const char hex[] = "0123456789abcdef";
     static const char repl[3] = { (char)0xEF, (char)0xBF, (char)0xBD };
@@ -373,8 +421,13 @@ int rv_linux_start_detached(void *(*fn)(void *), void *arg) {
     int error = pthread_attr_init(&attr);
     if (error != 0) return error;
     (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    sigset_t usr1_set, old_set;
+    sigemptyset(&usr1_set);
+    sigaddset(&usr1_set, SIGUSR1);
+    bool blocked = (pthread_sigmask(SIG_BLOCK, &usr1_set, &old_set) == 0);
     pthread_t thr;
     error = pthread_create(&thr, &attr, fn, arg);
+    if (blocked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
     pthread_attr_destroy(&attr);
     return error;
 }
@@ -402,9 +455,14 @@ static bool            g_wake_is_eventfd = false;
 static bool            g_installed = false;
 static uint32_t        g_pending_quits = 0;
 
-/* Async-signal-safe mirror of the wake descriptor for SIGUSR1. */
-static _Atomic int  g_async_wake_fd = -1;
-static _Atomic bool g_async_wake_is_efd = false;
+/* Async-signal-safe packed (fd, is_efd) mirror of the wake descriptor for SIGUSR1. */
+static const uint64_t   ASYNC_WAKE_NONE = UINT64_MAX;
+static _Atomic uint64_t g_async_wake = UINT64_MAX;
+
+static uint64_t pack_async_wake(int fd, bool is_efd) {
+    if (fd < 0) return ASYNC_WAKE_NONE;
+    return ((uint64_t)(uint32_t)fd) | ((uint64_t)(is_efd ? 1u : 0u) << 32);
+}
 
 void rv_linux_lock(void) {
     (void)pthread_mutex_lock(&g_lock);
@@ -441,13 +499,23 @@ void rv_linux_wake_locked(void) {
 }
 
 void rv_linux_wake_signal_async_safe(void) {
-    int fd = atomic_load_explicit(&g_async_wake_fd, memory_order_acquire);
+    uint64_t packed = atomic_load_explicit(&g_async_wake, memory_order_acquire);
+    if (packed == ASYNC_WAKE_NONE) return;
+    int fd = (int)(uint32_t)(packed & 0xFFFFFFFFu);
+    bool is_efd = ((packed >> 32) & 1u) != 0u;
     if (fd < 0) return;
-    if (atomic_load_explicit(&g_async_wake_is_efd, memory_order_acquire)) {
+    if (is_efd) {
         uint64_t one = 1;
         ssize_t n = write(fd, &one, sizeof one);
         (void)n;
     } else {
+#if !defined(F_SETNOSIGPIPE)
+        /* poll() is POSIX async-signal-safe: skip broken pipe write when SIGPIPE may be SIG_DFL. */
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            return;
+        }
+#endif
         uint8_t b = 1;
         ssize_t n = write(fd, &b, 1);
         (void)n;
@@ -545,7 +613,7 @@ uint32_t ravine_linux_poll_event(uint64_t *arg) {
     if (g_count > 0) {
         g_first = (g_first + 1u) % EVENT_CAP;
         g_count--;
-        if (g_count > 0) wake_locked();
+        if (g_count > 0 && g_waited_on >= 0) wake_locked();
     }
     rv_linux_unlock();
 
@@ -671,6 +739,8 @@ static bool parse_plain_decimal(const char *s, double *out) {
     return true;
 }
 
+static _Atomic uint64_t g_prefs_tmp_seq = 0;
+
 static void load_prefs_once(void) {
     if (g_prefs_loaded) return;
     g_prefs_loaded = true;
@@ -684,15 +754,27 @@ static void load_prefs_once(void) {
         return;
     }
     char buf[512];
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    size_t got = 0;
+    while (got + 1u < sizeof buf) {
+        ssize_t r = read(fd, buf + got, sizeof buf - 1u - got);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
     close(fd);
-    if (n <= 0) return;
-    buf[n] = '\0';
+    if (got == 0) return;
+    buf[got] = '\0';
 
     char *line = buf;
     while (line && *line) {
         char *nl = strchr(line, '\n');
         if (nl) *nl = '\0';
+        size_t llen = strlen(line);
+        if (llen > 0 && line[llen - 1u] == '\r') line[llen - 1u] = '\0';
         if (strncmp(line, "appearance=", 11) == 0) {
             const char *v = line + 11;
             for (uint32_t i = 0; i < 3; i++) {
@@ -720,10 +802,17 @@ static void save_prefs(void) {
     mkdir_parent_private(path);
 
     char tmp[PATH_MAX];
-    int tn = snprintf(tmp, sizeof tmp, "%s.tmp.%ld", path, (long)getpid());
-    if (tn <= 0 || (size_t)tn >= sizeof tmp) return;
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&g_prefs_tmp_seq, 1u, memory_order_relaxed) + 1u;
+        int tn = snprintf(tmp, sizeof tmp, "%s.tmp.%ld.%llu", path, (long)getpid(), (unsigned long long)seq);
+        if (tn <= 0 || (size_t)tn >= sizeof tmp) return;
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return;
+    }
     if (fd < 0) return;
+    (void)fchmod(fd, 0600);
 
     char body[256];
     int bn = snprintf(body, sizeof body, "appearance=%s\nquit_behavior=%s\n",
@@ -748,10 +837,17 @@ static void save_prefs(void) {
     }
     bool ok = false;
     if (bn > 0 && (size_t)bn < sizeof body) {
-        ssize_t wr = write(fd, body, (size_t)bn);
-        ok = (wr == bn);
+        size_t want = (size_t)bn;
+        size_t off = 0;
+        while (off < want) {
+            ssize_t wr = write(fd, body + off, want - off);
+            if (wr > 0) off += (size_t)wr;
+            else if (wr < 0 && errno == EINTR) continue;
+            else break;
+        }
+        ok = (off == want) && (fsync(fd) == 0);
     }
-    close(fd);
+    if (close(fd) != 0) ok = false;
     if (ok) {
         if (rename(tmp, path) != 0) (void)unlink(tmp);
     } else {
@@ -777,9 +873,12 @@ typedef struct {
 
 typedef int (*FnSdBusOpenUser)(sd_bus **ret);
 typedef sd_bus *(*FnSdBusUnref)(sd_bus *bus);
-typedef int (*FnSdBusCallMethod)(
-    sd_bus *bus, const char *dest, const char *path, const char *iface, const char *member,
-    RvSdBusError *ret_error, sd_bus_message **reply, const char *types, ...);
+typedef int (*FnSdBusMsgNewMethodCall)(
+    sd_bus *bus, sd_bus_message **m, const char *dest, const char *path,
+    const char *iface, const char *member);
+typedef int (*FnSdBusMsgAppendBasic)(sd_bus_message *m, char type, const void *p);
+typedef int (*FnSdBusCall)(
+    sd_bus *bus, sd_bus_message *m, uint64_t usec, RvSdBusError *ret_error, sd_bus_message **reply);
 typedef int (*FnSdBusMsgEnter)(sd_bus_message *m, char type, const char *contents);
 typedef int (*FnSdBusMsgExit)(sd_bus_message *m);
 typedef int (*FnSdBusMsgReadBasic)(sd_bus_message *m, char type, void *p);
@@ -792,22 +891,24 @@ typedef int (*FnSdBusProcess)(sd_bus *bus, sd_bus_message **ret);
 typedef int (*FnSdBusWait)(sd_bus *bus, uint64_t timeout_usec);
 
 typedef struct {
-    bool                 probed;
-    void                *lib;
-    FnSdBusOpenUser      open_user;
-    FnSdBusUnref         unref;
-    FnSdBusCallMethod    call_method;
-    FnSdBusMsgEnter      enter_container;
-    FnSdBusMsgExit       exit_container;
-    FnSdBusMsgReadBasic  read_basic;
-    FnSdBusMsgUnref      msg_unref;
-    FnSdBusErrorFree     error_free;
+    bool                     probed;
+    void                    *lib;
+    FnSdBusOpenUser          open_user;
+    FnSdBusUnref             unref;
+    FnSdBusMsgNewMethodCall  new_method_call;
+    FnSdBusMsgAppendBasic    append_basic;
+    FnSdBusCall              call;
+    FnSdBusMsgEnter          enter_container;
+    FnSdBusMsgExit           exit_container;
+    FnSdBusMsgReadBasic      read_basic;
+    FnSdBusMsgUnref          msg_unref;
+    FnSdBusErrorFree         error_free;
     /* What the sleep watcher needs besides: all four are there, or `can_watch` is false. */
-    bool                 can_watch;
-    FnSdBusOpenSystem    open_system;
-    FnSdBusAddMatch      add_match;
-    FnSdBusProcess       process;
-    FnSdBusWait          wait;
+    bool                     can_watch;
+    FnSdBusOpenSystem        open_system;
+    FnSdBusAddMatch          add_match;
+    FnSdBusProcess           process;
+    FnSdBusWait              wait;
 } SdBusApi;
 
 static SdBusApi g_sdbus = { 0 };
@@ -828,7 +929,9 @@ static bool ensure_sdbus(void) {
     if (!lib) return false;
     bool ok = load_sdbus_sym(lib, "sd_bus_open_user", &g_sdbus.open_user)
            && load_sdbus_sym(lib, "sd_bus_unref", &g_sdbus.unref)
-           && load_sdbus_sym(lib, "sd_bus_call_method", &g_sdbus.call_method)
+           && load_sdbus_sym(lib, "sd_bus_message_new_method_call", &g_sdbus.new_method_call)
+           && load_sdbus_sym(lib, "sd_bus_message_append_basic", &g_sdbus.append_basic)
+           && load_sdbus_sym(lib, "sd_bus_call", &g_sdbus.call)
            && load_sdbus_sym(lib, "sd_bus_message_enter_container", &g_sdbus.enter_container)
            && load_sdbus_sym(lib, "sd_bus_message_exit_container", &g_sdbus.exit_container)
            && load_sdbus_sym(lib, "sd_bus_message_read_basic", &g_sdbus.read_basic)
@@ -846,33 +949,70 @@ static bool ensure_sdbus(void) {
     return true;
 }
 
-static bool portal_read_u32(sd_bus *bus, const char *ns, const char *key, uint32_t *out_val) {
+static bool portal_call_settings(
+    sd_bus *bus, const char *member, const char *ns, const char *key, sd_bus_message **out_reply) {
+    static const uint64_t PORTAL_TIMEOUT_USEC = 200ULL * 1000ULL;
+    *out_reply = NULL;
+    sd_bus_message *req = NULL;
+    if (g_sdbus.new_method_call(
+            bus, &req,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Settings",
+            member) < 0 || !req) {
+        return false;
+    }
+    bool ok = (g_sdbus.append_basic(req, 's', ns) >= 0)
+           && (g_sdbus.append_basic(req, 's', key) >= 0);
     RvSdBusError err = { 0 };
     sd_bus_message *reply = NULL;
-    int r = g_sdbus.call_method(
-        bus,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-        "ReadOne",
-        &err, &reply, "ss", ns, key);
-    if (r < 0 || !reply) {
-        g_sdbus.error_free(&err);
+    if (ok) {
+        int r = g_sdbus.call(bus, req, PORTAL_TIMEOUT_USEC, &err, &reply);
+        ok = (r >= 0 && reply != NULL);
+    }
+    g_sdbus.msg_unref(req);
+    g_sdbus.error_free(&err);
+    if (!ok) {
         if (reply) g_sdbus.msg_unref(reply);
         return false;
     }
-    bool ok = false;
-    if (g_sdbus.enter_container(reply, 'v', "u") > 0) {
-        uint32_t v = 0;
-        if (g_sdbus.read_basic(reply, 'u', &v) >= 0) {
-            *out_val = v;
-            ok = true;
+    *out_reply = reply;
+    return true;
+}
+
+static bool portal_read_u32(sd_bus *bus, const char *ns, const char *key, uint32_t *out_val) {
+    sd_bus_message *reply = NULL;
+    if (portal_call_settings(bus, "ReadOne", ns, key, &reply)) {
+        bool ok = false;
+        if (g_sdbus.enter_container(reply, 'v', "u") > 0) {
+            uint32_t v = 0;
+            if (g_sdbus.read_basic(reply, 'u', &v) >= 0) {
+                *out_val = v;
+                ok = true;
+            }
+            (void)g_sdbus.exit_container(reply);
         }
-        (void)g_sdbus.exit_container(reply);
+        g_sdbus.msg_unref(reply);
+        if (ok) return true;
     }
-    g_sdbus.msg_unref(reply);
-    g_sdbus.error_free(&err);
-    return ok;
+    /* Fallback for xdg-desktop-portal < 1.18 (Ubuntu 22.04 LTS / Debian 12): Read returns v{v{u}}. */
+    if (portal_call_settings(bus, "Read", ns, key, &reply)) {
+        bool ok = false;
+        if (g_sdbus.enter_container(reply, 'v', "v") > 0) {
+            if (g_sdbus.enter_container(reply, 'v', "u") > 0) {
+                uint32_t v = 0;
+                if (g_sdbus.read_basic(reply, 'u', &v) >= 0) {
+                    *out_val = v;
+                    ok = true;
+                }
+                (void)g_sdbus.exit_container(reply);
+            }
+            (void)g_sdbus.exit_container(reply);
+        }
+        g_sdbus.msg_unref(reply);
+        return ok;
+    }
+    return false;
 }
 #endif
 
@@ -1044,9 +1184,11 @@ static bool           g_sigusr1_installed = false;
 static uint64_t       g_last_signal_dump_ns = 0;
 
 static void sigusr1_handler(int sig) {
+    int saved_errno = errno;
     (void)sig;
     atomic_store_explicit(&g_sigusr1_pending, 1, memory_order_release);
     rv_linux_wake_signal_async_safe();
+    errno = saved_errno;
 }
 
 static void install_sigusr1_once(void) {
@@ -1213,16 +1355,25 @@ bool ravine_linux_service_sigusr1(void) {
     uint64_t looks = current_appearance_bits();
     size_t previews = rv_linux_preview_active_count();
 
-    char line[768];
+    char line[2048];
     size_t pos = 0;
     line[0] = '\0';
-    bool ok = rv_linux_json_append_raw(line, sizeof line, &pos, "{\"dark\":")
-           && rv_linux_json_append_raw(line, sizeof line, &pos, (looks & RAVINE_LINUX_DARK) ? "true" : "false")
-           && rv_linux_json_append_raw(line, sizeof line, &pos, ",\"deck\":")
-           && append_window_json(line, sizeof line, &pos, &g_deck_win)
-           && rv_linux_json_append_raw(line, sizeof line, &pos, ",\"event\":\"ravine_linux.sigusr1\",\"events\":");
+    bool ok = rv_linux_json_append_raw(line, sizeof line, &pos, "{\"computers\":[");
+    for (size_t i = 0; ok && i < g_menu_computer_count; i++) {
+        if (pos + 256u >= sizeof line) break;
+        if (i > 0) ok = rv_linux_json_append_raw(line, sizeof line, &pos, ",");
+        ok = ok && rv_linux_json_append_str(
+            line, sizeof line, &pos, g_menu_computers[i].name, strlen(g_menu_computers[i].name));
+    }
+    ok = ok && rv_linux_json_append_raw(line, sizeof line, &pos, "],\"connected\":")
+            && rv_linux_json_append_raw(line, sizeof line, &pos, g_tray.connected ? "true" : "false")
+            && rv_linux_json_append_raw(line, sizeof line, &pos, ",\"dark\":")
+            && rv_linux_json_append_raw(line, sizeof line, &pos, (looks & RAVINE_LINUX_DARK) ? "true" : "false")
+            && rv_linux_json_append_raw(line, sizeof line, &pos, ",\"deck\":")
+            && append_window_json(line, sizeof line, &pos, &g_deck_win)
+            && rv_linux_json_append_raw(line, sizeof line, &pos, ",\"event\":\"ravine_linux.sigusr1\",\"events\":");
     if (ok) {
-        char mid[96];
+        char mid[128];
         snprintf(mid, sizeof mid, "%u,\"less_motion\":%s,\"look\":\"%s\",\"main\":",
                  queued,
                  (looks & RAVINE_LINUX_LESS_MOTION) ? "true" : "false",
@@ -1231,10 +1382,10 @@ bool ravine_linux_service_sigusr1(void) {
           && append_window_json(line, sizeof line, &pos, &g_main_win);
     }
     if (ok) {
-        char tail[128];
-        snprintf(tail, sizeof tail, ",\"more_contrast\":%s,\"pid\":%ld,\"previews\":%zu}\n",
+        char tail[160];
+        snprintf(tail, sizeof tail, ",\"materials\":\"wgsl\",\"more_contrast\":%s,\"pid\":%ld,\"previews\":%zu,\"waiting\":%u}\n",
                  (looks & RAVINE_LINUX_MORE_CONTRAST) ? "true" : "false",
-                 (long)getpid(), previews);
+                 (long)getpid(), previews, g_tray.waiting_count);
         ok = rv_linux_json_append_raw(line, sizeof line, &pos, tail);
     }
 
@@ -1267,19 +1418,31 @@ static uint32_t install_menus_internal(int32_t wake_fd, bool is_eventfd) {
         }
 #if defined(F_SETNOSIGPIPE)
         (void)fcntl(next, F_SETNOSIGPIPE, 1);
+#else
+        if (!is_eventfd) {
+            struct sigaction cur_pipe;
+            if (sigaction(SIGPIPE, NULL, &cur_pipe) == 0 && cur_pipe.sa_handler == SIG_DFL) {
+                (void)signal(SIGPIPE, SIG_IGN);
+            }
+        }
 #endif
     }
+
+    sigset_t usr1_set, old_set;
+    sigemptyset(&usr1_set);
+    sigaddset(&usr1_set, SIGUSR1);
+    bool usr1_blocked = (pthread_sigmask(SIG_BLOCK, &usr1_set, &old_set) == 0);
 
     rv_linux_lock();
     int old = g_wake;
     g_wake = next;
     g_wake_is_eventfd = (next >= 0) && is_eventfd;
-    atomic_store_explicit(&g_async_wake_is_efd, g_wake_is_eventfd, memory_order_release);
-    atomic_store_explicit(&g_async_wake_fd, g_wake, memory_order_release);
+    atomic_store_explicit(&g_async_wake, pack_async_wake(g_wake, g_wake_is_eventfd), memory_order_release);
     if (g_count > 0) wake_locked();
     rv_linux_unlock();
 
     if (old >= 0) close(old);
+    if (usr1_blocked) (void)pthread_sigmask(SIG_SETMASK, &old_set, NULL);
 
     if (g_installed) return 1;
     g_installed = true;
@@ -1324,17 +1487,29 @@ int32_t ravine_linux_open_events(void) {
 }
 
 static size_t trim_utf8_prefix(const uint8_t *s, size_t max_len) {
-    if (max_len == 0) return 0;
-    size_t i = max_len - 1u;
-    while (i > 0 && (s[i] & 0xC0u) == 0x80u && max_len - i < 4u) {
-        i--;
+    if (!s || max_len == 0) return 0;
+    size_t end = max_len;
+    while (end > 0) {
+        size_t i = end - 1u;
+        while (i > 0 && (s[i] & 0xC0u) == 0x80u) i--;
+        uint8_t lead = s[i];
+        size_t want = (lead < 0x80u) ? 1u
+                    : (lead >= 0xC2u && lead <= 0xDFu) ? 2u
+                    : (lead >= 0xE0u && lead <= 0xEFu) ? 3u
+                    : (lead >= 0xF0u && lead <= 0xF4u) ? 4u : 0u;
+        size_t avail = end - i;
+        if (want == 0u || avail < want) {
+            end = i;
+            continue;
+        }
+        if ((want == 3u && ((lead == 0xE0u && s[i + 1] < 0xA0u) || (lead == 0xEDu && s[i + 1] > 0x9Fu))) ||
+            (want == 4u && ((lead == 0xF0u && s[i + 1] < 0x90u) || (lead == 0xF4u && s[i + 1] > 0x8Fu)))) {
+            end = i;
+            continue;
+        }
+        return i + want;
     }
-    uint8_t lead = s[i];
-    size_t want = (lead & 0x80u) == 0u ? 1u
-                : (lead & 0xE0u) == 0xC0u ? 2u
-                : (lead & 0xF0u) == 0xE0u ? 3u
-                : (lead & 0xF8u) == 0xF0u ? 4u : 0u;
-    return (want == 0 || max_len - i < want) ? i : max_len;
+    return 0;
 }
 
 void ravine_linux_set_menus(
@@ -1690,9 +1865,14 @@ static const char RV_MATERIALS_WGSL[] =
     "}\n"
     "\n"
     "fn rv_slab_of(pos: vec4<f32>, q: QuadInst) -> RvSlab {\n"
+    "    var s: RvSlab;\n"
+    "    if (!(q.rect.z > 0.0 && q.rect.w > 0.0)) {\n"
+    "        s.cov = 0.0;\n"
+    "        s.clip = 0.0;\n"
+    "        return s;\n"
+    "    }\n"
     "    let pt = rv_frag_pt(pos);\n"
     "    let end = q.rect.xy + q.rect.zw;\n"
-    "    var s: RvSlab;\n"
     "    s.aa = 0.5 / max(u.scale, 1.0);\n"
     "    s.clip = rv_clip_of(q, pt, s.aa);\n"
     "    s.h = q.rect.zw * 0.5;\n"
@@ -1756,7 +1936,7 @@ static const char RV_MATERIALS_WGSL[] =
     "    let pt = rv_frag_pt(in.pos);\n"
     "    let w = q.rect.z;\n"
     "    let y = q.rect.y + q.rect.w - pt.y;\n"
-    "    if (w <= 0.0 || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0 || y > q.rect.w) {\n"
+    "    if (!(w > 0.0 && q.rect.w > 0.0) || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0 || y > q.rect.w) {\n"
     "        discard;\n"
     "    }\n"
     "    let aa = 0.5 / max(u.scale, 1.0);\n"
@@ -2154,6 +2334,10 @@ static bool reap_engine_child_locked(EngineChild *box) {
 }
 
 static void *engine_reaper(void *arg) {
+    sigset_t all;
+    sigfillset(&all);
+    (void)pthread_sigmask(SIG_BLOCK, &all, NULL);
+
     EngineChild *box = (EngineChild *)arg;
     /* Told which engine it waits for, or that none was started. */
     (void)pthread_mutex_lock(&g_engine_lock);
@@ -2316,6 +2500,21 @@ static bool json_extract_member(
     return false;
 }
 
+static bool hex4_parse(const char *p, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        uint32_t d = 0;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = 10u + (uint32_t)(c - 'a');
+        else if (c >= 'A' && c <= 'F') d = 10u + (uint32_t)(c - 'A');
+        else return false;
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+}
+
 static bool json_unescape_string(const char *raw, size_t len, char *out, size_t cap, size_t *out_len) {
     if (!raw || len < 2u || raw[0] != '"' || raw[len - 1u] != '"' || !out || cap == 0) return false;
     size_t pos = 0;
@@ -2324,13 +2523,56 @@ static bool json_unescape_string(const char *raw, size_t len, char *out, size_t 
         if (c == '\\') {
             if (i + 2 >= len) return false;
             char e = raw[++i];
-            if (e == '"' || e == '\\' || e == '/') c = e;
-            else if (e == 'b') c = '\b';
-            else if (e == 'f') c = '\f';
-            else if (e == 'n') c = '\n';
-            else if (e == 'r') c = '\r';
-            else if (e == 't') c = '\t';
-            else return false;
+            if (e == '"' || e == '\\' || e == '/') {
+                c = e;
+            } else if (e == 'b') {
+                c = '\b';
+            } else if (e == 'f') {
+                c = '\f';
+            } else if (e == 'n') {
+                c = '\n';
+            } else if (e == 'r') {
+                c = '\r';
+            } else if (e == 't') {
+                c = '\t';
+            } else if (e == 'u') {
+                if (i + 5 >= len) return false;
+                uint32_t cp = 0;
+                if (!hex4_parse(raw + i + 1, &cp)) return false;
+                i += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (i + 7 >= len || raw[i + 1] != '\\' || raw[i + 2] != 'u') return false;
+                    uint32_t low = 0;
+                    if (!hex4_parse(raw + i + 3, &low) || low < 0xDC00u || low > 0xDFFFu) return false;
+                    i += 6;
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    return false;
+                }
+                if (cp == 0u) return false;
+                if (cp < 0x80u) {
+                    if (pos + 1u >= cap) return false;
+                    out[pos++] = (char)cp;
+                } else if (cp < 0x800u) {
+                    if (pos + 2u >= cap) return false;
+                    out[pos++] = (char)(0xC0u | (cp >> 6));
+                    out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+                } else if (cp < 0x10000u) {
+                    if (pos + 3u >= cap) return false;
+                    out[pos++] = (char)(0xE0u | (cp >> 12));
+                    out[pos++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+                } else {
+                    if (pos + 4u >= cap) return false;
+                    out[pos++] = (char)(0xF0u | (cp >> 18));
+                    out[pos++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+                    out[pos++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    out[pos++] = (char)(0x80u | (cp & 0x3Fu));
+                }
+                continue;
+            } else {
+                return false;
+            }
         }
         if (pos + 1u >= cap) return false;
         out[pos++] = c;
@@ -2691,21 +2933,52 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
         /* Detached session so the engine continues running after the UI process exits. */
         (void)setsid();
         close(exec_pipe[0]);
+        /* Relocate helper FDs above STDERR_FILENO so redirecting 0/1/2 never clobbers them. */
+        if (exec_pipe[1] >= 0 && exec_pipe[1] <= STDERR_FILENO) {
+            int moved = fcntl(exec_pipe[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (moved >= 0) {
+                close(exec_pipe[1]);
+                exec_pipe[1] = moved;
+            }
+        }
+        if (log_fd >= 0 && log_fd <= STDERR_FILENO) {
+            int moved = fcntl(log_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (moved >= 0) {
+                close(log_fd);
+                log_fd = moved;
+            } else {
+                close(log_fd);
+                log_fd = -1;
+            }
+        }
         int null_fd = open("/dev/null", O_RDWR);
         if (null_fd >= 0) {
-            (void)dup2(null_fd, STDIN_FILENO);
-            (void)dup2(null_fd, STDOUT_FILENO);
-            if (log_fd >= 0) {
-                (void)dup2(log_fd, STDERR_FILENO);
-            } else {
-                (void)dup2(null_fd, STDERR_FILENO);
+            if (null_fd <= STDERR_FILENO) {
+                int moved = fcntl(null_fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+                if (moved >= 0) {
+                    close(null_fd);
+                    null_fd = moved;
+                }
             }
+            if (null_fd != STDIN_FILENO) (void)dup2(null_fd, STDIN_FILENO);
+            if (null_fd != STDOUT_FILENO) (void)dup2(null_fd, STDOUT_FILENO);
             (void)fcntl(STDIN_FILENO, F_SETFD, 0);
             (void)fcntl(STDOUT_FILENO, F_SETFD, 0);
-            (void)fcntl(STDERR_FILENO, F_SETFD, 0);
-            if (null_fd > STDERR_FILENO) close(null_fd);
+        } else {
+            close(STDIN_FILENO);
+            close(STDOUT_FILENO);
         }
-        if (log_fd > STDERR_FILENO) close(log_fd);
+        if (log_fd >= 0) {
+            (void)dup2(log_fd, STDERR_FILENO);
+            (void)fcntl(STDERR_FILENO, F_SETFD, 0);
+            close(log_fd);
+        } else if (null_fd >= 0) {
+            if (null_fd != STDERR_FILENO) (void)dup2(null_fd, STDERR_FILENO);
+            (void)fcntl(STDERR_FILENO, F_SETFD, 0);
+        } else {
+            close(STDERR_FILENO);
+        }
+        if (null_fd > STDERR_FILENO) close(null_fd);
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
         (void)sigprocmask(SIG_SETMASK, &empty_mask, NULL);
@@ -2724,9 +2997,15 @@ uint32_t ravine_linux_start_engine(const uint8_t *data_dir, size_t data_dir_len)
     for (size_t i = 0; i < envc; i++) free(envp[i]);
 
     int child_err = 0;
-    ssize_t rn = read(exec_pipe[0], &child_err, sizeof child_err);
+    size_t got_err = 0;
+    while (got_err < sizeof child_err) {
+        ssize_t rn = read(exec_pipe[0], ((uint8_t *)&child_err) + got_err, sizeof child_err - got_err);
+        if (rn > 0) got_err += (size_t)rn;
+        else if (rn < 0 && errno == EINTR) continue;
+        else break;
+    }
     close(exec_pipe[0]);
-    if (rn > 0) {
+    if (got_err > 0) {
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
         tell_engine_reaper(reaper, -1);
         return 0;

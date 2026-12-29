@@ -943,6 +943,122 @@ static void test_structured_confirmation_logs(const char *tmp_dir) {
     clear_hot_env();
 }
 
+static void test_wave_c_hardening_regressions(const char *tmp_dir) {
+    clear_hot_env();
+    ravine_mac_hot_reset();
+
+    char gen_dir[PATH_MAX], bad_dir[PATH_MAX];
+    snprintf(gen_dir, sizeof gen_dir, "%s/gen_wave_c", tmp_dir);
+    snprintf(bad_dir, sizeof bad_dir, "%s/bad_gen_wave_c", tmp_dir);
+    CHECK(mkdir(gen_dir, 0700) == 0);
+    CHECK(mkdir(bad_dir, 0700) == 0);
+
+    char src_ok[PATH_MAX], good_dylib[PATH_MAX], gw_dylib[PATH_MAX], ww_dylib[PATH_MAX], hl_dylib[PATH_MAX];
+    char good_mat[PATH_MAX], gw_mat[PATH_MAX], hl_mat[PATH_MAX], bad_dir_dylib[PATH_MAX];
+    snprintf(src_ok, sizeof src_ok, "%s/wc_ok.c", tmp_dir);
+    snprintf(good_dylib, sizeof good_dylib, "%s/ui_gen1.dylib", gen_dir);
+    snprintf(gw_dylib, sizeof gw_dylib, "%s/ui_gw.dylib", gen_dir);
+    snprintf(ww_dylib, sizeof ww_dylib, "%s/ui_ww.dylib", gen_dir);
+    snprintf(hl_dylib, sizeof hl_dylib, "%s/ui_hl.dylib", gen_dir);
+    snprintf(good_mat, sizeof good_mat, "%s/ravine_materials_1.metallib", gen_dir);
+    snprintf(gw_mat, sizeof gw_mat, "%s/ravine_materials_gw.metallib", gen_dir);
+    snprintf(hl_mat, sizeof hl_mat, "%s/ravine_materials_hl.metallib", gen_dir);
+    snprintf(bad_dir_dylib, sizeof bad_dir_dylib, "%s/ui_gen1.dylib", bad_dir);
+
+    const char *ok_code =
+        "#include <stdint.h>\n"
+        "int32_t ravine_mac_hot_run(void) { return 0; }\n";
+    CHECK(compile_test_dylib(src_ok, good_dylib, ok_code));
+    CHECK(chmod(good_dylib, 0700) == 0);
+    const uint8_t dummy_dylib[] = { 'M', 'A', 'C', 'H' };
+    const uint8_t dummy_mat[] = { 'M', 'T', 'L', 'B', 1, 2, 3, 4 };
+    CHECK(write_file_bytes(gw_dylib, dummy_dylib, sizeof dummy_dylib, 0620));
+    CHECK(chmod(gw_dylib, 0620) == 0);
+    CHECK(write_file_bytes(ww_dylib, dummy_dylib, sizeof dummy_dylib, 0666));
+    CHECK(chmod(ww_dylib, 0666) == 0);
+    CHECK(write_file_bytes(good_mat, dummy_mat, sizeof dummy_mat, 0600));
+    CHECK(write_file_bytes(gw_mat, dummy_mat, sizeof dummy_mat, 0664));
+    CHECK(chmod(gw_mat, 0664) == 0);
+    CHECK(write_file_bytes(bad_dir_dylib, dummy_dylib, sizeof dummy_dylib, 0600));
+
+    // H4a: Fail closed when RAVINE_HOT_GEN_DIR is unset or empty.
+    unsetenv("RAVINE_HOT_GEN_DIR");
+    setenv("RAVINE_HOT_INITIAL_DYLIB", good_dylib, 1);
+    CHECK(ravine_mac_hot_host_main() != 0);
+    ravine_mac_hot_reset();
+
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0);
+    char fd_str[32], cmd_line[PATH_MAX + 64];
+    snprintf(fd_str, sizeof fd_str, "%d", pipe_fds[0]);
+    setenv("RAVINE_HOT_CTL_FD", fd_str, 1);
+    snprintf(cmd_line, sizeof cmd_line, "reload %s\nmaterials %s\n", good_dylib, good_mat);
+    write_str_fd(pipe_fds[1], cmd_line);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_NONE);
+
+    // H4b: Group/world-writable artifacts and hardlinks (st_nlink > 1) are rejected.
+    setenv("RAVINE_HOT_GEN_DIR", gen_dir, 1);
+    CHECK(link(good_dylib, hl_dylib) == 0);
+    CHECK(link(good_mat, hl_mat) == 0);
+    snprintf(cmd_line, sizeof cmd_line, "reload %s\nreload %s\nreload %s\nmaterials %s\nmaterials %s\n",
+        gw_dylib, ww_dylib, hl_dylib, gw_mat, hl_mat);
+    write_str_fd(pipe_fds[1], cmd_line);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_NONE);
+    CHECK(unlink(hl_dylib) == 0);
+    CHECK(unlink(hl_mat) == 0);
+
+    // H4c: Group/world-writable RAVINE_HOT_GEN_DIR is rejected even for a 0600 file inside it.
+    CHECK(chmod(bad_dir, 0777) == 0);
+    setenv("RAVINE_HOT_GEN_DIR", bad_dir, 1);
+    snprintf(cmd_line, sizeof cmd_line, "reload %s\n", bad_dir_dylib);
+    write_str_fd(pipe_fds[1], cmd_line);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_NONE);
+    CHECK(chmod(bad_dir, 0770) == 0);
+    write_str_fd(pipe_fds[1], cmd_line);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_NONE);
+    CHECK(chmod(bad_dir, 0700) == 0);
+    setenv("RAVINE_HOT_GEN_DIR", gen_dir, 1);
+
+    // M11: trim_utf8_bound strips stray trailing continuation bytes instead of leaving isolated lead or invalid UTF-8.
+    const uint8_t emoji_stray[] = { 't','o','a','s','t',' ', 0xF0, 0x9F, 0x98, 0x80, 0x80, 'X', '\n' };
+    CHECK(write(pipe_fds[1], emoji_stray, sizeof emoji_stray) == (ssize_t)sizeof emoji_stray);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_TOAST);
+    uint8_t tbuf[16] = { 0 };
+    uint64_t tlen = ravine_mac_hot_toast(tbuf, 5);
+    CHECK(tlen == 4 && tbuf[0] == 0xF0 && tbuf[1] == 0x9F && tbuf[2] == 0x98 && tbuf[3] == 0x80);
+
+    const uint8_t ascii_stray[] = { 't','o','a','s','t',' ', 'A', 0x80, 0x80, 0x80, 0x80, 'X', '\n' };
+    CHECK(write(pipe_fds[1], ascii_stray, sizeof ascii_stray) == (ssize_t)sizeof ascii_stray);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_TOAST);
+    tlen = ravine_mac_hot_toast(tbuf, 5);
+    CHECK(tlen == 1 && tbuf[0] == 'A');
+    tlen = ravine_mac_hot_toast(tbuf, 3);
+    CHECK(tlen == 1 && tbuf[0] == 'A');
+
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+
+    // L4: Failed disk write in put_handoff must NOT clobber prior RAM handoff.
+    ravine_mac_hot_reset();
+    clear_hot_env();
+    char state_ok[PATH_MAX], state_bad[PATH_MAX];
+    snprintf(state_ok, sizeof state_ok, "%s/l4_state.bui1", tmp_dir);
+    snprintf(state_bad, sizeof state_bad, "%s/no_such_dir/l4_state.bui1", tmp_dir);
+    const uint8_t p1[16] = { 'B','U','I','1', 1,0,0,0, 4,0,0,0, 0x11,0x22,0x33,0x44 };
+    const uint8_t p2[16] = { 'B','U','I','1', 1,0,0,0, 4,0,0,0, 0xAA,0xBB,0xCC,0xDD };
+    setenv("RAVINE_HOT_STATE_FILE", state_ok, 1);
+    CHECK(ravine_mac_hot_put_handoff(p1, sizeof p1) == 1);
+    setenv("RAVINE_HOT_STATE_FILE", state_bad, 1);
+    CHECK(ravine_mac_hot_put_handoff(p2, sizeof p2) == 0);
+    uint8_t got[32] = { 0 };
+    CHECK(ravine_mac_hot_take_handoff(got, sizeof got) == sizeof p1);
+    CHECK(memcmp(got, p1, sizeof p1) == 0);
+    unlink(state_ok);
+
+    ravine_mac_hot_reset();
+    clear_hot_env();
+}
+
 int main(void) {
     @autoreleasepool {
         char tmpl[] = "/private/tmp/ravine-hot-test-XXXXXX";
@@ -958,6 +1074,7 @@ int main(void) {
         test_detached_windows_table();
         test_real_dylib_reload_loop_and_fallback(tmp_dir);
         test_structured_confirmation_logs(tmp_dir);
+        test_wave_c_hardening_regressions(tmp_dir);
 
         NSString *nsTmp = [NSString stringWithUTF8String:tmp_dir];
         [[NSFileManager defaultManager] removeItemAtPath:nsTmp error:nil];

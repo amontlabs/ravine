@@ -64,11 +64,11 @@
 #endif
 
 #if defined(__has_feature)
-#  if __has_feature(address_sanitizer)
+#  if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
 #    define RV_SANITIZED 1
 #  endif
 #endif
-#if !defined(RV_SANITIZED) && defined(__SANITIZE_ADDRESS__)
+#if !defined(RV_SANITIZED) && (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__))
 #  define RV_SANITIZED 1
 #endif
 #ifndef RV_SANITIZED
@@ -3923,6 +3923,281 @@ static void test_client_wrappers(void) {
 
 #undef U8
 
+static void test_wave_c_linux_regressions(int wake_r, int wake_w) {
+    /* H1: rv_linux_json_append_str and ravine_linux_preview_open reject NULL with non-zero len. */
+    {
+        char jbuf[64];
+        size_t jpos = 0;
+        CHECK(!rv_linux_json_append_str(jbuf, sizeof jbuf, &jpos, NULL, 16));
+        jpos = 0;
+        CHECK(rv_linux_json_append_str(jbuf, sizeof jbuf, &jpos, NULL, 0));
+        CHECK(jpos == 2 && strcmp(jbuf, "\"\"") == 0);
+
+        const uint8_t store[37] = "08566743-0445-81ef-bc95-87b75daf5680";
+        const uint8_t key[65] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        uint32_t ports[] = { (3000u << 16) | 49152u };
+        const char *url = "http://3000.c7.localhost:49152/";
+        CHECK(ravine_linux_preview_open(
+            77, 7, store, 36, 44444, key, 64, ports, 1, NULL, 64,
+            (const uint8_t *)url, strlen(url)) == 0);
+    }
+
+    /* H3: sigusr1_handler preserves errno even when the wake pipe is full (EAGAIN). */
+    {
+        drain_events();
+        char drain_b[256];
+        while (read(wake_r, drain_b, sizeof drain_b) > 0) {}
+
+        int wflags = fcntl(wake_w, F_GETFL);
+        CHECK(wflags >= 0);
+        if (wflags >= 0) (void)fcntl(wake_w, F_SETFL, wflags | O_NONBLOCK);
+        uint8_t fill[4096];
+        memset(fill, 0x55, sizeof fill);
+        while (write(wake_w, fill, sizeof fill) > 0) {}
+        while (write(wake_w, fill, 1) > 0) {}
+        /* Confirm wake pipe is truly full (EAGAIN). */
+        errno = 0;
+        ssize_t probe = write(wake_w, fill, 1);
+        CHECK(probe < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+        errno = ENOENT;
+        CHECK(raise(SIGUSR1) == 0);
+        int after_errno = errno;
+        CHECK(after_errno == ENOENT);
+
+        while (read(wake_r, drain_b, sizeof drain_b) > 0) {}
+        if (wflags >= 0) (void)fcntl(wake_w, F_SETFL, wflags);
+        (void)ravine_linux_service_sigusr1();
+    }
+
+    /* M2: Caller-managed install_menus(wake_fd) must write 0 spurious wake bytes during multi-event drain. */
+    {
+        drain_events();
+        char b[64];
+        while (read(wake_r, b, sizeof b) > 0) {}
+        CHECK(ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, 10));
+        CHECK(ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, 11));
+        CHECK(ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, 12));
+        CHECK(read(wake_r, b, sizeof b) == 1);
+        CHECK(next_event_is(RAVINE_LINUX_PANE_KEY, 10));
+        CHECK(next_event_is(RAVINE_LINUX_PANE_KEY, 11));
+        CHECK(next_event_is(RAVINE_LINUX_PANE_KEY, 12));
+        CHECK(next_event_is(RAVINE_LINUX_NONE, 0));
+        struct pollfd pfd = { .fd = wake_r, .events = POLLIN, .revents = 0 };
+        CHECK(poll(&pfd, 1, 0) == 0);
+    }
+
+    /* H7: content_rules blocks localhost.., *.local, 169.254.*, and skips zero guest/host ports. */
+    {
+        uint32_t ports[] = { (0u << 16) | 8080u, (3000u << 16) | 0u, 0u, (3000u << 16) | 49152u };
+        char rules[8192];
+        size_t rlen = ravine_linux_preview_content_rules(7, ports, 4, rules, sizeof rules);
+        CHECK(rlen > 0);
+        CHECK(strstr(rules, "localhost\\\\.*[:/]") != NULL);
+        CHECK(strstr(rules, "\\\\.local\\\\.*[:/]") != NULL);
+        CHECK(strstr(rules, "169\\\\.254\\\\.") != NULL);
+        CHECK(strstr(rules, "://0\\\\.c7\\\\.localhost") == NULL);
+        CHECK(strstr(rules, ":0[/?#]") == NULL);
+    }
+
+    /* H5 + L5: Fail closed on allow overflow / broken pipe; ensure_dir_private rejects 0777 dir;
+     * deep 40-level cache tree is completely removed on sweep. */
+    {
+        char dir[PATH_MAX];
+        CHECK(make_temp_dir(dir, "wavec_prev"));
+        setenv("RAVINE_DATA", dir, 1);
+
+        const uint8_t store[37] = "08566743-0445-81ef-bc95-87b75daf5680";
+        const uint8_t key[65] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        uint32_t ports[] = { (3000u << 16) | 49152u };
+        const char *url = "http://3000.c7.localhost:49152/";
+
+        char helper_sh[PATH_MAX], close_stdin_sh[PATH_MAX], closed_mark[PATH_MAX], log_file[PATH_MAX], pid_file[PATH_MAX];
+        snprintf(helper_sh, sizeof helper_sh, "%s/helper.sh", dir);
+        snprintf(close_stdin_sh, sizeof close_stdin_sh, "%s/close_stdin.sh", dir);
+        snprintf(closed_mark, sizeof closed_mark, "%s/stdin_closed", dir);
+        snprintf(log_file, sizeof log_file, "%s/helper.log", dir);
+        snprintf(pid_file, sizeof pid_file, "%s/helper.pid", dir);
+
+        char hbody[PATH_MAX * 3];
+        snprintf(hbody, sizeof hbody,
+            "#!/bin/sh\nexec '%s' --preview-helper '%s' '%s' 0\n", g_self_exe, log_file, pid_file);
+        CHECK(write_file_mode(helper_sh, hbody, 0700));
+        char csbody[PATH_MAX * 2];
+        snprintf(csbody, sizeof csbody,
+            "#!/bin/sh\nIFS= read -r _line\nexec <&-\ntouch '%s'\nsleep 30\n", closed_mark);
+        CHECK(write_file_mode(close_stdin_sh, csbody, 0700));
+
+        /* L5: Pre-existing 0777 storage dir must be rejected by ensure_dir_private. */
+        char stores_root[PATH_MAX], bad_store_dir[PATH_MAX];
+        snprintf(stores_root, sizeof stores_root, "%s/preview-stores", dir);
+        snprintf(bad_store_dir, sizeof bad_store_dir, "%s/%s", stores_root, (const char *)store);
+        CHECK(mkdir(stores_root, 0700) == 0);
+        CHECK(mkdir(bad_store_dir, 0700) == 0);
+        CHECK(chmod(bad_store_dir, 0777) == 0);
+        setenv("RAVINE_PREVIEW_BIN", helper_sh, 1);
+        CHECK(ravine_linux_preview_open(70, 7, store, 36, 49152, key, 64, ports, 1,
+            (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+        CHECK(chmod(bad_store_dir, 0700) == 0);
+
+        /* H5a: Overflowing 16 KiB content_rules on allow must fail closed and post PREVIEW_CLOSED. */
+        drain_events();
+        CHECK(ravine_linux_preview_open(71, 7, store, 36, 49152, key, 64, ports, 1,
+            (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 1);
+        CHECK(wait_for_file(pid_file, 3000));
+        uint32_t huge_ports[300];
+        for (uint32_t i = 0; i < 300; i++) huge_ports[i] = ((3000u + i) << 16) | (40000u + i);
+        ravine_linux_preview_allow(71, huge_ports, 300);
+        CHECK(ravine_linux_preview_count() == 0);
+        CHECK(next_event_is(RAVINE_LINUX_PREVIEW_CLOSED, 71));
+
+        /* H5b: Broken ctrl_fd pipe on allow fails closed and posts PREVIEW_CLOSED. */
+        setenv("RAVINE_PREVIEW_BIN", close_stdin_sh, 1);
+        drain_events();
+        unlink(closed_mark);
+        CHECK(ravine_linux_preview_open(72, 7, store, 36, 49152, key, 64, ports, 1,
+            (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 1);
+        CHECK(wait_for_file(closed_mark, 3000));
+        ravine_linux_preview_allow(72, ports, 1);
+        CHECK(ravine_linux_preview_count() == 0);
+        CHECK(next_event_is(RAVINE_LINUX_PREVIEW_CLOSED, 72));
+
+        /* H5c: Broken ctrl_fd pipe on navigate fails closed, returns 0, and posts PREVIEW_CLOSED. */
+        drain_events();
+        unlink(closed_mark);
+        CHECK(ravine_linux_preview_open(73, 7, store, 36, 49152, key, 64, ports, 1,
+            (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 1);
+        CHECK(wait_for_file(closed_mark, 3000));
+        CHECK(ravine_linux_preview_open(73, 7, store, 36, 49152, key, 64, ports, 1,
+            (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+        CHECK(ravine_linux_preview_count() == 0);
+        CHECK(next_event_is(RAVINE_LINUX_PREVIEW_CLOSED, 73));
+
+        /* L5: 40-level nested directory tree inside an unkept store is completely swept. */
+        char deep_dir[PATH_MAX];
+        snprintf(deep_dir, sizeof deep_dir, "%s/00000000-0000-8000-8000-000000000040", stores_root);
+        CHECK(mkdir(deep_dir, 0700) == 0);
+        char cur[PATH_MAX];
+        snprintf(cur, sizeof cur, "%s", deep_dir);
+        for (int depth = 0; depth < 40; depth++) {
+            size_t cl = strlen(cur);
+            snprintf(cur + cl, sizeof cur - cl, "/d");
+            CHECK(mkdir(cur, 0700) == 0);
+        }
+        char leaf[PATH_MAX];
+        snprintf(leaf, sizeof leaf, "%s/f", cur);
+        CHECK(write_file_mode(leaf, "x", 0600));
+        ravine_linux_preview_sweep(NULL, 0);
+        CHECK(access(deep_dir, F_OK) != 0);
+
+        unsetenv("RAVINE_PREVIEW_BIN");
+        unsetenv("RAVINE_DATA");
+        rm_rf(dir);
+    }
+
+    /* M11: trim_utf8_prefix strips stray trailing continuation bytes at the 127-byte menu name cap. */
+    {
+        uint64_t ids[2] = { 101, 102 };
+        uint8_t names[300];
+        size_t pos = 0;
+        /* Name 1: 122 'a' + 4-byte emoji (126) + stray 0x80 (127) + "XYZ" -> must trim to 126 (valid UTF-8). */
+        memset(names + pos, 'a', 122); pos += 122;
+        names[pos++] = 0xF0; names[pos++] = 0x9F; names[pos++] = 0x98; names[pos++] = 0x80;
+        names[pos++] = 0x80; names[pos++] = 'X'; names[pos++] = 'Y'; names[pos++] = '\n';
+        /* Name 2: 123 'b' + four stray 0x80 (127) + "Z" -> must trim to 123 (valid UTF-8). */
+        memset(names + pos, 'b', 123); pos += 123;
+        names[pos++] = 0x80; names[pos++] = 0x80; names[pos++] = 0x80; names[pos++] = 0x80;
+        names[pos++] = 'Z';
+
+        ravine_linux_set_menus(ids, 2, names, pos, 0);
+        RavineLinuxMenuItem items[2];
+        CHECK(ravine_linux_get_menus(items, 2, NULL) == 2);
+        CHECK(strlen(items[0].name) == 126 && is_valid_utf8_bytes((const uint8_t *)items[0].name, strlen(items[0].name)));
+        CHECK(strlen(items[1].name) == 123 && is_valid_utf8_bytes((const uint8_t *)items[1].name, strlen(items[1].name)));
+        ravine_linux_set_menus(NULL, 0, NULL, 0, 0);
+    }
+
+    /* M12: Stale prefs.conf.tmp.<pid> does not lock out save_prefs, and CRLF prefs.conf parses cleanly. */
+    {
+        char cfg[PATH_MAX], rdir[PATH_MAX], stale[PATH_MAX], prefs[PATH_MAX];
+        CHECK(make_temp_dir(cfg, "wavec_prefs"));
+        snprintf(rdir, sizeof rdir, "%s/ravine", cfg);
+        snprintf(prefs, sizeof prefs, "%s/prefs.conf", rdir);
+        snprintf(stale, sizeof stale, "%s/prefs.conf.tmp.%ld", rdir, (long)getpid());
+        CHECK(mkdir(rdir, 0700) == 0);
+        CHECK(write_file_mode(stale, "stale", 0600));
+        setenv("XDG_CONFIG_HOME", cfg, 1);
+
+        ravine_linux_keep_quit_choice(1);
+        char *saved = read_entire_file(prefs, NULL);
+        CHECK(saved != NULL && strstr(saved, "quit_behavior=keep_running") != NULL);
+        free(saved);
+
+        /* CRLF prefs.conf read by a fresh child process via history_in_fresh_process. */
+        CHECK(write_file_mode(prefs,
+            "appearance=light\r\nquit_behavior=stop_computers\r\nhistory_height=290\r\nhistory_auto=false\r\n", 0600));
+        CHECK(history_in_fresh_process("-", "290"));
+        unsetenv("XDG_CONFIG_HOME");
+        rm_rf(cfg);
+    }
+
+    /* L6: Linux SIGUSR1 JSON includes connected, waiting, computers, materials. */
+    {
+        char dir[PATH_MAX], trace_file[PATH_MAX];
+        CHECK(make_temp_dir(dir, "wavec_usr1"));
+        snprintf(trace_file, sizeof trace_file, "%s/trace.jsonl", dir);
+        setenv("RAVINE_TRACE", "full", 1);
+        setenv("RAVINE_TRACE_FILE", trace_file, 1);
+        const uint64_t cids[2] = { 1, 2 };
+        const char *cnames = "alpha-box\nbeta-box";
+        ravine_linux_set_menus(cids, 2, (const uint8_t *)cnames, strlen(cnames), 0);
+        ravine_linux_set_status_item(3, true);
+        rv_linux_sleep_ms(1050);
+        trigger_sigusr1();
+        char *txt = read_entire_file(trace_file, NULL);
+        CHECK(txt != NULL);
+        if (txt) {
+            CHECK(strstr(txt, "\"computers\":[\"alpha-box\",\"beta-box\"]") != NULL);
+            CHECK(strstr(txt, "\"connected\":true") != NULL);
+            CHECK(strstr(txt, "\"materials\":\"wgsl\"") != NULL);
+            CHECK(strstr(txt, "\"waiting\":3") != NULL);
+            free(txt);
+        }
+        ravine_linux_set_menus(NULL, 0, NULL, 0, 0);
+        ravine_linux_set_status_item(0, false);
+        unsetenv("RAVINE_TRACE");
+        unsetenv("RAVINE_TRACE_FILE");
+        rm_rf(dir);
+    }
+
+#if defined(__linux__) && defined(MADV_WIPEONFORK)
+    /* M1: Linux secret mmap pages are wiped on fork() via MADV_WIPEONFORK. */
+    {
+        const uint8_t sec[] = "super-secret-wipe-on-fork-token";
+        ravine_linux_secret_show(99, 0, 0, 200, 28, true);
+        CHECK(ravine_linux_secret_insert(99, sec, sizeof(sec) - 1u));
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            uint8_t got[64];
+            memset(got, 0x5A, sizeof got);
+            uint64_t glen = 0;
+            uint32_t ok = ravine_linux_secret_take(99, got, sizeof got, &glen);
+            /* Under MADV_WIPEONFORK, the mmap page is zero-filled in the child, so got must NOT contain sec! */
+            bool wiped = (ok == 1u && glen == sizeof(sec) - 1u && memcmp(got, sec, sizeof(sec) - 1u) != 0);
+            for (size_t i = 0; wiped && i < glen; i++) {
+                if (got[i] != 0) wiped = false;
+            }
+            _exit(wiped ? 0 : 1);
+        }
+        int st = 0;
+        while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+        ravine_linux_secret_hide(99);
+    }
+#endif
+}
+
 static void test_open_events(void) {
     int32_t fd = ravine_host_open_events();
     CHECK(fd >= 0 && ravine_linux_open_events() == fd);
@@ -3997,6 +4272,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_unconnected_engine());
     RUN_TEST(test_client_wrappers());
     RUN_TEST(test_history_height());
+    RUN_TEST(test_wave_c_linux_regressions(wake[0], wake[1]));
     RUN_TEST(test_open_events());
     RUN_TEST(test_preview_exit_wakes(ravine_linux_open_events()));
 

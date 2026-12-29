@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +43,7 @@ uint64_t rv_linux_mono_ns(void);
 uint64_t rv_linux_awake_ms(void);
 bool     rv_linux_write_nosigpipe(int fd, const uint8_t *buf, size_t len);
 bool     rv_linux_write_nosigpipe_timed(int fd, const uint8_t *buf, size_t len, int timeout_ms);
+bool     rv_linux_pgrp_has_live_members(pid_t pgid, pid_t zombie_leader);
 
 /* JSON string escaping into a bounded buffer. Returns false on overflow. */
 bool     rv_linux_json_append_str(char *buf, size_t cap, size_t *pos, const char *s, size_t len);

@@ -69,6 +69,9 @@ static bool slot_alloc_buffer(SecretSlot *s) {
 #if defined(__linux__) && defined(MADV_DONTDUMP)
     (void)madvise(mem, cap, MADV_DONTDUMP);
 #endif
+#if defined(__linux__) && defined(MADV_WIPEONFORK)
+    (void)madvise(mem, cap, MADV_WIPEONFORK);
+#endif
     s->locked = (mlock(mem, cap) == 0);
     s->buf = (uint8_t *)mem;
     s->buf_cap = cap;
@@ -203,9 +206,16 @@ static bool sanitize_secret_slice(
 }
 
 void ravine_linux_secret_show(uint64_t host, float x, float y, float w, float h, bool dark) {
+    bool is_new = (find_slot(host) == NULL);
     SecretSlot *s = find_or_create_slot(host);
     if (!s) return;
-    if (!slot_alloc_buffer(s)) return;
+    if (!slot_alloc_buffer(s)) {
+        if (is_new) {
+            s->in_use = false;
+            s->host = 0;
+        }
+        return;
+    }
     s->x = x;
     s->y = y;
     s->w = w;

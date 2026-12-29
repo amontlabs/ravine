@@ -9,6 +9,7 @@
 #import <CoreServices/CoreServices.h>
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
@@ -17,10 +18,13 @@
 #include <os/lock.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 // MARK: Events
 
@@ -242,8 +246,13 @@ uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
     "struct Slab { float2 p, h; float r, aa, d, cov, clip; };\n" \
     "static Slab slab_of(float4 pos, device const QuadInst &q, constant FrameUniforms &u,\n" \
     "                    device const ClipRect *clips, float2 target_px) {\n" \
+    "  Slab s;\n" \
+    "  if (!(q.rect.z > 0.0f && q.rect.w > 0.0f)) {\n" \
+    "    s.p = float2(0.0f); s.h = float2(0.0f); s.r = 0.0f; s.aa = 1.0f; s.d = 1.0f; s.cov = 0.0f; s.clip = 0.0f;\n" \
+    "    return s;\n" \
+    "  }\n" \
     "  float2 pt = frag_pt(pos, u.viewport_pt, target_px, u.scale), end = q.rect.xy + q.rect.zw;\n" \
-    "  Slab s; s.aa = 0.5f / max(u.scale, 1.0f); s.clip = clip_of(q, clips, pt, s.aa);\n" \
+    "  s.aa = 0.5f / max(u.scale, 1.0f); s.clip = clip_of(q, clips, pt, s.aa);\n" \
     "  s.h = q.rect.zw * 0.5f; s.p = pt - (q.rect.xy + s.h); s.r = max(float(q.radii.x), 0.0f);\n" \
     "  s.d = sdf_rrect(s.p, s.h, s.r, false);\n" \
     "  s.cov = s.r > 0.01f ? cover(s.d, s.aa) : float(all(pt >= q.rect.xy) && all(pt < end));\n" \
@@ -258,10 +267,11 @@ static const char MAT_ALL[] =
     RV_MAT_COMMON RV_MAT_SLAB
     "static float3 rv_lin_to_srgb(float3 c) {\n"
     "  c = clamp(c, 0.0f, 1.0f);\n"
-    "  return select(1.055f * pow(c, 1 / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);\n"
+    "  return select(1.055f * pow(max(c, 0.0031308f), 1.0f / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);\n"
     "}\n"
     "static float3 rv_srgb_to_lin(float3 c) {\n"
-    "  return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);\n"
+    "  c = clamp(c, 0.0f, 1.0f);\n"
+    "  return select(pow(max(c + 0.055f, 0.09545f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);\n"
     "}\n"
     "fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
@@ -286,7 +296,7 @@ static const char MAT_ALL[] =
     "                           constant float2 &target_px [[buffer(4)]]) {\n"
     "  device const QuadInst &q = qs[in.iid]; float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
     "  float w = q.rect.z, y = q.rect.y + q.rect.w - pt.y;\n"
-    "  if (w <= 0 || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1 || y > q.rect.w) discard_fragment();\n"
+    "  if (!(w > 0.0f && q.rect.w > 0.0f) || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1 || y > q.rect.w) discard_fragment();\n"
     "  float aa = 0.5f / max(u.scale, 1.0f), clip = clip_of(q, clips, pt, aa);\n"
     "  float h0 = float(q.radii.x), h1 = float(q.border.x), h = mix(h0, h1, (pt.x - q.rect.x) / w), m = (h1 - h0) / w;\n"
     "  if (clip <= 0.0005f || h < 0.05f) discard_fragment();\n"
@@ -369,7 +379,7 @@ static NSMenu *g_go;
 static NSStatusItem *g_status;
 static __weak NSWindow *g_main, *g_deck, *g_status_click_window;
 static NSHashTable<NSWindow *> *g_closed_decks;
-static char kAppearanceKVO, kDeckVisibleKVO;
+static char kAppearanceKVO, kDeckGuardKey;
 static NSMutableArray<NSValue *> *g_quits;
 // Blood posts it for its window: AppKit tells only the window's delegate.
 static NSNotificationName const FULL_SCREEN_FAILED = @"BloodUiWindowDidFailToEnterFullScreenNotification";
@@ -393,8 +403,6 @@ static void watch_clicks(void);
 - (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context == &kAppearanceKVO) {
         push_appearance();
-    } else if (context == &kDeckVisibleKVO) {
-        watch_clicks();
     } else {
         [super observeValueForKeyPath:path ofObject:object change:change context:context];
     }
@@ -921,18 +929,65 @@ static void watch_clicks(void) {
     if (others) [monitors addObject:others];
 }
 
+// Attached to the currently tracked deck window so that even if a deck deallocates without
+// NSWindowWillCloseNotification, NSEvent monitors are cleaned up with zero KVO dealloc hazard.
+@interface RavineDeckDeallocGuard : NSObject {
+@public
+    bool _armed;
+}
+@end
+
+@implementation RavineDeckDeallocGuard
+- (void)dealloc {
+    if (!_armed) return;
+    if (NSThread.isMainThread) {
+        watch_clicks();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ watch_clicks(); });
+    }
+}
+@end
+
+static void install_deck_order_hooks_once(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method order_m = class_getInstanceMethod(NSWindow.class, @selector(orderWindow:relativeTo:));
+        if (order_m) {
+            void (*orig_order)(id, SEL, NSWindowOrderingMode, NSInteger) =
+                (void (*)(id, SEL, NSWindowOrderingMode, NSInteger))method_getImplementation(order_m);
+            method_setImplementation(order_m, imp_implementationWithBlock(^(id self, NSWindowOrderingMode place, NSInteger other) {
+                orig_order(self, @selector(orderWindow:relativeTo:), place, other);
+                if (self == g_deck) watch_clicks();
+            }));
+        }
+        Method front_m = class_getInstanceMethod(NSWindow.class, @selector(orderFrontRegardless));
+        if (front_m) {
+            void (*orig_front)(id, SEL) = (void (*)(id, SEL))method_getImplementation(front_m);
+            method_setImplementation(front_m, imp_implementationWithBlock(^(id self) {
+                orig_front(self, @selector(orderFrontRegardless));
+                if (self == g_deck) watch_clicks();
+            }));
+        }
+    });
+}
+
 // Follows whether `window` is on screen until it closes, in the place of the deck that was followed before.
 static void follow_deck(NSWindow *window) {
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     NSWindow *before = g_deck;
     if (before) {
-        [before removeObserver:shim() forKeyPath:@"visible" context:&kDeckVisibleKVO];
+        RavineDeckDeallocGuard *old_guard = objc_getAssociatedObject(before, &kDeckGuardKey);
+        if (old_guard) old_guard->_armed = false;
+        objc_setAssociatedObject(before, &kDeckGuardKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [center removeObserver:shim() name:NSWindowWillCloseNotification object:before];
         [center removeObserver:shim() name:NSApplicationWillHideNotification object:NSApp];
     }
     g_deck = window;
     if (window) {
-        [window addObserver:shim() forKeyPath:@"visible" options:0 context:&kDeckVisibleKVO];
+        install_deck_order_hooks_once();
+        RavineDeckDeallocGuard *guard = [RavineDeckDeallocGuard new];
+        guard->_armed = true;
+        objc_setAssociatedObject(window, &kDeckGuardKey, guard, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [center addObserver:shim() selector:@selector(deckCloses:) name:NSWindowWillCloseNotification object:window];
         [center addObserver:shim() selector:@selector(appWillHide:) name:NSApplicationWillHideNotification object:NSApp];
     }
@@ -979,6 +1034,7 @@ int64_t ravine_mac_clock(int64_t *utc_offset_s) {
 
 uint32_t ravine_mac_key_char(uint32_t code) {
     @autoreleasepool {
+        if (code > 0xFFFFu) return 0;
         CGEventRef press = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)code, true);
         if (!press) return 0;
         CGEventSetFlags(press, 0);
@@ -1108,8 +1164,12 @@ uint32_t ravine_mac_start_engine(const uint8_t *data_dir, size_t data_dir_len) {
         RavineBuf out = { 0 };
         NSDictionary *plan = rv_answer(ravine_launcher_resolve(rv_str(config), &out), &out)[@"plan"];
         if (![plan isKindOfClass:NSDictionary.class]) return 0;
+        id plan_exe = plan[@"executable"];
+        id plan_args = plan[@"arguments"];
+        if (![plan_exe isKindOfClass:NSString.class] || ![plan_args isKindOfClass:NSArray.class]) return 0;
 
-        NSData *command NS_VALID_UNTIL_END_OF_SCOPE = rv_json(@{ @"executable": plan[@"executable"], @"arguments": plan[@"arguments"] });
+        NSData *command NS_VALID_UNTIL_END_OF_SCOPE = rv_json(@{ @"executable": plan_exe, @"arguments": plan_args });
+        if (!command) return 0;
         id plan_log = plan[@"log_path"];
         NSData *errors NS_VALID_UNTIL_END_OF_SCOPE = [plan_log isKindOfClass:NSString.class] ? [(NSString *)plan_log dataUsingEncoding:NSUTF8StringEncoding] : nil;
         NSData *given NS_VALID_UNTIL_END_OF_SCOPE = rv_json(environment);
@@ -1286,11 +1346,16 @@ static NSData *timed_out_text(int limit_ms, Tail *tail) {
 
 typedef enum { RECIPE_ENDED, RECIPE_TIMED_OUT, RECIPE_STOPPED, RECIPE_NOT_STARTED } RecipeEnd;
 
-// Whether the child `pid` has ended, which it may have before NSTask hears of it.
-static bool has_exited(pid_t pid) {
+enum { RECIPE_POLL_SLICE_MS = 25 };
+
+// Non-destructive check whether child `pid` has exited, keeping it as a zombie (WNOWAIT) so its
+// PID/PGID cannot be reused while the process group is still being swept.
+static bool has_exited_info(pid_t pid, siginfo_t *out_info, bool *out_lost) {
     siginfo_t info = { 0 };
-    int answer = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
-    return answer == 0 ? info.si_pid == pid : errno == ECHILD;
+    int rc = waitid(P_PID, (id_t)pid, &info, WEXITED | WNOHANG | WNOWAIT);
+    if (out_info) *out_info = info;
+    if (out_lost) *out_lost = (rc < 0 && errno == ECHILD);
+    return rc == 0 ? (info.si_pid == pid) : (errno == ECHILD);
 }
 
 static bool recipe_stop_pending(void) {
@@ -1300,67 +1365,136 @@ static bool recipe_stop_pending(void) {
     return stop;
 }
 
-// Runs `task` until it ends, is asked to stop by ravine_mac_stop_recipe, or `limit_ms` passes and it is stopped,
-// with the end of what it prints in `tail`. A program that `task` leaves behind may hold its output open for ever,
-// so its own end is waited for beside that of the output, on a pipe that the terminationHandler writes '\1' to and
-// ravine_mac_stop_recipe writes '\2' to (zero extra FDs, immediate wakeup, all process-group signals owned here).
-// NSTask has it lead a process group of its own: when it is stopped, so is what it started and left in that group.
-static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **error) {
-    NSPipe *output NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
-    NSPipe *ended NS_VALID_UNTIL_END_OF_SCOPE = [NSPipe pipe];
-    // With no descriptor left to open there is no pipe, and the descriptor of none is 0, this program's standard input.
-    if (!output || !ended) {
-        [output.fileHandleForReading closeAndReturnError:nil];
-        [output.fileHandleForWriting closeAndReturnError:nil];
-        [ended.fileHandleForReading closeAndReturnError:nil];
-        [ended.fileHandleForWriting closeAndReturnError:nil];
+static void close_fd_if_open(int *fd) {
+    if (fd && *fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static bool make_pipe_cloexec(int fds[2]) {
+    fds[0] = -1;
+    fds[1] = -1;
+    if (pipe(fds) != 0) {
+        fds[0] = -1;
+        fds[1] = -1;
+        return false;
+    }
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+        close_fd_if_open(&fds[0]);
+        close_fd_if_open(&fds[1]);
+        return false;
+    }
+    return true;
+}
+
+static void set_nonblocking_nosigpipe(int fd, bool nosigpipe) {
+    int flags = fcntl(fd, F_GETFL);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (nosigpipe) (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+}
+
+// Runs `exe` with `argv` via posix_spawn in its own process group (pgid == child pid) until it ends,
+// is asked to stop by ravine_mac_stop_recipe, or `limit_ms` passes and the full process group is stopped.
+// Holds the leader unwaited-for (waitid WNOWAIT) throughout the -pid signal sweep so PID reuse can never
+// target an unrelated process group, reaping with waitpid(pid, &wstatus, 0) only at the very end.
+static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, Tail *tail, int *out_wstatus) {
+    int out_pipe[2] = { -1, -1 };
+    int stop_pipe[2] = { -1, -1 };
+    *out_wstatus = 0;
+
+    if (!make_pipe_cloexec(out_pipe) || !make_pipe_cloexec(stop_pipe)) {
+        close_fd_if_open(&out_pipe[0]);
+        close_fd_if_open(&out_pipe[1]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
         return RECIPE_NOT_STARTED;
     }
     if (recipe_stop_pending()) {
-        [output.fileHandleForReading closeAndReturnError:nil];
-        [output.fileHandleForWriting closeAndReturnError:nil];
-        [ended.fileHandleForReading closeAndReturnError:nil];
-        [ended.fileHandleForWriting closeAndReturnError:nil];
+        close_fd_if_open(&out_pipe[0]);
+        close_fd_if_open(&out_pipe[1]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
         return RECIPE_STOPPED;
     }
-    int wake_w = ended.fileHandleForWriting.fileDescriptor;
-    int wflags = fcntl(wake_w, F_GETFL);
-    if (wflags >= 0) (void)fcntl(wake_w, F_SETFL, wflags | O_NONBLOCK);
-    (void)fcntl(wake_w, F_SETNOSIGPIPE, 1);
-    int wake_r = ended.fileHandleForReading.fileDescriptor;
-    int rflags = fcntl(wake_r, F_GETFL);
-    if (rflags >= 0) (void)fcntl(wake_r, F_SETFL, rflags | O_NONBLOCK);
 
-    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
-    task.standardOutput = output;
-    task.standardError = output;
-    // It holds both ends of the pipe, so that a write that comes after this returned has a reader.
-    __block bool exited_zero = false;
-    task.terminationHandler = ^(NSTask *one) {
-        bool zero = one.terminationReason == NSTaskTerminationReasonExit && one.terminationStatus == 0;
-        os_unfair_lock_lock(&g_lock);
-        exited_zero = zero;
-        os_unfair_lock_unlock(&g_lock);
-        while (write(ended.fileHandleForWriting.fileDescriptor, "\1", 1) < 0 && errno == EINTR) {}
-    };
-    bool started = [task launchAndReturnError:error];
-    [output.fileHandleForWriting closeAndReturnError:nil];
-    if (!started) {
-        task.terminationHandler = nil;
-        [output.fileHandleForReading closeAndReturnError:nil];
-        [ended.fileHandleForReading closeAndReturnError:nil];
-        [ended.fileHandleForWriting closeAndReturnError:nil];
+    set_nonblocking_nosigpipe(out_pipe[0], false);
+    set_nonblocking_nosigpipe(stop_pipe[0], false);
+    set_nonblocking_nosigpipe(stop_pipe[1], true);
+
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t actions;
+    if (posix_spawnattr_init(&attr) != 0) {
+        close_fd_if_open(&out_pipe[0]);
+        close_fd_if_open(&out_pipe[1]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
+        return RECIPE_NOT_STARTED;
+    }
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        posix_spawnattr_destroy(&attr);
+        close_fd_if_open(&out_pipe[0]);
+        close_fd_if_open(&out_pipe[1]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
         return RECIPE_NOT_STARTED;
     }
 
-    pid_t pid = task.processIdentifier;
+    sigset_t empty_mask, def_sigs;
+    sigemptyset(&empty_mask);
+    sigemptyset(&def_sigs);
+    sigaddset(&def_sigs, SIGUSR1);
+    sigaddset(&def_sigs, SIGPIPE);
+    sigaddset(&def_sigs, SIGTERM);
+    sigaddset(&def_sigs, SIGINT);
+
+    bool cfg_ok = posix_spawnattr_setflags(&attr,
+                      (short)(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)) == 0
+               && posix_spawnattr_setpgroup(&attr, 0) == 0
+               && posix_spawnattr_setsigmask(&attr, &empty_mask) == 0
+               && posix_spawnattr_setsigdefault(&attr, &def_sigs) == 0
+               && posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0
+               && posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO) == 0
+               && posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDERR_FILENO) == 0;
+
+    pid_t pid = -1;
+    int spawn_rc = cfg_ok ? posix_spawn(&pid, exe, &actions, &attr, argv, environ) : EINVAL;
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    close_fd_if_open(&out_pipe[1]);
+
+    if (spawn_rc != 0 || pid <= 0) {
+        close_fd_if_open(&out_pipe[0]);
+        close_fd_if_open(&stop_pipe[0]);
+        close_fd_if_open(&stop_pipe[1]);
+        return RECIPE_NOT_STARTED;
+    }
+
     int stop_ms = limit_ms < RECIPE_STOP_MS ? limit_ms : RECIPE_STOP_MS;
     uint64_t deadline = awake_ms() + (uint64_t)limit_ms, kill_at = 0;
     enum { RUNNING, ASKED_TO_END, KILLED } stage = RUNNING;
-    bool has_ended = false, ended_before_stop = false, is_ending = false, stopped_by_app = false, timed_out = false;
+    bool has_ended = false, ended_before_stop = false, leader_exit_zero = false;
+    bool is_ending = false, stopped_by_app = false, timed_out = false, child_lost = false;
+
+    // Watch child exit via libdispatch's shared kqueue (0 extra FDs, does NOT reap pid).
+    // Writes '\1' to stop_pipe[1] so poll() wakes immediately on exit without polling slices.
+    int stop_w_fd = stop_pipe[1];
+    dispatch_semaphore_t proc_cancelled = dispatch_semaphore_create(0);
+    dispatch_source_t proc_src = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT,
+        dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    if (proc_src) {
+        dispatch_source_set_event_handler(proc_src, ^{
+            while (write(stop_w_fd, "\1", 1) < 0 && errno == EINTR) {}
+        });
+        dispatch_source_set_cancel_handler(proc_src, ^{
+            dispatch_semaphore_signal(proc_cancelled);
+        });
+        dispatch_resume(proc_src);
+    }
 
     os_unfair_lock_lock(&g_lock);
-    g_recipe_wake_fd = wake_w;
+    g_recipe_wake_fd = stop_pipe[1];
     bool early_stop = g_recipe_stop_requested;
     os_unfair_lock_unlock(&g_lock);
     if (early_stop) {
@@ -1369,104 +1503,206 @@ static RecipeEnd run_bounded(NSTask *task, int limit_ms, Tail *tail, NSError **e
         stage = ASKED_TO_END;
         kill_at = now + (uint64_t)stop_ms;
         deadline = kill_at;
-        kill(-pid, SIGTERM);
+        (void)kill(-pid, SIGTERM);
     }
 
-    struct pollfd on[2] = {
-        { .fd = output.fileHandleForReading.fileDescriptor, .events = POLLIN },
-        { .fd = wake_r, .events = POLLIN },
-    };
-    while (!has_ended || (on[0].fd >= 0 && stage == RUNNING)) {
+    // Check once before polling in case child exited before DISPATCH_PROC_EXIT attached.
+    {
+        siginfo_t si = { 0 };
+        if (has_exited_info(pid, &si, &child_lost)) {
+            has_ended = true;
+            leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+            if (stage == RUNNING) {
+                ended_before_stop = true;
+                deadline = awake_ms() + RECIPE_DRAIN_MS;
+            }
+        }
+    }
+
+    while (!has_ended || (out_pipe[0] >= 0 && stage == RUNNING)) {
+        if (!has_ended && !proc_src) {
+            siginfo_t si = { 0 };
+            if (has_exited_info(pid, &si, &child_lost)) {
+                has_ended = true;
+                leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+                if (stage == RUNNING) {
+                    ended_before_stop = true;
+                    deadline = awake_ms() + RECIPE_DRAIN_MS;
+                }
+                if (out_pipe[0] < 0 || stage != RUNNING) break;
+            }
+        }
+
         uint64_t now = awake_ms();
         if (stage == RUNNING && recipe_stop_pending()) {
             stopped_by_app = true;
             stage = ASKED_TO_END;
             kill_at = now + (uint64_t)stop_ms;
             deadline = kill_at;
-            kill(-pid, SIGTERM);
+            (void)kill(-pid, SIGTERM);
             continue;
         }
         if (now >= deadline) {
             if (has_ended || stage == KILLED) break;
-            // One that ends as its time runs out is not stopped. Its end is heard of a moment after it, and its output
-            // closes a moment before.
+            // One that ends as its time runs out is not stopped: its output closes a moment before its exit.
             if (stage == RUNNING && !is_ending) {
-                bool is_gone = has_exited(pid);
-                is_ending = is_gone || on[0].fd < 0;
-                deadline = now + (uint64_t)(is_gone ? stop_ms : RECIPE_DRAIN_MS);
+                siginfo_t si = { 0 };
+                bool is_gone = has_exited_info(pid, &si, &child_lost);
+                if (is_gone) {
+                    has_ended = true;
+                    leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+                    ended_before_stop = true;
+                    deadline = now + RECIPE_DRAIN_MS;
+                    is_ending = true;
+                    continue;
+                }
+                is_ending = out_pipe[0] < 0;
+                deadline = now + RECIPE_DRAIN_MS;
                 if (is_ending) continue;
             }
             if (stage == RUNNING) {
                 timed_out = true;
-                [task terminate];
+                (void)kill(-pid, SIGTERM);
                 kill_at = now + (uint64_t)stop_ms;
+                stage = ASKED_TO_END;
+                deadline = kill_at;
             } else {
-                kill(-pid, SIGKILL);
+                (void)kill(-pid, SIGKILL);
                 kill_at = now;
+                stage = KILLED;
+                deadline = now + (uint64_t)stop_ms;
             }
-            stage++;
-            deadline = now + (uint64_t)stop_ms;
             continue;
         }
+
         uint64_t left = deadline - now;
         int wait_ms = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
-        if (poll(on, 2, wait_ms) <= 0) continue;
-        if (on[0].fd >= 0 && on[0].revents) {
-            uint8_t chunk[RECIPE_ERROR_CAP];
-            ssize_t n = read(on[0].fd, chunk, sizeof chunk);
-            if (n > 0) tail_add(tail, chunk, (size_t)n);
-            else if (n == 0 || errno != EINTR) on[0].fd = -1;
+        if (!proc_src && wait_ms > RECIPE_POLL_SLICE_MS) wait_ms = RECIPE_POLL_SLICE_MS;
+        if (wait_ms < 1) wait_ms = 1;
+
+        struct pollfd on[2];
+        nfds_t nfds = 0;
+        int out_idx = -1;
+        int stop_idx = (int)nfds;
+        on[nfds++] = (struct pollfd){ .fd = stop_pipe[0], .events = POLLIN, .revents = 0 };
+        if (out_pipe[0] >= 0) {
+            out_idx = (int)nfds;
+            on[nfds++] = (struct pollfd){ .fd = out_pipe[0], .events = POLLIN, .revents = 0 };
         }
-        if (on[1].fd >= 0 && on[1].revents) {
-            uint8_t sigs[16];
-            ssize_t n = read(on[1].fd, sigs, sizeof sigs);
+        if (poll(on, nfds, wait_ms) <= 0) continue;
+
+        if (out_idx >= 0 && on[out_idx].revents != 0) {
+            uint8_t chunk[RECIPE_ERROR_CAP];
+            ssize_t n = read(out_pipe[0], chunk, sizeof chunk);
+            if (n > 0) tail_add(tail, chunk, (size_t)n);
+            else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) close_fd_if_open(&out_pipe[0]);
+        }
+        if (on[stop_idx].revents != 0) {
+            uint8_t woke[16];
+            ssize_t n = read(stop_pipe[0], woke, sizeof woke);
             if (n > 0) {
                 for (ssize_t i = 0; i < n; i++) {
-                    if (sigs[i] == 1 && !has_ended) {
-                        has_ended = true;
-                        if (stage == RUNNING) {
-                            ended_before_stop = true;
-                            deadline = awake_ms() + RECIPE_DRAIN_MS;
+                    if (woke[i] == 1 && !has_ended) {
+                        siginfo_t si = { 0 };
+                        if (has_exited_info(pid, &si, &child_lost)) {
+                            has_ended = true;
+                            leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+                            if (stage == RUNNING) {
+                                ended_before_stop = true;
+                                deadline = awake_ms() + RECIPE_DRAIN_MS;
+                            }
                         }
                     }
                 }
-            } else if (n == 0 || (errno != EINTR && errno != EAGAIN)) {
-                on[1].fd = -1;
             }
         }
     }
+
+    // Drain any buffered final output flushed right before exit or SIGTERM.
+    if (out_pipe[0] >= 0) {
+        for (int tries = 0; tries < 64; tries++) {
+            uint8_t chunk[RECIPE_ERROR_CAP];
+            ssize_t n = read(out_pipe[0], chunk, sizeof chunk);
+            if (n > 0) tail_add(tail, chunk, (size_t)n);
+            else if (n < 0 && errno == EINTR) continue;
+            else break;
+        }
+    }
+    close_fd_if_open(&out_pipe[0]);
+
     os_unfair_lock_lock(&g_lock);
-    if (g_recipe_wake_fd == wake_w) g_recipe_wake_fd = -1;
-    bool natural_exit_zero = ended_before_stop && exited_zero;
+    if (g_recipe_wake_fd == stop_pipe[1]) g_recipe_wake_fd = -1;
     bool stop_was_asked = g_recipe_stop_requested;
     os_unfair_lock_unlock(&g_lock);
-    [output.fileHandleForReading closeAndReturnError:nil];
+    if (proc_src) {
+        dispatch_source_cancel(proc_src);
+        dispatch_semaphore_wait(proc_cancelled, DISPATCH_TIME_FOREVER);
+    }
+    close_fd_if_open(&stop_pipe[0]);
+    close_fd_if_open(&stop_pipe[1]);
 
+    if (!has_ended) {
+        siginfo_t si = { 0 };
+        if (has_exited_info(pid, &si, &child_lost)) {
+            has_ended = true;
+            leader_exit_zero = !child_lost && si.si_code == CLD_EXITED && si.si_status == 0;
+            if (stage == RUNNING) ended_before_stop = true;
+        }
+    }
+    bool natural_exit_zero = ended_before_stop && leader_exit_zero;
     // If a stop arrived in the same poll batch as leader exit and the recipe did not naturally exit 0, still sweep the group.
     if (stage == RUNNING && stop_was_asked && !natural_exit_zero) {
         stopped_by_app = true;
         stage = ASKED_TO_END;
         kill_at = awake_ms() + (uint64_t)stop_ms;
     }
+
+    int wstatus = 0;
     if (stage == RUNNING) {
-        if (has_ended) [task waitUntilExit];
+        if (!child_lost) {
+            while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+        }
+        *out_wstatus = wstatus;
         return RECIPE_ENDED;
     }
 
+    // Leader is still unwaited-for (running or zombie), pinning PGID == pid against PID reuse.
     // Re-signal the group once before the grace loop so a child forked concurrently with the first SIGTERM
     // does not sit through the entire stop grace; then repeat SIGKILL briefly for fork-racing survivors.
-    kill(-pid, SIGTERM);
-    uint64_t kill_end = 0;
-    while (kill(-pid, 0) == 0) {
-        uint64_t now = awake_ms();
-        if (now >= kill_at) {
-            kill(-pid, SIGKILL);
-            if (kill_end == 0) kill_end = now + RECIPE_DRAIN_MS;
-            else if (now >= kill_end) break;
+    if (!child_lost) {
+        (void)kill(-pid, SIGTERM);
+        uint64_t kill_end = 0;
+        for (;;) {
+            if (!has_ended && has_exited_info(pid, NULL, &child_lost)) {
+                has_ended = true;
+                if (child_lost) break;
+            }
+            // On macOS (XNU), kill(-pid, 0) returns 0 while any live member remains in group `pid`,
+            // and returns -1 (EPERM/ESRCH) once only the unreaped zombie leader remains.
+            if (has_ended && kill(-pid, 0) != 0) break;
+
+            uint64_t now = awake_ms();
+            if (now >= kill_at) {
+                (void)kill(-pid, SIGKILL);
+                if (!has_ended && has_exited_info(pid, NULL, &child_lost)) {
+                    has_ended = true;
+                    if (child_lost) break;
+                }
+                if (has_ended && kill(-pid, 0) != 0) break;
+                if (kill_end == 0) kill_end = now + RECIPE_DRAIN_MS;
+                else if (now >= kill_end) break;
+            }
+            usleep(20 * 1000);
         }
-        usleep(20 * 1000);
+        if (!has_ended && !child_lost) {
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+        }
+        if (!child_lost) {
+            while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+        }
     }
-    if (has_ended) [task waitUntilExit];
+    *out_wstatus = wstatus;
     if (natural_exit_zero) return RECIPE_ENDED;
     if (timed_out) return RECIPE_TIMED_OUT;
     return stopped_by_app ? RECIPE_STOPPED : RECIPE_TIMED_OUT;
@@ -1503,7 +1739,7 @@ uint32_t ravine_mac_run_recipe(
         os_unfair_lock_unlock(&g_lock);
 
         NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObjects:
-            @"computers", @"setup", @"--recipe", recipe_s, @"--data", data, nil];
+            exe, @"computers", @"setup", @"--recipe", recipe_s, @"--data", data, nil];
         if (server_s.length > 0) {
             [args addObject:@"--host"];
             [args addObject:server_s];
@@ -1515,13 +1751,17 @@ uint32_t ravine_mac_run_recipe(
         int limit_ms = recipe_limit_ms();
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
-                NSTask *task = [NSTask new];
-                task.executableURL = [NSURL fileURLWithPath:exe];
-                task.arguments = args;
+                char *argv[13];
+                size_t argc = 0;
+                for (NSString *a in args) {
+                    if (argc < 12) argv[argc++] = (char *)a.UTF8String;
+                }
+                argv[argc] = NULL;
+
                 Tail tail = { .len = 0 };
-                NSError *launch_err = nil;
-                RecipeEnd end = run_bounded(task, limit_ms, &tail, &launch_err);
-                bool ok = end == RECIPE_ENDED && task.terminationReason == NSTaskTerminationReasonExit && task.terminationStatus == 0;
+                int wstatus = 0;
+                RecipeEnd end = run_bounded(exe.UTF8String, argv, limit_ms, &tail, &wstatus);
+                bool ok = end == RECIPE_ENDED && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
 
                 NSData *why NS_VALID_UNTIL_END_OF_SCOPE = nil;
                 if (!ok) {
@@ -1531,10 +1771,15 @@ uint32_t ravine_mac_run_recipe(
                     } else if (end == RECIPE_STOPPED) {
                         text = @"The recipe was stopped.";
                     } else if (end == RECIPE_NOT_STARTED) {
-                        text = launch_err.localizedDescription ?: @"The ravine command could not be started.";
+                        text = @"The ravine command could not be started.";
                     } else {
                         why = tail_text(&tail, RECIPE_ERROR_CAP);
-                        if (why.length == 0) text = [NSString stringWithFormat:@"ravine exited with %d", task.terminationStatus];
+                        if (why.length == 0) {
+                            int code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus)
+                                     : WIFSIGNALED(wstatus) ? (128 + WTERMSIG(wstatus))
+                                     : 1;
+                            text = [NSString stringWithFormat:@"ravine exited with %d", code];
+                        }
                     }
                     if (text) why = [text dataUsingEncoding:NSUTF8StringEncoding];
                 }

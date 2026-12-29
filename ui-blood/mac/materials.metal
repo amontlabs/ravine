@@ -171,8 +171,18 @@ struct Slab {
 
 static Slab slab_of(float4 pos, device const QuadInst &q, constant FrameUniforms &u,
                     device const ClipRect *clips, float2 target_px) {
-    float2 pt = frag_pt(pos, u.viewport_pt, target_px, u.scale), end = q.rect.xy + q.rect.zw;
     Slab s;
+    if (!(q.rect.z > 0.0f && q.rect.w > 0.0f)) {
+        s.p = float2(0.0f);
+        s.h = float2(0.0f);
+        s.r = 0.0f;
+        s.aa = 1.0f;
+        s.d = 1.0f;
+        s.cov = 0.0f;
+        s.clip = 0.0f;
+        return s;
+    }
+    float2 pt = frag_pt(pos, u.viewport_pt, target_px, u.scale), end = q.rect.xy + q.rect.zw;
     s.aa = 0.5f / max(u.scale, 1.0f);
     s.clip = clip_of(q, clips, pt, s.aa);
     s.h = q.rect.zw * 0.5f;
@@ -190,11 +200,12 @@ static QuadFOut ringed(Slab s, float4 c, float4 ink) {
 
 static float3 rv_lin_to_srgb(float3 c) {
     c = clamp(c, 0.0f, 1.0f);
-    return select(1.055f * pow(c, 1.0f / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);
+    return select(1.055f * pow(max(c, 0.0031308f), 1.0f / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);
 }
 
 static float3 rv_srgb_to_lin(float3 c) {
-    return select(pow((c + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
+    c = clamp(c, 0.0f, 1.0f);
+    return select(pow(max(c + 0.055f, 0.09545f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
 }
 
 fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],
@@ -225,7 +236,7 @@ fragment QuadFOut rv_ridge(QuadVOut in [[stage_in]], device const QuadInst *qs [
     device const QuadInst &q = qs[in.iid];
     float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
     float w = q.rect.z, y = q.rect.y + q.rect.w - pt.y;
-    if (w <= 0.0f || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0f || y > q.rect.w) discard_fragment();
+    if (!(w > 0.0f && q.rect.w > 0.0f) || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0f || y > q.rect.w) discard_fragment();
     float aa = 0.5f / max(u.scale, 1.0f), clip = clip_of(q, clips, pt, aa);
     float h0 = float(q.radii.x), h1 = float(q.border.x), h = mix(h0, h1, (pt.x - q.rect.x) / w), m = (h1 - h0) / w;
     if (clip <= 0.0005f || h < 0.05f) discard_fragment();

@@ -88,15 +88,29 @@ static uint32_t load_u32_le(const uint8_t *p) {
 }
 
 static size_t trim_utf8_bound(const uint8_t *buf, size_t len) {
-    if (len == 0) return 0;
-    size_t i = len - 1;
-    while (i > 0 && (buf[i] & 0xC0u) == 0x80u && len - i < 4) i--;
-    uint8_t lead = buf[i];
-    size_t want = (lead & 0x80u) == 0 ? 1
-                : (lead & 0xE0u) == 0xC0u ? 2
-                : (lead & 0xF0u) == 0xE0u ? 3
-                : (lead & 0xF8u) == 0xF0u ? 4 : 0;
-    return (want == 0 || len - i < want) ? i : len;
+    if (!buf || len == 0) return 0;
+    size_t end = len;
+    while (end > 0) {
+        size_t i = end - 1u;
+        while (i > 0 && (buf[i] & 0xC0u) == 0x80u) i--;
+        uint8_t lead = buf[i];
+        size_t want = (lead < 0x80u) ? 1u
+                    : (lead >= 0xC2u && lead <= 0xDFu) ? 2u
+                    : (lead >= 0xE0u && lead <= 0xEFu) ? 3u
+                    : (lead >= 0xF0u && lead <= 0xF4u) ? 4u : 0u;
+        size_t avail = end - i;
+        if (want == 0u || avail < want) {
+            end = i;
+            continue;
+        }
+        if ((want == 3u && ((lead == 0xE0u && buf[i + 1] < 0xA0u) || (lead == 0xEDu && buf[i + 1] > 0x9Fu))) ||
+            (want == 4u && ((lead == 0xF0u && buf[i + 1] < 0x90u) || (lead == 0xF4u && buf[i + 1] > 0x8Fu)))) {
+            end = i;
+            continue;
+        }
+        return i + want;
+    }
+    return 0;
 }
 
 static bool has_suffix(const char *path, const char *suffix) {
@@ -153,26 +167,44 @@ static void unlink_if_in_gen_dir(const char *path) {
     }
 }
 
-// Validates that `raw` is a clean absolute path to an existing regular file owned by this user,
-// with the required `suffix` (when non-NULL), and confined strictly inside `RAVINE_HOT_GEN_DIR`
-// whenever that environment variable is set. Writes canonical path to `resolved_out`.
+static bool dir_is_private_owned(const char *canon_dir) {
+    struct stat st;
+    return stat(canon_dir, &st) == 0
+        && S_ISDIR(st.st_mode)
+        && st.st_uid == geteuid()
+        && (st.st_mode & 0022) == 0;
+}
+
+// Validates that `raw` is a clean absolute path to an existing single-link regular file owned by
+// this user (not group/world-writable), with the required `suffix` (when non-NULL), and confined
+// strictly inside a user-owned, non-group/world-writable `RAVINE_HOT_GEN_DIR` (failing closed
+// whenever `RAVINE_HOT_GEN_DIR` is unset or empty). Writes canonical path to `resolved_out`.
 static bool validate_gen_artifact_path(const char *raw, const char *suffix, char resolved_out[PATH_MAX]) {
     if (!raw || raw[0] != '/' || has_dotdot_segment(raw)) return false;
     if (suffix && !has_suffix(raw, suffix)) return false;
 
+    const char *gen_dir = getenv("RAVINE_HOT_GEN_DIR");
+    if (!gen_dir || gen_dir[0] != '/' || has_dotdot_segment(gen_dir)) return false;
+    char canon_dir[PATH_MAX];
+    if (!realpath(gen_dir, canon_dir) || !dir_is_private_owned(canon_dir)) return false;
+
     char canon[PATH_MAX];
     if (!realpath(raw, canon)) return false;
     if (suffix && !has_suffix(canon, suffix)) return false;
+    if (!is_within_dir(canon, canon_dir)) return false;
 
-    const char *gen_dir = getenv("RAVINE_HOT_GEN_DIR");
-    if (gen_dir && gen_dir[0] != '\0') {
-        char canon_dir[PATH_MAX];
-        if (!realpath(gen_dir, canon_dir)) return false;
-        if (!is_within_dir(canon, canon_dir)) return false;
-    }
+    const char *slash = strrchr(canon, '/');
+    if (!slash || slash == canon) return false;
+    size_t parent_len = (size_t)(slash - canon);
+    if (parent_len >= PATH_MAX) return false;
+    char parent[PATH_MAX];
+    memcpy(parent, canon, parent_len);
+    parent[parent_len] = '\0';
+    if (!dir_is_private_owned(parent)) return false;
 
     struct stat st;
-    if (stat(canon, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_size <= 0) {
+    if (stat(canon, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()
+        || (st.st_mode & 0022) != 0 || st.st_nlink != 1 || st.st_size <= 0) {
         return false;
     }
 
@@ -379,7 +411,13 @@ static int open_ctl_channel(void) {
         (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
         int rc;
         do { rc = connect(fd, (const struct sockaddr *)&addr, sizeof addr); } while (rc < 0 && errno == EINTR);
-        if (rc != 0 || !set_nonblock_cloexec(fd)) {
+        if (rc != 0) {
+            close(fd);
+            return -1;
+        }
+        uid_t peer_uid = (uid_t)-1;
+        gid_t peer_gid = (gid_t)-1;
+        if (getpeereid(fd, &peer_uid, &peer_gid) != 0 || peer_uid != geteuid() || !set_nonblock_cloexec(fd)) {
             close(fd);
             return -1;
         }
@@ -530,31 +568,38 @@ static void drain_ctl_channel(void) {
             break;
         }
 
+        os_unfair_lock_lock(&g_hot_lock);
         for (ssize_t i = 0; i < n; i++) {
             uint8_t c = chunk[i];
             if (c == '\n') {
                 char completed[RAVINE_HOT_MAX_CMD_LINE + 1];
                 size_t clen = 0;
                 bool valid = false;
+                bool overflowed = false;
 
-                os_unfair_lock_lock(&g_hot_lock);
                 if (!g_line_overflow && !g_line_has_nul && g_line_len > 0) {
                     memcpy(completed, g_line_buf, g_line_len);
                     completed[g_line_len] = '\0';
                     clen = g_line_len;
                     valid = true;
                 } else if (g_line_overflow) {
-                    fprintf(stderr, "ravine hot host: dropped oversized control command (>%d bytes)\n",
-                        RAVINE_HOT_MAX_CMD_LINE);
+                    overflowed = true;
                 }
                 g_line_len = 0;
                 g_line_overflow = false;
                 g_line_has_nul = false;
-                os_unfair_lock_unlock(&g_hot_lock);
 
-                if (valid) handle_ctl_line(completed, clen);
+                if (valid || overflowed) {
+                    os_unfair_lock_unlock(&g_hot_lock);
+                    if (overflowed) {
+                        fprintf(stderr, "ravine hot host: dropped oversized control command (>%d bytes)\n",
+                            RAVINE_HOT_MAX_CMD_LINE);
+                    } else {
+                        handle_ctl_line(completed, clen);
+                    }
+                    os_unfair_lock_lock(&g_hot_lock);
+                }
             } else {
-                os_unfair_lock_lock(&g_hot_lock);
                 if (c == '\0') {
                     g_line_has_nul = true;
                 } else if (!g_line_overflow) {
@@ -565,9 +610,9 @@ static void drain_ctl_channel(void) {
                         g_line_len = 0;
                     }
                 }
-                os_unfair_lock_unlock(&g_hot_lock);
             }
         }
+        os_unfair_lock_unlock(&g_hot_lock);
     }
 }
 
@@ -674,6 +719,7 @@ uint32_t ravine_mac_hot_reload_materials(uint64_t host) {
 
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid()
+            || (st.st_mode & 0022) != 0 || st.st_nlink != 1
             || st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)RAVINE_HOT_MAX_METALLIB_BYTES) {
             close(fd);
             fprintf(stderr, "[ravine-hot] materials_failed path=%s\n", resolved);
@@ -775,24 +821,30 @@ uint32_t ravine_mac_hot_put_handoff(const uint8_t *data, size_t len) {
 
         char checkpoint_path[PATH_MAX];
         os_unfair_lock_lock(&g_hot_lock);
-        free(g_handoff_buf);
-        g_handoff_buf = copy;
-        g_handoff_len = len;
-        g_disk_handoff_checked = true;
         strlcpy(checkpoint_path, g_active_checkpoint, sizeof checkpoint_path);
-        // Consume one-shot explicit checkpoint override so future saves use RAVINE_HOT_STATE_FILE.
-        g_active_checkpoint[0] = '\0';
         os_unfair_lock_unlock(&g_hot_lock);
 
         if (len > 0) {
             const char *target = checkpoint_path[0] != '\0' ? checkpoint_path : getenv("RAVINE_HOT_STATE_FILE");
             if (target && target[0] != '\0') {
                 if (!write_atomic_state_file(target, data, len)) {
+                    free(copy);
                     fprintf(stderr, "ravine hot host: failed to checkpoint state to %s\n", target);
                     return 0u;
                 }
             }
         }
+
+        os_unfair_lock_lock(&g_hot_lock);
+        free(g_handoff_buf);
+        g_handoff_buf = copy;
+        g_handoff_len = len;
+        g_disk_handoff_checked = true;
+        // Consume one-shot explicit checkpoint override only after persisting cleanly.
+        if (checkpoint_path[0] != '\0' && strcmp(g_active_checkpoint, checkpoint_path) == 0) {
+            g_active_checkpoint[0] = '\0';
+        }
+        os_unfair_lock_unlock(&g_hot_lock);
         return 1u;
     }
 }
@@ -1000,17 +1052,23 @@ int32_t ravine_mac_hot_host_main(void) {
             HotRunFn next_fn = NULL;
 
             @autoreleasepool {
-                next_img = dlopen(current_path, RTLD_NOW | RTLD_LOCAL);
-                if (!next_img) {
-                    fprintf(stderr, "ravine hot host: dlopen failed for %s: %s\n",
-                        current_path, dlerror() ?: "unknown error");
+                char rechecked[PATH_MAX];
+                if (!validate_gen_artifact_path(current_path, ".dylib", rechecked)
+                    || strcmp(rechecked, current_path) != 0) {
+                    fprintf(stderr, "ravine hot host: rejected dylib before dlopen: %s\n", current_path);
                 } else {
-                    next_fn = (HotRunFn)dlsym(next_img, "ravine_mac_hot_run");
-                    if (!next_fn) {
-                        fprintf(stderr, "ravine hot host: dlsym(ravine_mac_hot_run) failed for %s: %s\n",
-                            current_path, dlerror() ?: "missing symbol");
-                        dlclose(next_img);
-                        next_img = NULL;
+                    next_img = dlopen(current_path, RTLD_NOW | RTLD_LOCAL);
+                    if (!next_img) {
+                        fprintf(stderr, "ravine hot host: dlopen failed for %s: %s\n",
+                            current_path, dlerror() ?: "unknown error");
+                    } else {
+                        next_fn = (HotRunFn)dlsym(next_img, "ravine_mac_hot_run");
+                        if (!next_fn) {
+                            fprintf(stderr, "ravine hot host: dlsym(ravine_mac_hot_run) failed for %s: %s\n",
+                                current_path, dlerror() ?: "missing symbol");
+                            dlclose(next_img);
+                            next_img = NULL;
+                        }
                     }
                 }
             }

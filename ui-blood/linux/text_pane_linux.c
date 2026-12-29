@@ -150,8 +150,16 @@ void ravine_linux_text_pane_show_styled(
     uint64_t handle, float x, float y, float w, float h,
     const uint8_t *text, size_t len, uint32_t dark, uint32_t style) {
     if (handle == 0) return;
+
+    size_t clean_len = 0;
+    uint8_t *clean = sanitize_utf8_alloc(text, len, &clean_len);
+    if (!clean) return;
+
     TextPaneSlot *p = find_or_create_pane(handle);
-    if (!p) return;
+    if (!p) {
+        free(clean);
+        return;
+    }
 
     uint32_t norm_style = style <= RAVINE_LINUX_PANE_JSON ? style : RAVINE_LINUX_PANE_WRAP;
     p->x = x;
@@ -164,10 +172,6 @@ void ravine_linux_text_pane_show_styled(
     p->high_contrast = rv_linux_more_contrast();
     p->highlighted = (norm_style == RAVINE_LINUX_PANE_JSON && text && len > 0 && len <= JSON_HIGHLIGHT_MAX);
     p->visible = true;
-
-    size_t clean_len = 0;
-    uint8_t *clean = sanitize_utf8_alloc(text, len, &clean_len);
-    if (!clean) return;
 
     /* Unchanged text preserves selection and scroll state (matching text_pane.m). */
     if (p->text && p->len == clean_len && (clean_len == 0 || memcmp(p->text, clean, clean_len) == 0)) {

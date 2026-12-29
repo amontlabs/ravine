@@ -8,6 +8,7 @@
 #endif
 #define __STDC_WANT_LIB_EXT1__ 1
 #include "ravine_mac.h"
+#include <CommonCrypto/CommonDigest.h>
 #import <Network/Network.h>
 #import <WebKit/WebKit.h>
 #include <string.h>
@@ -49,11 +50,12 @@ static NSString *content_rules(uint64_t computer, NSSet<NSNumber *> *ports) {
     void (^rule)(NSString *, NSString *) = ^(NSString *filter, NSString *type) {
         [rules addObject:@{@"trigger": @{@"url-filter": filter}, @"action": @{@"type": type}}];
     };
-    for (NSString *own in @[@"[^/:]*localhost\\.?[:/]", @"127\\.", @"0\\.0\\.0\\.0[:/]", @"\\["]) {
+    for (NSString *own in @[@"[^/:]*localhost\\.*[:/]", @"[^/:]*\\.local\\.*[:/]", @"127\\.", @"169\\.254\\.", @"0\\.0\\.0\\.0[:/]", @"\\["]) {
         rule([@"^[^:]+://" stringByAppendingString:own], @"block");
     }
     for (NSNumber *open in ports) {
         unsigned guest = open.unsignedIntValue >> 16, port = open.unsignedIntValue & 0xffff;
+        if (guest == 0 || port == 0) continue;
         NSString *name = [NSString stringWithFormat:@"%u\\.c%llu\\.localhost\\.?", guest, computer];
         rule([NSString stringWithFormat:@"^[^:]+://%@:%u[/?#]", name, port], @"ignore-previous-rules");
         // WebKit leaves a scheme's own port out of the address it matches.
@@ -127,6 +129,9 @@ static NSMutableArray<RavinePreview *> *g_previews;
 @public
     uint64_t _preview, _computer;
     NSUUID *_store;
+    uint16_t _proxy_port;
+    bool _has_key;
+    uint8_t _key_sha256[CC_SHA256_DIGEST_LENGTH];
     NSSet<NSNumber *> *_ports;
     NSWindow *_window;
     WKWebView *_web;
@@ -138,8 +143,13 @@ static NSMutableArray<RavinePreview *> *g_previews;
     bool _ready, _compiling;       // the rules of _ports are in place, or on their way
     bool _waits;                   // _pending, or _asked again, loads once they are
     bool _shows;                   // the main frame shows a page
+    bool _blanking;                // internal about:blank navigation after content-rule failure
     bool _explained;               // the policy that ended the last load said why
     bool _closed_by_app;
+}
+
+- (void)dealloc {
+    memset_s(_key_sha256, sizeof _key_sha256, 0, sizeof _key_sha256);
 }
 
 - (void)say:(NSString *)problem {
@@ -167,9 +177,14 @@ static NSMutableArray<RavinePreview *> *g_previews;
 - (void)compiled:(WKContentRuleList *)list {
     _compiling = NO;
     if (!list) {
-        // The page may have been cut short: it is asked for again once there are rules.
+        // Fail closed: remove stale (potentially broader) content rules and unload any running page
+        // so active scripts/WebSockets cannot keep talking behind the failure overlay.
         _waits = YES;
+        _shows = NO;
+        _blanking = YES;
         [_web stopLoading];
+        [_web.configuration.userContentController removeAllContentRuleLists];
+        [_web loadHTMLString:@"" baseURL:nil];
         [self fail:@"Ravine couldn't set up the rules that keep this page inside the computer." short:@"Not loaded: content rules failed"];
         return;
     }
@@ -183,8 +198,12 @@ static NSMutableArray<RavinePreview *> *g_previews;
 - (void)load:(NSURL *)url {
     _pending = url;
     _waits = !_ready;
-    if (_ready) [_web loadRequest:[NSURLRequest requestWithURL:url]];
-    else if (!_compiling) [self allow:_ports];
+    if (_ready) {
+        _blanking = NO;
+        [_web loadRequest:[NSURLRequest requestWithURL:url]];
+    } else if (!_compiling) {
+        [self allow:_ports];
+    }
 }
 
 - (void)retry:(NSButton *)button {
@@ -229,7 +248,12 @@ static NSMutableArray<RavinePreview *> *g_previews;
     decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     (void)web;
     NSURL *url = action.request.URL;
-    bool main = action.targetFrame.mainFrame, allowed = action.targetFrame && !action.shouldPerformDownload
+    bool main = action.targetFrame.mainFrame;
+    if (main && _blanking && [url.absoluteString isEqualToString:@"about:blank"]) {
+        decide(WKNavigationActionPolicyAllow);
+        return;
+    }
+    bool allowed = action.targetFrame && !action.shouldPerformDownload
         && (main ? allows_main_frame(url, _computer, _ports) : allows_subframe(url));
     // One that waits for the rules has not been asked of WebKit yet.
     if (main && !_waits) _pending = nil;
@@ -280,6 +304,11 @@ static NSMutableArray<RavinePreview *> *g_previews;
 
 - (void)webView:(WKWebView *)web didCommitNavigation:(WKNavigation *)navigation {
     (void)web, (void)navigation;
+    if (_blanking && [_web.URL.absoluteString isEqualToString:@"about:blank"]) {
+        _blanking = NO;
+        _shows = NO;
+        return;
+    }
     _shows = YES;
     [self clear];
     [self say:nil];
@@ -378,6 +407,7 @@ static NSMutableArray<RavinePreview *> *g_previews;
     _web = nil;
     _window.delegate = nil;
     _window = nil;
+    memset_s(_key_sha256, sizeof _key_sha256, 0, sizeof _key_sha256);
     if (!_closed_by_app) rv_push(RAVINE_MAC_PREVIEW_CLOSED, _preview);
     [g_previews removeObjectIdenticalTo:self];
 }
@@ -411,6 +441,20 @@ static bool is_key(const uint8_t *key, size_t len) {
     return true;
 }
 
+static void compute_key_digest(const uint8_t *key, size_t len, uint8_t out[CC_SHA256_DIGEST_LENGTH]) {
+    if (key && len > 0) {
+        CC_SHA256(key, (CC_LONG)len, out);
+    } else {
+        memset(out, 0, CC_SHA256_DIGEST_LENGTH);
+    }
+}
+
+static bool digest_eq(const uint8_t a[CC_SHA256_DIGEST_LENGTH], const uint8_t b[CC_SHA256_DIGEST_LENGTH]) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 uint32_t ravine_mac_preview_open(
     uint64_t preview, uint64_t computer, const uint8_t *store, size_t store_len,
     uint16_t proxy_port, const uint8_t *key, size_t key_len,
@@ -420,18 +464,37 @@ uint32_t ravine_mac_preview_open(
         NSUUID *data = [[NSUUID alloc] initWithUUIDString:rv_text(store, store_len)];
         NSURL *address = [NSURL URLWithString:rv_text(url, url_len)];
         if (!data || !address || !is_key(key, key_len) || proxy_port == 0) return 0;
+        bool has_key = (key_len > 0);
+        uint8_t key_digest[CC_SHA256_DIGEST_LENGTH];
+        compute_key_digest(key, key_len, key_digest);
         RavinePreview *it = find(preview);
+        if (it) {
+            bool same = (it->_computer == computer)
+                && [it->_store isEqual:data]
+                && (it->_proxy_port == proxy_port)
+                && (it->_has_key == has_key)
+                && (!has_key || digest_eq(it->_key_sha256, key_digest));
+            memset_s(key_digest, sizeof key_digest, 0, sizeof key_digest);
+            if (!same) return 0;
+        }
         if (!it) {
             // The computer's proxy was opened again: the window of the last opening has a key that is gone.
             for (RavinePreview *old in g_previews.copy) if ([old->_store isEqual:data]) [old close];
             bool guarded = false;
             WKWebViewConfiguration *config = web_configuration(data, proxy_port, key, key_len, &guarded);
-            if (!config) return 0;
+            if (!config) {
+                memset_s(key_digest, sizeof key_digest, 0, sizeof key_digest);
+                return 0;
+            }
             if (!g_previews) g_previews = [NSMutableArray new];
             [g_previews addObject:it = [RavinePreview new]];
             it->_preview = preview;
             it->_computer = computer;
             it->_store = data;
+            it->_proxy_port = proxy_port;
+            it->_has_key = has_key;
+            memcpy(it->_key_sha256, key_digest, sizeof key_digest);
+            memset_s(key_digest, sizeof key_digest, 0, sizeof key_digest);
             NSRect frame = NSMakeRect(0, 0, 1100, 760);
             it->_web = [[WKWebView alloc] initWithFrame:frame configuration:config];
             // A firm press on a link would open what it leads to in a panel of macOS's own, outside the rules.
@@ -498,14 +561,26 @@ static void sweep(void) {
     g_sweeping = true;
     g_sweep_again = false;
     [WKWebsiteDataStore fetchAllDataStoreIdentifiers:^(NSArray<NSUUID *> *all) {
+        NSMutableSet<NSString *> *active = [NSMutableSet new];
+        for (RavinePreview *open in g_previews) {
+            if (open->_store) [active addObject:open->_store.UUIDString.uppercaseString];
+        }
         dispatch_group_t removals = dispatch_group_create();
         for (NSUUID *store in all) {
-            if ([g_keep containsObject:store.UUIDString]) continue;
+            NSString *upper = store.UUIDString.uppercaseString;
+            if ([g_keep containsObject:upper] || [active containsObject:upper]) continue;
             dispatch_group_enter(removals);
             [WKWebsiteDataStore removeDataStoreForIdentifier:store completionHandler:^(NSError *error) {
                 (void)error;
                 dispatch_group_leave(removals);
             }];
+            dispatch_group_enter(removals);
+            [WKContentRuleListStore.defaultStore
+                removeContentRuleListForIdentifier:[@"ravine.preview." stringByAppendingString:store.UUIDString]
+                completionHandler:^(NSError *error) {
+                    (void)error;
+                    dispatch_group_leave(removals);
+                }];
         }
         dispatch_group_notify(removals, dispatch_get_main_queue(), ^{
             g_sweeping = false;
