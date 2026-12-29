@@ -682,7 +682,7 @@ test "P2 Traffic lens renders Summary/Table/List cards, Conversations, Request/R
     assert h.s.lens == .Record && h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(41))
 
     // Presenter-backed ravine.lens_reads calls against PresenterApi.Fake
-    provide { ravine.presenter.PresenterApi.Fake } {
+    provide { ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake } {
         ravine.presenter.PresenterApi.open("{\"hosts\":[{\"data_dir\":\"/tmp/ravine\"}]}")?
         ravine.presenter.PresenterApi.FakeControl.call()
         let fs = ravine.state.State.new()

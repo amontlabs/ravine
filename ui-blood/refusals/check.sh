@@ -1,6 +1,6 @@
 #!/bin/sh
-# Checks what `blood check` must refuse of a secret's bytes (`src/secret.blood`), then searches the sources for what it
-# accepts.
+# Checks what `blood check` must refuse of a secret's bytes (`src/secret.blood`) and of what the window records of itself
+# (`src/trace.blood`), then searches the sources for what it accepts.
 #
 # Each `*.blood` here is one mistake. It is checked alone, as one more file of a copy of this package, and must be
 # refused exactly once: with the kind its first line ends on and, when its second line is `/// expect: TEXT`, with
@@ -147,7 +147,7 @@ my $gap = qr{(?:\s|//[^\n]*(?:\n|\z))*};
 my $dot = qr{$gap\.$gap(?:r\#)?};
 my $secret_ns = qr{\b(?:r\#)?ravine${dot}secret\b};
 my $items = qr{\b(?:fn|layer|trait|service|struct|enum|bundle|const|type)\b};
-my ($app, $fakes, $jobs, $main, $presenter, $secret) = map { "src/$_.blood" } qw(app fakes jobs main presenter secret);
+my ($app, $fakes, $jobs, $main, $presenter, $secret, $trace) = map { "src/$_.blood" } qw(app fakes jobs main presenter secret trace);
 my @rules = (
     # It alone opens and makes a `SecretBytes`. A definition is of it by its own full name too, in any namespace.
     ['namespace ravine.secret', qr{\bnamespace\b$gap$secret_ns(?!\.)}, 0, $secret],
@@ -163,7 +163,13 @@ my @rules = (
     ['extern', qr{\bextern\b}, 1, $presenter],
     # The bytes given with an action may be a secret's. `%no_secret` has the files that may give none.
     ['secret of an action', qr{(?:\b(?:presenter|PresenterApi|PresenterSys)$dot|(?<![\w.]))act$gap(?=(?:\)$gap)*\()}, 1, $presenter, $fakes, $secret],
+    # The recorder takes any bytes. `ravine.trace` alone writes them, from events that hold no text.
+    ['bytes to the recorder', qr{\btrace_(?:event|state)\b}, 1, $presenter, $fakes, $trace],
+    # A fixed array of bytes copies, so the compiler takes one in an event, and it holds a text as well as a `str` does.
+    ['byte array in a trace', qr{\[$gap(?:r\#)?u8$gap;}, 0],
 );
+# A rule that is about one file alone.
+my %only = ('byte array in a trace' => $trace);
 my %no_secret = map { $_ => 1 } $app, $jobs;
 my $arguments = qr{(?<given>\((?:[^()]++|(?&given))*\))};
 my $binds_none = qr{\bfor\b$gap(?:mut\b$gap)?(?:\([^)]*?\b)?(?:r\#)?none\b};
@@ -178,6 +184,7 @@ sub broken {
         my ($name, $what, $tests_may, @may) = @$rule;
         # main wires the services into the host. Only presenter can call their methods.
         $what = qr{\b(?:PresenterSys|MacSys|HotSys)$dot} if $path eq $main && $name eq 'C functions';
+        next if $only{$name} && $path ne $only{$name};
         next if ($tests_may && ($path =~ /_tests\.blood\z/ || $path =~ m{\Ae2e/})) || grep { $_ eq $path } @may;
         while ($text =~ /$what/g) {
             my ($from, $to) = ($-[0], $+[0]);
@@ -226,10 +233,18 @@ my @mistakes = (
     ['secret of an action', 'src/jobs.blood', "for none in mut typed { act(action, mut none) }"],
     ['secret of an action', 'src/jobs.blood', "for (index, none) in mut typed { act(action, mut none) }"],
     ['secret of an action', 'src/app.blood', "for mut none in typed { (ravine.presenter.act)(action, mut none) }"],
+    ['bytes to the recorder', 'src/app.blood', "ravine.presenter.MacShellApi.trace_event(1, draft.view_of())\n"],
+    ['bytes to the recorder', 'src/hot.blood', "ravine.presenter.MacShellApi\n    .r#trace_state(typed, 0)\n"],
+    ['bytes to the recorder', 'extra/a.blood', "(ravine.presenter.MacShellApi.trace_event)(1, typed)\n"],
+    ['byte array in a trace', 'src/trace.blood', "pub enum Ev { Typed { text: [u8; 32], len: u8 } }\n"],
+    ['byte array in a trace', 'src/trace.blood', "pub struct Seen { pub search: [ // of\n  u8 ; 8] }\n"],
     # These are none.
     ['', 'src/app.blood', "let none: [u8; 0] = []\nravine.presenter.act(of(it), mut none)\noffer.act(s)\n"],
     ['', 'src/jobs.blood', "namespace ravine.app\ngot<ravine.presenter.JobResult>(.JobResult(of), mut scratch)\n"],
     ['', 'src/secret_tests.blood', "namespace ravine.secret_tests\nPresenterApi.read_into(query, mut out)\n"],
+    ['', 'src/trace.blood', "ravine.presenter.MacShellApi.trace_event(kind, out.view_of())\nlet judged: [u64; 8] = [0; 8]\n"],
+    ['', 'src/app.blood', "app.trace.push_state(mut app.seen(), at_ns)\nlet key: [u8; 32] = [0; 32]\n"],
+    ['', 'src/trace_tests.blood', "MacShellApi.trace_event(1, mut out)\nFakeControl.trace_states()\n"],
 );
 for my $mistake (@mistakes) {
     my ($rule, $path, $text) = @$mistake;
@@ -256,7 +271,7 @@ find({ no_chdir => 1, wanted => sub {
 if ($files == 0) { print "FAIL no source found\n"; $failed = 1 }
 for my $rule (@rules) {
     my ($name, undef, undef, @may) = @$rule;
-    my $where = @may ? "in @may alone" : 'in no file';
+    my $where = $only{$name} ? "not in $only{$name}" : @may ? "in @may alone" : 'in no file';
     if (my $found = $places{$name}) {
         $failed = 1;
         print "FAIL $name: wanted $where\n", map { "  $_\n" } @$found;

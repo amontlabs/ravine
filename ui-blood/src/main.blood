@@ -79,6 +79,8 @@ pub fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
         if due < std.u64.MAX { sh.at("due", due, .Due) }
     }
     if w.hot_notice_until_ns < std.u64.MAX { sh.at("hot_notice", w.hot_notice_until_ns, .Due) }
+    let judged_ns = w.app.trace.due_ns()
+    if judged_ns < std.u64.MAX { sh.at("trace", judged_ns, .Due) }
 }
 
 pub fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
@@ -344,6 +346,7 @@ priv fn follow_focus(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) 
         has_it = lw.session.scene.focused() == id
     }
     w.app.focus_due = if is_there || frames <= 1 { .None } else { .Some((id, frames - 1)) }
+    if w.app.focus_due is .None { w.app.trace.focus_answered(id, is_there) }
     if is_there && !has_it {
         let _ = r.send(mut w, .Main, .Due, { mut _w, move _msg, mut cmds => cmds.focus(id) })
         r.invalidate(.Main)
@@ -397,6 +400,57 @@ priv fn follow_bars(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) n
     }
 }
 
+/// Draws `win`, and has the trace know how long that took.
+priv fn draw_timed(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) needs { ui.WindowHost } {
+    if app.trace.mask == 0u32 { return draw(win, app, mut v) }
+    let from_ns = ui.WindowHost.now_ns()
+    draw(win, app, mut v)
+    app.trace.drew(from_ns, ui.WindowHost.now_ns())
+}
+
+/// Whether something that takes the presses meant for what is behind it is drawn over `scene`.
+priv fn has_modal_drawn(scene: ui.Scene<ravine.app.Msg>) -> bool {
+    let decl = scene.slab.v.decl
+    if !decl.has_overlay { return false }
+    for i in 0..decl.len() {
+        if !decl.is_overlay(i) || !decl.styles[decl.style[i].to_u64()].blocks_input { continue }
+        if scene.rect_of(decl.id[i]) is .Some(at) && at.w > 0.0 && at.h > 0.0 { return true }
+    }
+    false
+}
+
+/// What this turn left of the main window, for the trace to judge.
+priv fn turn_left(mut r: ui.app.Runner<Win, ravine.app.Msg>, app: ravine.app.App, at_ns: u64) -> ravine.trace.Turn {
+    let turn = ravine.trace.Turn { at_ns, is_visible: app.s.window_visible, blank: app.blank_place(), lost: app.lost_action() }
+    let .Some(ix) = r.find_slot(.Main) else { return turn }
+    let leased = r.take_slot(ix)
+    if move leased is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        let scene = lw.session.scene
+        turn.focus = scene.focused()
+        turn.is_text = scene_focus_is_text(scene)
+        turn.is_focus_drawn = scene.rect_of(turn.focus) is .Some(_)
+        if (app.s.overlay is .Some(_) || app.s.popover is .Some(_)) && !has_modal_drawn(scene) {
+            turn.undrawn = (if app.s.overlay is .Some(_) { 1u64 } else { 0u64 }) | (if app.s.popover is .Some(_) { 2u64 } else { 0u64 })
+        }
+        // A dock and the deck ask in the place of what they ask about, which may be scrolled away.
+        if ravine.chrome.strip_question(app.s) is .Some(id) && !(scene.rect_of(id) is .Some(at) && at.w > 0.0 && at.h > 0.0) {
+            turn.undrawn |= 4u64
+        }
+    }
+    turn
+}
+
+/// Has the trace judge the turn that woke at `woke_ns`, and keep what it left.
+priv fn trace_turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows, woke_ns: u64) needs { Outside } {
+    if w.app.trace.mask == 0u32 { return }
+    let at_ns = ui.WindowHost.now_ns()
+    let turn = turn_left(mut r, w.app, at_ns)
+    w.app.trace.turned(woke_ns, at_ns)
+    w.app.trace.judge_turn(turn)
+    ravine.app.keep_state(mut w.app, at_ns, false)
+}
+
 /// One turn of the windows: waits for something to happen, takes it, and draws what came of it. False once they
 /// are to close.
 pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool needs { Outside } {
@@ -404,9 +458,11 @@ pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool n
     let goes_on = r.next(
         mut w,
         { w, mut sh => declare(w, mut sh) },
-        { win, w, mut v => draw(win, w.app, mut v) },
+        { win, w, mut v => draw_timed(win, w.app, mut v) },
         { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) },
     )
+    // The runner reads the clock once its wait is over, and not again before it returns.
+    let woke_ns = r.now_ns()
     // This turn waited on the presenter's descriptor no more, so the presenter can go.
     if is_leaving {
         let _ = ravine.app.close(mut w.app)
@@ -424,6 +480,7 @@ pub fn turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) -> bool n
     follow_bars(mut r, mut w)
     ravine.app.after_frame(mut w.app, w.is_deck_placed, now_ns)
     if std.mem.replace(mut w.app.natives_moved, false) { r.invalidate(.Main) }
+    trace_turn(mut r, mut w, woke_ns)
     true
 }
 

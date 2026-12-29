@@ -384,6 +384,19 @@ priv fn text_check_code(kind: TextCheckKind) -> u32 {
     }
 }
 
+/// What the Mac's trace keeps apart (`RAVINE_MAC_TRACE_*`): a bit of `trace_mask` says a kind is recorded.
+pub const TRACE_INPUT: u32 = 1u32
+pub const TRACE_FOCUS: u32 = 2u32
+pub const TRACE_PANEL: u32 = 4u32
+pub const TRACE_STORE: u32 = 8u32
+pub const TRACE_HOT: u32 = 16u32
+pub const TRACE_INVARIANTS: u32 = 32u32
+/// Beside a kind or alone: the last events and the last state are written out too.
+pub const TRACE_DUMP: u32 = 64u32
+/// The views of the Mac's own that the window means to show, as `trace_state` is told.
+pub const TRACE_NATIVE_SECRET: u32 = 1u32
+pub const TRACE_NATIVE_PANE: u32 = 2u32
+
 /// The parts of Ravine's window that only macOS can draw or answer: all of `mac/ravine_mac.h`, and the
 /// clipboard. `host` is Blood's window handle, and a frame is in the window's points from its top left.
 /// An op that answers a `bool` answers false when it did nothing.
@@ -465,6 +478,12 @@ pub service MacShellApi {
     fn extension_files_check(manifest_path: str, manifest_json: str) -> str
     /// Formats a line-numbered refusal diagnostic for a refused manifest import.
     fn extension_refusal_about(manifest_path: str, manifest_json: str, reason: str, field: str) -> str
+    /// The kinds of event that are recorded, `TRACE_*`: 0 when tracing is off.
+    fn trace_mask() -> u32
+    /// Records `event`, a JSON object. Only `ravine.trace` calls it: what it writes holds no text of the person's.
+    fn trace_event(kind: u32, event: [u8])
+    /// Keeps `state`, a JSON object, for the next dumps, and says which `TRACE_NATIVE_*` views are meant to show.
+    fn trace_state(state: [u8], natives: u32)
 }
 
 /// Pure, zero-allocation local-timezone DST transition table (up to 24 transitions, covering
@@ -589,6 +608,9 @@ pub extern service MacSys {
     fn extension_refusal_about(
         manifest_path: [u8], manifest_json: [u8], reason: [u8], field: [u8], mut out: [u8],
     ) -> u64 = "ravine_mac_extension_refusal_about"
+    fn trace_mask() -> u32 = "ravine_mac_trace_mask"
+    fn trace_event(kind: u32, event: [u8]) = "ravine_mac_trace_event"
+    fn trace_state(state: [u8], natives: u32) = "ravine_mac_trace_state"
 }
 
 /// What the shim is given of `menus`: the numbers of their computers, the names, one a line, and the bits of
@@ -757,6 +779,9 @@ pub layer MacShellApi.Live: MacShellApi needs { MacSys, ui.WindowHost } {
         let len = MacSys.extension_refusal_about(manifest_path, manifest_json, reason, field, mut out)
         text_in(out, len)
     }
+    fn trace_mask() -> u32 { MacSys.trace_mask() }
+    fn trace_event(kind: u32, event: [u8]) { MacSys.trace_event(kind, event) }
+    fn trace_state(state: [u8], natives: u32) { MacSys.trace_state(state, natives) }
 }
 
 // Dev-only hot-reload host controller (`mac/hot_host.h`). Never referenced by production `ravine.main`,
@@ -772,7 +797,7 @@ priv const HOT_MAX_MORPH_BYTES: u64 = 2 * 1024 * 1024
 
 /// Commands polled from the dev hot-reload host (`RAVINE_HOT_CMD_*`).
 @derive(Copy, Eq, Show)
-pub enum HotCmd { None, Reload, Materials, Checkpoint, Toast }
+pub enum HotCmd { None, Reload, Materials, Checkpoint, Toast, Query }
 
 priv fn hot_cmd_of(code: u32) -> HotCmd {
     match code {
@@ -780,6 +805,7 @@ priv fn hot_cmd_of(code: u32) -> HotCmd {
         2 => .Materials
         3 => .Checkpoint
         4 => .Toast
+        5 => .Query
         _ => .None
     }
 }
@@ -821,6 +847,10 @@ pub extern service HotSys {
     fn detached_focused(idx: u32) -> u32 = "ravine_mac_hot_detached_focused"
     fn detached_morph_len(idx: u32) -> u64 = "ravine_mac_hot_detached_morph_len"
     fn detached_morph_copy(idx: u32, mut out: [u8]) -> u64 = "ravine_mac_hot_detached_morph_copy"
+    fn query(mut out: [u8]) -> u64 = "ravine_mac_hot_query"
+    fn reply(json: [u8]) -> u32 = "ravine_mac_hot_reply"
+    fn generation() -> u32 = "ravine_mac_hot_generation"
+    fn frame_ready(gen: u32) = "ravine_mac_hot_frame_ready"
 }
 
 /// Blood-typed dev hot-reload host controller service.
@@ -836,6 +866,14 @@ pub service HotHostApi {
     fn clear_detached()
     fn put_detached(win: DetachedWinInfo) -> bool
     fn take_detached() -> Vec<DetachedWinInfo>
+    /// The query a `.Query` command stands for, `REQ VERB`.
+    fn hot_query() -> str
+    /// Answers the last query with `json`, false when it is empty or too long to send.
+    fn hot_reply(json: str) -> bool
+    /// The number of the code that runs, which every swap moves on.
+    fn hot_generation() -> u32
+    /// Says that code generation `gen` has painted its first frame, once however often it is called.
+    fn hot_frame_ready(gen: u32)
 }
 
 pub layer HotHostApi.Live: HotHostApi needs { HotSys } {
@@ -892,6 +930,14 @@ pub layer HotHostApi.Live: HotHostApi needs { HotSys } {
         HotSys.detached_clear()
         out
     }
+    fn hot_query() -> str {
+        let out: [u8; 256] = [0; 256]
+        let len = HotSys.query(mut out)
+        text_in(out, len)
+    }
+    fn hot_reply(json: str) -> bool { HotSys.reply(json) != 0 }
+    fn hot_generation() -> u32 { HotSys.generation() }
+    fn hot_frame_ready(gen: u32) { HotSys.frame_ready(gen) }
 }
 
 /// Presenter layer for dev hot reload: keeps the live `RavinePresenter` handle resident in `HotSys`
@@ -971,10 +1017,10 @@ pub fn LineKind.of(kind: u32) -> LineKind { LINE_KINDS[std.num.min(kind.to_u64()
 // here only where the presenter gives it one.
 
 /// The four ways to read a computer's record.
-@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+@derive(std.Json, std.Name, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum Lens { Record, Diff, Network, Traffic }
 
-@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+@derive(std.Json, std.Name, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum RecordIs { All, Fact, Report }
 
 /// Which lines of a record are listed: those of the kinds whose bit is set (`RecordKind`, the first the
@@ -1414,11 +1460,11 @@ pub enum Query {
 // presenter writes: what it writes beside, its version `v` among it, is passed over.
 
 /// How the connection to a host's engine stands.
-@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+@derive(std.Json, std.Name, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum HostPhase { Disconnected, Connecting, Live, Resyncing }
 
 /// Why a connection took the place of one that worked.
-@derive(std.Json, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
+@derive(std.Json, std.Name, Copy, Eq, Show) @std.Json(rename_all: "snake_case")
 pub enum HostReason { None, Reconnected, OutcomeUnknown, HistoryChanged, SessionEvicted }
 
 /// `NotObserved`: the engine does not know whether the computer runs.

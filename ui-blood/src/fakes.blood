@@ -1056,6 +1056,14 @@ pub struct PreviewOpened {
 @derive(Eq, Show)
 pub struct Announced { pub text: str, pub polite: bool }
 
+/// One event the trace was given: its kind bits and its JSON.
+@derive(Eq, Show)
+pub struct Traced { pub kind: u32, pub json: str }
+
+/// One state the trace was given: its JSON and the `TRACE_NATIVE_*` views said to be shown.
+@derive(Eq, Show)
+pub struct TracedState { pub json: str, pub natives: u32 }
+
 priv struct FakeMac {
     priv calls: Vec<str> = []
     /// What the Mac has to tell, oldest first.
@@ -1083,6 +1091,9 @@ priv struct FakeMac {
     priv preview_open_ok: bool = true
     priv expected_preview_key: str = ""
     priv preview_opens: Vec<PreviewOpened> = []
+    priv trace_mask: u32 = 0
+    priv traced: Vec<Traced> = []
+    priv trace_states: Vec<TracedState> = []
 }
 
 /// One second after the last line of the fake's records.
@@ -1137,6 +1148,13 @@ pub service MacShellApi.FakeControl {
     /// Every VoiceOver announcement recorded, in order.
     fn announcements() -> Vec<Announced>
     fn clear_announcements()
+    /// Sets the kinds `trace_mask` says are recorded: none until told.
+    fn set_trace_mask(mask: u32)
+    /// Every traced event, oldest first.
+    fn traced() -> Vec<Traced>
+    /// Every traced state, oldest first.
+    fn trace_states() -> Vec<TracedState>
+    fn clear_traced()
 }
 
 /// A Mac in memory: it keeps what it was asked to draw, a clipboard, and a secret field to type in.
@@ -1177,6 +1195,28 @@ pub layer MacShellApi.Fake: MacShellApi, MacShellApi.FakeControl {
         }
     }
     fn clear_preview_opens() { state.with_mutex { s => s.preview_opens.clear() } }
+    fn set_trace_mask(mask: u32) { state.with_mutex { s => s.trace_mask = mask } }
+    fn traced() -> Vec<Traced> {
+        state.with_mutex { s => [Traced { kind: t.kind, json: t.json.clone() } for t in s.traced] }
+    }
+    fn trace_states() -> Vec<TracedState> {
+        state.with_mutex { s => [TracedState { json: t.json.clone(), natives: t.natives } for t in s.trace_states] }
+    }
+    fn clear_traced() {
+        state.with_mutex { s =>
+            s.traced.clear()
+            s.trace_states.clear()
+        }
+    }
+    fn trace_mask() -> u32 { state.with_mutex { s => s.trace_mask } }
+    fn trace_event(kind: u32, event: [u8]) {
+        state.with_mutex { s => s.traced.push(Traced { kind, json: std.text.from_utf8_slice(event) ?? "" }) }
+    }
+    fn trace_state(state_json: [u8], natives: u32) {
+        state.with_mutex { s =>
+            s.trace_states.push(TracedState { json: std.text.from_utf8_slice(state_json) ?? "", natives })
+        }
+    }
     fn type_secret(text: str) { state.with_mutex { s => s.typed.push_bytes(text) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
     fn clipboard() -> str { state.with_mutex { s => s.clipboard.clone() } }
@@ -1676,6 +1716,10 @@ priv struct FakeHot {
     priv handoff: Option<std.bytes.Bytes> = .None
     priv detached: Vec<DetachedWinInfo> = []
     priv calls: Vec<str> = []
+    priv queries: Vec<str> = []
+    priv replies: Vec<str> = []
+    priv generation: u32 = 1
+    priv frame_ready_gens: Vec<u32> = []
 }
 
 priv fn clone_detached(list: [DetachedWinInfo]) -> Vec<DetachedWinInfo> {
@@ -1701,6 +1745,14 @@ pub service HotHostApi.FakeControl {
     fn handoff() -> Option<std.bytes.Bytes>
     fn detached() -> Vec<DetachedWinInfo>
     fn calls() -> Vec<str>
+    /// The host has query `text`, `REQ VERB`, and a `.Query` command for it.
+    fn push_query(text: str)
+    /// Every answer to a query, oldest first.
+    fn replies() -> Vec<str>
+    /// Sets the number of the code that runs: 1 until told.
+    fn set_generation(gen: u32)
+    /// Every generation said to have painted, in order and as often as it was said.
+    fn frame_ready_gens() -> Vec<u32>
 }
 
 /// In-memory `HotHostApi` for deterministic hot-reload unit tests without linking `mac/hot_host.m`.
@@ -1729,7 +1781,30 @@ pub layer HotHostApi.Fake: HotHostApi, HotHostApi.FakeControl {
     }
     fn detached() -> Vec<DetachedWinInfo> { state.with_mutex { s => clone_detached(s.detached) } }
     fn calls() -> Vec<str> { state.with_mutex { s => s.calls.clone() } }
+    fn push_query(text: str) {
+        state.with_mutex { s =>
+            s.queries.push(text.clone())
+            s.cmds.push(.Query)
+        }
+    }
+    fn replies() -> Vec<str> { state.with_mutex { s => s.replies.clone() } }
+    fn set_generation(gen: u32) { state.with_mutex { s => s.generation = gen } }
+    fn frame_ready_gens() -> Vec<u32> { state.with_mutex { s => s.frame_ready_gens.clone() } }
 
+    fn hot_query() -> str {
+        state.with_mutex { s =>
+            if s.queries.is_empty() { return "" }
+            let text = s.queries[0].clone()
+            s.queries.drop_front(1)
+            text
+        }
+    }
+    fn hot_reply(json: str) -> bool {
+        state.with_mutex { s => s.replies.push(json.clone()) }
+        !json.is_empty()
+    }
+    fn hot_generation() -> u32 { state.with_mutex { s => s.generation } }
+    fn hot_frame_ready(gen: u32) { state.with_mutex { s => s.frame_ready_gens.push(gen) } }
     fn hot_fd() -> i32 { state.with_mutex { s => s.fd } }
     fn poll_cmd() -> HotCmd {
         state.with_mutex { s =>

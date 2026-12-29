@@ -225,6 +225,10 @@ priv layer FaultHotHost: ravine.presenter.HotHostApi, FaultHotControl needs { ra
         ravine.presenter.HotHostApi.put_detached(win)
     }
     fn take_detached() -> Vec<ravine.presenter.DetachedWinInfo> { ravine.presenter.HotHostApi.take_detached() }
+    fn hot_query() -> str { ravine.presenter.HotHostApi.hot_query() }
+    fn hot_reply(json: str) -> bool { ravine.presenter.HotHostApi.hot_reply(json) }
+    fn hot_generation() -> u32 { ravine.presenter.HotHostApi.hot_generation() }
+    fn hot_frame_ready(gen: u32) { ravine.presenter.HotHostApi.hot_frame_ready(gen) }
 }
 
 priv fn make_buf(data: [u8]) -> ui.handoff.Buf {
@@ -1250,6 +1254,263 @@ test "checkpoint closes every open preview proxy port via S1 Ports.Close while r
                 if info.handle != 0u64 { let _ = ui.WindowHost.close(info.handle) }
             }
             let _ = try ravine.presenter.PresenterApi.close(.Detach, 0u32)
+        }
+    }
+}
+
+/// What the app answers to `verb`, once it has answered it alone.
+priv fn asked(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut sess: ravine.hot.Session, req: str, verb: str) -> str needs {
+    ravine.Outside, ravine.presenter.HotHostApi, ravine.presenter.HotHostApi.FakeControl
+} {
+    let before = ravine.presenter.HotHostApi.FakeControl.replies().len()
+    ravine.presenter.HotHostApi.FakeControl.push_query("$req $verb")
+    assert ravine.hot.poll_hot(mut r, mut sess) is .None
+    let replies = ravine.presenter.HotHostApi.FakeControl.replies()
+    assert replies.len() == before + 1
+    replies[before].clone()
+}
+
+@derive(std.Json)
+priv struct LintReply { req: str, ok: bool, verb: str, gen: u32, layout_count: u64, contrast_count: u64, findings: Vec<LintFinding> }
+
+@derive(std.Json)
+priv struct LintFinding { lint: str, rule: str, window: str, rect: Vec<f64> }
+
+@derive(std.Json)
+priv struct A11yReply {
+    req: str, ok: bool, verb: str, gen: u32, focused: Option<str>, hovered: Option<str>, duplicate_ax_ids: Vec<str>
+    unidentified_interactive_count: u64, orphaned_focus: bool, element_count: u64, elements: Vec<A11yPart>
+}
+
+@derive(std.Json)
+priv struct A11yPart { ax_id: Option<str>, node: str, window: str, role: str, rect: Option<Vec<f64>>, focused: bool, disabled: bool }
+
+@derive(std.Json)
+priv struct MetricsReply {
+    req: str, ok: bool, verb: str, gen: u32, nodes: u64, styles: u64, last_turn_ms: u64, turns: u64, trace_mask: u32, broken_invariants: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DumpReply { req: str, ok: bool, verb: str, gen: u32, app: DumpedApp }
+
+@derive(std.Json)
+priv struct DumpedApp { place: str, overlay: Option<str>, confirm: bool, focus_is_text: bool, generation: u32, broken: Vec<str> }
+
+test "each generation says once that it has painted, by the host's own number" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            ravine.presenter.MacShellApi.FakeControl.set_trace_mask(ravine.presenter.TRACE_HOT)
+            ravine.presenter.HotHostApi.FakeControl.set_generation(4)
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert sess.w.app.trace.generation == 4
+            assert ravine.presenter.HotHostApi.FakeControl.frame_ready_gens().is_empty()
+            for _ in 0..5 {
+                assert ravine.turn(mut r, mut sess.w)
+                ravine.hot.after_turn(mut r, mut sess)
+            }
+            assert ravine.presenter.HotHostApi.FakeControl.frame_ready_gens() == [4u32]
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+
+            // The next code says it once more, for itself.
+            ravine.presenter.HotHostApi.FakeControl.set_generation(5)
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r2.close()
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            for _ in 0..3 {
+                assert ravine.turn(mut r2, mut sess2.w)
+                ravine.hot.after_turn(mut r2, mut sess2)
+            }
+            assert sess2.w.app.trace.generation == 5
+            assert ravine.presenter.HotHostApi.FakeControl.frame_ready_gens() == [4u32, 5]
+            let said = [t.json.clone() for t in ravine.presenter.MacShellApi.FakeControl.traced()]
+            assert said == [
+                "{\"event\":\"hot.start\",\"gen\":4,\"ok\":true}", "{\"event\":\"hot.reload_req\",\"gen\":4,\"ok\":true}"
+                "{\"event\":\"hot.swap\",\"gen\":4,\"ok\":true}", "{\"event\":\"hot.start\",\"gen\":5,\"ok\":true}",
+            ]
+            // The code that went left its state for a dump asked for before the next one has any.
+            assert !ravine.presenter.MacShellApi.FakeControl.trace_states().is_empty()
+        }
+    }
+}
+
+test "queries are answered from the live windows, with nothing a person typed" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            ravine.presenter.MacShellApi.FakeControl.set_trace_mask(63)
+            ravine.presenter.HotHostApi.FakeControl.set_generation(9)
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            for _ in 0..4 {
+                assert ravine.turn(mut r, mut sess.w)
+                ravine.hot.after_turn(mut r, mut sess)
+            }
+            send_msg(mut r, mut sess.w, .State(.Toggle(.JumpTo)))
+            send_msg(mut r, mut sess.w, .State(.Search("zebra-search")))
+            for _ in 0..3 { assert ravine.turn(mut r, mut sess.w) }
+
+            let raw_lint = asked(mut r, mut sess, "qry_1", "lint")
+            let lint = std.json.decode<LintReply>(raw_lint)?
+            assert lint.req == "qry_1" && lint.ok && lint.verb == "lint" && lint.gen == 9
+            assert lint.findings.len() == std.num.min(lint.layout_count + lint.contrast_count, 64)
+
+            let raw_a11y = asked(mut r, mut sess, "qry_2", "a11y")
+            let a11y = std.json.decode<A11yReply>(raw_a11y)?
+            assert a11y.req == "qry_2" && a11y.ok && a11y.verb == "a11y" && a11y.gen == 9
+            assert a11y.duplicate_ax_ids.is_empty() && !a11y.orphaned_focus
+            assert a11y.focused == .Some("ravine.panel.jumpTo.field") && a11y.element_count == a11y.elements.len()
+            let fields: u64 = 0
+            for part in a11y.elements {
+                if part.ax_id == .Some("ravine.panel.jumpTo.field") {
+                    fields += 1
+                    assert part.focused && !part.disabled && part.window == "main" && part.role == "text field" && part.node.len() == 16
+                    assert part.rect is .Some(at) && at.len() == 4 && at[2] > 0.0 && at[3] > 0.0
+                } else { assert !part.focused }
+            }
+            assert fields == 1
+
+            let metrics = std.json.decode<MetricsReply>(asked(mut r, mut sess, "qry_3", "metrics"))?
+            assert metrics.req == "qry_3" && metrics.ok && metrics.verb == "metrics" && metrics.gen == 9
+            assert metrics.nodes > 50 && metrics.styles > 5 && metrics.turns == 4 && metrics.trace_mask == 63 && metrics.broken_invariants.is_empty()
+
+            let kept = ravine.presenter.MacShellApi.FakeControl.trace_states().len()
+            let raw_dump = asked(mut r, mut sess, "qry_4", "dump")
+            let dump = std.json.decode<DumpReply>(raw_dump)?
+            assert dump.req == "qry_4" && dump.ok && dump.verb == "dump" && dump.gen == 9 && dump.app.generation == 9
+            assert dump.app.overlay == .Some("jump_to") && !dump.app.confirm && dump.app.focus_is_text && dump.app.broken.is_empty()
+            // What is answered is what the next dump of the Mac's side has.
+            let states = ravine.presenter.MacShellApi.FakeControl.trace_states()
+            assert states.len() == kept + 1 && raw_dump.contains(states[kept].json)
+
+            for raw in [raw_lint, raw_a11y, raw_dump] { assert !raw.contains("zebra") }
+
+            let unknown = asked(mut r, mut sess, "qry_5", "eval")
+            assert unknown.starts_with("{\"req\":\"qry_5\",\"ok\":false,\"verb\":\"eval\"")
+            // A query with no number has nobody to answer.
+            ravine.presenter.HotHostApi.FakeControl.push_query("")
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None
+            assert ravine.presenter.HotHostApi.FakeControl.replies().len() == 5
+        }
+    }
+}
+
+test "a dump says what has the keyboard even when nothing is recorded" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            for _ in 0..4 { assert ravine.turn(mut r, mut sess.w) }
+            send_msg(mut r, mut sess.w, .State(.Toggle(.JumpTo)))
+            for _ in 0..3 { assert ravine.turn(mut r, mut sess.w) }
+            assert sess.w.app.trace.mask == 0u32
+            let dump = std.json.decode<DumpReply>(asked(mut r, mut sess, "off", "dump"))?
+            assert dump.app.overlay == .Some("jump_to") && dump.app.focus_is_text
+            assert ravine.presenter.MacShellApi.FakeControl.trace_states().is_empty() && ravine.presenter.MacShellApi.FakeControl.traced().is_empty()
+        }
+    }
+}
+
+test "the parts that share an accessibility id and those that have none are told" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            for _ in 0..3 { assert ravine.turn(mut r, mut sess.w) }
+            let before = std.json.decode<A11yReply>(asked(mut r, mut sess, "a", "a11y"))?
+            let .Some(ix) = r.find_slot(.Main) else { assert false; return }
+            let .Some(lw) = r.take_slot(ix) else { assert false; return }
+            let _ = lw.session.scene.step_with(sess.w.app, mut ui.FakeShell {}, ui.OutlineText {}, { _app, mut v =>
+                for key in ["one", "two", "three"] {
+                    v.button(key, "zebra-label", .State(.Escape))
+                    if key != "three" { v.identify("ravine.twice") }
+                }
+            })
+            r.restore_slot(ix, move lw)
+            let raw = asked(mut r, mut sess, "b", "a11y")
+            let after = std.json.decode<A11yReply>(raw)?
+            assert before.duplicate_ax_ids.is_empty() && before.elements.len() > 3
+            assert after.duplicate_ax_ids == ["ravine.twice"] && after.unidentified_interactive_count == 1 && after.elements.len() == 3
+            assert after.elements[2].ax_id is .None && after.elements[2].role == "button" && !raw.contains("zebra")
+        }
+    }
+}
+
+test "a query is answered while the app quits, and a reload is not taken" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert ravine.turn(mut r, mut sess.w)
+            sess.w.app.leaving = .Some(.Detach)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
+            assert asked(mut r, mut sess, "bye", "metrics").starts_with("{\"req\":\"bye\",\"ok\":true,\"verb\":\"metrics\"")
+            assert !ravine.presenter.HotHostApi.FakeControl.calls().any { call => call.starts_with("put_handoff") || call.starts_with("reload_materials") }
+            assert !ravine.turn(mut r, mut sess.w)
+        }
+    }
+}
+
+test "code that does not take over breaks an invariant, and the next that does mends it" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter, FaultHotHost } {
+            ravine.presenter.MacShellApi.FakeControl.set_trace_mask(ravine.presenter.TRACE_HOT | ravine.presenter.TRACE_INVARIANTS)
+            let broken = "{\"event\":\"invariant.broken\",\"name\":\"hot_swap_failed\",\"ok\":false,\"detail_a\":"
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            // A saved state that is none.
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff([1u8, 2, 3])
+            let sess = ravine.hot.start_session(mut r)?
+            assert sess.w.app.trace.is_broken(.HotSwapFailed)
+            for _ in 0..2 { assert ravine.turn(mut r, mut sess.w) }
+            assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.kind == 96 && t.json.starts_with("${broken}1") })
+
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None && !sess.w.app.trace.is_broken(.HotSwapFailed)
+            ravine.presenter.MacShellApi.FakeControl.clear_traced()
+            ravine.presenter.HotHostApi.FakeControl.set_reload_materials_ok(false)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None && sess.w.app.trace.is_broken(.HotSwapFailed)
+            assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json.starts_with("${broken}2") })
+            ravine.presenter.HotHostApi.FakeControl.set_reload_materials_ok(true)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None && !sess.w.app.trace.is_broken(.HotSwapFailed)
+
+            FaultHotControl.set_fail_put_handoff(true)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None && sess.w.app.trace.is_broken(.HotSwapFailed)
+            assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json == "{\"event\":\"hot.handoff_fail\",\"gen\":1,\"ok\":false}" })
         }
     }
 }

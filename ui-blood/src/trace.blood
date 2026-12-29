@@ -1,0 +1,736 @@
+/// What the window's own trace says of itself, beside what the Mac's side says (`mac/ravine_mac.h`): what was asked and
+/// how it ended, where the keyboard is, what is open, and which of the things that always hold did not.
+///
+/// Nothing a person typed or a computer wrote is in it, nor how long any of that is. What is recorded is an `Ev` and
+/// what is kept is a `Seen`: numbers, booleans and closed enums. An `Ev` is `Copy`, so a text or a secret put in one does
+/// not compile, and nothing here takes a text to write.
+namespace ravine.trace
+
+/// What the window's state was told, by kind alone.
+@derive(Copy, Eq, Show, std.Name, std.EnumTag)
+pub enum MsgKind {
+    /// Something was typed in a field, or a letter was. How often is not told.
+    TextEdit
+    Open, OpenHost, Lens, Span, Filter, Select, Scrolled, Arrived, ToggleInspector, ToggleBoundary, ToggleSecrets, Form
+    Toggle, SelectExtension, SelectExtensionComputer, RecipeStarted, RecipeEnded, Popover, Confirm, Confirmed
+    ConfirmClicked, Key, Escape, Copy, CopySelection, Act, Fleet, Asks, Pressed, Answer, ReadAsk, AllAsks, Uninstalling
+    SetLook, Resized, WindowClosed, Deck, Settings, Mac, Quit, QuitChoice, QuitRemember, QuitPolicy, StopFailed
+}
+
+/// What the Mac told, by kind alone.
+@derive(Copy, Eq, Show, std.Name)
+pub enum MacTag {
+    Appearance, Reopen, Quit, StatusItem, SecretKey, SecretFocus, SecretLines, PaneKey, PreviewClosed, RecipeDone
+    WillSleep, DidWake, BecameActive, NewComputer, Servers, Settings, Inspector, Overview, Computer, JumpTo, Secrets
+    Reconnect, QuitOther
+}
+
+/// What an action does. `Other` is one that ended here and was asked before this window kept count.
+@derive(Copy, Eq, Show, std.Name)
+pub enum ActionTag {
+    Other
+    Setup, Start, Stop, Pause, Resume, Drop, Import
+    SetMode, AllowHost, RevokeHost, ReadHost, UnreadHost, AddRule, RemoveRule, AskUnlisted, AnswerAsk, DismissAsk
+    GrantService, RevokeService
+    SecretAdd, SecretAttach, SecretDetach, SecretDelete
+    CheckpointCreate, CheckpointRestore, CheckpointFork
+    LinkApprove, LinkDeny
+    PortOpen, PortClose, PortGrant, PortRevoke
+    ExtensionInstall, ExtensionDisable, ExtensionEnable, ExtensionRemove
+    Sequence, Attach, Preview, PreviewKey, ExportReceipt, ImportExtension, StopEngine, Local, FollowHost, UnfollowHost
+    ReadOlder, ReadAgain, Reconnect, DismissImport, VerifyRecord
+}
+
+/// What was read of the presenter.
+@derive(Copy, Eq, Show, std.Name)
+pub enum ReadTag {
+    Fleet, Projection, Actions, RecordRows, RecordInspector, SinceCheckpoint, GrainGaps, HistoryRows, Diff, Network
+    Traffic, Aux, Job
+}
+
+/// What a reload of the code did.
+@derive(Copy, Eq, Show, std.Name)
+pub enum HotTag { Start, Swap, ReloadReq, Checkpoint, Materials, HandoffFail, AdoptFail, Query }
+
+/// What always holds of the window. Two more are judged by the Mac's side, which alone sees them: that no view of its
+/// own is left over (`native_orphan`), and that none of its events is lost (`event_queue_full`).
+@derive(Copy, Eq, Show, std.Name, std.EnumTag)
+pub enum InvariantTag {
+    /// What is open over the window is drawn. `detail_a` has a bit for each that is not: 1 an overlay, 2 a popover, 4 a question.
+    ModalNotDrawn
+    /// A part that asked for the keyboard gets it. The part is `node`.
+    FocusNeverCame
+    /// The part that has the keyboard, `node`, is drawn.
+    FocusOrphan
+    /// The computer that is open is read, once its host is live. It is `detail_b` of the host `detail_a`.
+    BlankPlace
+    /// An action a form waits on is under way or has ended. It is `detail_b` of the host `detail_a`.
+    PendingLost
+    /// New code takes over what the old one showed. `detail_a` says what failed: 1 the state, 2 the materials, 3 a window.
+    HotSwapFailed
+    /// The window rests when nothing moves. `detail_a` is how many turns it took in the last second.
+    TurnSpin
+    /// The window answers. `detail_a` is how many milliseconds a turn took.
+    SlowTurn
+}
+
+/// How many `InvariantTag`s there are.
+priv const INVARIANTS: u64 = 8
+priv const ALL_INVARIANTS: [InvariantTag; 8] =
+    [.ModalNotDrawn, .FocusNeverCame, .FocusOrphan, .BlankPlace, .PendingLost, .HotSwapFailed, .TurnSpin, .SlowTurn]
+
+/// What failed of a `HotSwapFailed`.
+pub const SWAP_STATE: u64 = 1
+pub const SWAP_MATERIALS: u64 = 2
+pub const SWAP_WINDOW: u64 = 3
+
+/// One thing that happened.
+@derive(Copy, Eq, Show)
+pub enum Ev {
+    Msg(MsgKind)
+    MacEv { kind: MacTag, arg: u64 }
+    /// A key one of the Mac's own views gave back.
+    MacKey { kind: MacTag, key: ravine.presenter.NativeKey }
+    ActionStarted { host: u32, id: u64, what: ActionTag }
+    /// `id` is 0 for an action that was refused before it had one. `code` is why it was not `ok`.
+    ActionEnded { host: u32, id: u64, ok: bool, code: u32 }
+    Refresh { topics: u32 }
+    HostPhase { host: u32, phase: ravine.presenter.HostPhase, reason: ravine.presenter.HostReason }
+    ReadFailed { kind: ReadTag, code: u32 }
+    FocusChanged { from_bits: u64, to_bits: u64, is_text: bool }
+    HotEvent { kind: HotTag, gen: u32, ok: bool }
+    Invariant { kind: InvariantTag, broken: bool, detail_a: u64, detail_b: u64 }
+}
+
+/// What of a host is kept.
+@derive(Copy, Eq, Show)
+pub struct SeenHost { pub host: u32, pub phase: ravine.presenter.HostPhase, pub computers: u32 }
+
+/// What of the window's state is kept for a dump. No field holds a text, or says how long one is.
+@derive(Eq, Show)
+pub struct Seen {
+    pub host: u32 = 0
+    /// None on the Overview.
+    pub computer: Option<u64> = .None
+    pub lens: ravine.presenter.Lens = .Record
+    pub is_receipt: bool = false
+    pub shown: ravine.presenter.RecordIs = .Fact
+    pub has_search: bool = false
+    pub selected: Option<ravine.state.LineSelection> = .None
+    pub dock: Option<ravine.state.Dock> = .None
+    pub form: Option<ravine.state.DockForm> = .None
+    pub overlay: Option<ravine.state.Overlay> = .None
+    pub popover: Option<ravine.state.Popover> = .None
+    pub has_confirm: bool = false
+    pub quit: ravine.state.QuitPhase = .Running
+    pub hosts: Vec<SeenHost> = []
+    pub under_way: u32 = 0
+    pub jobs: u32 = 0
+    pub toasts: Vec<ravine.toasts.Kind> = []
+    /// The `TRACE_NATIVE_*` views that are meant to show.
+    pub natives: u32 = 0
+}
+
+/// What a turn left, as its invariants are judged by it.
+pub struct Turn {
+    pub at_ns: u64
+    /// Nothing is drawn while the main window is closed: what is about drawing is then not judged.
+    pub is_visible: bool = true
+    pub focus: ui.Id = ui.Id.none()
+    pub is_text: bool = false
+    pub is_focus_drawn: bool = true
+    /// What is open and not drawn, by the bits of `ModalNotDrawn`.
+    pub undrawn: u64 = 0
+    /// The computer that is open on a live host and was not read.
+    pub blank: Option<(u32, u64)> = .None
+    /// The action a form waits on that is neither under way nor ended.
+    pub lost: Option<(u32, u64)> = .None
+}
+
+/// An action the window asked for, and what it does.
+@derive(Copy)
+priv struct Asked { host: u32, id: u64, what: ActionTag }
+
+/// When a refusal was last dumped.
+@derive(Copy)
+priv struct Dumped { code: u32, what: ActionTag, at_ns: u64 }
+
+/// What a dump is asked for by. The breaks wait in `broke`.
+@derive(Copy)
+priv struct Refused { code: u32, what: ActionTag }
+
+/// What is broken now, and what it was last seen with.
+@derive(Copy)
+priv struct Judged { is_broken: bool = false, detail_a: u64 = 0, detail_b: u64 = 0, dumped_ns: Option<u64> = .None }
+
+/// What the trace keeps between two events. With a `mask` of 0 no event and no turn reads or writes what is below.
+pub struct Tracer {
+    /// The kinds that are recorded, `ravine.presenter.TRACE_*`, as `Tracer.load` read them.
+    pub mask: u32 = 0
+    /// The number of the code that runs, which a hot reload moves on. 0 in an app that has none.
+    pub generation: u32 = 0
+    /// How long the last turn took, without its wait.
+    pub last_turn_ns: u64 = 0
+    /// The longest draw since the last turn was judged. A window is drawn from what does not change while it is.
+    draw_ns: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    /// The last event was typing: what is typed next says nothing, and what typing brings about is said once.
+    last_was_text_edit: bool = false
+    typed_msgs: u64 = 0
+    typed_topics: u32 = 0
+    last: Option<Ev> = .None
+    phases: Vec<SeenHost> = []
+    asked: Vec<Asked> = []
+    dumped: Vec<Dumped> = []
+    refused: Option<Refused> = .None
+    /// The last refusal and when it came, in the window's own time.
+    last_refusal: Option<(u32, u64)> = .None
+    focus: ui.Id = ui.Id.none()
+    is_text: bool = false
+    judged: [Judged; 8] = [Judged {}; 8]
+    /// The invariants that broke since the last state was kept.
+    broke: Vec<InvariantTag> = []
+    undrawn_turns: u32 = 0
+    orphan_turns: u32 = 0
+    blank: Option<(u32, u64, u64)> = .None
+    lost: Option<(u32, u64, u64)> = .None
+    spin_from_ns: u64 = 0
+    spin_turns: u64 = 0
+    spin_seconds: u32 = 0
+    seen: Option<Seen> = .None
+    pushed_ns: u64 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A state that did not change is kept again no sooner than this.
+priv const STATE_AGAIN_NS: u64 = 250_000_000
+/// The same refusal, and the same invariant, dump no sooner than this after they last did.
+priv const DUMP_AGAIN_NS: u64 = 60_000_000_000
+/// How long a computer may be open before it is read, and how long a form may wait on an action nobody has.
+priv const BLANK_NS: u64 = 2_000_000_000
+priv const LOST_NS: u64 = 5_000_000_000
+/// How many turns a second are too many, and for how many seconds.
+priv const SPIN_TURNS: u64 = 240
+priv const SPIN_SECONDS: u32 = 2
+priv const SECOND_NS: u64 = 1_000_000_000
+priv const SLOW_NS: u64 = 250_000_000
+/// How many of the last actions, and of the last refusals, are remembered.
+priv const KEPT: u64 = 64
+/// The end of an action whose answer was lost: it was not refused.
+priv const OUTCOME_UNKNOWN: u32 = 11
+
+/// Reads which kinds are recorded. They do not change while the app runs.
+pub fn Tracer.load(mut t: Tracer) needs { ravine.presenter.MacShellApi } {
+    t.mask = ravine.presenter.MacShellApi.trace_mask()
+}
+
+/// The kind `ev` is recorded under.
+priv fn Ev.category(ev: Ev) -> u32 {
+    match ev {
+        .Msg(kind) => match kind {
+            .TextEdit | .Filter | .Select | .Scrolled | .Pressed | .Key | .Escape | .Copy | .CopySelection | .Lens | .Span | .ConfirmClicked => ravine.presenter.TRACE_INPUT
+            .Arrived | .Act | .Fleet | .Asks | .Answer | .RecipeStarted | .RecipeEnded | .Uninstalling | .StopFailed => ravine.presenter.TRACE_STORE
+            _ => ravine.presenter.TRACE_PANEL
+        }
+        .MacEv { .. } | .MacKey { .. } => ravine.presenter.TRACE_INPUT
+        .ActionStarted { .. } | .ActionEnded { .. } | .Refresh { .. } | .HostPhase { .. } | .ReadFailed { .. } => ravine.presenter.TRACE_STORE
+        .FocusChanged { .. } => ravine.presenter.TRACE_FOCUS
+        .HotEvent { .. } => ravine.presenter.TRACE_HOT
+        .Invariant { .. } => ravine.presenter.TRACE_INVARIANTS
+    }
+}
+
+/// Whether `kind` is what typing in a field brings about too: it does not end the typing, and is said once while it
+/// lasts, for how often it comes is how much was typed.
+priv fn MsgKind.follows_typing(kind: MsgKind) -> bool {
+    kind is .Filter | .Select | .Scrolled | .Arrived | .Fleet | .Asks | .Pressed | .Key | .Resized | .Mac | .Popover
+}
+
+/// Whether two of `ev` in a row say no more than one.
+priv fn Ev.is_said_once(ev: Ev) -> bool {
+    ev is .Refresh { .. } | .ReadFailed { .. } | .Msg(.Scrolled | .Arrived | .Fleet | .Resized)
+}
+
+/// Whether `ev` adds to what was recorded, and notes that it was.
+priv fn Tracer.is_new(mut t: Tracer, ev: Ev) -> bool {
+    match ev {
+        // It is told after every frame that moved, and is of where the rows are.
+        .Msg(.Asks) => return false
+        .Msg(.TextEdit) => {
+            if t.last_was_text_edit { return false }
+            t.last_was_text_edit = true
+            t.typed_msgs = 0
+            t.typed_topics = 0
+        }
+        .Msg(kind) => if kind.follows_typing() {
+            if t.last_was_text_edit {
+                let bit = 1u64 << kind.tag()
+                if t.typed_msgs & bit != 0 { return false }
+                t.typed_msgs |= bit
+            }
+        } else { t.last_was_text_edit = false }
+        .Refresh { topics } => if t.last_was_text_edit {
+            if topics & (t.typed_topics ^ std.u32.MAX) == 0 { return false }
+            t.typed_topics |= topics
+        }
+        .FocusChanged { .. } => t.last_was_text_edit = false
+        _ => {}
+    }
+    if ev.is_said_once() && t.last == .Some(ev) { return false }
+    t.last = .Some(ev)
+    true
+}
+
+/// Records `ev`, unless its kind is not recorded or it adds nothing to the last ones.
+pub fn Tracer.record(mut t: Tracer, ev: Ev) needs { ravine.presenter.MacShellApi } {
+    if (t.mask & ev.category()) == 0u32 { return }
+    if t.is_new(ev) { t.say(ev, ev.category()) }
+}
+
+/// Writes `ev` under `kinds`.
+priv fn Tracer.say(mut t: Tracer, ev: Ev, kinds: u32) needs { ravine.presenter.MacShellApi } {
+    let what = match ev { .ActionEnded { host, id, .. } => t.asked_for(host, id), _ => ActionTag.Other }
+    t.out.clear()
+    push_event(mut t.out, ev, what)
+    ravine.presenter.MacShellApi.trace_event(kinds, t.out.view_of())
+}
+
+/// Says that `kind` could not be read. What reads has no `Tracer`: the Mac's side is asked whether to say it, and only
+/// once a read failed.
+pub fn read_failed(kind: ReadTag, code: i32) needs { ravine.presenter.MacShellApi } {
+    if (ravine.presenter.MacShellApi.trace_mask() & ravine.presenter.TRACE_STORE) == 0u32 { return }
+    let out = std.bytes.Bytes.with_capacity(96)
+    push_event(mut out, .ReadFailed { kind, code: number(code) }, .Other)
+    ravine.presenter.MacShellApi.trace_event(ravine.presenter.TRACE_STORE, out.view_of())
+}
+
+priv fn number(code: i32) -> u32 { if code < 0 { 0 } else { code.to_u32() } }
+
+// What was asked, and how it ended
+
+/// The presenter took an action that does `what`, as `id` of `host`.
+pub fn Tracer.started(mut t: Tracer, host: u32, id: u64, what: ActionTag) needs { ravine.presenter.MacShellApi } {
+    if (t.mask & ravine.presenter.TRACE_STORE) == 0u32 { return }
+    if t.asked.len() >= KEPT { t.asked.drop_front(1) }
+    t.asked.push(Asked { host, id, what })
+    t.record(.ActionStarted { host, id, what })
+}
+
+/// The presenter did not take an action that does `what`.
+pub fn Tracer.not_taken(mut t: Tracer, host: u32, code: i32, what: ActionTag, at_ns: u64) needs { ravine.presenter.MacShellApi } {
+    if (t.mask & ravine.presenter.TRACE_STORE) == 0u32 { return }
+    let ev = Ev.ActionEnded { host, id: 0, ok: false, code: number(code) }
+    t.last = .Some(ev)
+    t.out.clear()
+    push_event(mut t.out, ev, what)
+    ravine.presenter.MacShellApi.trace_event(ravine.presenter.TRACE_STORE, t.out.view_of())
+    t.refuse(number(code), what, at_ns)
+}
+
+/// Action `id` of `host` ended.
+pub fn Tracer.ended(mut t: Tracer, host: u32, id: u64, end: ravine.presenter.ActionEnd, code: i32, at_ns: u64) needs { ravine.presenter.MacShellApi } {
+    if (t.mask & ravine.presenter.TRACE_STORE) == 0u32 { return }
+    let why = if end == .Unknown { OUTCOME_UNKNOWN } else if end == .Done { 0u32 } else { number(code) }
+    t.record(.ActionEnded { host, id, ok: end == .Done, code: why })
+    if end is .Refused | .Failed { t.refuse(why, t.asked_for(host, id), at_ns) }
+}
+
+/// What action `id` of `host` does.
+priv fn Tracer.asked_for(t: Tracer, host: u32, id: u64) -> ActionTag {
+    for asked in t.asked { if asked.id == id && asked.host == host { return asked.what } }
+    .Other
+}
+
+/// Keeps a refusal, and has the end of the turn dump it unless one like it was dumped a moment ago.
+priv fn Tracer.refuse(mut t: Tracer, code: u32, what: ActionTag, at_ns: u64) {
+    t.last_refusal = .Some((code, at_ns))
+    for dumped in mut t.dumped {
+        if dumped.code != code || dumped.what != what { continue }
+        if at_ns.saturating_sub(dumped.at_ns) < DUMP_AGAIN_NS { return }
+        dumped.at_ns = at_ns
+        t.refused = .Some(Refused { code, what })
+        return
+    }
+    if t.dumped.len() >= KEPT { t.dumped.drop_front(1) }
+    t.dumped.push(Dumped { code, what, at_ns })
+    t.refused = .Some(Refused { code, what })
+}
+
+/// Records each host whose connection is another than when it was last seen.
+pub fn Tracer.hosts(mut t: Tracer, hosts: [ravine.presenter.FleetHost]) needs { ravine.presenter.MacShellApi } {
+    if (t.mask & ravine.presenter.TRACE_STORE) == 0u32 { return }
+    for host in hosts {
+        let has_moved = true
+        let is_known = false
+        for known in mut t.phases {
+            if known.host != host.index { continue }
+            is_known = true
+            has_moved = known.phase != host.phase
+            known.phase = host.phase
+        }
+        if !is_known { t.phases.push(SeenHost { host: host.index, phase: host.phase, computers: 0 }) }
+        if has_moved { t.record(.HostPhase { host: host.index, phase: host.phase, reason: host.reason }) }
+    }
+}
+
+// What always holds
+
+/// Whether `kind` is broken now.
+pub fn Tracer.is_broken(t: Tracer, kind: InvariantTag) -> bool { t.judged[kind.tag()].is_broken }
+
+/// The invariants that are broken now.
+pub fn Tracer.broken(t: Tracer) -> Vec<InvariantTag> { [kind for kind in ALL_INVARIANTS if t.is_broken(kind)] }
+
+/// Says whether `kind` holds. It is recorded when that is another answer than the last: at once when it holds again, and
+/// with the state that broke it, which `Tracer.keep` has, when it does not.
+pub fn Tracer.judge(mut t: Tracer, kind: InvariantTag, is_broken: bool, detail_a: u64, detail_b: u64) needs { ravine.presenter.MacShellApi } {
+    if (t.mask & ravine.presenter.TRACE_INVARIANTS) == 0u32 { return }
+    let at = kind.tag()
+    let was = t.judged[at]
+    if was.is_broken == is_broken { return }
+    if is_broken {
+        t.judged[at] = Judged { is_broken: true, detail_a, detail_b, dumped_ns: was.dumped_ns }
+        t.broke.push(kind)
+        return
+    }
+    t.judged[at].is_broken = false
+    // Broken and whole again before anything was kept: the break is said first.
+    if t.broke.contains(kind) {
+        t.broke.retain { other => other != kind }
+        t.say(.Invariant { kind, broken: true, detail_a: was.detail_a, detail_b: was.detail_b }, ravine.presenter.TRACE_INVARIANTS)
+    }
+    t.record(.Invariant { kind, broken: false, detail_a: was.detail_a, detail_b: was.detail_b })
+}
+
+/// The part `id` asked for the keyboard, and has it or will not get it.
+pub fn Tracer.focus_answered(mut t: Tracer, id: ui.Id, has_come: bool) needs { ravine.presenter.MacShellApi } {
+    if t.mask == 0u32 { return }
+    t.judge(.FocusNeverCame, !has_come, id.bits, 0)
+}
+
+/// Notes that a window took from `from_ns` to `to_ns` to draw.
+pub fn Tracer.drew(t: Tracer, from_ns: u64, to_ns: u64) {
+    if t.mask == 0u32 { return }
+    t.draw_ns.set(std.num.max(t.draw_ns.get(), to_ns.saturating_sub(from_ns)))
+}
+
+/// Judges how long the turn took that woke at `woke_ns` and ends at `at_ns`, and how many came in the last second. The
+/// draw of a turn comes before its wait, so the longer of the two is what it took.
+pub fn Tracer.turned(mut t: Tracer, woke_ns: u64, at_ns: u64) needs { ravine.presenter.MacShellApi } {
+    if t.mask == 0u32 { return }
+    let awake = if woke_ns == 0 { 0u64 } else { at_ns.saturating_sub(woke_ns) }
+    t.last_turn_ns = std.num.max(awake, t.draw_ns.replace(0u64))
+    let is_slow = t.last_turn_ns > SLOW_NS
+    t.judge(.SlowTurn, is_slow, t.last_turn_ns / 1_000_000, 0)
+    t.spin_turns += 1
+    let past = at_ns.saturating_sub(t.spin_from_ns)
+    if t.spin_from_ns == 0 || past < SECOND_NS {
+        if t.spin_from_ns == 0 {
+            t.spin_from_ns = at_ns
+            t.spin_turns = 0
+        }
+        return
+    }
+    let is_fast = t.spin_turns.saturating_mul(SECOND_NS) > SPIN_TURNS.saturating_mul(past)
+    t.spin_seconds = if is_fast { t.spin_seconds.saturating_add(1) } else { 0 }
+    t.judge(.TurnSpin, t.spin_seconds >= SPIN_SECONDS, t.spin_turns.saturating_mul(SECOND_NS) / past, 0)
+    t.spin_from_ns = at_ns
+    t.spin_turns = 0
+}
+
+/// Notes what has the keyboard, for a state that is asked for. While something is recorded each turn does.
+pub fn Tracer.note_focus(mut t: Tracer, focus: ui.Id, is_text: bool) {
+    if t.mask != 0u32 { return }
+    t.focus = focus
+    t.is_text = is_text
+}
+
+/// Judges what `turn` left.
+pub fn Tracer.judge_turn(mut t: Tracer, turn: Turn) needs { ravine.presenter.MacShellApi } {
+    if t.mask == 0u32 { return }
+    if turn.focus != t.focus {
+        t.record(.FocusChanged { from_bits: t.focus.bits, to_bits: turn.focus.bits, is_text: turn.is_text })
+        t.orphan_turns = 0
+        t.focus = turn.focus
+    }
+    t.is_text = turn.is_text
+    if turn.is_visible {
+        // What just opened, or just went, is drawn in the turn after.
+        t.undrawn_turns = if turn.undrawn == 0 { 0 } else { t.undrawn_turns.saturating_add(1) }
+        t.judge(.ModalNotDrawn, t.undrawn_turns >= 2, turn.undrawn, 0)
+        t.orphan_turns = if turn.focus.is_none() || turn.is_focus_drawn { 0 } else { t.orphan_turns.saturating_add(1) }
+        t.judge(.FocusOrphan, t.orphan_turns >= 2, turn.focus.bits, 0)
+    }
+    t.blank = since(t.blank, turn.blank, turn.at_ns)
+    t.lost = since(t.lost, turn.lost, turn.at_ns)
+    t.judge_wait(.BlankPlace, t.blank, BLANK_NS, turn.at_ns)
+    t.judge_wait(.PendingLost, t.lost, LOST_NS, turn.at_ns)
+}
+
+/// `now`, with when it was first seen: `at_ns` unless `was` is of the same.
+priv fn since(was: Option<(u32, u64, u64)>, now: Option<(u32, u64)>, at_ns: u64) -> Option<(u32, u64, u64)> {
+    let (host, id) = now?
+    if was is .Some((was_host, was_id, from_ns)) && was_host == host && was_id == id { return .Some((host, id, from_ns)) }
+    .Some((host, id, at_ns))
+}
+
+priv fn Tracer.judge_wait(mut t: Tracer, kind: InvariantTag, wait: Option<(u32, u64, u64)>, most_ns: u64, at_ns: u64) needs { ravine.presenter.MacShellApi } {
+    let (host, id, from_ns) = wait ?? (0u32, 0u64, at_ns)
+    t.judge(kind, wait is .Some(_) && at_ns.saturating_sub(from_ns) > most_ns, host.to_u64(), id)
+}
+
+/// When the window has to look again for a wait that lasts too long to be judged. Never for none.
+pub fn Tracer.due_ns(t: Tracer) -> u64 {
+    if (t.mask & ravine.presenter.TRACE_INVARIANTS) == 0u32 { return std.u64.MAX }
+    let due = std.u64.MAX
+    if t.blank is .Some((_, _, from_ns)) && !t.is_broken(.BlankPlace) { due = std.num.min(due, from_ns.saturating_add(BLANK_NS + 1)) }
+    if t.lost is .Some((_, _, from_ns)) && !t.is_broken(.PendingLost) { due = std.num.min(due, from_ns.saturating_add(LOST_NS + 1)) }
+    due
+}
+
+// The state a dump has
+
+/// Whether an invariant broke or an action was refused since the last state was kept: the next is then kept at once.
+pub fn Tracer.has_news(t: Tracer) -> bool { !t.broke.is_empty() || t.refused is .Some(_) }
+
+/// Keeps `seen` for the dumps to come when it is another than the last, when the last is `STATE_AGAIN_NS` old, or when
+/// `is_due`. What broke or was refused since is then said and dumped, with that state.
+pub fn Tracer.push_state(mut t: Tracer, move seen: Seen, at_ns: u64, is_due: bool) needs { ravine.presenter.MacShellApi } {
+    if t.mask == 0u32 { return }
+    let has_moved = t.seen is .None || (t.seen is .Some(last) && last != seen)
+    if !is_due && !has_moved && !t.has_news() && at_ns.saturating_sub(t.pushed_ns) < STATE_AGAIN_NS { return }
+    let out = std.mem.replace(mut t.out, std.bytes.Bytes.new())
+    out.clear()
+    push_state_json(mut out, t, seen, at_ns)
+    ravine.presenter.MacShellApi.trace_state(out.view_of(), seen.natives)
+    t.out = move out
+    t.seen = .Some(move seen)
+    t.pushed_ns = at_ns
+    for kind in std.mem.take(mut t.broke) {
+        let judged = t.judged[kind.tag()]
+        let dumps = judged.dumped_ns is .None || (judged.dumped_ns is .Some(last) && at_ns.saturating_sub(last) >= DUMP_AGAIN_NS)
+        if dumps { t.judged[kind.tag()].dumped_ns = .Some(at_ns) }
+        let kinds = ravine.presenter.TRACE_INVARIANTS | (if dumps { ravine.presenter.TRACE_DUMP } else { 0u32 })
+        t.say(.Invariant { kind, broken: true, detail_a: judged.detail_a, detail_b: judged.detail_b }, kinds)
+    }
+    if std.mem.take(mut t.refused) is .Some(refused) {
+        t.out.clear()
+        t.out.push_str("{\"event\":\"dump\",\"why\":\"action_refused\",\"code\":")
+        t.out.push_u64(refused.code.to_u64())
+        t.out.push_str(",\"what\":\"")
+        t.out.push_str(refused.what.name())
+        t.out.push_str("\"}")
+        ravine.presenter.MacShellApi.trace_event(ravine.presenter.TRACE_STORE | ravine.presenter.TRACE_DUMP, t.out.view_of())
+    }
+}
+
+// How they are written
+
+/// Writes `ev` as a JSON object. `what` is what the action of an `ActionEnded` does.
+priv fn push_event(mut out: std.bytes.Bytes, ev: Ev, what: ActionTag) {
+    match ev {
+        .Msg(.TextEdit) => out.push_str("{\"event\":\"input.text_edit\"")
+        .Msg(kind) => {
+            out.push_str("{\"event\":\"msg\",\"msg\":\"")
+            out.push_str(kind.name())
+            out.push_str("\"")
+        }
+        .MacEv { kind, arg } => {
+            out.push_str("{\"event\":\"mac.")
+            out.push_str(kind.name())
+            out.push_str("\",\"arg\":")
+            out.push_u64(arg)
+        }
+        // The Mac's side lets a key that types nothing through while the secret field has the keyboard, by its name.
+        .MacKey { kind, key } => {
+            out.push_str("{\"event\":\"mac.")
+            out.push_str(kind.name())
+            out.push_str("\",\"key\":\"")
+            out.push_str(match key { .Return => "return", .Escape => "escape", .Tab => "tab", .BackTab => "backtab" })
+            out.push_str("\"")
+        }
+        .ActionStarted { host, id, what: does } => {
+            out.push_str("{\"event\":\"action.started\"")
+            push_action(mut out, host, id, does)
+        }
+        .ActionEnded { host, id, ok, code } => {
+            out.push_str(if ok { "{\"event\":\"action.done\"" } else if code == OUTCOME_UNKNOWN { "{\"event\":\"action.unknown\"" } else { "{\"event\":\"action.refusal\"" })
+            push_action(mut out, host, id, what)
+            push_ok(mut out, ok)
+            out.push_str(",\"code\":")
+            out.push_u64(code.to_u64())
+        }
+        .Refresh { topics } => {
+            out.push_str("{\"event\":\"refresh\",\"topics\":")
+            out.push_u64(topics.to_u64())
+        }
+        .HostPhase { host, phase, reason } => {
+            out.push_str("{\"event\":\"host.phase\",\"host\":")
+            out.push_u64(host.to_u64())
+            out.push_str(",\"phase\":\"")
+            out.push_str(phase.name())
+            out.push_str("\",\"reason\":\"")
+            out.push_str(reason.name())
+            out.push_str("\"")
+        }
+        .ReadFailed { kind, code } => {
+            out.push_str("{\"event\":\"read.failed\",\"kind\":\"")
+            out.push_str(kind.name())
+            out.push_str("\",\"code\":")
+            out.push_u64(code.to_u64())
+        }
+        .FocusChanged { from_bits, to_bits, is_text } => {
+            out.push_str("{\"event\":\"focus.changed\",\"from\":")
+            push_node(mut out, from_bits)
+            out.push_str(",\"to\":")
+            push_node(mut out, to_bits)
+            out.push_str(",\"is_text\":")
+            push_bool(mut out, is_text)
+        }
+        .HotEvent { kind, gen, ok } => {
+            out.push_str("{\"event\":\"hot.")
+            out.push_str(kind.name())
+            out.push_str("\",\"gen\":")
+            out.push_u64(gen.to_u64())
+            push_ok(mut out, ok)
+        }
+        .Invariant { kind, broken, detail_a, detail_b } => {
+            out.push_str(if broken { "{\"event\":\"invariant.broken\",\"name\":\"" } else { "{\"event\":\"invariant.clear\",\"name\":\"" })
+            out.push_str(kind.name())
+            out.push_str("\"")
+            push_ok(mut out, !broken)
+            if kind is .FocusNeverCame | .FocusOrphan {
+                out.push_str(",\"node\":")
+                push_node(mut out, detail_a)
+            } else {
+                out.push_str(",\"detail_a\":")
+                out.push_u64(detail_a)
+                out.push_str(",\"detail_b\":")
+                out.push_u64(detail_b)
+            }
+        }
+    }
+    out.push_str("}")
+}
+
+priv fn push_action(mut out: std.bytes.Bytes, host: u32, id: u64, what: ActionTag) {
+    out.push_str(",\"host\":")
+    out.push_u64(host.to_u64())
+    out.push_str(",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"what\":\"")
+    out.push_str(what.name())
+    out.push_str("\"")
+}
+
+priv fn push_ok(mut out: std.bytes.Bytes, ok: bool) {
+    out.push_str(",\"ok\":")
+    push_bool(mut out, ok)
+}
+
+pub fn push_bool(mut out: std.bytes.Bytes, is_so: bool) { out.push_str(if is_so { "true" } else { "false" }) }
+
+/// Writes a part's id as text, for JSON's numbers do not hold it, and `null` for none.
+pub fn push_node(mut out: std.bytes.Bytes, bits: u64) {
+    if bits == 0 {
+        out.push_str("null")
+        return
+    }
+    out.push_str("\"")
+    out.push_hex(bits, 16, .Lower)
+    out.push_str("\"")
+}
+
+/// Writes the names of what is broken now, as a JSON list.
+pub fn Tracer.push_broken(t: Tracer, mut out: std.bytes.Bytes) {
+    out.push_str("[")
+    let is_first = true
+    for kind in t.broken() {
+        out.push_str(if is_first { "\"" } else { ",\"" })
+        out.push_str(kind.name())
+        out.push_str("\"")
+        is_first = false
+    }
+    out.push_str("]")
+}
+
+/// Writes `seen` and what `t` keeps as the JSON object a dump has under `app`.
+pub fn push_state_json(mut out: std.bytes.Bytes, t: Tracer, seen: Seen, at_ns: u64) {
+    out.push_str(if seen.computer is .Some(_) { "{\"place\":\"workspace\",\"host\":" } else { "{\"place\":\"overview\",\"host\":" })
+    out.push_u64(seen.host.to_u64())
+    out.push_str(",\"computer\":")
+    if seen.computer is .Some(id) { out.push_u64(id) } else { out.push_str("null") }
+    out.push_str(",\"lens\":\"")
+    out.push_str(seen.lens.name())
+    out.push_str(if seen.is_receipt { "\",\"span\":\"receipt\"" } else { "\",\"span\":\"live\"" })
+    out.push_str(",\"filter\":{\"shown\":\"")
+    out.push_str(seen.shown.name())
+    out.push_str("\",\"has_search\":")
+    push_bool(mut out, seen.has_search)
+    out.push_str("},\"selected\":")
+    if seen.selected is .Some(line) {
+        out.push_str("{\"seq\":")
+        out.push_u64(line.seq)
+        out.push_str(",\"sub\":")
+        out.push_u64(line.sub)
+        out.push_str("}")
+    } else { out.push_str("null") }
+    out.push_str(",\"dock\":")
+    push_named(mut out, seen.dock)
+    out.push_str(",\"form\":")
+    push_named(mut out, seen.form)
+    out.push_str(",\"overlay\":")
+    push_named(mut out, seen.overlay)
+    out.push_str(",\"popover\":")
+    push_named(mut out, seen.popover)
+    out.push_str(",\"confirm\":")
+    push_bool(mut out, seen.has_confirm)
+    out.push_str(",\"quit\":\"")
+    out.push_str(seen.quit.name())
+    out.push_str("\",\"focus\":")
+    push_node(mut out, t.focus.bits)
+    out.push_str(",\"focus_is_text\":")
+    push_bool(mut out, t.is_text)
+    out.push_str(",\"hosts\":[")
+    for i in 0..seen.hosts.len() {
+        let host = seen.hosts[i]
+        out.push_str(if i == 0 { "{\"host\":" } else { ",{\"host\":" })
+        out.push_u64(host.host.to_u64())
+        out.push_str(",\"phase\":\"")
+        out.push_str(host.phase.name())
+        out.push_str("\",\"computers\":")
+        out.push_u64(host.computers.to_u64())
+        out.push_str("}")
+    }
+    out.push_str("],\"under_way_count\":")
+    out.push_u64(seen.under_way.to_u64())
+    out.push_str(",\"jobs_count\":")
+    out.push_u64(seen.jobs.to_u64())
+    out.push_str(",\"toasts\":[")
+    for i in 0..seen.toasts.len() {
+        if i > 0 { out.push_str(",") }
+        out.push_str(match seen.toasts[i] { .Info | .Success => "\"info\"", .Warning => "\"warn\"", .Error => "\"error\"" })
+    }
+    out.push_str("],\"last_refusal\":")
+    if t.last_refusal is .Some((code, refused_ns)) {
+        out.push_str("{\"code\":")
+        out.push_u64(code.to_u64())
+        out.push_str(",\"ago_ms\":")
+        out.push_u64(at_ns.saturating_sub(refused_ns) / 1_000_000)
+        out.push_str("}")
+    } else { out.push_str("null") }
+    out.push_str(",\"broken\":")
+    t.push_broken(mut out)
+    out.push_str(",\"generation\":")
+    out.push_u64(t.generation.to_u64())
+    out.push_str("}")
+}
+
+priv fn push_named<T: std.Name>(mut out: std.bytes.Bytes, of: Option<T>) {
+    let .Some(it) = of else {
+        out.push_str("null")
+        return
+    }
+    out.push_str("\"")
+    out.push_str(it.name())
+    out.push_str("\"")
+}

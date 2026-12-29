@@ -121,7 +121,9 @@ secrets and hidden windows.
 
 `refusals/check.sh` verifies that `blood check` rejects every mistake in `refusals/` around linear
 secret bytes (dropping them, using them twice, printing them, or reading them outside
-`src/secret.blood`) and scans `src/` for bypasses such as `std.hot`.
+`src/secret.blood`) and around what the window records of itself (`src/trace.blood`), whose events
+hold no text. It then scans the sources for what the compiler accepts, such as `std.hot`, bytes given
+to the recorder outside `src/trace.blood`, or a byte array in one of its events.
 
 `mac/shim_tests.m` tests `mac/` on its own; its top comment gives the compile and run commands.
 `Scripts/test-blood-bundle.sh` verifies shell syntax, font layout, `bump.sh` lockstep, release

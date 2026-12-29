@@ -1,0 +1,320 @@
+/// What the running app answers `dev-ctl` over the hot-reload host: what its windows are drawn from, how they hold to
+/// the layout and contrast rules, and what its trace keeps. No answer has the text of a part, or a value typed in one:
+/// a part is named by its accessibility id and its key.
+namespace ravine.hot
+
+/// The windows a query looks at, front to back as they are declared, and what an answer calls them.
+priv const QUERIED: [(ravine.Win, str); 3] = [(.Main, "main"), (.Deck, "deck"), (.Settings, "settings")]
+/// How many findings and how many parts an answer lists. It counts all of them.
+priv const MOST_FINDINGS: u64 = 64
+priv const MOST_PARTS: u64 = 1024
+
+/// Answers the query that waits, `REQ VERB`. The host matches an answer to its query by `req`.
+priv fn answer_query(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
+    mut sess: Session,
+) needs { ravine.Outside, ravine.presenter.HotHostApi } {
+    let query = ravine.presenter.HotHostApi.hot_query()
+    let space = std.text.find(query, " ") ?? query.len()
+    let req = query[0..space]
+    if req.is_empty() { return }
+    let verb: view str = if space < query.len() { query[space + 1..query.len()] } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"req\":")
+    std.json.push_str(mut out, req)
+    let is_known = verb == "lint" || verb == "a11y" || verb == "metrics" || verb == "dump"
+    out.push_str(",\"ok\":")
+    ravine.trace.push_bool(mut out, is_known)
+    out.push_str(",\"verb\":")
+    std.json.push_str(mut out, verb)
+    out.push_str(",\"gen\":")
+    out.push_u64(ravine.presenter.HotHostApi.hot_generation().to_u64())
+    match verb {
+        "lint" => push_lint(mut out, mut r, sess.w.app)
+        "a11y" => push_a11y(mut out, mut r)
+        "metrics" => push_metrics(mut out, mut r, sess)
+        "dump" => {
+            let at_ns = ui.WindowHost.now_ns()
+            note_focus(mut r, mut sess)
+            ravine.app.keep_state(mut sess.w.app, at_ns, true)
+            out.push_str(",\"app\":")
+            ravine.trace.push_state_json(mut out, sess.w.app.trace, sess.w.app.seen(), at_ns)
+        }
+        _ => out.push_str(",\"error\":\"unknown_verb\"")
+    }
+    out.push_str("}")
+    let has_gone = ravine.presenter.HotHostApi.hot_reply(std.text.from_utf8_slice(out.view_of()) ?? "")
+    note_hot(mut sess.w.app, .Query, is_known && has_gone)
+}
+
+/// Writes `x` to a hundredth, and `null` when it is no number a layout has.
+priv fn push_point(mut out: std.bytes.Bytes, x: f32) {
+    if !std.f32.is_finite(x) || x.abs() > 1_000_000.0 {
+        out.push_str("null")
+        return
+    }
+    let hundredths = std.f32.round(x * 100.0).to_i64()
+    if hundredths < 0 { out.push_str("-") }
+    let whole = hundredths.abs().to_u64()
+    out.push_u64(whole / 100)
+    if whole % 100 == 0 { return }
+    out.push_str(if whole % 100 < 10 { ".0" } else { "." })
+    out.push_u64(whole % 100)
+}
+
+priv fn push_rect(mut out: std.bytes.Bytes, at: ui.Rect) {
+    out.push_str("[")
+    push_point(mut out, at.x)
+    out.push_str(",")
+    push_point(mut out, at.y)
+    out.push_str(",")
+    push_point(mut out, at.w)
+    out.push_str(",")
+    push_point(mut out, at.h)
+    out.push_str("]")
+}
+
+/// What was said of node `node` for a screen reader, without its words.
+@derive(Copy)
+priv struct Said { id_at: u64 = 0, id_len: u64 = 0, role: Option<ui.engine.Role> = .None, flags: u8 = 0, is_field: bool = false, is_decorative: bool = false, is_dialog: bool = false }
+
+/// What was said of every node of `decl`, by its place.
+priv fn said_of(decl: ui.engine.Decl) -> Vec<Said> {
+    let out: Vec<Said> = Vec.with_capacity(decl.len())
+    for _ in 0..decl.len() { out.push(Said {}) }
+    for mark in decl.marks {
+        let i = mark.node.to_u64()
+        if i >= out.len() { continue }
+        if mark.a11y_id_len > 0u16 {
+            out[i].id_at = mark.a11y_id_at.to_u64()
+            out[i].id_len = mark.a11y_id_len.to_u64()
+        }
+        if mark.a11y_role is .Some(role) { out[i].role = .Some(role) }
+        out[i].flags |= mark.flags
+        if mark.is_switch { out[i].role = .Some(.Switch) }
+        if mark.is_dialog { out[i].is_dialog = true }
+        if mark.field_label is .Some(_) { out[i].is_field = true }
+        if mark.decorative { out[i].is_decorative = true }
+    }
+    out
+}
+
+/// The accessibility id of a node of `decl`, empty when it was given none.
+priv fn ax_id_of(decl: ui.engine.Decl, said: Said) -> str {
+    if said.id_len == 0 || said.id_at + said.id_len > decl.bytes.len() { return "" }
+    std.text.from_utf8_slice(decl.bytes.view_of()[said.id_at..said.id_at + said.id_len]) ?? ""
+}
+
+/// Whether a press on node `i` does something.
+priv fn is_interactive(decl: ui.engine.Decl, i: u64) -> bool { decl.msg[i] is .Some(_) || decl.kind[i] is .Button }
+
+priv fn role_of(decl: ui.engine.Decl, i: u64, said: Said) -> str {
+    if said.role is .Some(role) { return role.name() }
+    if said.is_dialog { return ui.engine.Role.Dialog.name() }
+    if said.is_field { return ui.engine.Role.TextField.name() }
+    if is_interactive(decl, i) { return ui.engine.Role.Button.name() }
+    let role: ui.engine.Role = match decl.kind[i] {
+        .Grid { .. } => .Grid
+        .Scroll => .ScrollView
+        .List { .. } => .List
+        .Text => .Label
+        .Surface { .. } => .Embed
+        .Icon => .Image
+        .Row { .. } | .Col { .. } | .Stack | .Button | .Spacer => .Group
+    }
+    role.name()
+}
+
+/// Runs `look` on the scene of each window that is open, with the name an answer gives it.
+@inline
+priv fn each_scene(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, look: |ui.Scene<ravine.app.Msg>, str| -> ()) {
+    for (win, name) in QUERIED {
+        let .Some(ix) = r.find_slot(win) else { continue }
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            defer r.restore_slot(ix, move lw)
+            look(lw.session.scene, name)
+        }
+    }
+}
+
+/// Has the trace know what has the keyboard in the main window.
+priv fn note_focus(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut sess: Session) {
+    let (focus, is_text): (ui.Id, bool) = (ui.Id.none(), false)
+    each_scene(mut r) { scene, name =>
+        if name == "main" {
+            focus = scene.focused()
+            is_text = ravine.scene_focus_is_text(scene)
+        }
+    }
+    sess.w.app.trace.note_focus(focus, is_text)
+}
+
+priv fn push_lint(mut out: std.bytes.Bytes, mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, app: ravine.app.App) {
+    let theme: ui.tokens.Theme = if app.s.dark { .Dark } else { .Light }
+    let config = ui.LayoutLintConfig.strict()
+    config.theme = theme
+    config.flags |= ui.LINT_CONCENTRIC_RADIUS | ui.LINT_FOCUS_IN_HIDDEN_FADE
+    let (layouts, contrasts, listed): (u64, u64, u64) = (0, 0, 0)
+    let list = std.bytes.Bytes.new()
+    each_scene(mut r) { scene, name =>
+        let said = said_of(scene.slab.v.decl)
+        let found = ui.lint_layout(scene, config)
+        layouts += found.len()
+        for finding in found { push_finding(mut list, mut listed, scene, said, name, "layout", finding) }
+        let faint: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(scene, ui.ContrastConfig { theme }, mut faint)
+        contrasts += faint.len()
+        for finding in faint { push_finding(mut list, mut listed, scene, said, name, "contrast", finding) }
+    }
+    out.push_str(",\"layout_count\":")
+    out.push_u64(layouts)
+    out.push_str(",\"contrast_count\":")
+    out.push_u64(contrasts)
+    out.push_str(",\"findings\":[")
+    out.push_bytes(list.view_of())
+    out.push_str("]")
+}
+
+/// Writes `finding`, unless `listed` are enough already. Its own words may have those of the part it is about: they are left out.
+priv fn push_finding(
+    mut out: std.bytes.Bytes, mut listed: u64, scene: ui.Scene<ravine.app.Msg>, said: [Said], window: str, lint: str, finding: ui.LayoutFinding,
+) {
+    if listed >= MOST_FINDINGS { return }
+    out.push_str(if listed == 0 { "{\"lint\":\"" } else { ",{\"lint\":\"" })
+    listed += 1
+    out.push_str(lint)
+    out.push_str("\",\"rule\":\"")
+    out.push_str(finding.rule.slug())
+    out.push_str("\",\"window\":\"")
+    out.push_str(window)
+    out.push_str("\",\"node\":")
+    let decl = scene.slab.v.decl
+    let i = finding.node.to_u64()
+    ravine.trace.push_node(mut out, if i < decl.len() { decl.id[i].bits } else { 0 })
+    out.push_str(",\"ax_id\":")
+    let near = if i < decl.len() { nearest_ax_id(decl, said, i) } else { "" }
+    std.json.push_str(mut out, near)
+    out.push_str(",\"rect\":")
+    push_rect(mut out, finding.rect)
+    out.push_str(",\"target\":")
+    push_rect(mut out, finding.target_rect)
+    out.push_str(",\"measured\":")
+    push_point(mut out, finding.measured)
+    out.push_str(",\"limit\":")
+    push_point(mut out, finding.limit)
+    out.push_str("}")
+}
+
+/// The accessibility id of node `i`, or of the closest part around it that has one.
+priv fn nearest_ax_id(decl: ui.engine.Decl, said: [Said], i: u64) -> str {
+    let at = i
+    loop {
+        let id = ax_id_of(decl, said[at])
+        if !id.is_empty() { return id }
+        let up = decl.parent[at]
+        if up == ui.NO_NODE { return "" }
+        at = up.to_u64()
+    }
+}
+
+priv fn push_a11y(mut out: std.bytes.Bytes, mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>) {
+    let (unnamed, listed, total): (u64, u64, u64) = (0, 0, 0)
+    let is_orphaned = false
+    let (focused, hovered): (str, str) = ("", "")
+    let seen: Map<str, u64> = Map.new()
+    let twice: Vec<str> = []
+    let list = std.bytes.Bytes.new()
+    each_scene(mut r) { scene, name =>
+        let decl = scene.slab.v.decl
+        let said = said_of(decl)
+        let focus = scene.focused()
+        if !focus.is_none() {
+            if focused.is_empty() { focused = part_name(decl, said, focus) }
+            if scene.rect_of(focus) is .None { is_orphaned = true }
+        }
+        if !scene.hovered().is_none() && hovered.is_empty() { hovered = part_name(decl, said, scene.hovered()) }
+        for i in 0..decl.len() {
+            let ax_id = ax_id_of(decl, said[i])
+            let is_pressed = is_interactive(decl, i) && !said[i].is_decorative
+            if ax_id.is_empty() && !is_pressed && !said[i].is_field { continue }
+            if ax_id.is_empty() { unnamed += 1 } else {
+                // The same part may be in two windows, which a screen reader tells apart.
+                let key = "$name/$ax_id"
+                let times = (seen.lookup(key) ?? 0) + 1
+                if times == 2 { twice.push(ax_id.clone()) }
+                seen.insert(key, times)
+            }
+            total += 1
+            if listed >= MOST_PARTS { continue }
+            list.push_str(if listed == 0 { "{\"ax_id\":" } else { ",{\"ax_id\":" })
+            listed += 1
+            if ax_id.is_empty() { list.push_str("null") } else { std.json.push_str(mut list, ax_id) }
+            list.push_str(",\"node\":")
+            ravine.trace.push_node(mut list, decl.id[i].bits)
+            list.push_str(",\"window\":\"")
+            list.push_str(name)
+            list.push_str("\",\"role\":\"")
+            list.push_str(role_of(decl, i, said[i]))
+            list.push_str("\",\"rect\":")
+            if scene.rect_of(decl.id[i]) is .Some(at) { push_rect(mut list, at) } else { list.push_str("null") }
+            list.push_str(",\"focused\":")
+            ravine.trace.push_bool(mut list, decl.id[i] == focus)
+            list.push_str(",\"disabled\":")
+            ravine.trace.push_bool(mut list, said[i].flags & ui.DISABLED != 0u8)
+            list.push_str("}")
+        }
+    }
+    out.push_str(",\"focused\":")
+    push_name(mut out, focused)
+    out.push_str(",\"hovered\":")
+    push_name(mut out, hovered)
+    out.push_str(",\"duplicate_ax_ids\":[")
+    for i in 0..twice.len() {
+        if i > 0 { out.push_str(",") }
+        std.json.push_str(mut out, twice[i])
+    }
+    out.push_str("],\"unidentified_interactive_count\":")
+    out.push_u64(unnamed)
+    out.push_str(",\"orphaned_focus\":")
+    ravine.trace.push_bool(mut out, is_orphaned)
+    out.push_str(",\"element_count\":")
+    out.push_u64(total)
+    out.push_str(",\"elements\":[")
+    out.push_bytes(list.view_of())
+    out.push_str("]")
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, name: str) {
+    if name.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, name) }
+}
+
+/// What an answer calls the part `id`: its accessibility id, and its key in hexadecimal when it has none.
+priv fn part_name(decl: ui.engine.Decl, said: [Said], id: ui.Id) -> str {
+    if decl.find(id) is .Some(i) {
+        let ax_id = ax_id_of(decl, said[i.to_u64()])
+        if !ax_id.is_empty() { return ax_id }
+    }
+    std.text.fmt_hex_u64(id.bits, 16)
+}
+
+priv fn push_metrics(mut out: std.bytes.Bytes, mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, sess: Session) {
+    let (nodes, styles): (u64, u64) = (0, 0)
+    each_scene(mut r) { scene, _name =>
+        nodes += scene.node_count()
+        styles += scene.slab.v.decl.styles.len()
+    }
+    let trace: view ravine.trace.Tracer = sess.w.app.trace
+    out.push_str(",\"nodes\":")
+    out.push_u64(nodes)
+    out.push_str(",\"styles\":")
+    out.push_u64(styles)
+    out.push_str(",\"last_turn_ms\":")
+    out.push_u64(trace.last_turn_ns / 1_000_000)
+    out.push_str(",\"turns\":")
+    out.push_u64(sess.turns)
+    out.push_str(",\"trace_mask\":")
+    out.push_u64(trace.mask.to_u64())
+    out.push_str(",\"broken_invariants\":")
+    trace.push_broken(mut out)
+}

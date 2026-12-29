@@ -173,6 +173,8 @@ pub struct App {
     priv overview_chamber: Option<ravine.workspace.Chamber> = .None
     priv overview_chamber_for: Option<(u32, u64)> = .None
     priv scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What the window's own trace keeps. It records nothing until `start` read what is asked of it.
+    pub trace: ravine.trace.Tracer = ravine.trace.Tracer {}
 }
 
 /// How large the main window opens the first time.
@@ -199,6 +201,7 @@ bundle Outside = { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, 
 /// Opens the presenter on the engine of this Mac, starts that engine unless it runs, and asks what the panels say
 /// of this Mac. It fails when there is no presenter: the window then has nothing to show.
 pub fn start(mut app: App) needs { Outside } fails { ravine.presenter.Error } {
+    app.trace.load()
     app.data = ravine.presenter.MacShellApi.folder(.Data)
     app.resources = ravine.presenter.MacShellApi.folder(.Resources)
     app.programs = ravine.presenter.MacShellApi.folder(.Programs)
@@ -1033,6 +1036,7 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
 
 /// What the Mac told: the keys of its own views first, then all of it to the state.
 priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside } {
+    if app.trace.mask != 0u32 { app.trace.record(mac_ev(event)) }
     if event is .PaneKey(.Escape) | .SecretKey(.Escape) {
         handle_escape(mut app)
         return
@@ -1106,6 +1110,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
 
 /// Has the state take `msg`, and does what it leaves to do, in order.
 priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
+    if app.trace.mask != 0u32 { app.trace.record(.Msg(msg_kind(app, msg))) }
     let was_asking = app.s.overlay == .Some(.QuitConfirm)
     let was_new = app.s.overlay == .Some(.NewComputer)
     let prev_confirm = app.s.confirm.clone()
@@ -1204,10 +1209,12 @@ priv fn ask(mut app: App, action: ravine.presenter.Action) -> bool needs { Outsi
 priv fn started(mut app: App, action: ravine.presenter.Action, sent: Result<u64, ravine.presenter.Error>) -> bool needs { Outside } {
     match sent {
         .Ok(id) => {
+            app.trace.started(action.host, id, action_tag(action.do))
             follow_up(mut app, action, id)
             true
         }
         .Err(error) => {
+            app.trace.not_taken(action.host, error.code, action_tag(action.do), app.host_ns)
             let stops = action.do is .Call(.Computers(.Stop(_))) && app.s.quit_phase == .Stopping
             if stops {
                 tell(mut app, .StopFailed(error.code))
@@ -1286,8 +1293,10 @@ priv fn add_secret_action(mut app: App, action: ravine.presenter.Action) needs {
 /// Reads again what the topics of `dirty` hold, and nothing else.
 priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if dirty == 0 { return }
+    app.trace.record(.Refresh { topics: (dirty & std.u32.MAX.to_u64()).to_u32() })
     if dirty & ravine.presenter.TOPIC_FLEET != 0 {
         if move got<ravine.presenter.Fleet>(.Fleet, mut app.scratch) is .Some(fleet) { app.fleet = move fleet }
+        app.trace.hosts(app.fleet.hosts)
         app.image = image_of(app.fleet)
         let has_live_local = app.fleet.hosts.any { h => h.name is .None && h.phase == .Live }
         if !has_live_local {
@@ -1357,7 +1366,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     read_shown(mut app, parts)
 }
 
-priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi } {
+priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     app.lanes = read_lanes(app.fleet, app.engines, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch)
 }
 
@@ -1378,6 +1387,13 @@ priv fn tell_ends(mut app: App) needs { Outside } {
             newest = std.num.max(newest, row.id)
             // The dialog that waits on a computer says itself why it was not made.
             let is_awaited = app.new_comp.pending_open_host == .Some(engine.host) && app.new_comp.sent == .Some(row.id)
+            if row.end is .Some(end) {
+                // One that a form waits on is told even when a later one ended first.
+                let is_waited = (is_awaited && end != .Done) || engine.host == app.host() && (
+                    app.secrets_draft.pending_add_id == .Some(row.id) || app.secrets_draft.pending_attach_id == .Some(row.id) || app.panel.import_pending_id == .Some(row.id)
+                )
+                if is_waited || (row.id > last && !is_first) { app.trace.ended(engine.host, row.id, end, row.code, app.host_ns) }
+            }
             if is_awaited && row.end is .Some(end) && end != .Done {
                 unmade = .Some(if end == .Unknown { refusal(11) } else if engine.host == 0 && row.end == .Some(.Failed) && !app.image.failure.is_empty() {
                     app.image.failure.clone()
@@ -1573,7 +1589,7 @@ priv const READ_LENS: u64 = 16
 priv const READ_SIDES: u64 = 32
 priv const READ_ALL: u64 = 63
 
-priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterApi } {
+priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let .Workspace { host, computer } = app.s.place else { return }
     let now = app.clock.now_ns
     let offset = app.clock.utc_offset_s
@@ -1638,7 +1654,7 @@ priv fn read_older(s: ravine.state.State, ws: ravine.workspace.Screen, window: r
 }
 
 /// What the lens shown is made of, when that is not the record's list.
-priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.presenter.PresenterApi } {
+priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let offset = app.clock.utc_offset_s
     match app.s.lens {
         .Record => {}
@@ -1681,7 +1697,7 @@ priv fn App.extension_target(app: App) -> (u32, Option<u64>) {
 }
 
 /// What the docks and the panels read of the host shown, and the command that reaches the computer.
-priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi } {
+priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let host = app.host()
     let secrets_scope: Option<(u32, Option<str>)> = .Some((host, app.host_history(host)))
     // What another host or another history keeps is not shown while the engine's answer for this one is on its way.
@@ -1934,7 +1950,7 @@ priv fn sync_preview_chamber(mut app: App) needs { ravine.presenter.PresenterApi
 }
 
 /// Reads what is looked at now and was not a moment ago.
-priv fn look_again(mut app: App) needs { ravine.presenter.PresenterApi } {
+priv fn look_again(mut app: App) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let next = Looked {
         place: app.s.place, lens: app.s.lens, span: app.s.span, filter: app.s.filter.clone(), selected: app.s.rows[0].selected
     }

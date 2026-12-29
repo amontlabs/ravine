@@ -1,0 +1,212 @@
+/// What the window tells its trace (`ravine.trace`). This is where the state, which holds what a person typed and what
+/// computers wrote, is turned into the tags and numbers the trace takes.
+namespace ravine.app
+
+/// The kind of `msg`, which the state of `app` is about to take.
+priv fn msg_kind(app: App, msg: ravine.state.Msg) -> ravine.trace.MsgKind {
+    match msg {
+        .Open(_) => .Open
+        .OpenHost(_) => .OpenHost
+        .Lens(_) => .Lens
+        .Span(_) => .Span
+        .Filter(filter) => if filter.search == app.s.filter.search { .Filter } else { .TextEdit }
+        .Select(_) => .Select
+        .Scrolled { .. } => .Scrolled
+        .Arrived { .. } => .Arrived
+        .ToggleInspector => .ToggleInspector
+        .ToggleBoundary => .ToggleBoundary
+        .ToggleSecrets => .ToggleSecrets
+        .Form(_) => .Form
+        .Toggle(_) => .Toggle
+        .SelectExtension(_) => .SelectExtension
+        .SelectExtensionComputer(_) => .SelectExtensionComputer
+        .RecipeStarted => .RecipeStarted
+        .RecipeEnded => .RecipeEnded
+        .Popover(_) => .Popover
+        .Confirm(_) => .Confirm
+        .Confirmed => .Confirmed
+        .ConfirmClicked { .. } => .ConfirmClicked
+        // A letter is what was typed even where no field takes it.
+        .Search(_) | .Typed(_) => .TextEdit
+        .Key(_) => if app.any_text_focused() { .TextEdit } else { .Key }
+        .Escape => .Escape
+        .Copy(_) => .Copy
+        .CopySelection => .CopySelection
+        .Act(_) => .Act
+        .Fleet(_) => .Fleet
+        .Asks { .. } => .Asks
+        .Pressed { .. } => .Pressed
+        .Answer { .. } => .Answer
+        .ReadAsk(_) => .ReadAsk
+        .AllAsks(_) => .AllAsks
+        .Uninstalling(_) => .Uninstalling
+        .SetLook(_) => .SetLook
+        .Resized(_) => .Resized
+        .WindowClosed => .WindowClosed
+        .Deck(_) => .Deck
+        .Settings(_) => .Settings
+        .Mac(_) => .Mac
+        .Quit => .Quit
+        .QuitChoice(_) => .QuitChoice
+        .QuitRemember(_) => .QuitRemember
+        .QuitPolicy(_) => .QuitPolicy
+        .StopFailed(_) => .StopFailed
+    }
+}
+
+/// What the trace is told of `event`: its kind and the number it came with.
+priv fn mac_ev(event: ravine.presenter.MacEvent) -> ravine.trace.Ev {
+    let (kind, arg): (ravine.trace.MacTag, u64) = match event {
+        .SecretKey(key) => return .MacKey { kind: .SecretKey, key }
+        .PaneKey(key) => return .MacKey { kind: .PaneKey, key }
+        .Appearance { dark, more_contrast, less_motion, .. } =>
+            (.Appearance, (if dark { 1u64 } else { 0u64 }) | (if more_contrast { 2u64 } else { 0u64 }) | (if less_motion { 4u64 } else { 0u64 }))
+        .Reopen => (.Reopen, 0)
+        .Quit { leaving } => (.Quit, if leaving { 1 } else { 0 })
+        .StatusItem => (.StatusItem, 0)
+        .SecretFocus(is_on) => (.SecretFocus, if is_on { 1 } else { 0 })
+        .SecretLines => (.SecretLines, 0)
+        .PreviewClosed(id) => (.PreviewClosed, id)
+        .RecipeDone { ok } => (.RecipeDone, if ok { 1 } else { 0 })
+        .WillSleep => (.WillSleep, 0)
+        .DidWake => (.DidWake, 0)
+        .BecameActive => (.BecameActive, 0)
+        .NewComputer => (.NewComputer, 0)
+        .Servers => (.Servers, 0)
+        .Settings => (.Settings, 0)
+        .Inspector => (.Inspector, 0)
+        .Overview => (.Overview, 0)
+        .Computer(id) => (.Computer, id)
+        .JumpTo => (.JumpTo, 0)
+        .Secrets => (.Secrets, 0)
+        .Reconnect => (.Reconnect, 0)
+        .QuitOther => (.QuitOther, 0)
+    }
+    .MacEv { kind, arg }
+}
+
+/// What `do` does.
+priv fn action_tag(do: ravine.presenter.Do) -> ravine.trace.ActionTag {
+    match do {
+        .Call(.Computers(call)) => match call {
+            .Setup(_) => .Setup, .Start(_) => .Start, .Stop(_) => .Stop, .Pause(_) => .Pause, .Resume(_) => .Resume
+            .Drop(_) => .Drop, .Import(_) => .Import
+        }
+        .Call(.Network(call)) => match call {
+            .SetMode(_) => .SetMode, .AllowHost(_) => .AllowHost, .RevokeHost(_) => .RevokeHost
+            .ReadHost(_) => .ReadHost, .UnreadHost(_) => .UnreadHost, .AddRule(_) => .AddRule, .RemoveRule(_) => .RemoveRule
+            .AskUnlisted(_) => .AskUnlisted, .AnswerAsk(_) => .AnswerAsk, .DismissAsk(_) => .DismissAsk
+            .GrantService(_) => .GrantService, .RevokeService(_) => .RevokeService
+        }
+        .Call(.Secrets(call)) => match call {
+            .Add(_) => .SecretAdd, .Attach(_) => .SecretAttach, .Detach(_) => .SecretDetach, .Delete(_) => .SecretDelete
+        }
+        .Call(.Checkpoints(call)) => match call {
+            .Create(_) => .CheckpointCreate, .Restore(_) => .CheckpointRestore, .Fork(_) => .CheckpointFork
+        }
+        .Call(.Links(call)) => match call { .Approve(_) => .LinkApprove, .Deny(_) => .LinkDeny }
+        .Call(.Ports(call)) => match call {
+            .Open(_) => .PortOpen, .Close(_) => .PortClose, .Grant(_) => .PortGrant, .Revoke(_) => .PortRevoke
+        }
+        .Call(.Extensions(call)) => match call {
+            .Install(_) => .ExtensionInstall, .Disable(_) => .ExtensionDisable, .Enable(_) => .ExtensionEnable, .Remove(_) => .ExtensionRemove
+        }
+        .Sequence(_) => .Sequence
+        .Attach(_) => .Attach
+        .Preview(_) => .Preview
+        .PreviewKey(_) => .PreviewKey
+        .ExportReceipt(_) => .ExportReceipt
+        .ImportExtension(_) => .ImportExtension
+        .StopEngine(_) => .StopEngine
+        .Local(_) => .Local
+        .FollowHost(_) => .FollowHost
+        .UnfollowHost => .UnfollowHost
+        .ReadOlder(_) => .ReadOlder
+        .ReadAgain => .ReadAgain
+        .Reconnect => .Reconnect
+        .DismissImport(_) => .DismissImport
+        .VerifyRecord(_) => .VerifyRecord
+    }
+}
+
+/// What `query` reads.
+pub fn read_tag(query: ravine.presenter.Query) -> ravine.trace.ReadTag {
+    match query {
+        .Fleet => .Fleet
+        .Projection(_) => .Projection
+        .Actions(_) => .Actions
+        .RecordRows(_) => .RecordRows
+        .RecordInspector(_) => .RecordInspector
+        .SinceCheckpoint(_) => .SinceCheckpoint
+        .GrainGaps(_) => .GrainGaps
+        .HistoryRows(_) => .HistoryRows
+        .Diff(_) => .Diff
+        .Network(_) => .Network
+        .Traffic(_) => .Traffic
+        .Aux(_) => .Aux
+        // What is left is the answer of a job. Its name is only in the files that may read one (`refusals/check.sh`).
+        _ => .Job
+    }
+}
+
+/// What of the window's state a dump has.
+pub fn App.seen(app: App) -> ravine.trace.Seen {
+    let under_way: u64 = 0
+    for engine in app.engines { under_way += engine.actions.under_way.len() }
+    let secret: u32 = if app.natives.secret is .Some(_) { ravine.presenter.TRACE_NATIVE_SECRET } else { 0 }
+    let pane: u32 = if app.natives.pane is .Some(_) { ravine.presenter.TRACE_NATIVE_PANE } else { 0 }
+    ravine.trace.Seen {
+        host: app.host(), computer: app.computer(), lens: app.s.lens, is_receipt: app.s.span is .Receipt { .. }
+        shown: app.s.filter.shown, has_search: !app.s.filter.search.is_empty(), selected: app.s.selected()
+        dock: app.s.dock, form: app.s.dock_form, overlay: app.s.overlay, popover: app.s.popover
+        has_confirm: app.s.confirm is .Some(_), quit: app.s.quit_phase
+        hosts: [ravine.trace.SeenHost { host: h.index, phase: h.phase, computers: h.computers.len().to_u32() } for h in app.fleet.hosts]
+        under_way: under_way.to_u32(), jobs: app.links.waited.len().to_u32()
+        toasts: [toast.kind for toast in app.toasts.shown], natives: secret | pane
+    }
+}
+
+/// The computer that is open on a live host, when the window has not read what it shows of it.
+pub fn App.blank_place(app: App) -> Option<(u32, u64)> {
+    let .Workspace { host, computer } = app.s.place else { return .None }
+    let is_live = app.fleet.hosts.any { h => h.index == host && h.phase == .Live }
+    if !is_live { return .None }
+    let in_fleet = app.fleet.hosts.any { h => h.index == host && (h.computers.any { c => c.id == computer }) }
+    let is_read = if app.engine() is .Some(engine) { engine.projection.computer(computer) is .Some(_) } else { false }
+    if in_fleet && is_read { .None } else { .Some((host, computer)) }
+}
+
+/// The action a form waits on, when its host has it neither under way nor ended.
+pub fn App.lost_action(app: App) -> Option<(u32, u64)> {
+    let host = app.host()
+    for id in [app.secrets_draft.pending_add_id, app.secrets_draft.pending_attach_id, app.panel.import_pending_id] {
+        if id is .Some(id) && !app.has_action(host, id) { return .Some((host, id)) }
+    }
+    // Once it is made, a new computer is waited for by its name, for longer than its action is kept.
+    if app.new_comp.pending_open_host is .Some(host) && app.new_comp.sent is .Some(id) && !app.has_action(host, id) {
+        let is_made = app.fleet.hosts.any { h => h.index == host && (h.computers.any { c => c.name == app.new_comp.pending_open_name }) }
+        if !is_made { return .Some((host, id)) }
+    }
+    .None
+}
+
+priv fn App.has_action(app: App, host: u32, id: u64) -> bool {
+    let .Some(engine) = ravine.presenter.engine_of(app.engines, host) else { return false }
+    let actions = engine.actions
+    (actions.under_way.any { row => row.id == id }) || (actions.ended.any { row => row.id == id })
+        || (actions.sequences.any { row => row.id == id }) || (actions.jobs.any { row => row.id == id })
+}
+
+/// Keeps the state for the dumps to come, as `ravine.trace.Tracer.push_state` does.
+pub fn keep_state(mut app: App, at_ns: u64, is_due: bool) needs { ravine.presenter.MacShellApi } {
+    if app.trace.mask == 0u32 { return }
+    let seen = app.seen()
+    app.trace.push_state(move seen, at_ns, is_due)
+}
+
+/// Says that the code that took over did not, or that it did: `what` is a `ravine.trace.SWAP_*`.
+pub fn judge_swap(mut app: App, has_failed: bool, what: u64, at_ns: u64) needs { ravine.presenter.MacShellApi } {
+    if app.trace.mask == 0u32 { return }
+    app.trace.judge(.HotSwapFailed, has_failed, what, 0)
+    keep_state(mut app, at_ns, has_failed)
+}

@@ -3,12 +3,18 @@
 namespace ravine.app
 
 /// The answer to `query`. None when it was refused: what was read before stands.
-priv fn got<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi } {
-    (try ravine.presenter.read<T>(query, mut scratch)).ok()
+priv fn got<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    match try ravine.presenter.read<T>(query, mut scratch) {
+        .Ok(answer) => .Some(move answer)
+        .Err(error) => {
+            ravine.trace.read_failed(read_tag(query), error.code)
+            .None
+        }
+    }
 }
 
 /// What an engine last answered to a read the window shows. None until it did.
-priv fn kept<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi } {
+priv fn kept<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let .Some(answer) = got<ravine.presenter.Kept<T>>(query, mut scratch) else { return .None }
     answer.value
 }
@@ -33,7 +39,7 @@ priv fn sync_ask_revisions(mut projection: ravine.presenter.Projection, fleet: r
 
 /// Reads again what `dirty` says moved on of each host followed, and all of one that was not read yet. A host whose
 /// engine shows no state keeps what was read of it.
-priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.presenter.Fleet, screen: ravine.overview.Screen, dirty: u64, mut scratch: std.bytes.Bytes) needs { ravine.presenter.PresenterApi } {
+priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.presenter.Fleet, screen: ravine.overview.Screen, dirty: u64, mut scratch: std.bytes.Bytes) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let followed: Vec<u32> = [host.index for host in fleet.hosts if host.is_followed]
     engines.retain { engine => followed.contains(engine.host) }
     for host in followed {
@@ -119,7 +125,7 @@ priv fn axis_start(earliest: i64, now: i64) -> i64 {
 }
 
 /// The moment of the newest line held of a computer's record.
-priv fn last_line_ns(host: u32, computer: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi } {
+priv fn last_line_ns(host: u32, computer: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let newest = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { host, computer, count: 1 }), mut scratch)?
     if newest.rows.is_empty() { return .None }
     .Some((newest.rows[0].row?).time_ns)
@@ -128,7 +134,7 @@ priv fn last_line_ns(host: u32, computer: u64, mut scratch: std.bytes.Bytes) -> 
 /// Whether nothing more comes to the record of a computer in this state.
 priv fn is_still(state: ravine.presenter.ComputerState) -> bool { state is .Stopped | .Paused }
 
-priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, history: [ravine.presenter.HistoryRow], now: i64, mut scratch: std.bytes.Bytes) -> Life needs { ravine.presenter.PresenterApi } {
+priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, history: [ravine.presenter.HistoryRow], now: i64, mut scratch: std.bytes.Bytes) -> Life needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let id = computer.id
     let (from, to, forked): (Option<i64>, Option<i64>, Option<i64>) = (.None, .None, .None)
     for row in history {
@@ -148,7 +154,7 @@ priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection:
 }
 
 /// The lanes at `now`. `is_filtered` says that the History read is not whole: the lanes then read their own.
-priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes) -> Lanes needs { ravine.presenter.PresenterApi } {
+priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes) -> Lanes needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let lives: Vec<Life> = []
     for host in fleet.hosts {
         let engine = ravine.presenter.engine_of(engines, host.index)
@@ -386,7 +392,7 @@ priv fn diff_span(s: ravine.state.State, projection: ravine.presenter.Projection
 
 /// The past of `computer` on the spine: its own record after those of the computers it was forked from, each up to
 /// the fork.
-priv fn read_bench(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, meta: ravine.presenter.FeedMeta, now: i64, mut scratch: std.bytes.Bytes) -> ravine.workspace.Bench needs { ravine.presenter.PresenterApi } {
+priv fn read_bench(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, meta: ravine.presenter.FeedMeta, now: i64, mut scratch: std.bytes.Bytes) -> ravine.workspace.Bench needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let ids: Vec<u64> = [computer.id]
     ids.append_copy(above(projection, computer.id))
     let stretches: Vec<ravine.workspace.Stretch> = []
@@ -432,7 +438,7 @@ priv fn oldest(checkpoints: Vec<ravine.presenter.CheckpointRow>) -> i64 {
     at
 }
 
-priv fn line_ns(host: u32, computer: u64, seq: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi } {
+priv fn line_ns(host: u32, computer: u64, seq: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let line = got<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { host, computer, seq }), mut scratch)?
     .Some((line.row?).time_ns)
 }
@@ -504,7 +510,7 @@ priv fn read_window(
     meta_held: u64,
     mut scratch: std.bytes.Bytes,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
-) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi } {
+) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     // The end of the list may not be known yet: it is asked for as if it went on past what is in view.
     let query = s.rows_query(std.num.max(count, s.rows[0].top + LINES_BEYOND))?
     let .RecordRows(asked) = query else { return .None }
@@ -536,7 +542,7 @@ priv fn read_window(
 }
 
 /// How many lines came to the list shown since `newest`, of those it lists.
-priv fn arrived_since(s: ravine.state.State, newest: u64, mut scratch: std.bytes.Bytes) -> u64 needs { ravine.presenter.PresenterApi } {
+priv fn arrived_since(s: ravine.state.State, newest: u64, mut scratch: std.bytes.Bytes) -> u64 needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let .Workspace { host, computer } = s.place else { return 0 }
     let query = ravine.presenter.RowsQuery { host, computer, count: LINES_READ, filter: s.filter.clone() }
     let .Some(answer) = got<ravine.presenter.RecordRows>(.RecordRows(query), mut scratch) else { return 0 }
@@ -1755,7 +1761,7 @@ priv fn jump_items(
     s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine],
     clock: ravine.presenter.Clock, mut scratch: std.bytes.Bytes,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
-) -> Vec<ravine.panels.JumpItem> needs { ravine.presenter.PresenterApi } {
+) -> Vec<ravine.panels.JumpItem> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let checkpoints: Vec<JumpCheckpoint> = []
     let reading_cps = false
     for host in fleet.hosts {

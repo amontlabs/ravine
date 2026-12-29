@@ -818,6 +818,11 @@ pub fn strips_height(s: ravine.state.State, data: ChromeData) -> f32 {
         + asks_height(s, data, of, strip_most(s)) + more
 }
 
+/// The question the strips ask, when the one that waits is asked there: a part that `State.confirm` has drawn.
+pub fn strip_question(s: ravine.state.State) -> Option<ui.Id> {
+    if asks_in_strip(s) { .Some(ui.key("window").child("page").child("strips").child("confirm")) } else { .None }
+}
+
 /// The strips under the titlebar, each only while it has something to say: an engine that is not reached, whose
 /// record does not hold or could not be checked, a computer its disk paused, unknown-outcome actions, the question
 /// a stop, a drop or a restore asks, and what waits for an answer.

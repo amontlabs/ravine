@@ -16,8 +16,14 @@ pub const KIND_CONTROL: u64 = 16
 pub const KIND_TRAFFIC: u64 = 1 | 2 | 8 | 16 | 32
 pub const KIND_GAP: u64 = 32
 
-priv fn read_opt<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi } {
-    (try ravine.presenter.read<T>(query, mut scratch)).ok()
+priv fn read_opt<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    match try ravine.presenter.read<T>(query, mut scratch) {
+        .Ok(answer) => .Some(move answer)
+        .Err(error) => {
+            ravine.trace.read_failed(ravine.app.read_tag(query), error.code)
+            .None
+        }
+    }
 }
 
 priv fn aux_query(host: u32, move ask: ravine.presenter.Ask) -> ravine.presenter.Query {
@@ -45,7 +51,7 @@ priv fn read_kind_rows(
     to: u64,
     kinds: u64,
     mut scratch: std.bytes.Bytes,
-) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi } {
+) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let filter = ravine.presenter.Filter { kinds: .Some(kinds) }
     read_opt<ravine.presenter.RecordRows>(
         .RecordRows(ravine.presenter.RowsQuery { host, computer, from, to, count: LENS_LINES, filter }),
@@ -128,7 +134,7 @@ pub fn read_panel_cards(
     refs: [ravine.presenter.PanelRef],
     extensions: Option<view ravine.presenter.ExtensionList>,
     mut scratch: std.bytes.Bytes,
-) -> (Vec<ravine.workspace.PanelCard>, Vec<ravine.workspace.Panel>) needs { ravine.presenter.PresenterApi } {
+) -> (Vec<ravine.workspace.PanelCard>, Vec<ravine.workspace.Panel>) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let cards: Vec<ravine.workspace.PanelCard> = []
     let legacy: Vec<ravine.workspace.Panel> = []
     for of in refs {
@@ -215,7 +221,7 @@ pub fn read_traffic(
     extensions: Option<view ravine.presenter.ExtensionList>,
     mut scratch: std.bytes.Bytes,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
-) -> TrafficRead needs { ravine.presenter.PresenterApi } {
+) -> TrafficRead needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let (from, to) = span_ends(s.span)
     let calls = read_kind_rows(host, computer, from, to, KIND_TRAFFIC, mut scratch)
     let has_recorded_gap = calls.rows.any { l => l.kind() == .Some(.Gap) }
@@ -267,7 +273,7 @@ pub fn read_network(
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
-) -> NetworkRead needs { ravine.presenter.PresenterApi } {
+) -> NetworkRead needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let (from, to) = span_ends(s.span)
     let rows = read_kind_rows(host, computer, from, to, KIND_HOST_REACHED, mut scratch)
     let has_gap = rows.may_lack_lines || rows.has_more || rows.segments.any({ seg => seg.is_cut })
@@ -297,7 +303,7 @@ pub fn read_diff(
     mut scratch: std.bytes.Bytes,
     now_ns: i64 = 0,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
-) -> DiffRead needs { ravine.presenter.PresenterApi } {
+) -> DiffRead needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let other_counts: Vec<u64> = []
     let since: Option<ravine.workspace.Since> = .None
     if move read_opt<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { host, computer }), mut scratch) is .Some(sc) {
@@ -341,7 +347,7 @@ pub fn read_inspected(
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
-) -> Option<ravine.workspace.Inspected> needs { ravine.presenter.PresenterApi } {
+) -> Option<ravine.workspace.Inspected> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let line = read_opt<ravine.presenter.InspectedLine>(
         .RecordInspector(ravine.presenter.LineQuery { host, computer, seq: selected.seq, sub: selected.sub }),
         mut scratch,

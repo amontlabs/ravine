@@ -587,6 +587,9 @@ priv layer PreviewMock(move init_h: PreviewHarness): ravine.presenter.PresenterA
     fn feed_meta(_host: u32, _comp: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } { ravine.presenter.FeedMeta {} }
     fn close(_mode: ravine.presenter.QuitMode, _timeout_ms: u32) fails { ravine.presenter.Error } {}
 
+    fn trace_mask() -> u32 { 0 }
+    fn trace_event(_kind: u32, _event: [u8]) {}
+    fn trace_state(_state: [u8], _natives: u32) {}
     fn register_fonts(_dir: str) -> u32 { 0 }
     fn register_materials(_host: u64) -> bool { false }
     fn configure_main_window(_host: u64) -> bool { true }

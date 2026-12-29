@@ -13,11 +13,11 @@ pub enum Place { Overview, Workspace { host: u32, computer: u64 } }
 pub enum Span { Live, Receipt { from: u64, to: u64 } }
 
 /// What the right dock holds. Secrets opened over a computer's boundary go back to it.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name)
 pub enum Dock { Boundary, Secrets { over_boundary: bool } }
 
 /// A form open in the dock.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name)
 pub enum DockForm {
     AllowHost
     ForwardPort
@@ -31,11 +31,11 @@ pub enum DockForm {
 
 /// What floats over the window, one at a time. `Import` opens over a computer and nowhere else, and
 /// `QuitConfirm` is opened by a quit and by nothing else.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name)
 pub enum Overlay { JumpTo, Switcher, NewComputer, Servers, Extensions, Import, QuitConfirm }
 
 /// What hangs from one part of the window, over all the rest: one at a time.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name)
 pub enum Popover {
     /// A computer's aperture, over its lane of Overview.
     Aperture { host: u32, computer: u64 }
@@ -142,7 +142,7 @@ pub enum QuitChoice { KeepRunning { remember: bool }, StopComputers { remember: 
 
 /// How far a quit is: none is asked, its question is open, or the computers were told to stop and the
 /// app leaves once they did.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Name)
 pub enum QuitPhase { Running, Asking, Stopping }
 
 /// Why the computers were not stopped for a quit.
@@ -489,6 +489,9 @@ pub fn seen(fleet: ravine.presenter.Fleet) -> Vec<HostSeen> {
         for host in fleet.hosts if host.is_followed
     ]
 }
+
+/// The row picked in the lens shown.
+pub fn State.selected(s: State) -> Option<LineSelection> { s.rows[slot(s.lens)].selected }
 
 /// Whether the lens shown has its inspector open with room to show.
 pub fn State.shows_inspector(s: State) -> bool {

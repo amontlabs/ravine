@@ -1065,6 +1065,10 @@ pub struct Session {
     priv deferred_cmd: Option<i32> = .None
     priv pending_restore: Option<PendingRestore> = .None
     priv active_notices: Vec<u64> = []
+    /// How many turns this code has taken.
+    pub turns: u64 = 0
+    /// The host was told that this code painted.
+    priv has_said_ready: bool = false
 }
 
 priv fn show_notice(
@@ -1083,12 +1087,19 @@ priv fn show_notice(
     r.invalidate_all()
 }
 
+/// Records what a reload did of the code that runs.
+priv fn note_hot(mut app: ravine.app.App, kind: ravine.trace.HotTag, ok: bool) needs { ravine.presenter.MacShellApi } {
+    app.trace.record(.HotEvent { kind, gen: app.trace.generation, ok })
+}
+
 priv fn apply_materials_reload(
     mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
     mut sess: Session,
     main_handle: u64,
 ) needs { ui.WindowHost, ravine.presenter.MacShellApi, ravine.presenter.HotHostApi } {
     let ok = ravine.presenter.HotHostApi.reload_materials(main_handle)
+    note_hot(mut sess.w.app, .Materials, ok)
+    ravine.app.judge_swap(mut sess.w.app, !ok, ravine.trace.SWAP_MATERIALS, ui.WindowHost.now_ns())
     if ok {
         sess.w.asked_materials = true
         sess.synced_materials = true
@@ -1148,6 +1159,8 @@ priv fn handoff_and_detach(
     let is_checkpoint = exit_code == ravine.presenter.HOT_EXIT_CHECKPOINT
     let buf = if is_checkpoint { encode_handoff_for(sess.w.app, false) } else { encode_handoff(sess.w.app) }
     if !ravine.presenter.HotHostApi.put_handoff(buf.bytes.view_of()) {
+        note_hot(mut sess.w.app, .HandoffFail, false)
+        ravine.app.judge_swap(mut sess.w.app, true, ravine.trace.SWAP_STATE, ui.WindowHost.now_ns())
         show_notice(mut r, mut sess, "Hot reload aborted: failed to save session state")
         return false
     }
@@ -1163,6 +1176,9 @@ priv fn handoff_and_detach(
         let _ = ravine.presenter.MacShellApi.answer_quit(false)
         sess.w.app.s.mac_quit_pending = false
     }
+    // What this code last showed, for a dump asked for while no code runs.
+    note_hot(mut sess.w.app, .Swap, true)
+    ravine.app.keep_state(mut sess.w.app, ui.WindowHost.now_ns(), true)
     ravine.presenter.HotHostApi.clear_detached()
     let detached = r.detach_all()
     for dw in move detached {
@@ -1192,6 +1208,8 @@ priv fn handoff_and_detach(
         if !stored {
             // Host could not retain this detached window; close it so no native OS window leaks.
             let _ = ui.WindowHost.close(dw.handle)
+            note_hot(mut sess.w.app, .AdoptFail, false)
+            ravine.app.judge_swap(mut sess.w.app, true, ravine.trace.SWAP_WINDOW, ui.WindowHost.now_ns())
         }
     }
     true
@@ -1214,6 +1232,12 @@ priv fn cleanup_orphaned_native_views(app: ravine.app.App, main_handle: u64) nee
     }
 }
 
+/// Records that this code runs, and whether it took over the state that was saved for it.
+priv fn note_start(mut app: ravine.app.App, has_state: bool) needs { ravine.presenter.MacShellApi, ui.WindowHost } {
+    note_hot(mut app, .Start, has_state)
+    if !has_state { ravine.app.judge_swap(mut app, true, ravine.trace.SWAP_STATE, ui.WindowHost.now_ns()) }
+}
+
 /// Initializes a cold-start or hot-reloaded generation on `r`.
 /// On reload, decodes `BUI1` state, stages detached live handles + morphs, adopts the resident
 /// presenter via `ravine.open`, restores window/material/recipe readiness, and hides any orphaned
@@ -1224,6 +1248,7 @@ pub fn start_session(
     let handoff = ravine.presenter.HotHostApi.take_handoff()
     let detached = ravine.presenter.HotHostApi.take_detached()
     let w = ravine.Windows.new()
+    w.app.trace.generation = ravine.presenter.HotHostApi.hot_generation()
 
     let has_detached = false
     let has_detached_main = false
@@ -1285,6 +1310,7 @@ pub fn start_session(
                 handoff_corrupt = true
                 w.hot_fd = ravine.presenter.HotHostApi.hot_fd()
                 let sess = Session { w, is_reload: false, synced_materials: false }
+                note_start(mut sess.w.app, false)
                 show_notice(mut r, mut sess, "Saved dev session state could not be restored; started fresh")
                 return sess
             }
@@ -1292,6 +1318,7 @@ pub fn start_session(
                 handoff_corrupt = true
                 w.hot_fd = ravine.presenter.HotHostApi.hot_fd()
                 let sess = Session { w, is_reload: false, synced_materials: false }
+                note_start(mut sess.w.app, false)
                 show_notice(mut r, mut sess, "Saved dev session state could not be restored; started fresh")
                 return sess
             }
@@ -1331,6 +1358,7 @@ pub fn start_session(
     let sess = Session {
         w, is_reload: has_detached, synced_materials: has_detached && w.asked_materials, pending_restore
     }
+    note_start(mut sess.w.app, !handoff_corrupt)
     if handoff_corrupt {
         show_notice(mut r, mut sess, "Hot reload state could not be restored; started fresh")
     }
@@ -1348,6 +1376,7 @@ priv fn merge_exit_cmd(prev: Option<i32>, next: Option<i32>) -> Option<i32> {
 }
 
 /// Drains pending hot-reload host commands and refreshes `sess.w.hot_fd` (so socket EOF drops to `-1`).
+/// Answers the host's queries whatever else goes on.
 /// Never preempts an in-flight quit (`leaving` or `QuitPhase.Asking`/`.Stopping`): defers reload
 /// until quit is cancelled, and returns `.Some(HOT_EXIT_RELOAD)` / `.Some(HOT_EXIT_CHECKPOINT)` only
 /// after `put_handoff` succeeds and live windows are detached cleanly.
@@ -1355,11 +1384,14 @@ pub fn poll_hot(
     mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
     mut sess: Session,
 ) -> Option<i32> needs { ravine.Outside, ravine.presenter.HotHostApi } {
-    if sess.w.app.leaving is .Some(_) { return .None }
     let polled_exit: Option<i32> = .None
     loop {
-        match ravine.presenter.HotHostApi.poll_cmd() {
+        let cmd = ravine.presenter.HotHostApi.poll_cmd()
+        // While the app goes, nothing is reloaded any more, and a question is still answered.
+        if sess.w.app.leaving is .Some(_) && cmd != .None && cmd != .Query { continue }
+        match cmd {
             .None => break
+            .Query => answer_query(mut r, mut sess)
             .Materials => {
                 let main = r.window_handle(.Main)
                 if main != 0u64 {
@@ -1376,13 +1408,16 @@ pub fn poll_hot(
                 }
             }
             .Reload => {
+                note_hot(mut sess.w.app, .ReloadReq, true)
                 polled_exit = merge_exit_cmd(polled_exit, .Some(ravine.presenter.HOT_EXIT_RELOAD))
             }
             .Checkpoint => {
+                note_hot(mut sess.w.app, .Checkpoint, true)
                 polled_exit = .Some(ravine.presenter.HOT_EXIT_CHECKPOINT)
             }
         }
     }
+    if sess.w.app.leaving is .Some(_) { return .None }
     sess.w.hot_fd = ravine.presenter.HotHostApi.hot_fd()
     let wanted = merge_exit_cmd(sess.deferred_cmd, polled_exit)
     if sess.w.app.s.quit_phase != .Running || sess.w.app.s.uninstalling || sess.w.app.links.uninstalling is .Some(_) {
@@ -1396,13 +1431,30 @@ pub fn poll_hot(
     .None
 }
 
+/// Whether the main window has painted what this code draws. One that is closed paints nothing, and is as ready as it gets.
+priv fn has_painted(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, sess: Session) -> bool {
+    if !sess.w.is_ready { return false }
+    if !sess.w.app.s.window_visible { return true }
+    let .Some(ix) = r.find_slot(.Main) else { return false }
+    let .Some(lw) = r.take_slot(ix) else { return false }
+    let frames = lw.session.scene.frames
+    r.restore_slot(ix, move lw)
+    frames > 0
+}
+
 /// Post-turn housekeeping: syncs initial material readiness back to the host, flushes deferred
 /// material reloads once `.Main` is live, applies deferred cold-start restore once its host
-/// reports a live history, and expires transient dev notices after `HOT_NOTICE_NS`.
+/// reports a live history, expires transient dev notices after `HOT_NOTICE_NS`, and tells the host once that this
+/// code has painted.
 pub fn after_turn(
     mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>,
     mut sess: Session,
 ) needs { ravine.Outside, ravine.presenter.HotHostApi } {
+    sess.turns += 1
+    if !sess.has_said_ready && has_painted(mut r, sess) {
+        sess.has_said_ready = true
+        ravine.presenter.HotHostApi.hot_frame_ready(ravine.presenter.HotHostApi.hot_generation())
+    }
     if sess.w.asked_materials && !sess.synced_materials {
         ravine.presenter.HotHostApi.set_materials_ready(sess.w.app.look.materials)
         sess.synced_materials = true

@@ -1,0 +1,6 @@
+/// blood check must refuse a text in a trace event, which copies as `ravine.trace.Ev` does: invalid_copy.
+/// expect: field `0` holds text, which never copies
+namespace ravine.trace
+
+@derive(Copy, Eq)
+pub enum TellingEv { Recorded(Ev), Typed(str) }
