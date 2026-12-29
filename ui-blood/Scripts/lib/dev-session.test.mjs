@@ -11,6 +11,7 @@ import {
   DEFAULT_DEV_BUNDLE_ID,
   HELPER_DATA_DIR_MAX_BYTES,
   SESSION_MAX_BYTES,
+  backfillCrashIps,
   checkSessionAlive,
   computeWatchedSourceDigest,
   createEngineSupervisor,
@@ -32,6 +33,7 @@ import {
   readSessionHardened,
   remapBloodDiagnosticPath,
   rewriteDiagnosticOutput,
+  scheduleCrashIpsBackfill,
   sendCtlRequest,
   startCtlServer,
   stopComputersAndConfirm,
@@ -340,6 +342,7 @@ async function launchHarness(ws, opts = {}) {
     probeTimeoutMs,
     queryTimeoutMs,
     onReloadStarted: ({ atMs }) => publish({ last_reload_started_at_ms: atMs }),
+    onConverged: () => pipeline.noteConverged(),
     onAppClosed: () => pipeline.noteAppClosed(),
     onFrameReady: ({ gen }) => pipeline.noteFrameReady(gen),
     onSwapFailed: () => pipeline.noteSwapFailed(),
@@ -1720,4 +1723,172 @@ test('25. isFailureEvent counts broken invariants as failures and invariant.clea
   assert.equal(isFailureEvent({ cat: 'invariants', event: 'focus_never_came' }), true);
   assert.equal(isFailureEvent({ cat: 'store', event: 'action.ended', ok: false }), true);
   assert.equal(isFailureEvent({ cat: 'hot', event: 'hot.frame_ready', ok: true }), false);
+});
+
+// MARK: 26. Async .ips crash backfill & lazy backfill
+
+test('26. delayed macOS .ips crash reports are backfilled asynchronously and lazily on read', async () => {
+  const ws = makeTempWorkspace();
+  const diagDir = path.join(ws.root, 'DiagnosticReports');
+  fs.mkdirSync(diagDir, { recursive: true });
+  try {
+    const written = writeCrashReport({
+      runDir: ws.runDir,
+      crashIndex: 1,
+      pid: 77777,
+      bundleId: DEFAULT_DEV_BUNDLE_ID,
+      code: null,
+      signal: 'SIGSEGV',
+      generation: 2,
+      uptimeMs: 1200,
+      appLogPath: ws.appLog,
+      eventsFile: ws.eventsFile,
+      diagnosticReportsDir: diagDir,
+      sinceMs: Date.now() - 2000,
+    });
+    assert.equal(written.report.ips, null);
+
+    let matched = null;
+    const handle = scheduleCrashIpsBackfill({
+      crashPath: written.path,
+      diagnosticReportsDir: diagDir,
+      maxWaitMs: 1500,
+      pollMs: 25,
+      onMatched: (ips) => { matched = ips; },
+    });
+
+    // Simulate ReportCrash writing the .ips file 80ms after process exit.
+    await new Promise((r) => setTimeout(r, 80));
+    const ipsFile = path.join(diagDir, 'RavineBloodDev-2026-12-29-235500.ips');
+    const hdr = JSON.stringify({ app_name: 'RavineBloodDev', bug_type: '309', bundleID: DEFAULT_DEV_BUNDLE_ID });
+    const body = JSON.stringify({
+      pid: 77777,
+      bundleInfo: { CFBundleIdentifier: DEFAULT_DEV_BUNDLE_ID },
+      procName: 'RavineBloodDev',
+      exception: { type: 'EXC_BAD_ACCESS', signal: 'SIGSEGV' },
+      termination: { indicator: 'Segmentation fault: 11' },
+      faultingThread: 0,
+      usedImages: [{ name: 'Ravine' }],
+      threads: [{ frames: [{ imageIndex: 0, symbol: 'boom', imageOffset: 16 }] }],
+    });
+    fs.writeFileSync(ipsFile, `${hdr}\n${body}\n`);
+
+    await until(() => matched !== null, 'delayed .ips backfill', 1500);
+    handle.cancel();
+    assert.equal(matched.ips_path, ipsFile);
+    const reloaded = JSON.parse(fs.readFileSync(written.path, 'utf8'));
+    assert.equal(reloaded.ips?.ips_path, ipsFile);
+    assert.equal(reloaded.ips?.exception?.signal, 'SIGSEGV');
+
+    // Lazy backfill also fills a crash file that had no background watcher.
+    const written2 = writeCrashReport({
+      runDir: ws.runDir,
+      crashIndex: 2,
+      pid: 88888,
+      bundleId: DEFAULT_DEV_BUNDLE_ID,
+      signal: 'SIGABRT',
+      diagnosticReportsDir: diagDir,
+    });
+    assert.equal(written2.report.ips, null);
+    const ipsFile2 = path.join(diagDir, 'RavineBloodDev-2026-12-29-235501.ips');
+    fs.writeFileSync(ipsFile2, `${hdr}\n${JSON.stringify({
+      pid: 88888,
+      bundleInfo: { CFBundleIdentifier: DEFAULT_DEV_BUNDLE_ID },
+      exception: { type: 'EXC_CRASH', signal: 'SIGABRT' },
+      faultingThread: 0,
+      usedImages: [{ name: 'Ravine' }],
+      threads: [{ frames: [{ imageIndex: 0, symbol: 'abort', imageOffset: 4 }] }],
+    })}\n`);
+    const lazy = backfillCrashIps(written2.path, { diagnosticReportsDir: diagDir });
+    assert.equal(lazy.ok, true);
+    assert.equal(lazy.updated, true);
+    assert.equal(lazy.ips?.ips_path, ipsFile2);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+// MARK: 27. Successful reload has no error field, and reverting a broken .m clears host_build_failed
+
+test('27. successful reload never carries error:reload_failed, and reverting .m after restart clears host_build_failed', async () => {
+  const ws = makeTempWorkspace();
+  const hostFile = path.join(ws.uiBlood, 'mac', 'shell_shim.m');
+  fs.mkdirSync(path.dirname(hostFile), { recursive: true });
+  fs.writeFileSync(hostFile, '// good host\n');
+  let hostOk = true;
+  const h = await launchHarness(ws, {
+    buildHost: async () => (hostOk ? { ok: true, ms: 5 } : { ok: false, error: 'host_build_failed', diagnostics: [] }),
+    extraStatus: () => ({ host_build_failed: h.pipeline.getState().hostBuildFailed }),
+  });
+  try {
+    // Real UI edit reload must return ok:true with NO error property.
+    fs.writeFileSync(path.join(ws.uiBlood, 'src', 'app.blood'), 'pub fn main() { /* v2 */ }\n');
+    const r1 = await sendCtlRequest({ sockPath: ws.ctlSock, sessionId: ws.runId, cmd: 'reload' });
+    assert.equal(r1.ok, true, JSON.stringify(r1));
+    assert.equal('error' in r1, false, `unexpected error field on ok reload: ${JSON.stringify(r1)}`);
+
+    // Break .m -> reload fails and sets host_build_failed=true.
+    hostOk = false;
+    fs.writeFileSync(hostFile, '// broken host\n');
+    const rFail = await sendCtlRequest({ sockPath: ws.ctlSock, sessionId: ws.runId, cmd: 'reload' });
+    assert.equal(rFail.ok, false);
+    assert.equal(h.pipeline.getState().hostBuildFailed, true);
+
+    // Restart app on old host, then revert .m back to the running host source -> reload converges and clears host_build_failed.
+    const restarted = await sendCtlRequest({ sockPath: ws.ctlSock, sessionId: ws.runId, cmd: 'restart', target: 'app' });
+    assert.equal(restarted.ok, true, JSON.stringify(restarted));
+    hostOk = true;
+    fs.writeFileSync(hostFile, '// good host\n');
+    const rRevert = await sendCtlRequest({ sockPath: ws.ctlSock, sessionId: ws.runId, cmd: 'reload' });
+    assert.equal(rRevert.ok, true, JSON.stringify(rRevert));
+    assert.equal(rRevert.already, true);
+    assert.equal('error' in rRevert, false);
+    assert.equal(h.pipeline.getState().hostBuildFailed, false, 'host_build_failed must clear once sources match running host');
+  } finally {
+    await h.stop();
+    ws.cleanup();
+  }
+});
+
+// MARK: 28. Symlinked trace events refused by trace and withheld with warning by bundle
+
+test('28. dev-ctl trace refuses symlinked events_file and bundle withholds content with warning', async () => {
+  const ws = makeTempWorkspace();
+  try {
+    const outside = path.join(ws.root, 'outside-trace.jsonl');
+    const secret = 'TOP_SECRET_TRACE_SENTINEL_28';
+    fs.writeFileSync(outside, `${JSON.stringify({ seq: 1, ts_ms: Date.now(), cat: 'store', event: secret })}\n`);
+    const linkEvents = path.join(ws.runDir, 'events-link.jsonl');
+    fs.symlinkSync(outside, linkEvents);
+
+    const session = createSessionRecord({
+      id: ws.runId,
+      kind: 'dev-hot',
+      phase: 'ended',
+      checkout: ws.checkout,
+      run_dir: ws.runDir,
+      trace_file: ws.traceFile,
+      events_file: linkEvents,
+      app_log: ws.appLog,
+      engine_log: ws.engineLog,
+    });
+    writeSessionAtomic(ws.sessionPath, session);
+
+    const tr = await runCtlAsync(ws.checkout, 'trace');
+    assert.equal(tr.status, 1, tr.stdout);
+    const trJson = JSON.parse(tr.stdout);
+    assert.equal(trJson.ok, false);
+    assert.equal(trJson.code, 'unsafe_path');
+    assert.ok(!tr.stdout.includes(secret) && !tr.stderr.includes(secret));
+
+    const b = await runCtlAsync(ws.checkout, 'bundle');
+    assert.equal(b.status, 0, b.stderr);
+    const bJson = JSON.parse(b.stdout);
+    assert.ok(Array.isArray(bJson.warnings) && bJson.warnings.some((w) => w.includes('events_file')), JSON.stringify(bJson));
+    for (const file of Object.values(bJson.files).flat()) {
+      assert.ok(!fs.readFileSync(file, 'utf8').includes(secret), file);
+    }
+  } finally {
+    ws.cleanup();
+  }
 });

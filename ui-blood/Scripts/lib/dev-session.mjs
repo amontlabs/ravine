@@ -753,16 +753,37 @@ export function parseDurationMs(spec) {
   return null;
 }
 
-export function readJsonlSafe(filePath) {
-  if (!filePath) return { records: [], droppedPartial: 0 };
+export function readJsonlSafe(filePath, { noFollow = false } = {}) {
+  if (!filePath) return { ok: true, records: [], droppedPartial: 0 };
   let raw;
-  try {
-    raw = fs.readFileSync(filePath, 'utf8');
-  } catch (err) {
-    if (err?.code === 'ENOENT') return { records: [], droppedPartial: 0 };
-    throw err;
+  if (noFollow) {
+    let fd = -1;
+    try {
+      fd = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { ok: true, records: [], droppedPartial: 0 };
+      if (err?.code === 'ELOOP') {
+        return { ok: false, code: 'unsafe_path', error: `refusing symlink trace file: ${filePath}`, records: [], droppedPartial: 0 };
+      }
+      return { ok: false, code: 'open_failed', error: `failed to open ${filePath}: ${err.message}`, records: [], droppedPartial: 0 };
+    }
+    try {
+      if (!fs.fstatSync(fd).isFile()) {
+        return { ok: false, code: 'unsafe_path', error: `trace file is not a regular file: ${filePath}`, records: [], droppedPartial: 0 };
+      }
+      raw = fs.readFileSync(fd, 'utf8');
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+    }
+  } else {
+    try {
+      raw = fs.readFileSync(filePath, 'utf8');
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { ok: true, records: [], droppedPartial: 0 };
+      throw err;
+    }
   }
-  if (!raw) return { records: [], droppedPartial: 0 };
+  if (!raw) return { ok: true, records: [], droppedPartial: 0 };
 
   const endsWithNewline = raw.endsWith('\n');
   const rawLines = raw.split(/\r?\n/);
@@ -790,24 +811,32 @@ export function readJsonlSafe(filePath) {
       }
     }
   }
-  return { records, droppedPartial };
+  return { ok: true, records, droppedPartial };
 }
 
-export function readRotatedTraceEvents(eventsFile) {
-  if (!eventsFile) return { events: [], droppedPartial: 0, filesRead: [] };
+export function readRotatedTraceEvents(eventsFile, { noFollow = false } = {}) {
+  if (!eventsFile) return { ok: true, events: [], droppedPartial: 0, filesRead: [] };
   const rotated = `${eventsFile}.1`;
   const filesRead = [];
   const events = [];
   let droppedPartial = 0;
 
   for (const p of [rotated, eventsFile]) {
-    if (!fs.existsSync(p)) continue;
-    const { records, droppedPartial: dp } = readJsonlSafe(p);
+    let present = false;
+    try {
+      fs.lstatSync(p);
+      present = true;
+    } catch {}
+    if (!present) continue;
+    const res = readJsonlSafe(p, { noFollow });
+    if (!res.ok) {
+      return { ok: false, code: res.code, error: res.error, events: [], droppedPartial: 0, filesRead };
+    }
     filesRead.push(p);
-    for (const r of records) events.push(r);
-    droppedPartial += dp;
+    for (const r of res.records) events.push(r);
+    droppedPartial += res.droppedPartial;
   }
-  return { events, droppedPartial, filesRead };
+  return { ok: true, events, droppedPartial, filesRead };
 }
 
 function eventTimestampMs(ev) {
@@ -1096,6 +1125,92 @@ export function writeCrashReport({
   const crashPath = path.join(runDir, `crash-${crashIndex}.json`);
   writeJsonAtomic(crashPath, report);
   return { path: crashPath, report };
+}
+
+/**
+ * macOS ReportCrash writes `.ips` files asynchronously (~0.4-1.5s after process exit).
+ * Re-checks DiagnosticReports for an existing crash-<n>.json whose `ips` is still null
+ * and atomically updates the file if a matching report has landed.
+ */
+export function backfillCrashIps(crashPath, {
+  diagnosticReportsDir = path.join(os.homedir(), 'Library', 'Logs', 'DiagnosticReports'),
+} = {}) {
+  if (!crashPath) return { ok: false, updated: false, report: null, ips: null };
+  let fd = -1;
+  let report;
+  try {
+    fd = fs.openSync(crashPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    if (!fs.fstatSync(fd).isFile()) return { ok: false, updated: false, report: null, ips: null };
+    report = JSON.parse(fs.readFileSync(fd, 'utf8'));
+  } catch {
+    return { ok: false, updated: false, report: null, ips: null };
+  } finally {
+    if (fd >= 0) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+  if (!report || typeof report !== 'object') return { ok: false, updated: false, report: null, ips: null };
+  if (report.ips != null) return { ok: true, updated: false, report, ips: report.ips };
+  if (!Number.isInteger(report.pid) || report.pid <= 0 || !report.bundle_id) {
+    return { ok: true, updated: false, report, ips: null };
+  }
+  const atMs = Date.parse(report.at ?? '');
+  const sinceMs = Number.isFinite(atMs) ? Math.max(0, atMs - (report.uptime_ms ?? 0) - 10_000) : 0;
+  const ips = findMatchingIpsCrash({
+    pid: report.pid,
+    bundleId: report.bundle_id,
+    diagnosticReportsDir,
+    sinceMs,
+  });
+  if (!ips) return { ok: true, updated: false, report, ips: null };
+  const updated = { ...report, ips };
+  try {
+    writeJsonAtomic(crashPath, updated);
+  } catch {
+    // Return the matched report even if the directory is read-only.
+  }
+  return { ok: true, updated: true, report: updated, ips };
+}
+
+/**
+ * Unref'd background poll that retries `backfillCrashIps` after a crash so macOS's
+ * asynchronous `.ips` report is attached to `crash-<n>.json` without blocking shutdown.
+ */
+export function scheduleCrashIpsBackfill({
+  crashPath,
+  diagnosticReportsDir = path.join(os.homedir(), 'Library', 'Logs', 'DiagnosticReports'),
+  maxWaitMs = 4000,
+  pollMs = 300,
+  onMatched = () => {},
+} = {}) {
+  const deadline = Date.now() + Math.max(pollMs, maxWaitMs);
+  let stopped = false;
+  let timer = null;
+
+  const tick = () => {
+    if (stopped) return;
+    const res = backfillCrashIps(crashPath, { diagnosticReportsDir });
+    if (res.ips) {
+      stopped = true;
+      try { onMatched(res.ips, res.report); } catch {}
+      return;
+    }
+    if (Date.now() >= deadline) {
+      stopped = true;
+      return;
+    }
+    timer = setTimeout(tick, pollMs);
+    timer.unref();
+  };
+
+  timer = setTimeout(tick, pollMs);
+  timer.unref();
+  return {
+    cancel() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    },
+  };
 }
 
 // MARK: ctl.sock JSON-Line Protocol (Server + Client) & Liveness
@@ -1470,6 +1585,7 @@ export function createHotControlPlane(opts) {
     buildAndReload,
     onRestart = async () => ({ ok: false, error: 'restart not implemented' }),
     onGetStatus = () => ({}),
+    onConverged = () => {},
     onReloadStarted = () => {},
     onSwapConfirmed = () => {},
     onSwapFailed = () => {},
@@ -1937,6 +2053,7 @@ export function createHotControlPlane(opts) {
       if (loaded.digest !== builtDigest || frameReadyGen === 0 || frameReadyGen < (res.gen ?? loaded.gen)) {
         return { ...res, ok: false, error: 'frame_not_ready', frame_ready_gen: frameReadyGen, builtDigest };
       }
+      return { ...res, ok: true, builtDigest };
     }
     return { ok: false, error: 'reload_failed', ...res, builtDigest };
   }
@@ -1954,6 +2071,7 @@ export function createHotControlPlane(opts) {
   async function requestReload({ force = false, timeoutMs = 60_000 } = {}) {
     const deadline = Date.now() + Math.max(500, timeoutMs);
     if (!force && !inFlightReload && !isPipelineBusy() && isConverged()) {
+      onConverged();
       const { gen, digest } = getLoaded();
       return { ok: true, already: true, gen, digest };
     }
@@ -2346,6 +2464,12 @@ export function createReloadPipeline({
     return withDeadline(task, timeoutMs).then((res) => (res === DEADLINE_PASSED ? late : res));
   }
 
+  function noteConverged() {
+    if (hostBuildFailed && readSources().hostDigest === hostDigest) {
+      hostBuildFailed = false;
+    }
+  }
+
   return {
     reload,
     restart,
@@ -2353,6 +2477,7 @@ export function createReloadPipeline({
     noteSwapFailed,
     noteMaterialsConfirmed,
     noteAppClosed,
+    noteConverged,
     isBusy: () => lane.busy,
     getLoaded: () => ({ gen: loaded.gen, digest: combineSourceDigests(loaded) }),
     getState: () => ({
@@ -2630,15 +2755,24 @@ export function createDiagnosticBundle({
   const effEngineLog = engineLog ?? session?.engine_log ?? path.join(runDir, 'engine.log');
 
   const files = {};
+  const warnings = [];
 
   const statusPath = path.join(bundleDir, 'status.json');
   writeJsonAtomic(statusPath, status ?? { session });
   files.status = statusPath;
 
   let resolvedDump = dump;
-  if (!resolvedDump && effTraceFile && fs.existsSync(effTraceFile)) {
-    const { records } = readJsonlSafe(effTraceFile);
-    resolvedDump = records.length > 0 ? { ok: true, source: 'trace.jsonl', dump: records[records.length - 1] } : null;
+  if (!resolvedDump && effTraceFile) {
+    let tracePresent = false;
+    try { fs.lstatSync(effTraceFile); tracePresent = true; } catch {}
+    if (tracePresent) {
+      const traceRead = readJsonlSafe(effTraceFile, { noFollow: true });
+      if (!traceRead.ok) {
+        warnings.push(`trace_file: ${traceRead.error}`);
+      } else if (traceRead.records.length > 0) {
+        resolvedDump = { ok: true, source: 'trace.jsonl', dump: traceRead.records[traceRead.records.length - 1] };
+      }
+    }
   }
   const dumpPath = path.join(bundleDir, 'dump.json');
   writeJsonAtomic(dumpPath, resolvedDump ?? null);
@@ -2648,18 +2782,21 @@ export function createDiagnosticBundle({
   writeJsonAtomic(lintPath, lint ?? null);
   files.lint = lintPath;
 
-  const rotated = readRotatedTraceEvents(effEventsFile);
+  const rotated = readRotatedTraceEvents(effEventsFile, { noFollow: true });
+  if (!rotated.ok) warnings.push(`events_file: ${rotated.error}`);
   const traceTail = rotated.events.slice(-200);
   const traceTailPath = path.join(bundleDir, 'trace-tail.jsonl');
   fs.writeFileSync(traceTailPath, traceTail.map((e) => JSON.stringify(e)).join('\n') + (traceTail.length ? '\n' : ''), { mode: 0o600 });
   files.trace_tail = traceTailPath;
 
   const appTail = tailRunLog(effAppLog, runDir, 200);
+  if (!appTail.ok) warnings.push(`app_log: ${appTail.error}`);
   const appTailPath = path.join(bundleDir, 'app-tail.log');
   fs.writeFileSync(appTailPath, appTail.lines.join('\n') + (appTail.lines.length ? '\n' : ''), { mode: 0o600 });
   files.app_tail = appTailPath;
 
   const engineTail = tailRunLog(effEngineLog, runDir, 200);
+  if (!engineTail.ok) warnings.push(`engine_log: ${engineTail.error}`);
   const engineTailPath = path.join(bundleDir, 'engine-tail.log');
   fs.writeFileSync(engineTailPath, engineTail.lines.join('\n') + (engineTail.lines.length ? '\n' : ''), { mode: 0o600 });
   files.engine_tail = engineTailPath;
@@ -2681,6 +2818,7 @@ export function createDiagnosticBundle({
       const src = path.join(runDir, name);
       const dst = path.join(bundleDir, name);
       try {
+        backfillCrashIps(src);
         fs.copyFileSync(src, dst);
         fs.chmodSync(dst, 0o600);
         crashFiles.push(dst);
@@ -2702,12 +2840,13 @@ export function createDiagnosticBundle({
     `- **Last build:** ${buildLast ? `${buildLast.kind} ${buildLast.ok ? 'ok' : 'FAILED'} (${buildLast.ms}ms)` : 'none'}`,
     `- **Crashes recorded:** ${crashFiles.length}`,
     `- **Trace events (total / failures):** ${rotated.events.length} / ${failureEvents.length}`,
+    ...(warnings.length ? ['', '## Warnings', ...warnings.map((w) => `- ${w}`)] : []),
     '',
     '## Files',
     `- \`status.json\``,
     `- \`dump.json\``,
     `- \`lint.json\``,
-    `- \`trace-tail.jsonl\` (${traceTail.length} events)`,
+    `- \`trace-tail.jsonl\` (${rotated.ok ? `${traceTail.length} events` : rotated.error})`,
     `- \`app-tail.log\` (${appTail.error ?? `${appTail.lines.length} lines`})`,
     `- \`engine-tail.log\` (${engineTail.error ?? `${engineTail.lines.length} lines`})`,
     ...(files.build_last ? ['- `build-last.json`'] : []),
@@ -2724,6 +2863,7 @@ export function createDiagnosticBundle({
     bundle_dir: bundleDir,
     index: nextIndex,
     files,
+    ...(warnings.length ? { warnings } : {}),
     summary: {
       crashes: crashFiles.length,
       trace_events: rotated.events.length,

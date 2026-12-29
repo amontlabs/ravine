@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_DEV_BUNDLE_ID,
   MAX_RETAINED_RUNS,
+  backfillCrashIps,
   computeWatchedSourceDigest,
   createEngineSupervisor,
   createHotControlPlane,
@@ -42,6 +43,7 @@ import {
   pruneRuns,
   realpathNearest,
   rewriteDiagnosticOutput,
+  scheduleCrashIpsBackfill,
   scriptSha256,
   stopComputersAndConfirm,
   stopStaleEngine,
@@ -2453,7 +2455,7 @@ async function main() {
       if (!state.appLogStream || state.appLogStream.destroyed) {
         state.appLogStream = fs.createWriteStream(appLogPath, { flags: 'a', mode: 0o600 });
       }
-      const child = spawn(DEV_APP_EXE, [], { stdio: ['ignore', 'pipe', 'pipe'], env: appEnv });
+      const child = spawn(DEV_APP_EXE, ['-ApplePersistenceIgnoreState', 'YES'], { stdio: ['ignore', 'pipe', 'pipe'], env: appEnv });
       state.appProc = child;
       state.appClosed = new Promise((resolve) => {
         child.once('close', resolve);
@@ -2538,7 +2540,25 @@ async function main() {
           });
           crashFile = written.path;
           state.lastCrashFile = crashFile;
-          state.crashes.push({ index: state.crashCount, path: crashFile, code, signal, gen, at: written.report.at });
+          const crashEntry = {
+            index: state.crashCount,
+            path: crashFile,
+            code,
+            signal,
+            gen,
+            at: written.report.at,
+            ips_path: written.report.ips?.ips_path ?? null,
+          };
+          state.crashes.push(crashEntry);
+          if (!written.report.ips) {
+            scheduleCrashIpsBackfill({
+              crashPath: crashFile,
+              onMatched: (ips) => {
+                crashEntry.ips_path = ips.ips_path ?? null;
+                log('crash', `matched macOS .ips crash report: ${ips.ips_path}`, ANSI.yellow);
+              },
+            });
+          }
         } catch (err) {
           logErr('crash', `failed writing crash report: ${err.message}`);
         }
@@ -2601,6 +2621,7 @@ async function main() {
         lastExit: state.lastAppExit,
       }),
       onReloadStarted: ({ atMs }) => publishSession({ last_reload_started_at_ms: atMs }),
+      onConverged: () => pipeline.noteConverged(),
       onAppClosed: () => pipeline.noteAppClosed(),
       onSwapConfirmed: ({ gen: g, elapsedMs }) => {
         log('reload', `swap confirmed (gen ${g}${elapsedMs != null ? `, ${elapsedMs}ms` : ''})`, ANSI.cyan);
@@ -2620,17 +2641,25 @@ async function main() {
       onMaterialsFailed: ({ detail }) => {
         logErr('metal', `materials reload failed (${detail})`);
       },
-      onGetStatus: () => ({
-        session: state.sessionRecord,
-        app_state: state.appProc ? 'running' : (awaitingRecovery ? 'crashed' : 'stopped'),
-        engine_state: opts.engine === 'none' ? 'none' : engines.state(),
-        engine_exit: engines.lastExit,
-        latest_dylib_gen: pipeline.getState().latestDylibGen,
-        host_build_failed: pipeline.getState().hostBuildFailed,
-        last_build: state.lastBuild,
-        crashes: state.crashes,
-        uptime_ms: Date.now() - startedAtMs,
-      }),
+      onGetStatus: () => {
+        for (const c of state.crashes) {
+          if (!c.ips_path && c.path) {
+            const bf = backfillCrashIps(c.path);
+            if (bf.ips?.ips_path) c.ips_path = bf.ips.ips_path;
+          }
+        }
+        return {
+          session: state.sessionRecord,
+          app_state: state.appProc ? 'running' : (awaitingRecovery ? 'crashed' : 'stopped'),
+          engine_state: opts.engine === 'none' ? 'none' : engines.state(),
+          engine_exit: engines.lastExit,
+          latest_dylib_gen: pipeline.getState().latestDylibGen,
+          host_build_failed: pipeline.getState().hostBuildFailed,
+          last_build: state.lastBuild,
+          crashes: state.crashes,
+          uptime_ms: Date.now() - startedAtMs,
+        };
+      },
       buildAndReload: (req) => pipeline.reload(req),
       onRestart: async ({ target, timeoutMs }) => {
         if (target === 'engine') return restartEngine();

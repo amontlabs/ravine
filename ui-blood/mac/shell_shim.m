@@ -1244,10 +1244,10 @@ static uint64_t *trace_last_auto_locked(uint32_t kind, uint64_t name) {
 
 // Dumps on behalf of an event of the kind numbered `kind`, which trace_name calls `name`.
 static void trace_dump_by_itself(uint32_t kind, uint64_t name) {
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_trace_lock);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t *last = trace_last_auto_locked(kind, name);
-    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (*last == 0 || now - *last >= TRACE_AUTO_INTERVAL_NS);
+    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (*last == 0 || (now >= *last && now - *last >= TRACE_AUTO_INTERVAL_NS));
     if (due) {
         g_trace.auto_dumps++;
         *last = now;

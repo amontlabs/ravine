@@ -242,11 +242,13 @@ uint64_t ravine_mac_extension_refusal_about(
 // unset, to ~/Library/Logs/Ravine/ravine-debug.jsonl (rotating to ravine-debug.jsonl.1 at 16 MiB). It is read once,
 // on the first call.
 //
-// RAVINE_TRACE_FILE holds the dumps alone, each a line, and never rotates when set explicitly. Each event is added at
-// once to the file beside it, named <name>.events.jsonl, which becomes <name>.events.jsonl.1 when it has
-// RAVINE_TRACE_MAX_EVENTS events (100000) or would pass RAVINE_TRACE_MAX_BYTES bytes (67108864); 0 or none is no limit.
-// Both must be files of this user, with one name and closed to everyone else, or nothing is written. With no
-// RAVINE_TRACE_FILE all goes to standard error, and the events stop there at those limits. A dump has the last
+// RAVINE_TRACE_FILE holds the dumps alone, each a line, and never rotates when set explicitly. Fatal signals
+// (SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP and SIGFPE) write an async-signal-safe `ravine_mac.crash` line there
+// (rotating the default debug file at 16 MiB if needed) and re-raise on SIG_DFL so macOS writes a `.ips` crash report.
+// Each event is added at once to the file beside it, named <name>.events.jsonl, which becomes <name>.events.jsonl.1
+// when it has RAVINE_TRACE_MAX_EVENTS events (100000) or would pass RAVINE_TRACE_MAX_BYTES bytes (67108864); 0 or none
+// is no limit. Both must be files of this user, with one name and closed to everyone else, or nothing is written. With
+// no RAVINE_TRACE_FILE all goes to standard error, and the events stop there at those limits. A dump has the last
 // RAVINE_TRACE_RING events, 64 unless told, 4096 at most.
 enum {
     RAVINE_MAC_TRACE_INPUT = 1,

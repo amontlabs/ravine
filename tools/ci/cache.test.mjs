@@ -2199,3 +2199,25 @@ test('the engine and app verdicts are keyed on the release of the system they ra
     assert.equal(detectToolchain(scope, process.env, { platform }).values.os, os.release(), scope);
   }
 });
+
+test('planted fault: ui-blood dev-session, dev-ctl, and launch-traced scripts invalidate ci-checks-tests', () => {
+  makeTempRepo(({ repo }) => {
+    mkdirSync(join(repo, 'ui-blood/Scripts/lib'), { recursive: true });
+    writeFileSync(join(repo, 'ui-blood/Scripts/lib/dev-session.mjs'), '// v1\n');
+    writeFileSync(join(repo, 'ui-blood/Scripts/dev-ctl.mjs'), '// v1\n');
+    writeFileSync(join(repo, 'ui-blood/Scripts/launch-traced.sh'), '#!/bin/bash\n# v1\n');
+    const base = computeScopeKey({ root: repo, scope: 'ci-checks-tests', toolchain: NODE_TC }).key;
+
+    for (const rel of [
+      'ui-blood/Scripts/lib/dev-session.mjs',
+      'ui-blood/Scripts/dev-ctl.mjs',
+      'ui-blood/Scripts/launch-traced.sh',
+    ]) {
+      const prev = readFileSync(join(repo, rel), 'utf8');
+      writeFileSync(join(repo, rel), `${prev}// planted-fault\n`);
+      const next = computeScopeKey({ root: repo, scope: 'ci-checks-tests', toolchain: NODE_TC }).key;
+      assert.notEqual(next, base, `mutating ${rel} must invalidate ci-checks-tests`);
+      writeFileSync(join(repo, rel), prev);
+    }
+  });
+});

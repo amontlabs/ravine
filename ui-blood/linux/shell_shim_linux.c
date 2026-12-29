@@ -1804,10 +1804,10 @@ static uint64_t *trace_last_auto_locked(uint32_t kind, uint64_t name) {
 /* Dumps on behalf of an event of the kind numbered `kind`, which trace_name calls `name`. What a dump says of the
  * windows is the main thread's: for another thread, it dumps from its next poll_event. */
 static void trace_dump_by_itself(uint32_t kind, uint64_t name) {
-    uint64_t now = rv_linux_mono_ns() + atomic_load(&g_trace_ahead_ns);
     (void)pthread_mutex_lock(&g_trace_lock);
+    uint64_t now = rv_linux_mono_ns() + atomic_load(&g_trace_ahead_ns);
     uint64_t *last = trace_last_auto_locked(kind, name);
-    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (*last == 0 || now - *last >= TRACE_AUTO_INTERVAL_NS);
+    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (*last == 0 || (now >= *last && now - *last >= TRACE_AUTO_INTERVAL_NS));
     if (due) {
         g_trace.auto_dumps++;
         *last = now;

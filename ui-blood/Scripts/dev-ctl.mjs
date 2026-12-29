@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   DUMP_TIMEOUT_MS,
+  backfillCrashIps,
   checkSessionAlive,
   createDiagnosticBundle,
   discoverWorktreeSessions,
@@ -160,7 +161,8 @@ function listCrashReports(runDir) {
     if (!m) continue;
     const full = path.join(runDir, name);
     try {
-      const data = JSON.parse(fs.readFileSync(full, 'utf8'));
+      const bf = backfillCrashIps(full);
+      const data = bf.report ?? JSON.parse(fs.readFileSync(full, 'utf8'));
       crashes.push({
         index: Number.parseInt(m[1], 10),
         path: full,
@@ -385,7 +387,11 @@ async function main() {
 
   if (opts.cmd === 'trace') {
     const eventsFile = session.events_file;
-    const rotated = readRotatedTraceEvents(eventsFile);
+    const rotated = readRotatedTraceEvents(eventsFile, { noFollow: true });
+    if (!rotated.ok) {
+      process.stderr.write(`dev-ctl: refused trace events file: ${rotated.error}\n`);
+      emitJson({ ok: false, code: rotated.code, error: rotated.error, events_file: eventsFile }, EXIT_FAIL);
+    }
     let events = rotated.events;
     let sinceReload = null;
     if (sub.sinceReload) {
