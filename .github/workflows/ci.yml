@@ -530,7 +530,7 @@ jobs:
             xcodebuild -downloadComponent MetalToolchain
             xcrun metal --version
           fi
-          tc_hash=$( (xcodebuild -version; xcrun metal --version) | shasum -a 256 | awk '{print substr($1, 1, 12)}' )
+          tc_hash=$( (sw_vers -buildVersion; xcodebuild -version; xcrun --sdk macosx --show-sdk-version) | shasum -a 256 | awk '{print substr($1, 1, 12)}' )
           echo "hash=$tc_hash" >> "$GITHUB_OUTPUT"
       - name: Restore Zig build cache
         id: restore-blood-build
@@ -539,10 +539,10 @@ jobs:
           path: |
             engine/.zig-cache
             ~/.cache/zig
-          key: blood-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('ui-blood/PIN', 'engine/build.zig', 'engine/build.zig.zon') }}-${{ github.sha }}
+          key: blood-build-${{ runner.os }}-${{ runner.arch }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('ui-blood/PIN', 'ui-blood/package.blood', 'ui-blood/package.lock', 'engine/build.zig', 'engine/build.zig.zon', 'engine/**/Cargo.lock', 'engine/**/Cargo.toml') }}-${{ hashFiles('engine/src/**', 'engine/include/**', 'engine/test/**', 'extensions/**', 'vm/image/guest-setup.sh') }}
           restore-keys: |
-            blood-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('ui-blood/PIN', 'engine/build.zig', 'engine/build.zig.zon') }}-
-            blood-build-${{ runner.os }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-
+            blood-build-${{ runner.os }}-${{ runner.arch }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-${{ hashFiles('ui-blood/PIN', 'ui-blood/package.blood', 'ui-blood/package.lock', 'engine/build.zig', 'engine/build.zig.zon', 'engine/**/Cargo.lock', 'engine/**/Cargo.toml') }}-
+            blood-build-${{ runner.os }}-${{ runner.arch }}-zig${{ env.ZIG_VERSION }}-xcode${{ steps.toolchain.outputs.hash }}-
       - name: Restore check verdicts
         id: restore-verdicts
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5

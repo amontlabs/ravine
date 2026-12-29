@@ -1212,6 +1212,33 @@ test('the scheduled and forced runs of CI rerun every check, taking no earlier v
   assert.match(env, /^ {2}RAVINE_NO_CACHE: \$\{\{ \(github\.event_name == 'schedule' \|\| inputs\.force_all == true\) && '1' \|\| '0' \}\}$/m);
 });
 
+test('the Blood cache key survives Metal mount changes and tracks the selected SDK', () => {
+  const workflow = readFileSync(join(REPO_ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const step = workflow.split('      - name: Check Xcode and Metal\n')[1].split('        run: |\n')[1].split('      - name:')[0];
+  const script = `
+    sw_vers() { echo 26A; }
+    xcodebuild() { echo Xcode-26; }
+    xcrun() {
+      case "$*" in
+        'metal --version') echo "InstalledDir: /Volumes/$MOUNT/Metal";;
+        '--sdk macosx --show-sdk-version') echo "$SDK";;
+        *) return 1;;
+      esac
+    }
+    ${step}`;
+  withTempRepo(({ dir }) => {
+    const key = (mount, sdk) => {
+      const output = join(dir, `${mount}-${sdk}`);
+      execFileSync('bash', ['-eo', 'pipefail', '-c', script], {
+        env: { ...process.env, GITHUB_OUTPUT: output, MOUNT: mount, SDK: sdk },
+      });
+      return readFileSync(output, 'utf8').trim();
+    };
+    assert.equal(key('first', 26), key('second', 26));
+    assert.notEqual(key('third', 26), key('third', 27));
+  });
+});
+
 test('Check enforces both Blood jobs selected by a workflow change', () => {
   const file = '.github/workflows/ci.yml';
   const workflow = readFileSync(join(REPO_ROOT, file), 'utf8');

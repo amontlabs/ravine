@@ -632,7 +632,7 @@ log_file="$codesign_log"
 key_of() {
   local p="\$1"
   p="\${p%/}"
-  python3 -c 'import hashlib, os, sys; print(hashlib.sha256(os.path.realpath(sys.argv[1]).encode()).hexdigest())' "\$p"
+  stat -f "%d-%i" "\$p"
 }
 
 if [[ "\${1:-}" == "--verify" ]]; then
@@ -757,17 +757,21 @@ cat >"$stubs/security" <<'SH'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "find-identity" ]]; then
   if [[ -n "${FAKE_DEV_ID_PRESENT:-}" ]]; then
-    printf '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Developer ID Application: Test Org (AB12CD34EF)"\n'
+    printf '  1) EF5C2CCB8965288CED56BC278E413D0DCD93EBC7 "Developer ID Application: Test Org (AB12CD34EF)"\n'
   fi
   exit 0
 fi
 if [[ "${1:-}" == "cms" && "${2:-}" == "-D" && "${3:-}" == "-i" ]]; then
   if [[ -n "${FAKE_VALID_PROFILE:-}" && -f "${4:-}" ]]; then
-    cat <<'PLIST'
+    cat <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>ExpirationDate</key>
+  <date>${FAKE_EXPIRATION:-2099-01-01T00:00:00Z}</date>
+  <key>DeveloperCertificates</key>
+  <array><data>${FAKE_CERT:-dGVzdCBjZXJ0aWZpY2F0ZQ==}</data></array>
   <key>ProvisionsAllDevices</key>
   <true/>
   <key>Entitlements</key>
@@ -785,6 +789,12 @@ PLIST
   exit 1
 fi
 exit 0
+SH
+
+cat >"$stubs/lipo" <<'SH'
+#!/bin/sh
+[ "$1" = -archs ] && [ -x "$2" ] || exit 1
+echo x86_64
 SH
 
 cat >"$stubs/hdiutil" <<SH
@@ -902,6 +912,24 @@ if env PATH="$stubs:$PATH" RAVINE_VERSION="$engine_version" \
 fi
 git -C "$tree" tag -d "v$engine_version" >/dev/null
 
+export FAKE_DEV_ID_PRESENT=1 FAKE_VALID_PROFILE=1
+cert=EF5C2CCB8965288CED56BC278E413D0DCD93EBC7
+(
+  export PATH="$stubs:$PATH"
+  source "$tree/app/Scripts/signing-common.sh"
+  for identity in "Test Org" "$(echo "$cert" | tr '[:upper:]' '[:lower:]')"; do
+    resolve_sign_identity "$identity"
+    [[ "$RAVINE_RESOLVED_TEAM_ID" == AB12CD34EF && "$RAVINE_RESOLVED_SIGN_ID" == "$cert" ]] ||
+      fail "identity $identity lost its team or certificate"
+  done
+  validate_engine_provisionprofile "$fake_profile" AB12CD34EF || fail "matching profile rejected"
+  for bad in FAKE_EXPIRATION=2000-01-01T00:00:00Z FAKE_CERT=YmFk; do
+    if ( export "$bad"; validate_engine_provisionprofile "$fake_profile" AB12CD34EF ); then
+      fail "profile accepted with $bad"
+    fi
+  done
+)
+
 # 5e. Release rejects Developer ID signing without valid provisioning profile & conflicting profile env vars.
 if env PATH="$stubs:$PATH" HOME="$tmp/empty-home" \
   RAVINE_VERSION="$engine_version" \
@@ -972,6 +1000,11 @@ env -i HOME="$tmp/debug-home" PATH="$stubs:/usr/bin:/bin:/usr/sbin:/sbin" \
     cat "$tmp/debug-discovery.log" >&2
     fail "debug build did not use the tools in .worktrees and seal the pinned std/"
   }
+if "$tree/tools/ci/install-blood.sh" --verify --fork-only --fork-dir "$fake_fork" >"$tmp/guard.log" 2>&1 ||
+  ! grep -Fq 'tracked changes' "$tmp/guard.log"; then
+  fail "explicit fork with modified tracked files passed verification"
+fi
+git -C "$fake_fork" restore std/package.blood
 rm "$tree/.worktrees/toolchain/blood-$pin_ver" "$tree/.worktrees/blood-fork"
 
 # 5g. Release refuses stale .zig-out/bin/ravine when RAVINE_SKIP_ENGINE_LIB=1.
@@ -1084,6 +1117,15 @@ grep -Fq "Blood Interface and Font Notices" "$rel_app/Contents/Resources/THIRD_P
 grep -Fq "Linux Kernel" "$rel_app/Contents/Resources/THIRD_PARTY_NOTICES.txt" ||
   fail "THIRD_PARTY_NOTICES.txt missing base app notices"
 
+for flag in NSIncludesSubdomains NSExceptionAllowsInsecureHTTPLoads; do
+  [[ "$(plutil -extract "NSAppTransportSecurity.NSExceptionDomains.localhost.$flag" raw -expect bool "$rel_app/Contents/Info.plist")" == true ]] ||
+    fail "missing localhost ATS flag $flag"
+done
+if env PATH="$stubs:$PATH" "$build_script" debug --product-name ravine >"$tmp/guard.log" 2>&1 ||
+  ! grep -qi 'case' "$tmp/guard.log"; then
+  fail "accepted noncanonical Ravine casing"
+fi
+good_inode="$(stat -f %i "$rel_app")"
 python3 - "$codesign_log" "$rel_app" <<'PY'
 import os, sys
 
@@ -1097,6 +1139,10 @@ with open(log_path, "r", encoding="utf-8") as f:
         parts = dict(item.split("=", 1) for item in line.split("|")[1:])
         signs.append(parts)
 
+stage = signs[-1]["target"]
+if stage == rel_app or os.path.basename(stage) != "Ravine.app":
+    raise SystemExit(f"expected a staged Ravine.app, got {stage}")
+rel_app = stage
 expected = [
     (f"{rel_app}/Contents/Frameworks/libkrun.dylib", "0", "1", "com.amontlabs.ravine.libkrun", False),
     (f"{rel_app}/Contents/MacOS/gvproxy", "1", "1", "com.amontlabs.ravine.gvproxy", False),
@@ -1135,11 +1181,12 @@ if env PATH="$stubs:$PATH" \
   FAKE_DEV_ID_PRESENT=1 \
   FAKE_VALID_PROFILE=1 \
   FAKE_EXTRA_ENTITLEMENT="com.apple.security.get-task-allow" \
-  "$build_script" release >"$tmp/guard.log" 2>&1 ||
+  "$build_script" release --product-name Ravine >"$tmp/guard.log" 2>&1 ||
   ! grep -Fq "forbidden entitlement com.apple.security.get-task-allow" "$tmp/guard.log"; then
   cat "$tmp/guard.log" >&2 || true
   fail "verify_hardened_bundle did not reject forbidden entitlement get-task-allow"
 fi
+[[ "$(stat -f %i "$rel_app")" == "$good_inode" ]] || fail "verification failure displaced the signed app"
 
 env PATH="$stubs:$PATH" \
   HOME="$tmp/empty-home" \
@@ -1193,7 +1240,7 @@ echo "==> 7. release-dmg.sh fail-closed guards, CFBundleIdentifier, notarization
 # 7a. Invalid --app bundle names and non-.dmg --out refused before hdiutil/ditto/rm.
 for bad_app in "$tmp/.app" "$tmp/-evil.app"; do
   if env PATH="$stubs:$PATH" \
-    "$dmg_script" --app "$bad_app" --skip-notarize --identity fake --out "$tmp/bad.dmg" >"$tmp/dmg.log" 2>&1 ||
+    "$dmg_script" --app "$bad_app" --skip-notarize --identity auto --out "$tmp/bad.dmg" >"$tmp/dmg.log" 2>&1 ||
     ! grep -Fq "invalid .app bundle name" "$tmp/dmg.log"; then
     cat "$tmp/dmg.log" >&2 || true
     fail "release-dmg.sh accepted invalid --app $bad_app"
@@ -1202,7 +1249,7 @@ done
 
 printf 'keep-me\n' >"$tmp/precious.txt"
 if env PATH="$stubs:$PATH" \
-  "$dmg_script" --app "$rel_app" --skip-notarize --identity fake --out "$tmp/precious.txt" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$rel_app" --skip-notarize --identity auto --out "$tmp/precious.txt" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "must end in .dmg" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh accepted non-.dmg --out path"
@@ -1211,7 +1258,7 @@ fi
 
 # 7b. Forbids RAVINE_BUNDLE_* overrides and ad-hoc signing ('-').
 if env PATH="$stubs:$PATH" RAVINE_BUNDLE_LIBKRUN="$fake_vm/libkrun.dylib" \
-  "$dmg_script" --skip-build --skip-notarize --identity fake >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --skip-build --skip-notarize --identity auto >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "is not allowed for release DMGs" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh accepted RAVINE_BUNDLE_LIBKRUN"
@@ -1248,7 +1295,7 @@ mkdir -p "$tmp/dbg-case"
 cp -R "$rel_blood_app" "$debug_app"
 plutil -replace RavineConfiguration -string "debug" "$debug_app/Contents/Info.plist"
 if env PATH="$stubs:$PATH" \
-  "$dmg_script" --app "$debug_app" --skip-notarize --identity fake --out "$tmp/debug.dmg" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$debug_app" --skip-notarize --identity auto --out "$tmp/debug.dmg" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "is a debug bundle" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh packaged a debug bundle"
@@ -1258,21 +1305,21 @@ bad_id_app="$tmp/badid-case/Ravine.app"
 sign_copy_as_release "$rel_app" "$bad_id_app"
 plutil -replace CFBundleIdentifier -string "com.evil.spoofed" "$bad_id_app/Contents/Info.plist"
 if env PATH="$stubs:$PATH" \
-  "$dmg_script" --app "$bad_id_app" --skip-notarize --identity fake --out "$tmp/badid.dmg" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$bad_id_app" --skip-notarize --identity auto --out "$tmp/badid.dmg" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "has CFBundleIdentifier 'com.evil.spoofed', expected 'com.amontlabs.ravine'" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh accepted mismatched CFBundleIdentifier on --app"
 fi
 
 if env PATH="$stubs:$PATH" FAKE_OTOOL_EXTRA_LIB="/System/Library/Frameworks/SwiftUI.framework/SwiftUI" \
-  "$dmg_script" --app "$rel_blood_app" --skip-notarize --identity fake --out "$tmp/swift.dmg" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$rel_blood_app" --skip-notarize --identity auto --out "$tmp/swift.dmg" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "links Swift/SwiftUI" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh packaged a bundle linking SwiftUI"
 fi
 
 if env PATH="$stubs:$PATH" FAKE_CODESIGN_D_FAIL=1 \
-  "$dmg_script" --app "$rel_blood_app" --skip-notarize --identity fake --out "$tmp/csfail.dmg" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$rel_blood_app" --skip-notarize --identity auto --out "$tmp/csfail.dmg" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "failed to inspect entitlements" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh swallowed codesign -d failure"
@@ -1282,7 +1329,7 @@ nolinux_app="$tmp/nolinux-case/RavineBlood.app"
 sign_copy_as_release "$rel_blood_app" "$nolinux_app"
 rm -rf "$nolinux_app/Contents/Resources/linux_x86_64"
 if env PATH="$stubs:$PATH" \
-  "$dmg_script" --app "$nolinux_app" --skip-notarize --identity fake --out "$tmp/nolinux.dmg" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$nolinux_app" --skip-notarize --identity auto --out "$tmp/nolinux.dmg" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "missing Contents/Resources/linux_x86_64" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh packaged a bundle missing linux_x86_64"
@@ -1293,7 +1340,7 @@ for extra in disk.raw id_ed25519; do
   sign_copy_as_release "$rel_blood_app" "$extra_app"
   printf 'x' >"$extra_app/Contents/Resources/$extra"
   if env PATH="$stubs:$PATH" \
-    "$dmg_script" --app "$extra_app" --skip-notarize --identity fake --out "$tmp/extra.dmg" >"$tmp/dmg.log" 2>&1 ||
+    "$dmg_script" --app "$extra_app" --skip-notarize --identity auto --out "$tmp/extra.dmg" >"$tmp/dmg.log" 2>&1 ||
     ! grep -Fq "Contents/Resources/$extra" "$tmp/dmg.log"; then
     cat "$tmp/dmg.log" >&2 || true
     fail "release-dmg.sh packaged a bundle holding $extra"
@@ -1305,7 +1352,7 @@ sign_copy_as_release "$rel_blood_app" "$mismatch_app"
 printf '#!/bin/sh\necho "ravine 0.0.0, protocol 10"\n' >"$mismatch_app/Contents/Helpers/ravine"
 chmod +x "$mismatch_app/Contents/Helpers/ravine"
 if env PATH="$stubs:$PATH" \
-  "$dmg_script" --app "$mismatch_app" --skip-notarize --identity fake --out "$tmp/mismatch.dmg" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$mismatch_app" --skip-notarize --identity auto --out "$tmp/mismatch.dmg" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "raise .version in engine/build.zig.zon" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh accepted bundle whose ravine CLI reports mismatched version"
@@ -1315,17 +1362,54 @@ eng_mismatch_app="$tmp/eng-mismatch-case/RavineBlood.app"
 sign_copy_as_release "$rel_blood_app" "$eng_mismatch_app"
 plutil -replace CFBundleVersion -string "999" "$eng_mismatch_app/Contents/Helpers/RavineEngine.app/Contents/Info.plist"
 if env PATH="$stubs:$PATH" \
-  "$dmg_script" --app "$eng_mismatch_app" --skip-notarize --identity fake --out "$tmp/eng-mismatch.dmg" >"$tmp/dmg.log" 2>&1 ||
+  "$dmg_script" --app "$eng_mismatch_app" --skip-notarize --identity auto --out "$tmp/eng-mismatch.dmg" >"$tmp/dmg.log" 2>&1 ||
   ! grep -Fq "does not match outer bundle" "$tmp/dmg.log"; then
   cat "$tmp/dmg.log" >&2 || true
   fail "release-dmg.sh accepted RavineEngine.app version mismatch"
 fi
 
+reject_dmg() {
+  local why=$1
+  shift
+  if env PATH="$stubs:$PATH" "$dmg_script" --skip-notarize "$@" >"$tmp/guard.log" 2>&1 ||
+     ! grep -Fq "$why" "$tmp/guard.log"; then
+    cat "$tmp/guard.log" >&2
+    fail "expected DMG rejection for $why"
+  fi
+}
+reject_dmg "Developer ID Application" --app "$rel_app" --identity "Apple Development"
+FAKE_EXPIRATION=2000-01-01T00:00:00Z reject_dmg "embedded engine provisioning profile" --app "$rel_app"
+FAKE_CERT=YmFk reject_dmg "embedded engine provisioning profile" --skip-build
+git -C "$tree" tag "v$engine_version" HEAD^
+reject_dmg "was released from another commit" --skip-build
+git -C "$tree" tag -d "v$engine_version" >/dev/null
+cp "$tree/engine/build.zig.zon" "$tmp/before.zon"
+sed 's/\.version = "[^"]*"/.version = "9.9.9"/' "$tmp/before.zon" >"$tree/engine/build.zig.zon"
+reject_dmg "raise .version" --app "$rel_app"
+cp "$tmp/before.zon" "$tree/engine/build.zig.zon"
+printf 'changed\n' >"$tree/engine/changed.zig"
+reject_dmg "source tree" --app "$rel_app"
+rm "$tree/engine/changed.zig"
+RAVINE_BUILD_NUMBER=99 reject_dmg "not the one asked for" --app "$rel_app"
+env PATH="$stubs:$PATH" RAVINE_BUILD_NUMBER=42 "$dmg_script" --skip-build --skip-notarize >"$tmp/arch.log" 2>&1 ||
+  { cat "$tmp/arch.log" >&2; fail "skip-build with matching build number failed"; }
+[[ -s "$tree/ui-blood/dist/RavineBlood-$engine_version-x86_64.dmg" ]] || fail "DMG did not use Mach-O architecture"
+
+env PATH="$stubs:$PATH" HOME="$tmp/empty-home" BLOOD="$fake_tc/blood" BLOOD_FORK_SRC="$fake_fork" \
+  RAVINE_ENGINE_PROVISIONING_PROFILE="$fake_profile" RAVINE_LINUX_BUNDLE_DIR="$stamped_linux" \
+  RAVINE_VERSION="$engine_version" RAVINE_BUILD_NUMBER=77 \
+  "$dmg_script" --skip-notarize --out "$tmp/build-number.dmg" >"$tmp/build-number.log" 2>&1 ||
+  { cat "$tmp/build-number.log" >&2; fail "release-dmg.sh failed to rebuild with RAVINE_BUILD_NUMBER"; }
+[[ "$(plutil -extract CFBundleVersion raw "$rel_blood_app/Contents/Info.plist")" == 77 ]] ||
+  fail "release-dmg.sh dropped RAVINE_BUILD_NUMBER on rebuild"
+
 # 7d. Notarization rejection, staple failure, spctl rejection, and full notarized happy path!
 out_dmg="$tmp/Ravine-${engine_version}-arm64.dmg"
+printf 'previous' >"$out_dmg"
+printf 'previous-sum' >"$out_dmg.sha256"
 : >"$notary_log"
 if env PATH="$stubs:$PATH" FAKE_NOTARY_REJECT=1 \
-  "$dmg_script" --app "$rel_app" --identity fake --out "$out_dmg" >"$tmp/notary-rej.log" 2>&1 ||
+  "$dmg_script" --app "$rel_app" --identity auto --out "$out_dmg" >"$tmp/notary-rej.log" 2>&1 ||
   ! grep -Fq "notarization failed" "$tmp/notary-rej.log"; then
   cat "$tmp/notary-rej.log" >&2 || true
   fail "release-dmg.sh did not fail on rejected Apple notarization"
@@ -1336,20 +1420,22 @@ grep -Fq "NOTARY|notarytool log sub-bad-123" "$notary_log" || {
 }
 
 if env PATH="$stubs:$PATH" FAKE_STAPLE_FAIL=1 \
-  "$dmg_script" --app "$rel_app" --identity fake --out "$out_dmg" >"$tmp/staple-fail.log" 2>&1; then
+  "$dmg_script" --app "$rel_app" --identity auto --out "$out_dmg" >"$tmp/staple-fail.log" 2>&1; then
   fail "release-dmg.sh succeeded despite xcrun stapler staple failure"
 fi
 
 if env PATH="$stubs:$PATH" FAKE_SPCTL_FAIL=1 \
-  "$dmg_script" --app "$rel_app" --identity fake --out "$out_dmg" >"$tmp/spctl-fail.log" 2>&1; then
+  "$dmg_script" --app "$rel_app" --identity auto --out "$out_dmg" >"$tmp/spctl-fail.log" 2>&1; then
   fail "release-dmg.sh succeeded despite spctl Gatekeeper rejection"
 fi
 
+[[ "$(cat "$out_dmg")" == previous && "$(cat "$out_dmg.sha256")" == previous-sum ]] ||
+  fail "failed notarization, stapling or verification destroyed previous release"
 : >"$hdiutil_log"
 : >"$codesign_log"
 : >"$notary_log"
 env PATH="$stubs:$PATH" \
-  "$dmg_script" --app "$rel_app" --identity fake \
+  "$dmg_script" --app "$rel_app" --identity auto \
   --version "$engine_version" --build-number 42 --out "$out_dmg" >"$tmp/dmg-ok.log" 2>&1 || {
     cat "$tmp/dmg-ok.log" >&2
     fail "release-dmg.sh failed on valid hardened notarized release bundle"
@@ -1357,21 +1443,23 @@ env PATH="$stubs:$PATH" \
 [[ -s "$out_dmg" ]] || fail "release-dmg.sh did not create $out_dmg"
 [[ -s "$out_dmg.sha256" ]] || fail "release-dmg.sh did not create $out_dmg.sha256"
 grep -Fq "notarized=yes" "$tmp/dmg-ok.log" || fail "release-dmg.sh did not report notarized=yes"
-grep -Fq "HDIUTIL|volname=Ravine|format=UDZO|app=Ravine.app|applications=/Applications|out=$out_dmg" "$hdiutil_log" || {
+stage_dmg="$(sed -n 's/.*|out=//p' "$hdiutil_log")"
+[[ "$stage_dmg" == "$tmp/"* && "$stage_dmg" != "$out_dmg" && ! -e "$stage_dmg" ]] || fail "DMG was not staged and moved"
+grep -Fq "HDIUTIL|volname=Ravine|format=UDZO|app=Ravine.app|applications=/Applications|out=$stage_dmg" "$hdiutil_log" || {
   cat "$hdiutil_log" >&2 || true
   fail "hdiutil staging did not match expected volname/UDZO/Ravine.app/Applications symlink"
 }
-grep -Fq "SIGN|runtime=0|timestamp=1|id=|ent=|sign=fake|target=$out_dmg" "$codesign_log" || {
+grep -Fq "SIGN|runtime=0|timestamp=1|id=|ent=|sign=$cert|target=$stage_dmg" "$codesign_log" || {
   cat "$codesign_log" >&2 || true
   fail "release-dmg.sh did not sign the DMG with --timestamp"
 }
-grep -Fq "VERIFY|$out_dmg" "$codesign_log" || {
+grep -Fq "VERIFY|$stage_dmg" "$codesign_log" || {
   cat "$codesign_log" >&2 || true
   fail "release-dmg.sh did not verify the signed DMG"
 }
-grep -Fq "STAPLER|stapler staple $out_dmg" "$notary_log" || fail "release-dmg.sh did not staple DMG"
-grep -Fq "STAPLER|stapler validate $out_dmg" "$notary_log" || fail "release-dmg.sh did not validate staple"
-grep -Fq "SPCTL|-a -vvv -t open --context context:primary-signature $out_dmg" "$notary_log" ||
+grep -Fq "STAPLER|stapler staple $stage_dmg" "$notary_log" || fail "release-dmg.sh did not staple DMG"
+grep -Fq "STAPLER|stapler validate $stage_dmg" "$notary_log" || fail "release-dmg.sh did not validate staple"
+grep -Fq "SPCTL|-a -vvv -t open --context context:primary-signature $stage_dmg" "$notary_log" ||
   fail "release-dmg.sh did not run spctl verification"
 (cd "$tmp" && shasum -a 256 -c "$(basename "$out_dmg.sha256")" >/dev/null) ||
   fail "release-dmg.sh .sha256 failed verification"

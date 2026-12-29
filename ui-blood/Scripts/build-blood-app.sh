@@ -169,6 +169,13 @@ if [[ ! "$bundle_stem" =~ $product_pat ]]; then
   exit 2
 fi
 
+for name in "$product_name" "$bundle_stem"; do
+  case "$(printf '%s' "$name" | LC_ALL=C tr 'A-Z' 'a-z')" in
+    ravine) [[ "$name" == Ravine ]] || die "use the canonical case Ravine" ;;
+    ravineblood) [[ "$name" == RavineBlood ]] || die "use the canonical case RavineBlood" ;;
+  esac
+done
+
 validate_existing_bundle_target() {
   local target="$1"
   if [[ -L "$target" ]]; then
@@ -198,6 +205,7 @@ copy_fast() {
 }
 
 work=""
+bundle_stage=""
 stage_hdr_tmp=""
 stage_lib_tmp=""
 cleanup_tmp() {
@@ -207,6 +215,7 @@ cleanup_tmp() {
   if [[ -n "$stage_lib_tmp" ]]; then
     rm -f -- "$stage_lib_tmp"
   fi
+  if [[ -n "$bundle_stage" ]]; then rm -rf -- "$bundle_stage"; fi
   if [[ -n "$work" ]]; then
     rm -rf -- "$work"
   fi
@@ -254,17 +263,11 @@ if [[ $stage_only -eq 0 ]]; then
   # updates it. Two releases that say the same are one release to it.
   if [[ "$config" == "release" ]]; then
     asked_version="${RAVINE_VERSION:-$plist_version}"
-    if [[ -z "$programs_version" || "$asked_version" != "$programs_version" ]]; then
-      die "this release is version ${asked_version:-unknown} and its programs would say ${programs_version:-unknown}: raise .version in engine/build.zig.zon, or ask for that version"
-    fi
-    if released="$(git -C "$repo" rev-parse -q --verify "refs/tags/v$asked_version^{commit}" 2>/dev/null)" &&
-      [[ "$released" != "$(git -C "$repo" rev-parse HEAD)" ]]; then
-      die "version $asked_version was released from another commit (tag v$asked_version): raise .version in engine/build.zig.zon"
-    fi
+    check_release_version "$repo" "$asked_version" "$programs_version"
     stamp_version="$asked_version"
   fi
 
-  resolve_sign_identity "${RAVINE_SIGN_IDENTITY:--}" "build-blood-app.sh"
+  resolve_sign_identity "${RAVINE_SIGN_IDENTITY:--}" "build-blood-app.sh" developer-id
   sign_id="$RAVINE_RESOLVED_SIGN_ID"
   sign_label="$RAVINE_RESOLVED_SIGN_LABEL"
   sign_team="$RAVINE_RESOLVED_TEAM_ID"
@@ -445,9 +448,12 @@ macos_sdk="$(xcrun --sdk macosx --show-sdk-path)" || die "macOS SDK not found"
 # Assemble macOS bundle payload
 # ---------------------------------------------------------------------------------------------
 
-validate_existing_bundle_target "$bundle"
+final_bundle="$bundle"
+bundle_parent="$(dirname -- "$final_bundle")"
+mkdir -p -- "$bundle_parent"
+bundle_stage="$(mktemp -d "$bundle_parent/.ravine-app.XXXXXX")"
+bundle="$bundle_stage/$bundle_base"
 engine_bundle="$bundle/Contents/Helpers/RavineEngine.app"
-rm -rf -- "$bundle"
 mkdir -p -- \
   "$bundle/Contents/MacOS" \
   "$bundle/Contents/Helpers" \
@@ -529,7 +535,7 @@ fi
 # Linux x86_64 server payload (required in release or RAVINE_BUNDLE_LINUX=1; non-executable 0644 data).
 if [[ $bundle_linux -eq 1 ]]; then
   mkdir -p -- "$bundle/Contents/Resources/linux_x86_64"
-  for file in "${linux_payload[@]}"; do
+  for file in "${linux_payload[@]}" .source; do
     copy_fast "$linux_x86_64_out/$file" "$bundle/Contents/Resources/linux_x86_64/$file"
     chmod 0644 "$bundle/Contents/Resources/linux_x86_64/$file"
   done
@@ -601,4 +607,7 @@ for file in \
   [[ -e "$bundle/Contents/$file" ]] || die "$bundle is missing Contents/$file"
 done
 
+validate_existing_bundle_target "$final_bundle"
+publish_app_bundle "$bundle" "$final_bundle"
+bundle="$final_bundle"
 echo "made $bundle (config: $config, id: $identifier, version: $stamp_version ($stamp_build), $(stat -f %z "$bundle/Contents/MacOS/Ravine") bytes, signed: $sign_label)"

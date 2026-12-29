@@ -53,8 +53,8 @@ product_name="RavineBlood"
 product_name_explicit=0
 explicit_bundle_id=""
 app_override=""
-version=""
-build_number=""
+version="${RAVINE_VERSION:-}"
+build_number="${RAVINE_BUILD_NUMBER:-}"
 out_dmg=""
 requested_identity="${RAVINE_SIGN_IDENTITY:-auto}"
 notary_profile="${RAVINE_NOTARY_PROFILE:-ravine-notary}"
@@ -232,7 +232,7 @@ if [[ -z "$requested_identity" || "$requested_identity" == "-" ]]; then
   exit 2
 fi
 
-resolve_sign_identity "$requested_identity" "release-dmg.sh"
+resolve_sign_identity "$requested_identity" "release-dmg.sh" developer-id
 sign_id="$RAVINE_RESOLVED_SIGN_ID"
 sign_label="$RAVINE_RESOLVED_SIGN_LABEL"
 
@@ -302,6 +302,11 @@ if [[ "$bundle_id" != "$expected_bundle_id" ]]; then
 fi
 
 verify_hardened_bundle "$bundle" "release-dmg.sh"
+if [[ "$skip_build" -eq 1 ]] &&
+   ! validate_engine_provisionprofile "${engine_plist%/*}/embedded.provisionprofile" "$RAVINE_RESOLVED_TEAM_ID"; then
+  echo "release-dmg.sh: embedded engine provisioning profile expired or does not match the Developer ID certificate" >&2
+  exit 1
+fi
 
 # Verify Blood-specific bundle resources and zero Swift/SwiftUI linkage even on --skip-build/--app.
 for req_res in \
@@ -369,13 +374,35 @@ if [[ "$programs" != "ravine $bundle_version, protocol "* ]]; then
   exit 1
 fi
 
-arch="$(uname -m)"
+programs_version="$(sed -n 's/^[[:space:]]*\.version = "\(.*\)",.*$/\1/p' "$repo/engine/build.zig.zon" | sed -n 1p)"
+check_release_version "$repo" "$bundle_version" "$programs_version"
+linux_source="$("$app/Scripts/stage-linux-server.sh" --source-hash)"
+if [[ -z "$linux_source" || "$(cat "$linux_res/.source" 2>/dev/null)" != "$linux_source" ]]; then
+  echo "release-dmg.sh: Linux payload was not staged from this source tree" >&2
+  exit 1
+fi
+
+arch="$(lipo -archs "$bundle/Contents/MacOS/Ravine")"
+case "$arch" in
+  arm64|x86_64) ;;
+  "arm64 x86_64"|"x86_64 arm64") arch=universal ;;
+  *) echo "release-dmg.sh: unknown app architecture '$arch'" >&2; exit 1 ;;
+esac
 if [[ -z "$out_dmg" ]]; then
   out_dmg="$ui_blood/dist/${product_name}-${bundle_version}-${arch}.dmg"
 fi
 mkdir -p -- "$(dirname -- "$out_dmg")"
 
-work_dir="$(mktemp -d "${TMPDIR:-/tmp}/ravine-blood-release-dmg.XXXXXX")"
+dmg_dir="$(cd "$(dirname -- "$out_dmg")" && pwd)"
+dmg_name="$(basename -- "$out_dmg")"
+for path in "$out_dmg" "$out_dmg.sha256"; do
+  if [[ -d "$path" || -L "$path" ]]; then
+    echo "release-dmg.sh: refusing to overwrite directory or symlink at $path" >&2
+    exit 2
+  fi
+done
+work_dir="$(mktemp -d "$dmg_dir/.ravine-dmg.XXXXXX")"
+stage_dmg="$work_dir/$dmg_name"
 cleanup() { rm -rf -- "$work_dir"; }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -386,24 +413,23 @@ mkdir -p -- "$stage"
 ditto -- "$bundle" "$stage/$app_bundle_name"
 ln -s /Applications "$stage/Applications"
 
-rm -f -- "$out_dmg" "$out_dmg.sha256"
 hdiutil create \
   -volname "$product_name" \
   -srcfolder "$stage" \
   -ov \
   -format UDZO \
   -imagekey zlib-level=9 \
-  "$out_dmg"
+  "$stage_dmg"
 
-codesign --force --timestamp --sign "$sign_id" -- "$out_dmg"
-codesign --verify --verbose=2 -- "$out_dmg"
+codesign --force --timestamp --sign "$sign_id" -- "$stage_dmg"
+codesign --verify --verbose=2 -- "$stage_dmg"
 
 notarized="skipped"
 if [[ "$skip_notarize" -eq 0 ]]; then
   submit_json="$work_dir/notary-submit.json"
-  echo "release-dmg.sh: submitting $out_dmg to Apple notarization..."
+  echo "release-dmg.sh: submitting $stage_dmg to Apple notarization..."
   submit_rc=0
-  xcrun notarytool submit "$out_dmg" "${notary_auth[@]}" --wait --output-format json >"$submit_json" || submit_rc=$?
+  xcrun notarytool submit "$stage_dmg" "${notary_auth[@]}" --wait --output-format json >"$submit_json" || submit_rc=$?
 
   sub_id="$(plutil -extract id raw "$submit_json" 2>/dev/null || true)"
   sub_status="$(plutil -extract status raw "$submit_json" 2>/dev/null || true)"
@@ -417,15 +443,15 @@ if [[ "$skip_notarize" -eq 0 ]]; then
     exit 1
   fi
 
-  xcrun stapler staple "$out_dmg"
-  xcrun stapler validate "$out_dmg"
-  spctl -a -vvv -t open --context context:primary-signature "$out_dmg"
+  xcrun stapler staple "$stage_dmg"
+  xcrun stapler validate "$stage_dmg"
+  spctl -a -vvv -t open --context context:primary-signature "$stage_dmg"
   notarized="yes"
 fi
 
-dmg_dir="$(cd "$(dirname -- "$out_dmg")" && pwd)"
-dmg_name="$(basename -- "$out_dmg")"
-(cd "$dmg_dir" && shasum -a 256 -- "$dmg_name") >"$out_dmg.sha256"
+(cd "$work_dir" && shasum -a 256 -- "$dmg_name") >"$stage_dmg.sha256"
+mv -f -- "$stage_dmg" "$out_dmg"
+mv -f -- "$stage_dmg.sha256" "$out_dmg.sha256"
 
 echo "dmg=$dmg_dir/$dmg_name"
 echo "sha256_file=$dmg_dir/$dmg_name.sha256"

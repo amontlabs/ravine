@@ -10,7 +10,7 @@
 # Set RAVINE_NO_CACHE=1 to bypass the content-addressed verdict cache (tools/ci/cache.mjs).
 # Set RAVINE_FAIL_FAST=0 to wait for remaining parallel siblings after a failure (default: 1).
 # Set RAVINE_SIM_THREADS=<n> to override the per-simulator worker thread cap.
-# Set BLOOD_TEST_SHARD=k/n to run shard k of n in blood-tests (1 <= k <= n).
+# Set BLOOD_TEST_SHARD=k/n for a local blood-tests run (1 <= k <= n <= suite count).
 # The links part needs lychee 0.24.2: $LYCHEE when set, otherwise lychee on PATH.
 # The engine, app and blood-{shim-tests,linux-shim-tests,tests,app-bundle} parts need zig 0.17.1: $ZIG when set, otherwise zig on PATH.
 # The app part checks the Swift boundary everywhere; the rest of it runs on macOS only, with swift
@@ -1991,7 +1991,7 @@ blood_test_verdict() {
 }
 
 # blood_tests_run (Darwin): stages libravine_client.a, auto-discovers ui-blood/src/*_tests.blood
-# (asserting >= 13 suites), supports optional BLOOD_TEST_SHARD=k/n, warms package cache once,
+# (including every tracked suite), supports optional BLOOD_TEST_SHARD=k/n, warms package cache once,
 # and runs each suite with BLOOD_DAEMON=0 and an isolated --db.
 blood_tests_run() {
   if [ "$(uname -s)" != "Darwin" ]; then
@@ -2000,15 +2000,21 @@ blood_tests_run() {
   fi
   local zig=${ZIG:-zig} blood suite suites=() selected=() total_suites shard_note=""
   local shard_idx=1 shard_total=1 i
-  blood_pin_check || return 1
-  zig_present "$zig" || return 1
-  RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
-  ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
-
+  local LC_ALL=C tracked
+  for suite in "$ROOT"/ui-blood/src/*_tests.blood; do
+    [ -s "$suite" ] && [ -f "$suite" ] || {
+      echo "blood-tests: missing or empty suite $suite" >&2
+      return 1
+    }
+    suites+=("src/${suite##*/}")
+  done
+  tracked=$(git -C "$ROOT" ls-files -- ':(glob)ui-blood/src/*_tests.blood') || return 1
   while IFS= read -r suite; do
-    [ -n "$suite" ] && suites+=("$suite")
-  done < <(cd "$ROOT/ui-blood" && find src -maxdepth 1 -type f -name '*_tests.blood' | LC_ALL=C sort)
-
+    if [ -n "$suite" ] && [ ! -f "$ROOT/$suite" ]; then
+      echo "blood-tests: missing tracked suite $suite" >&2
+      return 1
+    fi
+  done <<< "$tracked"
   total_suites=${#suites[@]}
   if [ "$total_suites" -lt 13 ]; then
     echo "blood-tests: found only $total_suites suites under ui-blood/src/*_tests.blood (expected >= 13)" >&2
@@ -2016,14 +2022,18 @@ blood_tests_run() {
   fi
 
   if [ -n "${BLOOD_TEST_SHARD:-}" ]; then
-    if [[ ! "$BLOOD_TEST_SHARD" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+    if [ "$part" != blood-tests ] || [ "${GITHUB_ACTIONS:-}" = true ] || [[ "${CI:-}" =~ ^(1|true)$ ]]; then
+      echo "blood-tests: unexpected BLOOD_TEST_SHARD in an unsharded gate" >&2
+      return 1
+    fi
+    if [[ ! "$BLOOD_TEST_SHARD" =~ ^([1-9][0-9]{0,8})/([1-9][0-9]{0,8})$ ]]; then
       echo "blood-tests: invalid BLOOD_TEST_SHARD '$BLOOD_TEST_SHARD' (expected k/n with 1 <= k <= n)" >&2
       return 1
     fi
     shard_idx=${BASH_REMATCH[1]}
     shard_total=${BASH_REMATCH[2]}
-    if [ "$shard_idx" -lt 1 ] || [ "$shard_idx" -gt "$shard_total" ]; then
-      echo "blood-tests: invalid BLOOD_TEST_SHARD '$BLOOD_TEST_SHARD' (requires 1 <= k <= n)" >&2
+    if [ "$shard_idx" -gt "$shard_total" ] || [ "$shard_total" -gt "$total_suites" ]; then
+      echo "blood-tests: invalid BLOOD_TEST_SHARD '$BLOOD_TEST_SHARD' (requires 1 <= k <= n <= $total_suites)" >&2
       return 1
     fi
     i=0
@@ -2041,6 +2051,11 @@ blood_tests_run() {
   else
     selected=("${suites[@]}")
   fi
+
+  blood_pin_check || return 1
+  zig_present "$zig" || return 1
+  RAVINE_SKIP_HELPER_CODESIGN=1 ZIG="$zig" "$ROOT/app/Scripts/build-engine-lib.sh" safe || return 1
+  ZIG="$zig" "$ROOT/ui-blood/Scripts/build-blood-app.sh" --stage-only || return 1
 
   (
     local work work_q suites_passed=0 tests_passed=0 idx=0 rc suite_log count

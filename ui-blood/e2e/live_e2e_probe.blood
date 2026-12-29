@@ -20,6 +20,7 @@ priv struct Opts {
     data: str = ""
     cmd_helper: str = ""
     export_dir: str = ""
+    edit_file: str = ""
     mode: str = "full"
 }
 
@@ -185,7 +186,7 @@ priv fn app_send(
 }
 
 /// Runs the real-FFI headless `ravine.app.App` + `ravine.turn` integration phase against the live engine.
-priv fn run_app_live_phase(data: str, computer_id: u64) needs { ProbeEnv } fails { ProbeFail } {
+priv fn run_app_live_phase(data: str, computer_id: u64, cp1: u64, cp2: u64) needs { ProbeEnv } fails { ProbeFail } {
     ravine.presenter.MacShellApi.FakeControl.set_data(data)
     let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
     defer r.close()
@@ -225,8 +226,20 @@ priv fn run_app_live_phase(data: str, computer_id: u64) needs { ProbeEnv } fails
     app_send(mut r, mut w, .State(.ToggleInspector))?
 
     // Exercise Diff, Network, Traffic, and back to Record against real engine reads.
+    app_send(mut r, mut w, .State(.Span(.Receipt { from: cp1, to: cp2 })))?
     app_send(mut r, mut w, .State(.Lens(.Diff)))?
     check(w.app.s.lens == .Diff, "App failed to switch to Diff lens")?
+    // The mock driver has no disk tap. The lens still reads the receipt's file changes
+    // from RecordRows, independently of the checkpoint comparison RPC.
+    for _ in 0..PATIENCE {
+        if !w.app.shown.diff_lines.is_empty() { break }
+        check(ravine.turn(mut r, mut w), "ravine.turn exited while loading Diff")?
+    }
+    check(w.app.shown.diff_lines.any({ row =>
+        row.seq > 0 && row.path == "/work/e2e.txt" && row.op == "write" && row.size_text == "5 B"
+    }), "Diff missing /work/e2e.txt write (5 B) between checkpoints $cp1 and $cp2")?
+    log("[PASS] Diff file change /work/e2e.txt (5 B) between checkpoints $cp1 and $cp2")
+    app_send(mut r, mut w, .State(.Span(.Live)))?
     app_send(mut r, mut w, .State(.Lens(.Network)))?
     check(w.app.s.lens == .Network && w.app.shown.totals.any({ t => t.host == "api.example.com" }), "Network lens missing real host api.example.com")?
     app_send(mut r, mut w, .State(.Lens(.Traffic)))?
@@ -457,7 +470,17 @@ priv fn run_full_probe(opts: Opts) needs { ProbeEnv } fails { ProbeFail } {
     if !opts.cmd_helper.is_empty() {
         engine_cmd(opts.cmd_helper, "record $c1 fact model_call {\"model\":\"e2e-model\",\"tokens_in\":12,\"tokens_out\":34,\"request\":\"r1\",\"conversation\":\"c1\"}")?
         engine_cmd(opts.cmd_helper, "record $c1 fact tool_call {\"tool\":\"bash\",\"command\":\"ls\",\"request\":\"r1\",\"conversation\":\"c1\"}")?
-        engine_cmd(opts.cmd_helper, "record $c1 fact file_change {\"op\":\"write\",\"path\":\"/work/e2e.txt\",\"bytes\":5}")?
+        // The driver has no guest disk tap. Report the measured edit through its record input.
+        let edited = "hello"
+        if !opts.edit_file.is_empty() {
+            let before: Option<str> = try std.sys.Fs.read_text(opts.edit_file)
+            check(before is .Some(original) && original == "before", "unexpected Diff fixture")?
+            check((try std.sys.Fs.write_atomic(opts.edit_file, b"hello")).is_ok(), "Diff fixture write failed")?
+            let after: Option<str> = try std.sys.Fs.read_text(opts.edit_file)
+            let .Some(contents) = after else { fail ProbeFail { reason: "Diff fixture read failed" } }
+            edited = contents
+        }
+        engine_cmd(opts.cmd_helper, "record $c1 fact file_change {\"op\":\"write\",\"path\":\"/work/e2e.txt\",\"size\":${edited.len()}}")?
         engine_cmd(opts.cmd_helper, "record $c1 fact host_reached {\"host\":\"api.example.com\",\"bytes_out\":10,\"bytes_in\":20}")?
         engine_cmd(opts.cmd_helper, "record $c1 fact gap {\"text\":\"e2e-gap\"}")?
         engine_cmd(opts.cmd_helper, "record $c1 report agent_note {\"text\":\"e2e-report-done\"}")?
@@ -738,7 +761,7 @@ priv fn run_full_probe(opts: Opts) needs { ProbeEnv } fails { ProbeFail } {
     // 10. Detach cleanly, then exercise FULL headless `ravine.app.App` + `ravine.turn` on the SAME live engine.
     close_presenter(.Detach, 0)?
     check(ravine.presenter.PresenterApi.wake_fd() == -1, "wake_fd != -1 after Detach")?
-    run_app_live_phase(opts.data, c1)?
+    run_app_live_phase(opts.data, c1, cp1, cp2)?
 
     // 11. Reopen presenter, verify StopEngine refusals (app_managed_only & computer_running), then clean StopEngine.
     open_presenter(opts.data)?
@@ -841,6 +864,9 @@ priv fn parse_opts() -> Opts needs { std.sys.Env } fails { ProbeFail } {
         } else if arg == "--export-dir" && i + 1 < args.len() {
             opts.export_dir = args[i + 1].clone()
             i += 2
+        } else if arg == "--edit-file" && i + 1 < args.len() {
+            opts.edit_file = args[i + 1].clone()
+            i += 2
         } else if arg == "--mode" && i + 1 < args.len() {
             opts.mode = args[i + 1].clone()
             i += 2
@@ -851,7 +877,7 @@ priv fn parse_opts() -> Opts needs { std.sys.Env } fails { ProbeFail } {
     if opts.data.is_empty() {
         if std.sys.Env.var("RAVINE_DATA") is .Some(d) { opts.data = d }
     }
-    check(!opts.data.is_empty(), "usage: live_e2e_probe --data <dir> --cmd <helper> [--export-dir <dir>] [--mode full|seed]")?
+    check(!opts.data.is_empty(), "usage: live_e2e_probe --data <dir> --cmd <helper> [--export-dir <dir>] [--edit-file <path>] [--mode full|seed]")?
     check(!opts.cmd_helper.is_empty(), "missing required --cmd <helper> argument")?
     check(opts.mode == "full" || opts.mode == "seed", "unknown --mode '${opts.mode}': expected full or seed")?
     opts

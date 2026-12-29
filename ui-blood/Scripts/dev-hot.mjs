@@ -406,11 +406,13 @@ function realpathNearest(p) {
 }
 
 function isWithinOwnerData(targetPath) {
-  const resolvedTarget = realpathNearest(targetPath).toLowerCase();
+  // APFS exposes the same home directory through the Data volume and /Users.
+  const comparable = (p) => realpathNearest(p).toLowerCase().replace(/^\/system\/volumes\/data(?=\/)/, '');
+  const resolvedTarget = comparable(targetPath);
   const owners = [
     path.join(os.homedir(), 'Library', 'Application Support', 'Ravine'),
     ...(process.env.RAVINE_DATA ? [process.env.RAVINE_DATA] : []),
-  ].map((p) => realpathNearest(p).toLowerCase());
+  ].map(comparable);
   return owners.some((owner) => resolvedTarget === owner || resolvedTarget.startsWith(`${owner}${path.sep}`));
 }
 
@@ -855,6 +857,12 @@ async function compileMaterialsAsync(outMetallib) {
   return { ok: true, stderr: '', ms: Math.round(performance.now() - t0) };
 }
 
+const bundleInputs = [
+  ...['Info.plist', 'RavineEngine-Info.plist', 'AppIcon.icns'].map((name) => path.join(APP_DIR, 'Resources', name)),
+  ...REQUIRED_FONTS.map((name) => path.join(UI_BLOOD, 'resources', 'Fonts', name)),
+  path.join(ENGINE_DIR, 'entitlements', 'ravine-helper.plist'),
+];
+
 function computeHostFingerprint(manifest) {
   const hash = crypto.createHash('sha256');
   const addFile = (p, hashBody = true) => {
@@ -867,6 +875,7 @@ function computeHostFingerprint(manifest) {
     }
     hash.update('\n');
   };
+  for (const file of bundleInputs) addFile(file);
   addFile(path.join(UI_BLOOD, 'PIN'));
   addFile(path.join(UI_BLOOD, 'package.blood'));
   addFile(path.join(UI_BLOOD, 'package.lock'));
@@ -1116,21 +1125,36 @@ function adhocSign(target, identifier, entitlements = '') {
 }
 
 function assembleDevBundle(metallibPath) {
-  const engineBundle = path.join(DEV_BUNDLE, 'Contents', 'Helpers', 'RavineEngine.app');
-  fs.rmSync(DEV_BUNDLE, { recursive: true, force: true });
-  fs.mkdirSync(path.join(DEV_BUNDLE, 'Contents', 'MacOS'), { recursive: true });
-  fs.mkdirSync(path.join(DEV_BUNDLE, 'Contents', 'Helpers'), { recursive: true });
-  fs.mkdirSync(path.join(DEV_BUNDLE, 'Contents', 'Resources', 'Fonts'), { recursive: true });
+  const parent = path.dirname(DEV_BUNDLE);
+  fs.mkdirSync(parent, { recursive: true });
+  const stage = fs.mkdtempSync(path.join(parent, '.ravine-dev-'));
+  try {
+    const bundle = path.join(stage, path.basename(DEV_BUNDLE));
+    signDevBundle(bundle, metallibPath);
+    runSyncOrFail('codesign', ['--verify', '--deep', '--strict', bundle]);
+    runSyncOrFail('/bin/bash', ['-ec', 'source "$1"; publish_app_bundle "$2" "$3"', 'dev-hot',
+      path.join(APP_DIR, 'Scripts', 'signing-common.sh'), bundle, DEV_BUNDLE]);
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
+  }
+}
 
-  copyFast(HOST_BIN, DEV_APP_EXE);
-  fs.chmodSync(DEV_APP_EXE, 0o755);
+function signDevBundle(bundle, metallibPath) {
+  const appExe = path.join(bundle, 'Contents', 'MacOS', 'Ravine');
+  const engineBundle = path.join(bundle, 'Contents', 'Helpers', 'RavineEngine.app');
+  fs.mkdirSync(path.join(bundle, 'Contents', 'MacOS'), { recursive: true });
+  fs.mkdirSync(path.join(bundle, 'Contents', 'Helpers'), { recursive: true });
+  fs.mkdirSync(path.join(bundle, 'Contents', 'Resources', 'Fonts'), { recursive: true });
+
+  copyFast(HOST_BIN, appExe);
+  fs.chmodSync(appExe, 0o755);
 
   if (metallibPath && fs.existsSync(metallibPath)) {
-    copyFast(metallibPath, path.join(DEV_BUNDLE, 'Contents', 'Resources', 'ravine_materials.metallib'));
+    copyFast(metallibPath, path.join(bundle, 'Contents', 'Resources', 'ravine_materials.metallib'));
   }
 
   // Info.plist & icon
-  const plistDst = path.join(DEV_BUNDLE, 'Contents', 'Info.plist');
+  const plistDst = path.join(bundle, 'Contents', 'Info.plist');
   copyFast(path.join(APP_DIR, 'Resources', 'Info.plist'), plistDst);
   runSyncOrFail('plutil', ['-replace', 'CFBundleIdentifier', '-string', 'com.amontlabs.ravine.blood.dev', plistDst]);
   runSyncOrFail('plutil', ['-replace', 'CFBundleName', '-string', 'RavineBloodDev', plistDst]);
@@ -1139,14 +1163,12 @@ function assembleDevBundle(metallibPath) {
 
   const iconSrc = path.join(APP_DIR, 'Resources', 'AppIcon.icns');
   if (fs.existsSync(iconSrc)) {
-    copyFast(iconSrc, path.join(DEV_BUNDLE, 'Contents', 'Resources', 'AppIcon.icns'));
+    copyFast(iconSrc, path.join(bundle, 'Contents', 'Resources', 'AppIcon.icns'));
   }
 
   for (const fontFile of REQUIRED_FONTS) {
     const src = path.join(UI_BLOOD, 'resources', 'Fonts', fontFile);
-    if (fs.existsSync(src)) {
-      copyFast(src, path.join(DEV_BUNDLE, 'Contents', 'Resources', 'Fonts', fontFile));
-    }
+    copyFast(src, path.join(bundle, 'Contents', 'Resources', 'Fonts', fontFile));
   }
 
   // Optional engine/helper/CLI binaries (APFS CoW)
@@ -1156,7 +1178,7 @@ function assembleDevBundle(metallibPath) {
   const cliBin = path.join(zigBin, 'ravine');
 
   if (isExecutable(cliBin)) {
-    const dst = path.join(DEV_BUNDLE, 'Contents', 'Helpers', 'ravine');
+    const dst = path.join(bundle, 'Contents', 'Helpers', 'ravine');
     copyFast(cliBin, dst);
     fs.chmodSync(dst, 0o755);
     adhocSign(dst, 'com.amontlabs.ravine.cli');
@@ -1170,7 +1192,7 @@ function assembleDevBundle(metallibPath) {
     adhocSign(engineBundle, 'com.amontlabs.ravine.engine');
   }
   if (isExecutable(helperBin)) {
-    const dst = path.join(DEV_BUNDLE, 'Contents', 'MacOS', 'ravine-helper');
+    const dst = path.join(bundle, 'Contents', 'MacOS', 'ravine-helper');
     copyFast(helperBin, dst);
     fs.chmodSync(dst, 0o755);
     adhocSign(dst, 'com.amontlabs.ravine.helper', path.join(ENGINE_DIR, 'entitlements', 'ravine-helper.plist'));
@@ -1182,23 +1204,23 @@ function assembleDevBundle(metallibPath) {
   const gvproxy = path.join(vmOut, 'gvproxy');
   const kernel = path.join(vmOut, 'Image');
   if (fs.existsSync(libkrun)) {
-    const dst = path.join(DEV_BUNDLE, 'Contents', 'Frameworks', 'libkrun.dylib');
+    const dst = path.join(bundle, 'Contents', 'Frameworks', 'libkrun.dylib');
     copyFast(libkrun, dst);
     fs.chmodSync(dst, 0o755);
     runSyncOrFail('install_name_tool', ['-id', '@executable_path/../Frameworks/libkrun.dylib', dst]);
     adhocSign(dst, 'com.amontlabs.ravine.libkrun');
   }
   if (isExecutable(gvproxy)) {
-    const dst = path.join(DEV_BUNDLE, 'Contents', 'MacOS', 'gvproxy');
+    const dst = path.join(bundle, 'Contents', 'MacOS', 'gvproxy');
     copyFast(gvproxy, dst);
     fs.chmodSync(dst, 0o755);
     adhocSign(dst, 'com.amontlabs.ravine.gvproxy');
   }
   if (fs.existsSync(kernel)) {
-    copyFast(kernel, path.join(DEV_BUNDLE, 'Contents', 'Resources', 'Image'));
+    copyFast(kernel, path.join(bundle, 'Contents', 'Resources', 'Image'));
   }
 
-  adhocSign(DEV_BUNDLE, 'com.amontlabs.ravine.blood.dev');
+  adhocSign(bundle, 'com.amontlabs.ravine.blood.dev');
 }
 
 async function buildHostIfNeeded(bloodBin, pin, forkSrc, stdStorePath, metallibPath, force = false, allowLocalFileUrls = false) {
@@ -1207,8 +1229,9 @@ async function buildHostIfNeeded(bloodBin, pin, forkSrc, stdStorePath, metallibP
   const cachedFp = fs.existsSync(HOST_FP_FILE) ? fs.readFileSync(HOST_FP_FILE, 'utf8').trim() : '';
 
   if (!force && fp === cachedFp && isExecutable(DEV_APP_EXE) && isExecutable(HOST_BIN)) {
-    if (metallibPath && fs.existsSync(metallibPath)) {
-      copyFast(metallibPath, path.join(DEV_BUNDLE, 'Contents', 'Resources', 'ravine_materials.metallib'));
+    const installed = path.join(DEV_BUNDLE, 'Contents', 'Resources', 'ravine_materials.metallib');
+    if (!fs.existsSync(installed) || !fs.readFileSync(installed).equals(fs.readFileSync(metallibPath))) {
+      assembleDevBundle(metallibPath);
     }
     log('host', 'reusing up-to-date RavineBloodDev.app');
     return true;
@@ -1369,7 +1392,30 @@ async function seedMockEngine(engineObj, dataDir) {
   log('seed', 'seeded mock engine: api (running + waiting ask/link), web (running), api-fork (stopped fork), 2 secrets', ANSI.green);
 }
 
-async function startEngine(kind, dataDir, liveData, runDir, state, shouldSeed = false) {
+async function stopEngine(engine) {
+  if (!engine) return;
+  const { child, isMock, logStream } = engine;
+  child.stdin?.end();
+  // Mock helpers can survive their leader. Never signal the group of a local engine.
+  const signal = (sig) => {
+    if (!child.pid || (!isMock && (child.exitCode !== null || child.signalCode !== null))) return false;
+    try {
+      process.kill(isMock ? -child.pid : child.pid, sig);
+      return true;
+    } catch (err) {
+      if (err.code !== 'ESRCH') logErr('engine', err.message);
+      return false;
+    }
+  };
+  if (signal('SIGTERM')) {
+    const deadline = Date.now() + 2000;
+    while (signal(0) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 40));
+    if (signal(0)) signal('SIGKILL');
+  }
+  await new Promise((resolve) => logStream.end(resolve));
+}
+
+async function startEngine(kind, dataDir, liveData, runDir, state, shouldSeed, shutdown) {
   if (kind === 'none') return null;
 
   let exe = '';
@@ -1397,7 +1443,8 @@ async function startEngine(kind, dataDir, liveData, runDir, state, shouldSeed = 
   delete env.RAVINE_DATA;
 
   const isMock = kind === 'mock';
-  const child = spawn(exe, args, { stdio: [isMock ? 'pipe' : 'ignore', 'pipe', 'pipe'], env });
+  if (isMock) args.push('--exit-on-eof');
+  const child = spawn(exe, args, { detached: isMock, stdio: [isMock ? 'pipe' : 'ignore', 'pipe', 'pipe'], env });
   let spawnErr = null;
   child.on('error', (err) => { spawnErr = err; });
   if (child.stdin) child.stdin.on('error', () => {});
@@ -1414,7 +1461,12 @@ async function startEngine(kind, dataDir, liveData, runDir, state, shouldSeed = 
       replyQueue.push(line);
     }
   };
-  child.on('exit', () => {
+  child.once('exit', (code, signal) => {
+    if (!state.shuttingDown && ready) {
+      state.hadAbnormalExit = true;
+      logErr('engine', `${path.basename(exe)} exited unexpectedly (${signal ?? `status ${code}`}), see ${logPath}`);
+      void shutdown(1);
+    }
     while (replyWaiters.length > 0) {
       const waiter = replyWaiters.shift();
       waiter.reject(new Error('ravine-e2e-engine exited before answering command'));
@@ -1444,7 +1496,7 @@ async function startEngine(kind, dataDir, liveData, runDir, state, shouldSeed = 
     }
   };
 
-  state.engine = { child, logStream, logPath, sendCmd };
+  state.engine = { child, isMock, logStream, logPath, sendCmd };
 
   let ready = false;
   let buf = '';
@@ -1668,25 +1720,7 @@ async function main() {
       fs.rmSync(STATE_FILE, { force: true });
     }
 
-    const eng = state.engine;
-    if (eng && eng.child && eng.child.exitCode === null && eng.child.signalCode === null) {
-      if (eng.child.stdin && !eng.child.stdin.destroyed) {
-        try { eng.child.stdin.end(); } catch {}
-      }
-      try { eng.child.kill('SIGTERM'); } catch {}
-      await new Promise((resolve) => {
-        const t = setTimeout(() => {
-          if (eng.child.exitCode === null && eng.child.signalCode === null) {
-            try { eng.child.kill('SIGKILL'); } catch {}
-          }
-          resolve();
-        }, 2000);
-        eng.child.once('exit', () => { clearTimeout(t); resolve(); });
-      });
-    }
-    if (eng && eng.logStream) {
-      try { eng.logStream.end(); } catch {}
-    }
+    await stopEngine(state.engine);
 
     if (state.lockAcquired) {
       releaseSessionLock();
@@ -1804,6 +1838,12 @@ async function main() {
       }
     });
 
+    for (const dir of new Set(bundleInputs.map((file) => path.dirname(file)))) {
+      addWatch(dir, (rel) => {
+        if (bundleInputs.includes(path.join(dir, rel))) scheduleWork('host');
+      });
+    }
+
     const pin = readPin();
     const bloodBin = resolveBlood(pin.version);
     const forkSrc = resolveForkCheckout(pin);
@@ -1898,7 +1938,8 @@ async function main() {
     log('build', `gen ${gen} built in ${gen1.ms} ms`, ANSI.green);
 
     // Start optional engine (and seed realistic sample data by default for --engine mock).
-    await startEngine(opts.engine, dataDir, opts.liveData, state.runDir, state, opts.shouldSeed);
+    await startEngine(opts.engine, dataDir, opts.liveData, state.runDir, state, opts.shouldSeed, shutdown);
+    if (state.shuttingDown) return;
 
     // Pre-connect control queue: if a build finishes before the app connects on UDS, flush on connect.
     let queuedReload = null;
@@ -2129,10 +2170,8 @@ async function main() {
               sendToast(`Shader error: ${firstErrorSummary(res.stderr, 'materials.metal failed')}`);
               continue;
             }
+            assembleDevBundle(nextMat);
             lastMetallib = nextMat;
-            try {
-              copyFast(nextMat, path.join(DEV_BUNDLE, 'Contents', 'Resources', 'ravine_materials.metallib'));
-            } catch {}
             if (sendCtl(`materials ${nextMat}`)) {
               state.pendingMaterialsSwap = { gen: matGen, sentAt: performance.now() };
               log('metal', `materials sent (gen ${matGen}, compiled in ${res.ms} ms)`, ANSI.cyan);

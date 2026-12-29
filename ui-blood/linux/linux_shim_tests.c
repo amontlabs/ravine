@@ -46,6 +46,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#if defined(__linux__)
+#  include <sys/mman.h>
+#  include <sys/uio.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -309,7 +313,14 @@ static int copies_in_memory(const uint8_t *masked, size_t len) {
 #elif defined(__linux__)
     int found = 0;
     FILE *f = fopen("/proc/self/maps", "r");
-    if (!f) return 0;
+    if (!f) return -1;
+    const size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    const size_t capacity = page_size + len - 1;
+    uint8_t *buf = mmap(NULL, capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) {
+        fclose(f);
+        return -1;
+    }
     char line[512];
     while (fgets(line, sizeof line, f)) {
         unsigned long long lo = 0, hi = 0;
@@ -318,14 +329,40 @@ static int copies_in_memory(const uint8_t *masked, size_t len) {
         if (perms[0] != 'r' || perms[1] != 'w') continue;
         if (hi <= lo || (hi - lo) >= (1ULL << 28)) continue;
         if (strstr(line, "[vvar]") || strstr(line, "[vdso]")) continue;
-        const uint8_t *p = (const uint8_t *)(uintptr_t)lo;
-        size_t span = (size_t)(hi - lo);
-        for (size_t off = 0; off + len <= span; off++) {
-            size_t i = 0;
-            while (i < len && p[off + i] == (uint8_t)~masked[i]) i++;
-            if (i == len) found++;
+        /* rw-p can contain guard pages. Copy through the kernel, retaining only enough
+         * overlap to find a value split across adjacent readable pages. */
+        size_t carry = 0;
+        for (uintptr_t page = lo; page < hi; page += page_size) {
+            if (page >= (uintptr_t)buf && page < (uintptr_t)buf + capacity) {
+                carry = 0;
+                continue;
+            }
+            struct iovec local = { buf + carry, page_size }, remote = { (void *)page, page_size };
+            ssize_t n;
+            do {
+                n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0 && errno == EFAULT) {
+                carry = 0;
+                continue;
+            }
+            if (n != (ssize_t)page_size) {
+                found = -1;
+                goto done;
+            }
+            size_t span = carry + page_size;
+            for (size_t off = 0; off + len <= span; off++) {
+                size_t i = 0;
+                while (i < len && buf[off + i] == (uint8_t)~masked[i]) i++;
+                if (i == len) found++;
+            }
+            carry = len - 1;
+            memmove(buf, buf + span - carry, carry);
         }
     }
+    if (ferror(f)) found = -1;
+done:
+    munmap(buf, capacity);
     fclose(f);
     return found;
 #else
@@ -994,7 +1031,18 @@ static void test_secret_buffer(void) {
     uint8_t masked[32];
     fill_random_masked(masked, sizeof masked, 0x12345678u);
     insert_masked(host, masked, sizeof masked);
+#if defined(__linux__) && !RV_SANITIZED
+    /* Like thread guards, a page past EOF looks rw-p in maps but faults on access. */
+    FILE *empty = tmpfile();
+    size_t page_size = (size_t)sysconf(_SC_PAGESIZE);
+    void *hole = empty ? mmap(NULL, page_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fileno(empty), 0) : MAP_FAILED;
+    CHECK(hole != MAP_FAILED);
+#endif
     CHECK(RV_SANITIZED || copies_in_memory(masked, sizeof masked) > 0);
+#if defined(__linux__) && !RV_SANITIZED
+    if (hole != MAP_FAILED) munmap(hole, page_size);
+    if (empty) fclose(empty);
+#endif
     CHECK(ravine_linux_secret_take(host, out, sizeof out, &out_len) == 1 && out_len == sizeof masked);
     bool match = true;
     for (size_t i = 0; i < sizeof masked; i++) {

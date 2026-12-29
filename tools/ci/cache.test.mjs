@@ -1508,10 +1508,15 @@ test('CI_INPUTS blast radius: swift-tests.sh isolates to app only; ci-router.mjs
       assert.equal(kVerify2[s], kRouter2[s], `${s} must NOT invalidate on tools/ci/verify-checks.mjs edit`);
     }
 
+    mkdirSync(join(repo, '.atelier'), { recursive: true });
+    writeFileSync(join(repo, '.atelier/atelier.toml'), 'mode = "changed"');
+    const kAtelier = snapshot();
+    assert.notEqual(kAtelier.ciChecks, kVerify2.ciChecks);
+
     // 3. Editing engine/, extensions/, or vm/image/guest-setup.sh invalidates ci-checks-tests (live tests read them).
     writeFileSync(join(repo, 'engine/src/core/sub/deep.zig'), 'pub const depth: u32 = 42;\n');
     const kEngForCi = snapshot();
-    assert.notEqual(kEngForCi.ciChecks, kVerify2.ciChecks, 'ci-checks-tests must invalidate on engine/src/ edit');
+    assert.notEqual(kEngForCi.ciChecks, kAtelier.ciChecks, 'ci-checks-tests must invalidate on engine/src/ edit');
 
     writeFileSync(join(repo, 'extensions/anthropic/manifest.json'), '{"id":"anthropic","v":2}\n');
     const kExtForCi = snapshot();
@@ -1567,6 +1572,8 @@ test('blood-linux-shim-tests scope tracks ui-blood/linux/*, engine/include/ravin
 
     const k0 = computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key;
 
+    assert.notEqual(computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests',
+      env: { ...env, C_INCLUDE_PATH: '/other/headers' }, toolchain: BLOOD_LINUX_TC }).key, k0);
     // Editing ui-blood/src/app.blood does NOT invalidate blood-linux-shim-tests.
     writeFileSync(join(repo, 'ui-blood/src/app.blood'), '// app v2\n');
     assert.equal(computeScopeKey({ root: repo, scope: 'blood-linux-shim-tests', env, toolchain: BLOOD_LINUX_TC }).key, k0);

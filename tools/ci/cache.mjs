@@ -96,10 +96,10 @@ export const SCOPES = Object.freeze({
   },
   'blood-linux-shim-tests': {
     paths: ['ui-blood/linux', 'ui-blood/mac/ravine_mac.h', 'engine/include/ravine_client.h', ...CI_INPUTS],
-    toolchain: () => ['platform', 'os', 'cc', 'zig'],
+    toolchain: () => ['platform', 'os', 'cc', 'zig', 'C_INCLUDE_PATH'],
   },
   'ci-checks-tests': {
-    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', 'ui-blood/PIN', '.github/workflows/ci.yml'],
+    paths: ['tools/ci', 'plan', 'tools/plan', 'engine', 'extensions', 'vm/image/guest-setup.sh', '.atelier/atelier.toml', 'ui-blood/PIN', '.github/workflows/ci.yml'],
     excludePaths: [APP_SWIFT_TESTS_LIB],
     toolchain: nodeToolchainFn,
   },
@@ -412,6 +412,10 @@ export function detectToolchain(scope, env = process.env, overrides = {}, sessio
   const unavailable = [];
 
   for (const key of keys) {
+    if (key === 'C_INCLUDE_PATH') {
+      values[key] = env.C_INCLUDE_PATH ?? '';
+      continue;
+    }
     if (overrides[key] !== undefined) {
       values[key] = overrides[key];
       if (values[key] === 'unavailable') unavailable.push(key);

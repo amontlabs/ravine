@@ -11,6 +11,7 @@
 #
 #   ui-blood/Scripts/visual-regression.sh [--out-dir <dir>] [--blood <path>] [--update-baseline] [--baseline <path>]
 set -euo pipefail
+unset CDPATH
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ui_blood="$(cd "$script_dir/.." && pwd -P)"
@@ -224,11 +225,13 @@ const TOL = {
   meanLum: 2.5,
   stdLum: 2.5,
   cellRgbBad: 8,
-  cellRgbMax: 18,
+  cellRgbMax: 10,
   cellRgbMean: 2.5,
   maxBadCells: 4,
-  edgeMean: 15,
-  edgeMax: 80,
+  chromaMax: 3,
+  edgeDensity: 1,
+  edgeMean: 1.5,
+  edgeMax: 6,
   histL1: 60,
 };
 
@@ -417,7 +420,7 @@ function decodePngSignature(buf) {
 
 function compareAgainstBaseline(frame, sig, base) {
   const diffs = [];
-  for (const key of ['mean_luminance', 'std_luminance']) {
+  for (const key of ['mean_luminance', 'std_luminance', 'edge_density']) {
     if (!Number.isFinite(base[key])) diffs.push(`${key} must be a finite number`);
   }
   for (const key of ['grid_r', 'grid_g', 'grid_b', 'grid_edge', 'lum_hist']) {
@@ -440,6 +443,13 @@ function compareAgainstBaseline(frame, sig, base) {
     diffs.push(`std_lum ${frame.std_luminance} vs ${base.std_luminance} (delta=${stdDelta.toFixed(2)} > ${TOL.stdLum})`);
   }
 
+  const densityDelta = Math.abs(sig.edgeDensity - base.edge_density);
+  if (densityDelta > TOL.edgeDensity) {
+    diffs.push(`edge_density_delta=${densityDelta} > ${TOL.edgeDensity}`);
+  }
+  const chroma = (r, g, b) => Math.max(r, g, b) - Math.min(r, g, b);
+  let maxChroma = 0;
+  let maxChromaCell = -1;
   let sumRgb = 0;
   let maxRgb = 0;
   let maxRgbCell = -1;
@@ -451,6 +461,12 @@ function compareAgainstBaseline(frame, sig, base) {
     const dr = Math.abs(sig.gridR[i] - base.grid_r[i]);
     const dg = Math.abs(sig.gridG[i] - base.grid_g[i]);
     const db = Math.abs(sig.gridB[i] - base.grid_b[i]);
+    const dc = Math.abs(chroma(sig.gridR[i], sig.gridG[i], sig.gridB[i])
+      - chroma(base.grid_r[i], base.grid_g[i], base.grid_b[i]));
+    if (dc > maxChroma) {
+      maxChroma = dc;
+      maxChromaCell = i;
+    }
     const cellDelta = Math.max(dr, dg, db);
     sumRgb += (dr + dg + db) / 3;
     if (cellDelta > maxRgb) {
@@ -468,6 +484,9 @@ function compareAgainstBaseline(frame, sig, base) {
   }
   const meanRgb = sumRgb / GRID_CELLS;
   const meanEdge = sumEdge / GRID_CELLS;
+  if (maxChroma > TOL.chromaMax) {
+    diffs.push(`grid_chroma_max=${maxChroma}@cell ${maxChromaCell} > ${TOL.chromaMax}`);
+  }
   if (meanRgb > TOL.cellRgbMean) {
     diffs.push(`grid_rgb_mean=${meanRgb.toFixed(2)} > ${TOL.cellRgbMean}`);
   }
@@ -499,6 +518,8 @@ function compareAgainstBaseline(frame, sig, base) {
   const metrics = {
     mean_rgb_delta: Number(meanRgb.toFixed(2)),
     max_rgb_delta: maxRgb,
+    max_chroma_delta: maxChroma,
+    edge_density_delta: densityDelta,
     bad_cells: badCells,
     mean_edge_delta: Number(meanEdge.toFixed(2)),
     max_edge_delta: maxEdge,
@@ -704,10 +725,11 @@ const manifest = {
 writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
 if (errors.length > 0) {
   for (const e of errors) process.stderr.write(`FAIL ${e}\n`);
-  process.exit(1);
+  process.exitCode = 1;
+} else {
+  process.stdout.write(
+    `visual-regression: ${manifest.frames_passed}/${manifest.frames_total} frames passed `
+    + `(${manifest.screens} screens x Dark/Light, 0 layout lint, 0 contrast lint, baseline ${baselineMode}) -> ${join(outDir, 'manifest.json')}\n`,
+  );
 }
-process.stdout.write(
-  `visual-regression: ${manifest.frames_passed}/${manifest.frames_total} frames passed `
-  + `(${manifest.screens} screens x Dark/Light, 0 layout lint, 0 contrast lint, baseline ${baselineMode}) -> ${join(outDir, 'manifest.json')}\n`,
-);
 EOF

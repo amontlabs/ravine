@@ -30,6 +30,7 @@
 #   BLOOD_ARCHIVE_CACHE     directory for CI to keep verified archives between jobs
 #   GITHUB_PATH / GITHUB_ENV  updated on GitHub runners when set (outside --self-test / --print-*)
 set -euo pipefail
+unset CDPATH
 
 SCRIPT_PATH="${BASH_SOURCE[0]}"
 CI_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd -P)"
@@ -124,23 +125,14 @@ sha256_verify() {
 
 # resolve_binary_path SPEC: resolves SPEC to an absolute executable path, or returns 1.
 resolve_binary_path() {
-  local spec=$1 found dir base
+  local spec=$1 found
   [ -n "$spec" ] || return 1
   case "$spec" in
-    */*)
-      [ -x "$spec" ] && [ ! -d "$spec" ] || return 1
-      dir="$(cd "$(dirname "$spec")" 2>/dev/null && pwd -P)" || return 1
-      base="$(basename "$spec")"
-      printf '%s/%s\n' "$dir" "$base"
-      ;;
-    *)
-      found="$(command -v "$spec" 2>/dev/null || true)"
-      [ -n "$found" ] && [ -x "$found" ] && [ ! -d "$found" ] || return 1
-      dir="$(cd "$(dirname "$found")" 2>/dev/null && pwd -P)" || return 1
-      base="$(basename "$found")"
-      printf '%s/%s\n' "$dir" "$base"
-      ;;
+    */*) found=$spec ;;
+    *) found="$(command -v "$spec" 2>/dev/null)" || return 1 ;;
   esac
+  [ -f "$found" ] && [ -x "$found" ] || return 1
+  perl -MCwd=abs_path -e 'my $p = abs_path(shift) // exit 1; print "$p\n"' -- "$found"
 }
 
 # verify_blood_binary BIN_PATH: verifies executable, exact pinned version prefix, and sibling license files.
@@ -148,7 +140,8 @@ verify_blood_binary() {
   local bin_path=$1 version bin_dir lic
   [ -x "$bin_path" ] && [ ! -d "$bin_path" ] ||
     die "Blood compiler is not executable: $bin_path"
-  version="$("$bin_path" --version 2>&1 || true)"
+  bin_path="$(resolve_binary_path "$bin_path")" || die "cannot resolve compiler $bin_path"
+  version="$("$bin_path" --version 2>&1)" || die "failed to run $bin_path --version"
   case "$version" in
     "blood ${PIN_TOOLCHAIN_VERSION} "*) ;;
     *)
@@ -208,40 +201,45 @@ canonicalize_path() {
 # acquire_dir_lock LOCK_DIR: acquires an atomic sibling mkdir lock with dead-holder stale recovery.
 acquire_dir_lock() {
   local lock_dir=$1 self_pid holder_pid stale_dir waited=0
-  self_pid=$(sh -c 'echo $PPID')
+  self_pid=$$
+  [ -w "$(dirname "$lock_dir")" ] || die "cannot write cache directory for $lock_dir"
   while ! mkdir "$lock_dir" 2>/dev/null; do
+    if [ ! -d "$lock_dir" ] || [ -L "$lock_dir" ]; then
+      # The previous owner may just have removed its lock.
+      mkdir "$lock_dir" 2>/dev/null && break
+      [ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || die "cannot create lock $lock_dir"
+    fi
     holder_pid=""
     if [ -f "$lock_dir/pid" ]; then
       holder_pid=$(cat "$lock_dir/pid" 2>/dev/null || true)
     fi
-    case "$holder_pid" in
-      '' | *[!0-9]*)
-        if perl -e 'my @st = lstat(shift); exit((@st && -d _ && (time - $st[9]) > 600) ? 0 : 1)' "$lock_dir" 2>/dev/null; then
-          stale_dir="${lock_dir}.stale.${self_pid}.${RANDOM}"
-          if [ ! -e "$stale_dir" ] && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
-            rm -rf "$stale_dir" 2>/dev/null || true
-            continue
-          fi
-        fi
-        ;;
-      *)
-        if ! ps -p "$holder_pid" >/dev/null 2>&1 \
-          && perl -e 'my @st = lstat(shift); exit((@st && -d _ && (time - $st[9]) >= 2) ? 0 : 1)' "$lock_dir" 2>/dev/null; then
-          stale_dir="${lock_dir}.stale.${self_pid}.${RANDOM}"
-          if [ ! -e "$stale_dir" ] && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
-            rm -rf "$stale_dir" 2>/dev/null || true
-            continue
-          fi
-        fi
-        ;;
-    esac
+    # Give a new writer time to publish its PID. An interrupted mkdir must
+    # not block other installers for the full busy-lock timeout.
+    if { [[ ! "$holder_pid" =~ ^[1-9][0-9]*$ ]] || ! ps -p "$holder_pid" >/dev/null 2>&1; } &&
+        perl -e 'my @st = lstat(shift); exit((@st && -d _ && time - $st[9] >= 2) ? 0 : 1)' "$lock_dir"; then
+      stale_dir="${lock_dir}.stale.${self_pid}.${RANDOM}"
+      if [ ! -e "$stale_dir" ] && mv "$lock_dir" "$stale_dir" 2>/dev/null; then
+        rm -rf "$stale_dir" || die "cannot remove stale lock $stale_dir"
+        continue
+      fi
+    fi
     sleep 0.1
     waited=$((waited + 1))
     if [ "$waited" -ge 1200 ]; then
       die "timed out waiting for lock $lock_dir"
     fi
   done
-  printf '%s\n' "$self_pid" >"$lock_dir/pid" 2>/dev/null || true
+  if ! printf '%s\n' "$self_pid" >"$lock_dir/pid"; then
+    rm -rf "$lock_dir"
+    die "cannot record lock owner in $lock_dir"
+  fi
+}
+
+# Bash 3.2 unwinds function locals before an explicit exit in a subshell.
+cleanup_install_on_exit() {
+  local quoted
+  printf -v quoted ' %q' "$@"
+  trap "rm -rf --$quoted" EXIT
 }
 
 # place_dir_locked SRC_DIR TARGET_DIR: MUST be called while holding `${TARGET_DIR}.lock`.
@@ -272,33 +270,30 @@ place_dir_locked() {
 # atomically under a sibling lock without disrupting concurrent readers or nesting directories.
 install_blood_from_archive() {
   local target_dir=$1 url=${BLOOD_ARCHIVE_URL:-} sha=${BLOOD_ARCHIVE_SHA256:-}
-  local parent lock_dir lock_q tmp_root tmp_q archive extract_dir found_blood found_dir cached_archive=""
+  local parent lock_dir tmp_root="" archive extract_dir found_blood found_dir cached_archive=""
   [[ "$url" =~ ^https:// ]] || die "BLOOD_ARCHIVE_URL must use https:// (got: '$url')"
   [[ "$sha" =~ ^[0-9a-fA-F]{64}$ ]] || die "BLOOD_ARCHIVE_SHA256 must be a 64-char hex digest"
 
   parent="$(dirname "$target_dir")"
-  mkdir -p "$parent"
+  mkdir -p "$parent" || die "cannot create cache directory $parent"
   lock_dir="${target_dir}.lock"
   (
     acquire_dir_lock "$lock_dir"
-    lock_q="$(printf '%q' "$lock_dir")"
-    trap "rm -rf $lock_q 2>/dev/null || true" EXIT
-    trap "rm -rf $lock_q 2>/dev/null || true; exit 130" INT
-    trap "rm -rf $lock_q 2>/dev/null || true; exit 143" TERM
+    cleanup_install_on_exit "$lock_dir"
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     # Another writer may have completed installation before we acquired the lock; reuse untouched.
     if [ -x "$target_dir/blood" ] && (verify_blood_binary "$target_dir/blood") >/dev/null 2>&1; then
       exit 0
     fi
 
-    tmp_root="$(mktemp -d "$parent/.blood-install.XXXXXX")"
-    tmp_q="$(printf '%q' "$tmp_root")"
-    trap "rm -rf $tmp_q $lock_q 2>/dev/null || true" EXIT
-    trap "rm -rf $tmp_q $lock_q 2>/dev/null || true; exit 130" INT
-    trap "rm -rf $tmp_q $lock_q 2>/dev/null || true; exit 143" TERM
+    tmp_root="$(mktemp -d "$parent/.blood-install.XXXXXX")" || die "cannot create temporary directory under $parent"
+    [ -n "$tmp_root" ] && [ -d "$tmp_root" ] || die "invalid temporary directory under $parent"
+    cleanup_install_on_exit "$lock_dir" "$tmp_root"
     archive="$tmp_root/blood.archive"
     extract_dir="$tmp_root/extract"
-    mkdir -p "$extract_dir"
+    mkdir -p "$extract_dir" || die "cannot create $extract_dir"
 
     # Cache the archive, never a previously unpacked executable. Check its digest on every restore.
     if [ -n "${BLOOD_ARCHIVE_CACHE:-}" ]; then
@@ -312,8 +307,8 @@ install_blood_from_archive() {
         die "failed to download Blood archive from $url"
       sha256_verify "$sha" "$archive" || die "SHA-256 mismatch for Blood archive $url"
       if [ -n "$cached_archive" ]; then
-        mkdir -p "$BLOOD_ARCHIVE_CACHE"
-        mv -f "$archive" "$cached_archive"
+        mkdir -p "$BLOOD_ARCHIVE_CACHE" || die "cannot create $BLOOD_ARCHIVE_CACHE"
+        mv -f "$archive" "$cached_archive" || die "cannot cache Blood archive"
         archive="$cached_archive"
       fi
     fi
@@ -326,13 +321,13 @@ install_blood_from_archive() {
         tar -xf "$archive" -C "$extract_dir" 2>/dev/null ||
           die "unsupported archive format for $url"
         ;;
-    esac
+    esac || die "failed to extract Blood archive from $url"
 
     found_blood="$(find "$extract_dir" -type f -name blood | head -n 1 || true)"
     [ -n "$found_blood" ] || die "archive from $url contained no 'blood' binary"
-    chmod +x "$found_blood"
+    chmod +x "$found_blood" || die "cannot make $found_blood executable"
     verify_blood_binary "$found_blood"
-    found_dir="$(cd "$(dirname "$found_blood")" && pwd -P)"
+    found_dir="$(cd "$(dirname "$found_blood")" && pwd -P)" || die "cannot resolve compiler directory"
 
     place_dir_locked "$found_dir" "$target_dir"
     verify_blood_binary "$target_dir/blood"
@@ -341,7 +336,7 @@ install_blood_from_archive() {
 
 # verify_fork_checkout FORK_DIR: strictly verifies HEAD == PIN_FORK_COMMIT and required UI C/ObjC files.
 verify_fork_checkout() {
-  local fork_dir=$1 got_head rel
+  local fork_dir=$1 got_head rel changes
   [ -d "$fork_dir" ] || die "Blood fork checkout directory does not exist: $fork_dir"
   git -C "$fork_dir" rev-parse --git-dir >/dev/null 2>&1 ||
     die "Blood fork path is not a git checkout: $fork_dir"
@@ -349,6 +344,8 @@ verify_fork_checkout() {
   if [ "$got_head" != "$PIN_FORK_COMMIT" ]; then
     die "Blood fork commit mismatch in $fork_dir: expected $PIN_FORK_COMMIT ($PIN_FORK_TAG), got ${got_head:-<none>}"
   fi
+  changes="$(git -C "$fork_dir" status --porcelain --untracked-files=no)" || die "cannot check Blood fork status in $fork_dir"
+  [ -z "$changes" ] || die "Blood fork has tracked changes in $fork_dir"
   for rel in "${REQUIRED_FORK_FILES[@]}"; do
     [ -f "$fork_dir/$rel" ] || die "Blood fork checkout $fork_dir is missing required file: $rel"
   done
@@ -357,30 +354,27 @@ verify_fork_checkout() {
 # fetch_pinned_fork TARGET_DIR REMOTE: shallow-fetches exact PIN_FORK_COMMIT into TARGET_DIR
 # atomically under a sibling lock without disrupting concurrent readers or nesting directories.
 fetch_pinned_fork() {
-  local target_dir=$1 remote=$2 parent lock_dir lock_q tmp_dir tmp_q got_head
+  local target_dir=$1 remote=$2 parent lock_dir tmp_dir="" got_head
   parent="$(dirname "$target_dir")"
-  mkdir -p "$parent"
+  mkdir -p "$parent" || die "cannot create cache directory $parent"
   lock_dir="${target_dir}.lock"
   (
     acquire_dir_lock "$lock_dir"
-    lock_q="$(printf '%q' "$lock_dir")"
-    trap "rm -rf $lock_q 2>/dev/null || true" EXIT
-    trap "rm -rf $lock_q 2>/dev/null || true; exit 130" INT
-    trap "rm -rf $lock_q 2>/dev/null || true; exit 143" TERM
+    cleanup_install_on_exit "$lock_dir"
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     # Another writer may already have installed a valid checkout; leave it completely untouched.
     if [ -d "$target_dir" ] && (verify_fork_checkout "$target_dir") >/dev/null 2>&1; then
       exit 0
     fi
 
-    tmp_dir="$(mktemp -d "$parent/.blood-fork-fetch.XXXXXX")"
-    tmp_q="$(printf '%q' "$tmp_dir")"
-    trap "rm -rf $tmp_q $lock_q 2>/dev/null || true" EXIT
-    trap "rm -rf $tmp_q $lock_q 2>/dev/null || true; exit 130" INT
-    trap "rm -rf $tmp_q $lock_q 2>/dev/null || true; exit 143" TERM
+    tmp_dir="$(mktemp -d "$parent/.blood-fork-fetch.XXXXXX")" || die "cannot create temporary directory under $parent"
+    [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ] || die "invalid temporary directory under $parent"
+    cleanup_install_on_exit "$lock_dir" "$tmp_dir"
 
-    git init -q "$tmp_dir"
-    git -C "$tmp_dir" remote add origin "$remote"
+    git init -q "$tmp_dir" || die "failed to initialize temporary checkout"
+    git -C "$tmp_dir" remote add origin "$remote" || die "failed to configure fork remote"
 
     if git -C "$tmp_dir" fetch -q --depth 1 --no-tags origin "$PIN_FORK_COMMIT" 2>/dev/null; then
       :
@@ -419,12 +413,17 @@ ensure_compiler() {
     return 0
   fi
 
-  if [ -x "$cached_bin" ]; then
-    resolved="$(resolve_binary_path "$cached_bin")" ||
-      die "Blood compiler is not executable: $cached_bin"
-    verify_blood_binary "$resolved"
-    printf '%s\n' "$resolved"
-    return 0
+  if [ -e "$cached_dir" ] || [ -L "$cached_dir" ]; then
+    if [ "$verify_only" -eq 1 ] || (verify_blood_binary "$cached_bin") >/dev/null 2>&1; then
+      if [ "$verify_only" -eq 1 ]; then verify_blood_binary "$cached_bin"; fi
+      resolve_binary_path "$cached_bin" || return 1
+      return 0
+    fi
+    if [ -n "${BLOOD_ARCHIVE_URL:-}" ]; then
+      install_blood_from_archive "$cached_dir" || return 1
+      resolve_binary_path "$cached_bin" || return 1
+      return 0
+    fi
   fi
 
   if resolved="$(resolve_binary_path blood)"; then
@@ -440,7 +439,7 @@ ensure_compiler() {
   fi
 
   if [ "$verify_only" -eq 0 ] && [ -n "${BLOOD_ARCHIVE_URL:-}" ]; then
-    install_blood_from_archive "$cached_dir"
+    install_blood_from_archive "$cached_dir" || return 1
     resolved="$(resolve_binary_path "$cached_bin")" ||
       die "Blood compiler missing after archive install: $cached_bin"
     printf '%s\n' "$resolved"
@@ -463,12 +462,12 @@ ensure_fork() {
       printf '%s\n' "$(cd "$explicit_fork_dir" && pwd -P)"
       return 0
     fi
-    fetch_pinned_fork "$explicit_fork_dir" "$fork_remote"
+    fetch_pinned_fork "$explicit_fork_dir" "$fork_remote" || return 1
     printf '%s\n' "$(cd "$explicit_fork_dir" && pwd -P)"
     return 0
   fi
 
-  if [ -d "$cached_fork" ]; then
+  if [ -e "$cached_fork" ] || [ -L "$cached_fork" ]; then
     if [ "$verify_only" -eq 1 ]; then
       verify_fork_checkout "$cached_fork"
       printf '%s\n' "$(cd "$cached_fork" && pwd -P)"
@@ -494,7 +493,7 @@ ensure_fork() {
     die "Blood fork checkout missing at $cached_fork (run tools/ci/install-blood.sh --fork-only or set BLOOD_FORK_SRC)"
   fi
 
-  fetch_pinned_fork "$cached_fork" "$fork_remote"
+  fetch_pinned_fork "$cached_fork" "$fork_remote" || return 1
   printf '%s\n' "$(cd "$cached_fork" && pwd -P)"
 }
 
@@ -719,9 +718,9 @@ main() {
   fi
 
   if [ "$compiler_only" -eq 0 ]; then
-    if [ "$verify_only" -eq 1 ] && [ "$fork_only" -eq 0 ] && [ "$require_fork" -eq 0 ] && [ -z "$fork_dir_opt" ]; then
+    if [ "$verify_only" -eq 1 ] && [ "$fork_only" -eq 0 ] && [ "$require_fork" -eq 0 ] && [ "$print_fork" -eq 0 ] && [ -z "$fork_dir_opt" ]; then
       # In `--verify` without explicit fork request, still validate cached fork if present so corruption never slips by.
-      if [ -d "$cache_root/blood-fork-${PIN_FORK_COMMIT}" ] || { [ -n "$worktrees" ] && [ -d "$worktrees/blood-fork" ]; }; then
+      if [ -e "$cache_root/blood-fork-${PIN_FORK_COMMIT}" ] || [ -L "$cache_root/blood-fork-${PIN_FORK_COMMIT}" ] || { [ -n "$worktrees" ] && [ -d "$worktrees/blood-fork" ]; }; then
         resolved_fork="$(ensure_fork 1 "" "$fork_remote_opt" "$cache_root")"
       fi
     else

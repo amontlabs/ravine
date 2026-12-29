@@ -55,6 +55,21 @@ app_exe="$bundle/Contents/MacOS/Ravine"
 probe_src="$ui_blood/e2e/live_e2e_probe.blood"
 
 [[ -f "$probe_src" ]] || die "missing $probe_src"
+if [[ $skip_app -eq 0 ]]; then
+  command -v node >/dev/null || die "Phase B needs Node.js to validate the SIGUSR1 dump"
+fi
+
+newer_inputs() {
+  local output=$1 changed
+  shift
+  changed="$(find "$@" -type f -newer "$output" -print -quit)" || die "cannot inspect inputs for $output"
+  [[ -n "$changed" ]]
+}
+engine_inputs=(
+  "$repo/engine/src" "$repo/engine/include" "$repo/engine/entitlements"
+  "$repo/engine/build.zig" "$repo/engine/build.zig.zon" "$repo/extensions"
+  "$repo/vm/image/guest-setup.sh" "$app/Scripts/build-engine-lib.sh" "$repo/tools/ci/common.sh"
+)
 
 # ---------------------------------------------------------------------------------------------
 # Build / reuse engine library, ravine-e2e-engine, staged client lib, and RavineBlood.app
@@ -68,7 +83,7 @@ else
     [[ -f "$zig_out/$f" ]] || need_engine=1
   done
   if [[ $need_engine -eq 0 ]]; then
-    if [[ -n "$(find "$repo/engine/src" "$repo/engine/include" "$repo/engine/build.zig" "$repo/engine/build.zig.zon" -type f -newer "$zig_out/lib/libravine_client.a" 2>/dev/null | head -n 1)" ]]; then
+    if newer_inputs "$zig_out/lib/libravine_client.a" "${engine_inputs[@]}"; then
       need_engine=1
     fi
   fi
@@ -82,7 +97,7 @@ e2e_engine="$zig_out/bin/ravine-e2e-engine"
 need_e2e_engine=0
 if [[ $rebuild -eq 1 || $need_engine -eq 1 || ! -x "$e2e_engine" || "$zig_out/lib/libravine_client.a" -nt "$e2e_engine" ]]; then
   need_e2e_engine=1
-elif [[ -n "$(find "$repo/engine/src" "$repo/engine/include" "$repo/engine/test" "$repo/engine/build.zig" -type f -newer "$e2e_engine" 2>/dev/null | head -n 1)" ]]; then
+elif newer_inputs "$e2e_engine" "${engine_inputs[@]}" "$repo/engine/test"; then
   need_e2e_engine=1
 fi
 if [[ $need_e2e_engine -eq 1 ]]; then
@@ -121,7 +136,10 @@ if [[ $skip_app -eq 0 ]]; then
        || "$ui_blood/package.blood" -nt "$app_exe" \
        || "$ui_blood/package.lock" -nt "$app_exe" \
        || "$ui_blood/PIN" -nt "$app_exe" ]] \
-    || [[ -n "$(find "$ui_blood/src" "$ui_blood/mac" "$ui_blood/resources/Fonts" -type f \( -name '*.blood' -o -name '*.m' -o -name '*.h' -o -name '*.metal' -o -name '*.woff2' -o -name '*.ttf' -o -name '*.otf' \) ! -name '*_tests.blood' ! -name 'shim_tests.m' -newer "$app_exe" 2>/dev/null | head -n 1)" ]]; then
+    || newer_inputs "$app_exe" "$ui_blood/src" "$ui_blood/mac" "$ui_blood/resources" \
+      "$app/Resources/Info.plist" "$app/Resources/RavineEngine-Info.plist" "$app/Resources/AppIcon.icns" \
+      "$app/Resources/THIRD_PARTY_NOTICES.txt" "$repo/engine/entitlements" "$here/build-blood-app.sh" \
+      "$app/Scripts/signing-common.sh" "$repo/tools/ci/install-blood.sh" "$ui_blood/bump.sh"; then
     need_app=1
   fi
 fi
@@ -140,6 +158,7 @@ work="$(cd -- "$work" && pwd -P)"
 eng1_pid=""
 eng2_pid=""
 app_pid=""
+launcher_pid=""
 app_run_dir=""
 
 stop_pid() {
@@ -159,6 +178,7 @@ stop_pid() {
 
 cleanup() {
   stop_pid "$app_pid"
+  stop_pid "$launcher_pid"
   stop_pid "$eng1_pid"
   stop_pid "$eng2_pid"
   exec 3>&- 4>&- 5>&- 6>&- 2>/dev/null || true
@@ -250,6 +270,7 @@ wait_engine_ready() {
 echo ""
 echo "==> Phase A: Real-FFI Blood<->Zig Engine Live Probe (BLOOD_RT_NOCACHE=1 /usr/bin/leaks --atExit)"
 mkdir -p "$work/exports1"
+printf 'before' >"$work/exports1/e2e.txt"
 start_mock_engine eng1 "$work/d1" "$work/eng1.in" "$work/eng1.out" "$work/eng1.log" "$work/eng1-cmd"
 exec 3<>"$work/eng1.in"
 exec 4<>"$work/eng1.out"
@@ -261,7 +282,8 @@ wait_engine_ready "$eng1_pid" "$work/eng1.log"
 phase_a_log="$work/phase_a.log"
 set +e
 BLOOD_RT_NOCACHE=1 /usr/bin/leaks --atExit -- \
-  "$probe_bin" --data "$work/d1" --cmd "$work/eng1-cmd" --export-dir "$work/exports1" --mode full \
+  "$probe_bin" --data "$work/d1" --cmd "$work/eng1-cmd" --export-dir "$work/exports1" \
+  --edit-file "$work/exports1/e2e.txt" --mode full \
   3>&- >"$phase_a_log" 2>&1
 phase_a_rc=$?
 set -e
@@ -277,6 +299,7 @@ if ! grep -qE '0 leaks for 0 total leaked bytes\.' "$phase_a_log"; then
   cat "$phase_a_log" >&2
   die "Phase A leaks check did not report 0 leaks for 0 total leaked bytes"
 fi
+[[ "$(cat "$work/exports1/e2e.txt")" == hello ]] || die "the file checked in Diff was not edited"
 
 # Verify engine 1 exited cleanly after Do.StopEngine.
 eng1_stopped=0
@@ -315,7 +338,14 @@ wait_engine_ready "$eng2_pid" "$work/eng2.log"
 "$probe_bin" --data "$work/d2" --cmd "$work/eng2-cmd" --mode seed 5>&-
 
 launch_out="$work/launch.out"
-ATELIER_TMP="$work" "$here/launch-traced.sh" --no-build --data "$work/d2" --trace "$work/app-trace.jsonl" --nocache 5>&- >"$launch_out"
+# --wait makes the launcher reap the app and forward its status even if it dies during shutdown.
+ATELIER_TMP="$work" "$here/launch-traced.sh" --wait --no-build --data "$work/d2" --trace "$work/app-trace.jsonl" --nocache 5>&- >"$launch_out" &
+launcher_pid=$!
+for _ in $(seq 1 200); do
+  grep -q '^cleanup_cmd=' "$launch_out" 2>/dev/null && break
+  kill -0 "$launcher_pid" 2>/dev/null || die "launcher exited before publishing app details"
+  sleep 0.1
+done
 cat "$launch_out"
 
 kv() {
@@ -327,7 +357,7 @@ app_run_dir="$(kv run_dir)"
 trace_file="$(kv trace_file)"
 app_log="$(kv app_log)"
 dump_cmd="$(kv dump_cmd)"
-[[ -n "$app_pid" && -n "$trace_file" && -n "$dump_cmd" ]] || die "launch-traced.sh did not print expected keys"
+[[ "$app_pid" =~ ^[1-9][0-9]+$ && -n "$trace_file" && -n "$dump_cmd" ]] || die "launch-traced.sh did not print expected keys"
 
 # Poll with SIGUSR1 (respecting the 1.0s cooldown) until RavineBlood.app has rendered live engine state.
 verified_dump=""
@@ -398,8 +428,29 @@ fi
 echo "[PASS] Phase B complete: RavineBlood.app reported 0 leaks for 0 total leaked bytes!"
 
 # Clean shutdown of RavineBlood.app and Engine 2 (cleanup trap also guards against early exits).
-stop_pid "$app_pid"
+# Stop the seeded computer so a normal quit does not need confirmation.
+"$zig_out/bin/ravine" --data "$work/d2" computers stop e2e-alpha
+/usr/bin/osascript -l JavaScript -e '
+  ObjC.import("AppKit")
+  function run(argv) {
+    const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]))
+    if (!app || !app.terminate) throw Error("RavineBlood.app refused quit")
+  }
+' "$app_pid"
+for _ in $(seq 1 100); do
+  kill -0 "$launcher_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$launcher_pid" 2>/dev/null; then die "RavineBlood.app timed out on quit"; fi
+app_status=0
+wait "$launcher_pid" || app_status=$?
+launcher_pid=""
 app_pid=""
+if [[ $app_status -ne 0 || -s "$app_log" ]]; then
+  cat "$app_log" >&2
+  die "RavineBlood.app failed on quit (status $app_status)"
+fi
+echo "[PASS] RavineBlood.app quit with status 0"
 stop_pid "$eng2_pid"
 eng2_pid=""
 exec 5>&-

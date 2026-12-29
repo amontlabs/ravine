@@ -11,6 +11,8 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -158,6 +160,25 @@ test('install-blood.sh caches fork under RUNNER_TOOL_CACHE, writes GITHUB_PATH/G
   });
   assert.equal(verifyOk.status, 0, verifyOk.stderr);
 
+  const link = join(caseDir, 'linked-compiler');
+  symlinkSync(cachedBin, link);
+  const linked = spawnSync('bash', [SCRIPT, '--verify', '--compiler-only', '--print-blood', '--pin', pinPath, '--blood', link],
+    { encoding: 'utf8', env: cleanEnv() });
+  assert.equal(linked.status, 0, linked.stderr);
+  assert.equal(linked.stdout.trim(), cachedBin);
+
+  const fork = (...args) => spawnSync('bash', [SCRIPT, '--fork-only', '--pin', pinPath, '--cache-dir', toolCache,
+    '--print-fork', ...args], { encoding: 'utf8', env: cleanEnv() });
+  writeFileSync(join(expectedForkDir, 'untracked'), 'allowed');
+  assert.equal(fork('--verify').status, 0);
+  writeFileSync(join(expectedForkDir, REQUIRED_FORK_FILES[0]), 'dirty');
+  assert.match(fork('--verify').stderr, /tracked changes/);
+  const offline = fork('--fork-remote', join(caseDir, 'missing'));
+  assert.notEqual(offline.status, 0);
+  assert.equal(offline.stdout, '');
+  assert.match(offline.stderr, /failed to fetch/);
+  assert.equal(fork('--fork-remote', forkRemote).status, 0);
+
   // Explicit BLOOD_FORK_SRC pointing at newer unpinned commit fails closed.
   const verifyBadFork = spawnSync('bash', [SCRIPT, '--verify', '--pin', pinPath], {
     encoding: 'utf8',
@@ -247,6 +268,32 @@ test('install-blood.sh canonicalizes relative --cache-dir and RUNNER_TOOL_CACHE 
     readFileSync(githubEnv, 'utf8'),
     `BLOOD=${absCompilerBin}\nBLOOD_FORK_SRC=${absForkDir}\n`,
   );
+});
+
+test('the installer recovers orphan locks, records its caller PID and stops before git when mktemp fails', () => {
+  const dir = join(tmp, 'lock failure');
+  const pin = join(REPO_ROOT, 'ui-blood/PIN');
+  const sha = readFileSync(pin, 'utf8').match(/^BLOOD_FORK_COMMIT=(.+)$/m)[1];
+  const lock = join(dir, `blood-fork-${sha}.lock`);
+  mkdirSync(lock, { recursive: true });
+  utimesSync(lock, 1, 1);
+  writeFileSync(join(dir, 'mktemp'), '#!/bin/sh\ncat "$LOCK/pid" >"$OWNER"\nexit 1\n', { mode: 0o755 });
+  writeFileSync(join(dir, 'git'), '#!/bin/sh\ntouch "$RAN"\nexit 1\n', { mode: 0o755 });
+  const env = cleanEnv({
+    PATH: `${dir}${delimiter}${process.env.PATH}`, LOCK: lock, OWNER: join(dir, 'owner'), RAN: join(dir, 'ran'),
+  });
+  const args = [SCRIPT, '--fork-only', '--cache-dir', dir, '--print-fork'];
+  const run = () => spawnSync('bash', args, { env, encoding: 'utf8', timeout: 8000 });
+  const failed = run();
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stderr, /cannot create temporary directory/);
+  assert.equal(Number(readFileSync(env.OWNER, 'utf8')), failed.pid);
+  assert.equal(existsSync(env.RAN), false);
+  assert.equal(existsSync(lock), false);
+  writeFileSync(lock, 'blocked');
+  const blocked = run();
+  assert.equal(blocked.status, 1, blocked.stderr);
+  assert.match(blocked.stderr, /cannot create lock/);
 });
 
 test('install-blood.sh atomically locks concurrent fork & archive installs without nesting or displacing valid dirs', async () => {
@@ -377,6 +424,17 @@ cp ${JSON.stringify(tarball)} "$out"
   writeFileSync(fakeCurl, '#!/bin/sh\nexit 1\n');
   const warm = restore('warm');
   assert.equal(warm.status, 0, warm.stderr);
+  rmSync(join(caseDir, 'warm/blood-0.0.22/LICENSE'));
+  const repaired = restore('warm');
+  assert.equal(repaired.status, 0, repaired.stderr);
+  assert.ok(existsSync(join(caseDir, 'warm/blood-0.0.22/LICENSE')));
+
+  // A tar implementation can leave a complete-looking binary behind and still fail.
+  writeFileSync(join(fakeBinDir, 'tar'), '#!/bin/sh\n/usr/bin/tar "$@"\nexit 2\n', { mode: 0o755 });
+  assert.notEqual(restore('partial').status, 0);
+  assert.deepEqual(readdirSync(join(caseDir, 'partial')), []);
+  rmSync(join(fakeBinDir, 'tar'));
+
   writeFileSync(join(stageDir, 'blood-0.0.22', 'LICENSE'), 'changed\n');
   execFileSync('tar', ['-czf', join(archives, tarSha), '-C', stageDir, 'blood-0.0.22']);
   const tampered = restore('tampered');

@@ -8,7 +8,7 @@ parse_developer_id_identities() {
     match($0, /^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]]+"(Developer ID Application:[^"]+)"/) {
       line = substr($0, RSTART, RLENGTH)
       sub(/^[[:space:]]*[0-9]+\)[[:space:]]+/, "", line)
-      hash = substr(line, 1, 40)
+      hash = toupper(substr(line, 1, 40))
       name = substr(line, 41)
       sub(/^[[:space:]]*"/, "", name)
       sub(/"$/, "", name)
@@ -39,37 +39,24 @@ resolve_sign_identity() {
   local raw
   raw="$(security find-identity -v -p codesigning 2>/dev/null || true)"
 
-  if [[ "$requested" != "auto" ]]; then
-    RAVINE_RESOLVED_SIGN_ID="$requested"
-    RAVINE_RESOLVED_SIGN_LABEL="$requested"
-    # If the requested identity matches one of the Keychain Developer ID entries (by SHA-1 or name),
-    # extract its Team ID so provisioning profile validation checks the team.
-    local line h n
-    while IFS= read -r line; do
-      [[ -n "$line" ]] || continue
-      h="${line%%	*}"
-      n="${line#*	}"
-      if [[ "$requested" == "$h" || "$requested" == "$n" ]]; then
-        RAVINE_RESOLVED_SIGN_LABEL="$n"
-        if [[ "$n" =~ \(([A-Z0-9]{10})\)$ ]]; then
-          RAVINE_RESOLVED_TEAM_ID="${BASH_REMATCH[1]}"
-        fi
-        break
-      fi
-    done < <(printf '%s\n' "$raw" | parse_developer_id_identities)
-    if [[ -z "$RAVINE_RESOLVED_TEAM_ID" && "$requested" =~ \(([A-Z0-9]{10})\)$ ]]; then
-      RAVINE_RESOLVED_TEAM_ID="${BASH_REMATCH[1]}"
-    fi
-    return 0
-  fi
-
-  local matches=()
-  local line
+  local matches=() line h n hash
+  hash="$(printf '%s' "$requested" | LC_ALL=C tr 'a-f' 'A-F')"
   while IFS= read -r line; do
-    [[ -n "$line" ]] && matches+=("$line")
+    [[ -n "$line" ]] || continue
+    h="${line%%	*}"
+    n="${line#*	}"
+    if [[ "$requested" == auto || "$hash" == "$h" || "$n" == *"$requested"* ]]; then
+      matches+=("$line")
+    fi
   done < <(printf '%s\n' "$raw" | parse_developer_id_identities)
 
   if [[ ${#matches[@]} -eq 0 ]]; then
+    # General codesign callers also accept explicit identities outside Developer ID.
+    if [[ "$requested" != auto && "${3:-}" != developer-id ]]; then
+      RAVINE_RESOLVED_SIGN_ID="$requested"
+      RAVINE_RESOLVED_SIGN_LABEL="$requested"
+      return 0
+    fi
     echo "$caller: no valid Developer ID Application identity found in Keychain." >&2
     echo "$caller: create one in Xcode -> Settings -> Accounts -> Manage Certificates -> '+' -> Developer ID Application." >&2
     return 1
@@ -77,7 +64,7 @@ resolve_sign_identity() {
 
   if [[ ${#matches[@]} -gt 1 ]]; then
     echo "$caller: multiple Developer ID Application identities found; set RAVINE_SIGN_IDENTITY to one of:" >&2
-    local item h n
+    local item
     for item in "${matches[@]}"; do
       h="${item%%	*}"
       n="${item#*	}"
@@ -90,6 +77,9 @@ resolve_sign_identity() {
   RAVINE_RESOLVED_SIGN_LABEL="${matches[0]#*	}"
   if [[ "$RAVINE_RESOLVED_SIGN_LABEL" =~ \(([A-Z0-9]{10})\)$ ]]; then
     RAVINE_RESOLVED_TEAM_ID="${BASH_REMATCH[1]}"
+  else
+    echo "$caller: Developer ID Application identity has no Team ID" >&2
+    return 1
   fi
   return 0
 }
@@ -103,25 +93,40 @@ validate_engine_provisionprofile() {
   [[ -f "$profile" ]] || return 1
 
   local tmp_plist
-  tmp_plist="$(mktemp "${TMPDIR:-/tmp}/ravine-profile.XXXXXX")"
+  tmp_plist="$(mktemp "${TMPDIR:-/tmp}/ravine-profile.XXXXXX")" || return 1
   if ! security cms -D -i "$profile" >"$tmp_plist" 2>/dev/null; then
     rm -f "$tmp_plist"
     return 1
   fi
 
-  local app_id team_id all_devices
-  app_id="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$tmp_plist" 2>/dev/null || true)"
-  team_id="$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.developer.team-identifier" "$tmp_plist" 2>/dev/null || true)"
-  all_devices="$(/usr/libexec/PlistBuddy -c "Print :ProvisionsAllDevices" "$tmp_plist" 2>/dev/null || true)"
-  rm -f "$tmp_plist"
+  local team_id app_id
+  if ! team_id="$(python3 - "$tmp_plist" "$expected_team" "${RAVINE_RESOLVED_SIGN_ID:-}" <<'PYTHON'
+import datetime, hashlib, plistlib, re, sys
 
-  [[ "$all_devices" == "true" ]] || return 1
-  [[ "$team_id" =~ ^[A-Z0-9]{10}$ ]] || return 1
-  [[ "$app_id" == "${team_id}.com.amontlabs.ravine.engine" ]] || return 1
-  if [[ -n "$expected_team" && "$team_id" != "$expected_team" ]]; then
+path, team, fingerprint = sys.argv[1:]
+with open(path, 'rb') as f:
+    profile = plistlib.load(f)
+ent = profile.get('Entitlements', {})
+expires = profile.get('ExpirationDate')
+certs = profile.get('DeveloperCertificates', [])
+if not (profile.get('ProvisionsAllDevices') is True
+        and re.fullmatch('[A-Z0-9]{10}', team)
+        and ent.get('com.apple.developer.team-identifier') == team
+        and ent.get('com.apple.application-identifier') == team + '.com.amontlabs.ravine.engine'
+        and isinstance(expires, datetime.datetime)
+        and expires > datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        and isinstance(certs, list)
+        and any(isinstance(c, bytes) and c and hashlib.sha1(c).hexdigest().upper() == fingerprint.upper()
+                for c in certs)):
+    sys.exit(1)
+print(team)
+PYTHON
+  )"; then
+    rm -f "$tmp_plist"
     return 1
   fi
-
+  rm -f "$tmp_plist"
+  app_id="${team_id}.com.amontlabs.ravine.engine"
   RAVINE_ENGINE_PROFILE_PATH="$profile"
   RAVINE_ENGINE_TEAM_ID="$team_id"
   RAVINE_ENGINE_APP_ID="$app_id"
@@ -143,7 +148,7 @@ resolve_engine_provisionprofile() {
       return 0
     fi
     echo "$caller: invalid RAVINE_ENGINE_PROVISIONPROFILE: $RAVINE_ENGINE_PROVISIONPROFILE" >&2
-    echo "$caller: expected a Developer ID (ProvisionsAllDevices=true) profile for com.amontlabs.ravine.engine${expected_team:+ (team $expected_team)}" >&2
+    echo "$caller: expected an unexpired Developer ID profile containing the signing certificate for com.amontlabs.ravine.engine${expected_team:+ (team $expected_team)}" >&2
     return 1
   fi
 
@@ -364,5 +369,38 @@ verify_hardened_bundle() {
         return 1
       fi
     done
+  fi
+}
+
+# Publish on the same volume. A swap leaves the previous complete bundle at the
+# staging path for the caller to remove, with no gap at the installed path.
+publish_app_bundle() {
+  python3 - "$1" "$2" <<'PYTHON'
+import ctypes, os, sys
+
+stage, dest = sys.argv[1:]
+parent, name = os.path.split(os.path.abspath(dest))
+exists = os.path.lexists(dest)
+if exists and (os.path.islink(dest) or not os.path.isdir(os.path.join(dest, "Contents"))
+               or name not in os.listdir(parent)):
+    sys.exit(f"refusing to replace invalid or differently cased app at {dest}")
+# Darwin sys/stdio.h
+RENAME_SWAP, RENAME_EXCL = 2, 4
+rename = ctypes.CDLL(None, use_errno=True).renamex_np
+if rename(os.fsencode(stage), os.fsencode(dest), RENAME_SWAP if exists else RENAME_EXCL):
+    sys.exit(f"cannot publish {dest}: {os.strerror(ctypes.get_errno())}")
+PYTHON
+}
+
+check_release_version() {
+  local repo=$1 asked=$2 programs=$3 released
+  if [[ -z "$programs" || "$asked" != "$programs" ]]; then
+    echo "this release is version ${asked:-unknown} and its programs would say ${programs:-unknown}: raise .version in engine/build.zig.zon, or ask for that version" >&2
+    return 1
+  fi
+  if released="$(git -C "$repo" rev-parse -q --verify "refs/tags/v$asked^{commit}" 2>/dev/null)" &&
+    [[ "$released" != "$(git -C "$repo" rev-parse HEAD)" ]]; then
+    echo "version $asked was released from another commit (tag v$asked): raise .version in engine/build.zig.zon" >&2
+    return 1
   fi
 }

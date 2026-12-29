@@ -185,3 +185,33 @@ test('the acceptance check takes a program named by hand, and says what comes fr
   assert.equal(all.status, 0, all.said);
   assert.doesNotMatch(all.said, /does not match/);
 });
+
+test('the Blood gate refuses partial, empty and missing suites before building', () => {
+  const root = join(tmp, 'blood suites');
+  cpSync(dirname(COMMON), join(root, 'tools/ci'), { recursive: true });
+  const dir = join(root, 'ui-blood/src');
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(join(root, 'bin'));
+  writeFileSync(join(root, 'bin/uname'), '#!/bin/sh\necho Darwin\n', { mode: 0o755 });
+  for (let n = 1; n <= 14; n++) writeFileSync(join(dir, `case${n}_tests.blood`), 'test');
+  const git = (...args) => assert.equal(spawnSync('git', args, { cwd: root }).status, 0);
+  git('init', '-q');
+  git('add', 'ui-blood');
+  const reject = (shard, reason, ci = '') => {
+    const run = spawnSync('bash', [join(root, 'tools/ci/check.sh'), 'blood-tests'], {
+      env: { HOME: root, PATH: `${root}/bin:${process.env.PATH}`, BLOOD_TEST_SHARD: shard, CI: ci },
+      encoding: 'utf8',
+    });
+    assert.equal(run.status, 1);
+    assert.match(run.stdout + run.stderr, reason);
+  };
+  reject('1/2', /unexpected BLOOD_TEST_SHARD/, 'true');
+  for (const shard of ['0/2', '1/0', '2/1', '1/15', '1/99999999999999999999', '1/2x']) {
+    reject(shard, /invalid BLOOD_TEST_SHARD/);
+  }
+  const suite = join(dir, 'case1_tests.blood');
+  writeFileSync(suite, '');
+  reject('', /empty suite/);
+  rmSync(suite);
+  reject('', /missing tracked suite/);
+});
