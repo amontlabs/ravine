@@ -18,7 +18,9 @@ the fork lists each change and where it stands upstream.
 | `src/theme.blood` | Colors, sizes, geometry and interface text | Yes |
 | `src/main.blood` | The windows: what each shows, and one turn of them | Yes |
 | `src/app.blood`, `src/reads.blood`, `src/jobs.blood` | Window state, engine queries, and actions on this Mac and its servers | Yes |
+| `src/trace.blood`, `src/app_trace.blood`, `src/hot_query.blood` | Always-on secret-safe flight recorder, runtime invariant sentinels, and live `lint`/`a11y`/`metrics` queries | Yes |
 | `mac/` | macOS-specific AppKit, CoreText and Metal code (`ravine_mac.h` documents each function) | Yes |
+| `Scripts/dev-hot.sh`, `Scripts/dev-ctl.sh` | Native hot-reload dev session (real VMs by default) and agent control CLI (`status`, `dump`, `lint`, `a11y`, `reload`, `trace`, `logs`, `bundle`) | Yes |
 | `Scripts/build-blood-app.sh` | Builds debug or release `RavineBlood.app` / `Ravine.app` bundles | Yes |
 | `Scripts/release-dmg.sh` | Builds, signs, notarizes, staples and verifies a release DMG | Yes |
 | `Scripts/test-blood-bundle.sh` | Self-tests packaging guards, font relocation, `bump.sh`, and DMG checks | Yes |
@@ -46,15 +48,40 @@ past the pin, the installer stages the pinned commit in the cache and leaves the
 
 ## Run and inspect the app
 
-For hot reload, run `ui-blood/Scripts/dev-hot.sh --engine mock`. Edit the Blood interface or
-Metal materials while the app runs. Press `r` to reload the interface, `R` to rebuild and restart
-the host, `s` to dump state, or `q` to quit. Pass `--clean` to discard the previous dev build.
+Run one command from the repository root for a live hot-reload session with real VMs and full tracing:
 
-For a signed debug bundle with a trace, run `ui-blood/Scripts/launch-traced.sh --engine mock --build`.
-The script prints the trace path and commands to dump state, stop the processes and remove the
-run folder. Omit `--build` to reuse an existing bundle. Both launchers use isolated data by
-default. Choose `--engine local` for `ravine-engine`, `--engine mock` for `ravine-e2e-engine`,
-or omit the option to start without an engine.
+```sh
+ui-blood/Scripts/dev-hot.sh
+```
+
+With no arguments, `dev-hot.sh`:
+- starts `ravine-engine` with `--driver helper` and the VM runtime in `app/.vm-out` (rebuilding `app/.zig-out` automatically when `engine/` changes),
+- stores persistent dev VMs and an isolated encrypted secret vault (`--keychain-file`, never touching your macOS Keychain) under `~/.ravine-dev/<8-hex>`,
+- enables `RAVINE_TRACE=full` from second 0 and keeps the last 10 runs under `ui-blood/.blood-dev/runs/` (`trace.jsonl` dumps, rotating `trace.events.jsonl` event stream, `app.log`, `engine.log`, `build.log`, `dev.log`, `build-last.json`, and `crash-<n>.json`),
+- publishes `ui-blood/.blood-dev/session.json` (kept with `phase: "ended"` after quit for post-mortem inspection), and
+- cleanly stops dev VMs on quit (pass `--keep-vms` to leave them running, `--keychain-in-memory` for ephemeral secrets, `--engine mock` for pre-seeded mock computers, `--engine none` to attach to an existing engine, `--live-data` to point at your real Ravine data, or `--clean` to discard cached dev builds while keeping `runs/` and `session.json`).
+
+Interactive hotkeys in the `dev-hot.sh` terminal: `r` reloads UI, `R` rebuilds and restarts the host, `s` writes a fresh dump, `q` quits cleanly.
+
+### Agent-autonomous debugging loop (`dev-ctl` + LCU)
+
+While `dev-hot.sh` is running (or right after a quit/crash), agents inspect and drive the live session directly with `ui-blood/Scripts/dev-ctl.sh` — never ask the owner to press hotkeys or paste PIDs, logs, or dumps:
+
+```sh
+ui-blood/Scripts/dev-ctl.sh status           # Live or post-mortem status, PIDs, gen, last build/errors
+ui-blood/Scripts/dev-ctl.sh dump --lint      # Fresh C-resident state+ring dump + live layout/contrast lint
+ui-blood/Scripts/dev-ctl.sh a11y             # Live AX tree, duplicate IDs, orphaned focus check
+ui-blood/Scripts/dev-ctl.sh metrics          # Live node/style counts, turn time, broken invariants
+ui-blood/Scripts/dev-ctl.sh trace -n 50      # Tail/filter trace.events.jsonl (--cat, --failures, --last, --since-reload)
+ui-blood/Scripts/dev-ctl.sh logs app -n 100  # Tail app, engine, build, or dev logs
+ui-blood/Scripts/dev-ctl.sh reload           # Wait for live UI to match disk & paint frame_ready
+ui-blood/Scripts/dev-ctl.sh restart engine   # Restart app, host, or engine cleanly
+ui-blood/Scripts/dev-ctl.sh bundle           # Save a self-contained diagnostic bundle & summary.md
+```
+
+For live GUI clicks and screenshots via LCU, approve `ui-blood/dist/RavineBloodDev.app` once with Touch ID (`~/.local/share/lcu/current/bin/lcu apps allow ui-blood/dist/RavineBloodDev.app`), check `dev-ctl.sh status` confirms `app.pid` is alive, and target `ravine.*` accessibility identifiers.
+
+For a signed debug bundle with a trace, run `ui-blood/Scripts/launch-traced.sh --engine mock --build` (or `--engine local` for real VMs via `--driver helper`). It publishes `ui-blood/.blood-dev/session-traced.json` so `dev-ctl.sh --traced status|dump|trace|logs|bundle` works against it too. Standalone debug builds (`RavineBlood.app` debug) opened from Finder auto-trace to `~/Library/Logs/Ravine/ravine-debug.jsonl` when `RAVINE_TRACE` is unset (`RAVINE_TRACE=off` disables it; release builds never auto-trace).
 
 ## Check and test
 
@@ -80,6 +107,7 @@ fork under the main checkout's `.worktrees/` automatically. You need no environm
 
 ```sh
 ui-blood/Scripts/visual-regression.sh --out-dir "$HOME/Pictures/Ravine"
+ui-blood/Scripts/visual-regression.sh --screen 02-workspace-record   # Fast single-screen Dark+Light check
 ```
 
 The check tests layout and contrast, then compares the decoded pixels with

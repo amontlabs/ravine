@@ -119,7 +119,7 @@ The windowing host reports focus with `ravine_linux_note_app_active(bool)`. `BEC
 
 `ui-blood/package.blood` has a `linux: Link` block that compiles the five shim sources with `-DRAVINE_LINUX_WITH_CLIENT=1` and links `libravine_client` from `ui-blood/lib/`. Blood uses it only for Linux targets.
 
-A Linux build does not link yet. `MacSys` in `ui-blood/src/presenter.blood` binds each entry point to `ravine_mac_<name>`, and an `extern service` function takes one symbol name, the same for every OS. The Linux shim exports `ravine_linux_<name>` and `ravine_host_<name>`, so those 45 symbols stay undefined on Linux. The presenter and both shims have to agree on one name per entry point first. `ravine_host_<name>` exists for that: the presenter would bind it, `ffi.symbols` would list `"ravine_host_*"`, and the Mac shim would export it too.
+A Linux build does not link yet. `MacSys` in `ui-blood/src/presenter.blood` binds each entry point to `ravine_mac_<name>`, and an `extern service` function takes one symbol name, the same for every OS. The Linux shim exports `ravine_linux_<name>` and `ravine_host_<name>`, so those 48 symbols stay undefined on Linux. The presenter and both shims have to agree on one name per entry point first. `ravine_host_<name>` exists for that: the presenter would bind it, `ffi.symbols` would list `"ravine_host_*"`, and the Mac shim would export it too.
 
 ## Build and Verify
 

@@ -35,9 +35,16 @@ Read this before you build a page or a screen: the site, the Workshop, the app.
   fails there.
 - A change to what the user sees or does is shown by driving the real built app through the
   flow, on throwaway `e2e-*` computers, never on the owner's own.
-- In the Mac app, an agent in the `gui` role drives `Ravine.app` through LCU. It starts the app
-  with `app/Scripts/launch-traced.sh`, which sets `RAVINE_TRACE` and gives the app data of its own.
-  [`app/README.md`](../app/README.md) has the commands.
-- A bug of focus, clicks or windows in the Mac app is reproduced in the real app, never in a
+- In the Swift Mac app (`app/`), an agent in the `gui` role drives `Ravine.app` through LCU,
+  starting it with `app/Scripts/launch-traced.sh` ([`app/README.md`](../app/README.md)).
+- In the Blood Mac app (`ui-blood/`), run `ui-blood/Scripts/dev-ctl.sh status` first to attach to
+  the live `dev-hot.sh` session (or inspect post-mortem logs/dumps/crashes under
+  `ui-blood/.blood-dev/runs/`), never asking the owner for PIDs, logs, or manual dumps. Use
+  `dev-ctl.sh dump --lint`, `a11y`, `trace`, `logs`, `reload` (waits for `frame_ready`), and LCU on
+  `RavineBloodDev.app` via `ravine.*` accessibility IDs; use `ui-blood/Scripts/visual-regression.sh`
+  (`--screen <slug>` during iteration, all 36 frames before merge) and `ui_calipers_tests.blood` to
+  guard layout, contrast, hover-invariance, and 0-alloc warm frames ([`ui-blood/README.md`](../ui-blood/README.md)).
+- A bug of focus, clicks or windows in either Mac app is reproduced in the real app, never in a
   script that runs AppKit in its own process. After two or three tries that do not show it, the
-  agent stops and gives the owner the `launch-traced.sh` command to run on their screen.
+  agent stops and gives the owner the exact `dev-hot.sh` / `launch-traced.sh` command to run on
+  their screen.
