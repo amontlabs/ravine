@@ -252,7 +252,6 @@ pub fn parse_import_row(row: ravine.presenter.ImportRow) -> ImportReport {
                 text: fill_n(if s.credentials_removed == 1 { ravine.copy.IMPORTS_CREDENTIALS_ONE } else { ravine.copy.IMPORTS_CREDENTIALS_MANY }, s.credentials_removed)
                 why: ravine.copy.IMPORTS_CREDENTIALS_WHY.clone()
             })
-            has_warnings = true
         }
         if s.remotes_rewritten > 0 {
             note_chips.push(ImportChip {
@@ -273,7 +272,7 @@ pub fn parse_import_row(row: ravine.presenter.ImportRow) -> ImportReport {
             has_warnings = true
         }
     }
-    if !left_chips.is_empty() { has_warnings = true }
+    // Only chips marked `is_warning` turn the import strip amber (`ext12`).
     ImportReport {
         computer: row.computer
         dest: wire.spec.dest
@@ -301,6 +300,14 @@ pub struct SpineModel {
     /// Validated SSH command built exclusively through `ravine.app.safe_ssh_command` (empty when unsafe/unavailable).
     pub ssh_command: str = ""
     pub ssh_note: str = ""
+    /// Heading shown in the SSH popover (`"SSH · <computer>"`, `spin23`).
+    pub ssh_title: str = ""
+    /// Qualified SSH alias (`<alias>.<server>` for remote hosts, `spin23`).
+    pub ssh_alias_shown: str = ""
+    /// True when the computer runs on a remote server (Config checks Mac's `ssh_link`, `spin-M1`).
+    pub ssh_is_remote: bool = false
+    /// Explanation shown when `ssh_info` is present but `ssh_command` was refused (`spin23`).
+    pub ssh_refused_reason: str = ""
     pub recorder_lag_label: str = ""
     pub checkpoint_choices: Vec<CheckpointChoice> = []
     pub import_report: Option<ImportReport> = .None
@@ -352,10 +359,41 @@ pub fn build_model(
     data_dir: str,
     drafts: Drafts,
     ssh_include_line: str = "",
+    utc_offset_s: i64 = 0,
 ) -> SpineModel {
+    let empty_stretches: Vec<ravine.workspace.Stretch> = []
+    build_model_with(
+        s, host, computer, checkpoints, checkpoint_rows, parent_computer_name,
+        imports, ssh_info, ssh_link, ssh_conf_path, data_dir, drafts,
+        ssh_include_line, utc_offset_s, empty_stretches,
+    )
+}
+
+/// Builds a `SpineModel` with ancestor `stretches` for grandparent checkpoint attribution (`spin7`).
+pub fn build_model_with(
+    s: ravine.state.State,
+    host: ravine.presenter.FleetHost,
+    computer: ravine.presenter.ComputerRow,
+    checkpoints: [ravine.parts.Checkpoint],
+    checkpoint_rows: [ravine.presenter.CheckpointRow],
+    parent_computer_name: str,
+    imports: [ravine.presenter.ImportRow],
+    ssh_info: Option<view ravine.presenter.SshInfo>,
+    ssh_link: SshLinkState,
+    ssh_conf_path: str,
+    data_dir: str,
+    drafts: Drafts,
+    ssh_include_line: str,
+    utc_offset_s: i64,
+    stretches: [ravine.workspace.Stretch],
+) -> SpineModel {
+    // Always resolve `from == 0` via `parent_of` so receipt ends show `#parent → #to` instead of `"Up to #to"` (`spin2`).
     let ends_label = match s.span {
         .Live => ""
-        .Receipt { from, to } => if from == 0 { "Up to #$to" } else { "#$from → #$to" }
+        .Receipt { from, to } => {
+            let resolved = if from == 0 { parent_of(checkpoints, to) ?? 0 } else { from }
+            if resolved == 0 { "Up to #$to" } else { "#$resolved → #$to" }
+        }
     }
     let restore_label = match s.span {
         .Receipt { to, .. } if to > 0 => "Restore #$to…"
@@ -367,8 +405,32 @@ pub fn build_model(
             "${ravine.copy.SPINE_OPEN_FORK}$name"
         _ => ""
     }
+    let ssh_is_remote = host.name is .Some(n) && !n.is_empty()
+    let ssh_title = if computer.name.is_empty() {
+        ravine.copy.ONBOARDING_SSH_DETAILS.clone()
+    } else {
+        "SSH · ${computer.name}"
+    }
+    let ssh_alias_shown = if ssh_info is .Some(info) && !info.ssh_alias.is_empty() {
+        if host.name is .Some(srv) && !srv.is_empty() {
+            "${info.ssh_alias}.$srv"
+        } else {
+            info.ssh_alias.clone()
+        }
+    } else {
+        ""
+    }
     let ssh_command = if ssh_info is .Some(info) {
         ravine.app.safe_ssh_command(host, info, to_panel_link(ssh_link), ssh_conf_path, data_dir)
+    } else {
+        ""
+    }
+    let ssh_refused_reason = if ssh_info is .Some(info) && ssh_command.is_empty() {
+        if info.ssh_alias.trim().is_empty() || !ravine.app.valid_ssh_alias(info.ssh_alias.trim()) {
+            "This computer's name cannot be used in an SSH command."
+        } else {
+            "SSH command is not available for this configuration."
+        }
     } else {
         ""
     }
@@ -383,10 +445,13 @@ pub fn build_model(
     }
     let choices: Vec<CheckpointChoice> = []
     for c in checkpoints {
-        let label = checkpoint_label_of(checkpoint_rows, c.number)
-        let display = if label.is_empty() { "#${c.number}" } else { "#${c.number} · $label" }
+        let (label, detail_parts) = checkpoint_choice_detail(checkpoint_rows, c.number, utc_offset_s)
+        let display = if detail_parts.is_empty() { "#${c.number}" } else { "#${c.number} · $detail_parts" }
         let owner = if c.is_inherited {
-            if parent_computer_name.is_empty() { "Parent computer" } else { parent_computer_name.clone() }
+            let from_stretch = stretch_name_for_checkpoint(stretches, c.number)
+            if !from_stretch.is_empty() { from_stretch }
+            else if parent_computer_name.is_empty() { "Parent computer" }
+            else { parent_computer_name.clone() }
         } else {
             computer.name.clone()
         }
@@ -406,9 +471,10 @@ pub fn build_model(
             break
         }
     }
+    let live_detail = ravine.parts.state_words(computer.state, computer.pause_cause)
     SpineModel {
         computer_name: computer.name.clone()
-        live_detail: ""
+        live_detail
         ends_label
         restore_label
         fork_title
@@ -416,15 +482,42 @@ pub fn build_model(
         ssh_include_line: ssh_include_line.clone()
         ssh_command
         ssh_note
+        ssh_title
+        ssh_alias_shown
+        ssh_is_remote
+        ssh_refused_reason
         recorder_lag_label
         checkpoint_choices: choices
         import_report
     }
 }
 
-priv fn checkpoint_label_of(rows: [ravine.presenter.CheckpointRow], id: u64) -> str {
+priv fn checkpoint_trigger_word(trigger: ravine.presenter.CheckpointTrigger) -> str {
+    match trigger {
+        .Asked => "asked"
+        .Scheduled => "scheduled"
+        .BeforeRestore => "before restore"
+        .BeforeDrop => "before drop"
+    }
+}
+
+priv fn checkpoint_choice_detail(rows: [ravine.presenter.CheckpointRow], id: u64, utc_offset_s: i64) -> (str, str) {
     for r in rows {
-        if r.id == id { return if r.label is .Some(lbl) { lbl.clone() } else { "" } }
+        if r.id != id { continue }
+        let label = if r.label is .Some(lbl) && !lbl.is_empty() { ravine.workspace.escape_display(lbl) } else { "" }
+        let name_or_trig = if !label.is_empty() { label.clone() } else { checkpoint_trigger_word(r.trigger) }
+        let parts: Vec<str> = [name_or_trig]
+        if r.created_at_ns > 0 { parts.push(ravine.workspace.format_moment(r.created_at_ns, 0, utc_offset_s)) }
+        return (label, std.text.join(parts, " · "))
+    }
+    ("", "")
+}
+
+priv fn stretch_name_for_checkpoint(stretches: [ravine.workspace.Stretch], id: u64) -> str {
+    for st in stretches {
+        for cp in st.checkpoints {
+            if cp.id == id && !st.name.is_empty() { return st.name.clone() }
+        }
     }
     ""
 }
@@ -596,7 +689,14 @@ pub fn Drafts.apply(
         }
         .PickStart(from) => {
             let .Receipt { to, .. } = s.span else { return Applied { msgs: [.Popover(.None)] } }
-            if from != 0 && !ravine.parts.is_ancestor(checkpoints, from, to) {
+            // `from == 0` is only valid when `to` has no parent checkpoint (`spin2`).
+            if from == 0 {
+                if parent_of(checkpoints, to) is .Some(_) {
+                    return Applied { msgs: [.Popover(.None)] }
+                }
+                return Applied { msgs: [.Popover(.None), .Span(.Receipt { from: 0, to })] }
+            }
+            if !ravine.parts.is_ancestor(checkpoints, from, to) {
                 return Applied { msgs: [.Popover(.None)] }
             }
             Applied { msgs: [.Popover(.None), .Span(.Receipt { from, to })] }
@@ -605,13 +705,14 @@ pub fn Drafts.apply(
             if to == 0 || !is_own_checkpoint(checkpoints, to) {
                 return Applied { msgs: [.Popover(.None)] }
             }
-            let cur_from: u64 = match s.span { .Receipt { from, .. } => from, .Live => 0 }
-            let next_from = if cur_from == 0 || ravine.parts.is_ancestor(checkpoints, cur_from, to) {
-                cur_from
-            } else {
-                parent_of(checkpoints, to) ?? 0
+            let cur_from: u64 = match s.span {
+                .Receipt { from, to: cur_to } => if from == 0 { parent_of(checkpoints, cur_to) ?? 0 } else { from }
+                .Live => 0
             }
-            Applied { msgs: [.Popover(.None), .Span(.Receipt { from: next_from, to })] }
+            if cur_from != 0 && !ravine.parts.is_ancestor(checkpoints, cur_from, to) {
+                return Applied { msgs: [.Popover(.None)] }
+            }
+            Applied { msgs: [.Popover(.None), .Span(.Receipt { from: cur_from, to })] }
         }
         .Power { pin, to } => {
             let .Some(action) = pin.action(s, host, .Call(.Computers(to.call(computer.id)))) else { return Applied {} }
@@ -790,7 +891,12 @@ pub fn draw_spine<Msg>(
     }) { mut v =>
         v.landmark("ravine.spine", "Timeline spine")
         // What a control in one of these says of itself comes after, and stands instead.
-        ravine.parts.tip(mut v, "left", "Inspect recent activity", look)
+        let left_tip: view str = if is_receipt || data.computer.state == .Running {
+            "Inspect recent activity"
+        } else {
+            ravine.parts.state_words(data.computer.state, data.computer.pause_cause)
+        }
+        ravine.parts.tip(mut v, "left", left_tip, look)
         ravine.parts.tip(mut v, "bench_wrap", "Drag calipers to inspect a receipt", look)
         ravine.parts.tip(mut v, "now_cap", if behind { ravine.copy.SPINE_RECORDER_BEHIND } else { ravine.copy.SPINE_LIVE_TIP }, look)
         // Left cap: clickable aperture (opens Aperture chamber) + computer name/count or RECEIPT + clickable `#from → #to` EndsButton.
@@ -831,7 +937,12 @@ pub fn draw_spine<Msg>(
                         mut v, "name", data.model.computer_name, 2,
                         ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face), p.ink, .End,
                     )
-                    let detail: view str = if !data.model.live_detail.is_empty() { data.model.live_detail } else { "LIVE" }
+                    let state_word = ravine.parts.state_words(data.computer.state, data.computer.pause_cause)
+                    let detail: view str = if data.computer.state == .Running && !data.model.live_detail.is_empty() {
+                        data.model.live_detail
+                    } else {
+                        state_word
+                    }
                     ravine.parts.text_line(
                         mut v, "detail", detail,
                         ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), p.ink2, .End,
@@ -1091,35 +1202,53 @@ priv fn draw_ends_popover<Msg: std.Clone>(
         .Receipt { from, to } => (from, to)
         .Live => (0u64, data.computer.last_checkpoint ?? 0u64)
     }
+    let resolved_from: u64 = if cur_from == 0 { parent_of(data.checkpoints, cur_to) ?? 0 } else { cur_from }
+    let has_parent = cur_to > 0 && parent_of(data.checkpoints, cur_to) is .Some(_)
     let at = ui.Rect.new(data.frame.x + 12.0, data.frame.y + SPINE_H + 4.0, POPOVER_W, 0.0)
+    let max_h = ui.nonneg_f32(std.num.min(312.0, data.frame.h - SPINE_H - 32.0))
     ravine.parts.popover(mut v, "ends_popover", "Receipt checkpoints", at, send(.State(.Popover(.None))), look) { mut v =>
-        ravine.parts.menu_title(mut v, "from_title", "Start checkpoint", look)
-        ravine.parts.menu_row(
-            mut v, "from_start", "Start of record",
-            if cur_from == 0 { .Picked } else { .Ready }, send(.PickStart(0)), look,
-        )
-        let shown_group = ""
-        for i in 0..data.model.checkpoint_choices.len() {
-            let cp = data.model.checkpoint_choices[i]
-            if cur_to > 0 && !ravine.parts.is_ancestor(data.checkpoints, cp.number, cur_to) { continue }
-            if cp.computer_name != shown_group {
-                shown_group = cp.computer_name.clone()
-                v.row_at("from_group", i, ui.Box {}) { mut v =>
-                    ravine.parts.menu_title(mut v, "g", cp.computer_name, look)
+        v.scroll("ends_scroll", ui.Box { max_h, gap: 1.0 }) { mut v =>
+            ravine.parts.menu_title(mut v, "from_title", "Start checkpoint", look)
+            // Only offer `"Start of record"` when `cur_to` truly has no causal parent (`spin2`).
+            if !has_parent {
+                ravine.parts.menu_row(
+                    mut v, "from_start", "Start of record",
+                    if resolved_from == 0 { .Picked } else { .Ready }, send(.PickStart(0)), look,
+                )
+            }
+            // List start checkpoints newest-first (`spin6`).
+            let shown_group = ""
+            let idx = data.model.checkpoint_choices.len()
+            while idx > 0 {
+                idx -= 1
+                let cp = data.model.checkpoint_choices[idx]
+                if cur_to > 0 && !ravine.parts.is_ancestor(data.checkpoints, cp.number, cur_to) { continue }
+                if cp.computer_name != shown_group {
+                    shown_group = cp.computer_name.clone()
+                    v.row_at("from_group", idx, ui.Box {}) { mut v =>
+                        ravine.parts.menu_title(mut v, "g", cp.computer_name, look)
+                    }
+                }
+                let st: ravine.parts.RowState = if resolved_from == cp.number { .Picked } else { .Ready }
+                v.row_at("from_cp", cp.number, ui.Box {}) { mut v =>
+                    ravine.parts.menu_row(mut v, "pick", cp.display, st, send(.PickStart(cp.number)), look)
                 }
             }
-            let st: ravine.parts.RowState = if cur_from == cp.number { .Picked } else { .Ready }
-            v.row_at("from_cp", cp.number, ui.Box {}) { mut v =>
-                ravine.parts.menu_row(mut v, "pick", cp.display, st, send(.PickStart(cp.number)), look)
-            }
-        }
-        ravine.parts.menu_rule(mut v, "rule", look)
-        ravine.parts.menu_title(mut v, "to_title", "End checkpoint", look)
-        for cp in data.model.checkpoint_choices {
-            if cp.is_inherited { continue }
-            let st: ravine.parts.RowState = if cur_to == cp.number { .Picked } else { .Ready }
-            v.row_at("to_cp", cp.number, ui.Box {}) { mut v =>
-                ravine.parts.menu_row(mut v, "pick", cp.display, st, send(.PickEnd(cp.number)), look)
+            ravine.parts.menu_rule(mut v, "rule", look)
+            ravine.parts.menu_title(mut v, "to_title", "End checkpoint", look)
+            // Offer only own checkpoints reachable from `resolved_from`, newest-first (`spin6`).
+            let eidx = data.model.checkpoint_choices.len()
+            while eidx > 0 {
+                eidx -= 1
+                let cp = data.model.checkpoint_choices[eidx]
+                if cp.is_inherited { continue }
+                if resolved_from > 0 && cp.number != cur_to && !ravine.parts.is_ancestor(data.checkpoints, resolved_from, cp.number) {
+                    continue
+                }
+                let st: ravine.parts.RowState = if cur_to == cp.number { .Picked } else { .Ready }
+                v.row_at("to_cp", cp.number, ui.Box {}) { mut v =>
+                    ravine.parts.menu_row(mut v, "pick", cp.display, st, send(.PickEnd(cp.number)), look)
+                }
             }
         }
     }
@@ -1188,18 +1317,20 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
     let label_ink = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_CAPTION, look.label_face)
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
-    ravine.parts.popover(mut v, "ssh_popover", ravine.copy.ONBOARDING_SSH_DETAILS, at, send(.State(.Popover(.None))), look) { mut v =>
+    let heading_text: view str = if !data.model.ssh_title.is_empty() { data.model.ssh_title } else { ravine.copy.ONBOARDING_SSH_DETAILS }
+    ravine.parts.popover(mut v, "ssh_popover", heading_text, at, send(.State(.Popover(.None))), look) { mut v =>
         v.identify("ravine.spine.card")
         v.col("body", ui.Box { gap: 8.0, pad: ui.Insets.all(6.0) }) { mut v =>
             ravine.parts.heading(
-                mut v, "title", ravine.copy.ONBOARDING_SSH_DETAILS, 3,
+                mut v, "title", heading_text, 3,
                 ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face), p.ink, .End,
             )
             if data.ssh_info is .Some(info) {
-                if !info.ssh_alias.is_empty() {
+                let alias_text: view str = if !data.model.ssh_alias_shown.is_empty() { data.model.ssh_alias_shown } else { info.ssh_alias }
+                if !alias_text.is_empty() {
                     v.row("alias", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                         v.text("k", "Alias", label_ink)
-                        ravine.parts.copyable(mut v, "v", info.ssh_alias, mono_font, p.ink, look, .Fill, .End)
+                        ravine.parts.copyable(mut v, "v", alias_text, mono_font, p.ink, look, .Fill, .End)
                     }
                 }
                 if !info.user.is_empty() {
@@ -1208,9 +1339,11 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
                         ravine.parts.copyable(mut v, "v", info.user, mono_font, p.ink, look, .Fill, .End)
                     }
                 }
+                // Remote computers route through this Mac's `~/.ssh/config`, regardless of remote `info.config_installed` (`spin-M1`).
+                let config_on = if data.model.ssh_is_remote { data.ssh_link == .On } else { info.config_installed && data.ssh_link == .On }
                 v.row("config", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.text("k", "Config", label_ink)
-                    v.text("v", if info.config_installed && data.ssh_link == .On { ravine.copy.ONBOARDING_SSH_ENABLED } else { ravine.copy.ONBOARDING_SSH_ABSENT }, quiet)
+                    v.text("v", if config_on { ravine.copy.ONBOARDING_SSH_ENABLED } else { ravine.copy.ONBOARDING_SSH_ABSENT }, quiet)
                 }
                 let shown_cmd: view str = data.model.ssh_command
                 if !shown_cmd.is_empty() {
@@ -1222,7 +1355,11 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
                         ravine.parts.flat_button(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Off, send(.CopySshCommand), look)
                         ravine.parts.tip(mut v, "copy", "Copy the SSH command", look)
                     }
+                } else if !data.model.ssh_refused_reason.is_empty() {
+                    v.text_box("refused", data.model.ssh_refused_reason, .Fill, .Hug, quiet)
                 }
+            } else {
+                v.text_box("reading", "reading…", .Fill, .Hug, quiet)
             }
             if !data.model.ssh_note.is_empty() {
                 v.text_box("note", data.model.ssh_note, .Fill, .Hug, quiet)

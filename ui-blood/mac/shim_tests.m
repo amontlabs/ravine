@@ -1616,6 +1616,82 @@ static void test_mac_answers(void) {
     unsetenv("RAVINE_NO_AUTOSTART_ENGINE");
 }
 
+extern int64_t ravine_mac_utc_offset_at(int64_t epoch_s);
+extern uint64_t ravine_mac_format_local_time(int64_t ns, uint32_t with_millis, uint8_t *out, size_t cap);
+
+// Historical DST-aware local time formatting (`own-A`): every timestamp uses the UTC offset
+// in force at its own epoch second via `localtime_r`, never reusing today's offset across DST.
+static void test_dst_local_time(void) {
+    const char *saved_tz = getenv("TZ");
+    NSString *saved_copy = saved_tz ? @(saved_tz) : nil;
+
+    setenv("TZ", "America/New_York", 1);
+    tzset();
+
+    // 2026-01-15 12:00:00 UTC (EST = UTC-5 = -18000s -> 07:00:00)
+    const int64_t winter_s = 1768478400LL;
+    // 2026-07-15 12:00:00 UTC (EDT = UTC-4 = -14400s -> 08:00:00)
+    const int64_t summer_s = 1784116800LL;
+    // 2026-03-08 US spring-forward boundary: 06:59:59 UTC (01:59:59 EST) -> 07:00:00 UTC (03:00:00 EDT)
+    const int64_t pre_spring_s = 1772953199LL;
+    const int64_t post_spring_s = 1772953200LL;
+    // 2026-11-01 US fall-back boundary: 05:59:59 UTC (01:59:59 EDT) -> 06:00:00 UTC (01:00:00 EST)
+    const int64_t pre_fall_s = 1793512799LL;
+    const int64_t post_fall_s = 1793512800LL;
+
+    CHECK(ravine_mac_utc_offset_at(winter_s) == -18000);
+    CHECK(ravine_mac_utc_offset_at(summer_s) == -14400);
+    CHECK(ravine_mac_utc_offset_at(pre_spring_s) == -18000);
+    CHECK(ravine_mac_utc_offset_at(post_spring_s) == -14400);
+    CHECK(ravine_mac_utc_offset_at(pre_fall_s) == -14400);
+    CHECK(ravine_mac_utc_offset_at(post_fall_s) == -18000);
+
+    uint8_t buf[32];
+    uint64_t len = 0;
+
+    len = ravine_mac_format_local_time(winter_s * 1000000000LL, 0, buf, sizeof buf);
+    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"07:00:00"]);
+    len = ravine_mac_format_local_time(winter_s * 1000000000LL + 250000000LL, 1, buf, sizeof buf);
+    CHECK(len == 12 && [rv_text(buf, len) isEqualToString:@"07:00:00.250"]);
+
+    len = ravine_mac_format_local_time(summer_s * 1000000000LL, 0, buf, sizeof buf);
+    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"08:00:00"]);
+    len = ravine_mac_format_local_time(summer_s * 1000000000LL + 500000000LL, 1, buf, sizeof buf);
+    CHECK(len == 12 && [rv_text(buf, len) isEqualToString:@"08:00:00.500"]);
+
+    len = ravine_mac_format_local_time(pre_spring_s * 1000000000LL, 0, buf, sizeof buf);
+    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"01:59:59"]);
+    len = ravine_mac_format_local_time(post_spring_s * 1000000000LL, 0, buf, sizeof buf);
+    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"03:00:00"]);
+
+    len = ravine_mac_format_local_time(pre_fall_s * 1000000000LL, 0, buf, sizeof buf);
+    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"01:59:59"]);
+    len = ravine_mac_format_local_time(post_fall_s * 1000000000LL, 0, buf, sizeof buf);
+    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"01:00:00"]);
+
+    // Cap guards & pre-1970 sub-second floor under UTC.
+    setenv("TZ", "UTC", 1);
+    tzset();
+    CHECK(ravine_mac_utc_offset_at(0) == 0);
+    len = ravine_mac_format_local_time(-1LL, 1, buf, sizeof buf);
+    CHECK(len == 12 && [rv_text(buf, len) isEqualToString:@"23:59:59.999"]);
+    len = ravine_mac_format_local_time(-1LL, 0, buf, sizeof buf);
+    CHECK(len == 8 && [rv_text(buf, len) isEqualToString:@"23:59:59"]);
+    CHECK(ravine_mac_format_local_time(0, 0, buf, 7) == 0);
+    CHECK(ravine_mac_format_local_time(0, 1, buf, 11) == 0);
+    CHECK(ravine_mac_format_local_time(0, 0, NULL, sizeof buf) == 0);
+
+    uint8_t *outp = buf;
+    LEAVES_NOTHING((void)ravine_mac_utc_offset_at(winter_s); (void)ravine_mac_format_local_time(summer_s * 1000000000LL, 1, outp, sizeof buf););
+
+    if (saved_copy) {
+        setenv("TZ", saved_copy.UTF8String, 1);
+    } else {
+        unsetenv("TZ");
+    }
+    tzset();
+}
+
 static void test_unconnected_engine_stop(void) {
     CHECK(ravine_mac_stop_unconnected_engine() == 0);
     NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -3094,6 +3170,7 @@ int main(int argc, char **argv) {
         RUN(test_deck());
         RUN(test_deck_outside_click());
         RUN(test_mac_answers());
+        RUN(test_dst_local_time());
         RUN(test_unconnected_engine_stop());
         RUN(test_client_wrappers());
         RUN(test_recipe());

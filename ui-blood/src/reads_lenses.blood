@@ -2,7 +2,7 @@
 /// Decodes presenter answers once when read so warm frames perform zero JSON parsing and zero heap allocations.
 namespace ravine.lens_reads
 
-/// How many lines Network, Diff recorded-changes, and Traffic read from the presenter.
+/// How many lines Network, Diff recorded-changes, and Traffic read from the presenter (`lens3`: `has_more` marks `"≥"`).
 pub const LENS_LINES: u32 = 2000
 
 /// Filter kind bitmasks matching `ravine.workspace.kind_bit` and `engine/src/protocol/api.zig:queryKind`.
@@ -11,7 +11,9 @@ pub const KIND_FILE_CHANGE: u64 = 4
 pub const KIND_HOST_REACHED: u64 = 8
 /// Includes `mark` (`count_open`) and `computer_state` lifecycle events (`RecordKind.control`, bit 4).
 pub const KIND_CONTROL: u64 = 16
-pub const KIND_TRAFFIC: u64 = 1 | 2 | 16
+/// Includes `model_call`, `tool_call`, `host_reached` (for connection host join), `control` (`reply`/`request`/`mark`),
+/// and `gap` (for recorded gap badges) matching Swift `TrafficConversation.build` (`lens2`, `lens3`).
+pub const KIND_TRAFFIC: u64 = 1 | 2 | 8 | 16 | 32
 pub const KIND_GAP: u64 = 32
 
 priv fn read_opt<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi } {
@@ -58,11 +60,19 @@ pub struct TrafficRead {
     pub panel_refs: Vec<ravine.presenter.PanelRef> = []
     pub panel_cards: Vec<ravine.workspace.PanelCard> = []
     pub panels: Vec<ravine.workspace.Panel> = []
+    pub is_read: bool = false
+    pub code: i32 = 0
+    pub has_more: bool = false
+    pub has_gap: bool = false
 }
 
 /// Complete Network lens read payload: sorted host tallies (most-reached first) with failed counts and per-host lines.
 pub struct NetworkRead {
     pub totals: Vec<ravine.workspace.HostTotal> = []
+    pub is_read: bool = false
+    pub code: i32 = 0
+    pub has_more: bool = false
+    pub has_gap: bool = false
 }
 
 /// Complete Diff lens read payload: disk diff, filtered disk gaps, recorded `file_change` lines, live Since #N, and gap flag.
@@ -72,6 +82,7 @@ pub struct DiffRead {
     pub diff_lines: Vec<ravine.workspace.DiffFileLine> = []
     pub since: Option<ravine.workspace.Since> = .None
     pub has_gap: bool = false
+    pub has_more: bool = false
 }
 
 /// Resolves the display badge name of `extension_id` from `extensions`, falling back to `extension_id`.
@@ -144,16 +155,53 @@ pub fn read_panel_cards(
     (cards, legacy)
 }
 
-/// Pure helper: builds `Exchange`s and grouped `TrafficConversation`s from record lines.
+/// Pure helper: builds `Exchange`s and grouped `TrafficConversation`s from record lines with receipt segments
+/// and wholeness state (`lens2`, `lens3`, `lens22`).
 pub fn prepare_traffic(
     lines: [ravine.presenter.RecordLine],
     computer_name: str,
     utc_offset_s: i64,
+    segments: [ravine.presenter.ReceiptSegment],
+    lack: ravine.workspace.SpanLack = .Whole,
 ) -> (Vec<ravine.workspace.Exchange>, Vec<ravine.workspace.TrafficConversation>) {
     let words = [ravine.workspace.Words.of(line, utc_offset_s) for line in lines]
     let exs = ravine.workspace.exchanges_at(lines, words, utc_offset_s)
-    let convs = ravine.workspace.traffic_conversations(exs, computer_name)
+    if lack != .Whole {
+        for ex in mut exs { ex.may_lack_lines = true }
+    }
+    let convs = ravine.workspace.traffic_conversations(exs, computer_name, segments, lack)
     (exs, convs)
+}
+
+/// Filters `list.panels` to Traffic panels whose extensions are enabled on `computer` (`ext2`, matching
+/// Swift `ExtensionStrip.keys`).
+pub fn enabled_traffic_panel_refs(
+    list: ravine.presenter.PanelList,
+    computer: u64,
+    projection: Option<view ravine.presenter.Projection>,
+    extensions: Option<view ravine.presenter.ExtensionList>,
+) -> Vec<ravine.presenter.PanelRef> {
+    let enabled_exts: Vec<str> = []
+    if projection is .Some(proj) {
+        for ext in proj.extensions {
+            if ext.computer == computer && ext.enabled && !enabled_exts.contains(ext.id) {
+                enabled_exts.push(ext.id.clone())
+            }
+        }
+    } else if extensions is .Some(ext_list) {
+        for ext in ext_list.extensions {
+            if ext.installations.any({ inst => inst.computer == computer && inst.enabled }) && !enabled_exts.contains(ext.id) {
+                enabled_exts.push(ext.id.clone())
+            }
+        }
+    }
+    let panel_refs: Vec<ravine.presenter.PanelRef> = []
+    for row in list.panels {
+        if row.screen == .Some(.Traffic) && row.refused is .None && enabled_exts.contains(row.extension) {
+            panel_refs.push(ravine.presenter.PanelRef { extension: row.extension.clone(), panel: row.panel.clone() })
+        }
+    }
+    panel_refs
 }
 
 /// Reads the full Traffic lens: exchanges, conversations, enabled Traffic panel refs, and full 3-widget panel cards.
@@ -168,24 +216,40 @@ pub fn read_traffic(
 ) -> TrafficRead needs { ravine.presenter.PresenterApi } {
     let (from, to) = span_ends(s.span)
     let calls = read_kind_rows(host, computer, from, to, KIND_TRAFFIC, mut scratch)
-    let (exs, convs) = prepare_traffic(calls.rows, computer_name, utc_offset_s)
+    let has_recorded_gap = calls.rows.any { l => l.kind() == .Some(.Gap) }
+    let is_partial = calls.has_more || (!has_recorded_gap && calls.may_lack_lines)
+        || calls.segments.any({ seg => seg.is_cut })
+    let has_gap = has_recorded_gap || is_partial
+    let lack: ravine.workspace.SpanLack = if has_recorded_gap {
+        .Gap
+    } else if is_partial {
+        .Partial
+    } else {
+        .Whole
+    }
+    let (exs, convs) = prepare_traffic(calls.rows, computer_name, utc_offset_s, calls.segments, lack)
     let panel_refs: Vec<ravine.presenter.PanelRef> = []
     if move read_opt<ravine.presenter.Kept<ravine.presenter.PanelList>>(.Traffic(ravine.presenter.OfHost { host }), mut scratch) is .Some(kept) {
         if move kept.value is .Some(list) {
-            for row in list.panels {
-                if row.screen == .Some(.Traffic) && row.refused is .None {
-                    panel_refs.push(ravine.presenter.PanelRef { extension: row.extension.clone(), panel: row.panel.clone() })
-                }
-            }
+            let proj = read_opt<ravine.presenter.Projection>(.Projection(ravine.presenter.OfHost { host }), mut scratch)
+            let proj_view: Option<view ravine.presenter.Projection> = if proj is .Some(p) { .Some(p) } else { .None }
+            panel_refs = enabled_traffic_panel_refs(list, computer, proj_view, extensions)
         }
     }
     let (panel_cards, panels) = read_panel_cards(host, computer, panel_refs, extensions, mut scratch)
-    TrafficRead { exchanges: exs, conversations: convs, panel_refs, panel_cards, panels }
+    TrafficRead {
+        exchanges: exs, conversations: convs, panel_refs, panel_cards, panels
+        is_read: calls.is_read, code: calls.code, has_more: calls.has_more, has_gap
+    }
 }
 
 /// Pure helper: builds sorted Network `HostTotal`s (most-reached first) with failed counts and matching lines.
-pub fn prepare_network(lines: [ravine.presenter.RecordLine], utc_offset_s: i64) -> Vec<ravine.workspace.HostTotal> {
-    ravine.workspace.host_totals_at(lines, utc_offset_s)
+pub fn prepare_network(lines: [ravine.presenter.RecordLine], utc_offset_s: i64, may_lack_lines: bool = false) -> Vec<ravine.workspace.HostTotal> {
+    let totals = ravine.workspace.host_totals_at(lines, utc_offset_s)
+    if may_lack_lines {
+        for total in mut totals { total.may_lack_lines = true }
+    }
+    totals
 }
 
 /// Reads the Network lens host tallies for `s.span`.
@@ -198,7 +262,11 @@ pub fn read_network(
 ) -> NetworkRead needs { ravine.presenter.PresenterApi } {
     let (from, to) = span_ends(s.span)
     let rows = read_kind_rows(host, computer, from, to, KIND_HOST_REACHED, mut scratch)
-    NetworkRead { totals: prepare_network(rows.rows, utc_offset_s) }
+    let has_gap = rows.may_lack_lines || rows.has_more || rows.segments.any({ seg => seg.is_cut })
+    NetworkRead {
+        totals: prepare_network(rows.rows, utc_offset_s, has_gap)
+        is_read: rows.is_read, code: rows.code, has_more: rows.has_more, has_gap
+    }
 }
 
 /// Pure helper: extracts fact `file_change` lines for the Diff Inspector `"Recorded changes"` section.
@@ -207,7 +275,7 @@ pub fn prepare_diff_lines(lines: [ravine.presenter.RecordLine], utc_offset_s: i6
 }
 
 /// Reads the full Diff lens: live `Since #N`, checkpoint `Diff`, filtered disk gaps, recorded `file_change` lines,
-/// and the `has_gap` caveat flag.
+/// and the `has_gap` caveat flag (`lens3`, `lens5`).
 pub fn read_diff(
     s: ravine.state.State,
     host: u32,
@@ -226,22 +294,29 @@ pub fn read_diff(
         .Receipt { from, to } => (from, to)
         .Live => if diff_span is .Some(sp) { (sp.from, sp.to) } else { (0, 0) }
     }
+    let gap_has_more = false
     let diff_gaps: Vec<ravine.workspace.DiffGap> = if s.span is .Receipt { .. } || diff_span is .Some(_) {
         let gap_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_GAP, mut scratch)
+        gap_has_more = gap_rows.has_more
         ravine.workspace.diff_gaps_of(gap_rows.rows, computer, other_counts, utc_offset_s)
     } else { [] }
     let file_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_FILE_CHANGE, mut scratch)
     let diff_lines = prepare_diff_lines(file_rows.rows, utc_offset_s)
+    // When `diff_span is .None` (fewer than two checkpoints to compare), mark `is_shown: false` so DiffLens
+    // shows `"no two checkpoints"` instead of `"No changes on disk"` (`lens5`), while keeping `value: .Some(empty)`
+    // for compatibility with callers inspecting `.value`.
     let diff = if diff_span is .Some(sp) {
         read_opt<ravine.presenter.Kept<ravine.presenter.Diff>>(.Diff(ravine.presenter.DiffQuery { host, computer, from: sp.from, to: sp.to }), mut scratch)
             ?? ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true }
     } else {
-        ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, value: .Some(ravine.presenter.Diff { rows: [] }) }
+        ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false, value: .Some(ravine.presenter.Diff { rows: [] }) }
     }
+    let has_more = file_rows.has_more || gap_has_more
     let has_gap = !diff_gaps.is_empty()
         || file_rows.may_lack_lines
+        || has_more
         || (diff.value is .Some(d) && (!d.gaps.is_empty() || d.omitted_gaps > 0))
-    DiffRead { diff, diff_gaps, diff_lines, since, has_gap }
+    DiffRead { diff, diff_gaps, diff_lines, since, has_gap, has_more }
 }
 
 /// Reads and decodes one inspected Record line including its `MatcherOpinion` (strictly unverified, never a fact).

@@ -1025,11 +1025,49 @@ uint32_t ravine_mac_configure_deck(uint64_t host) {
 
 // MARK: The clock, the keyboard, the app's folders and what it keeps
 
-int64_t ravine_mac_clock(int64_t *utc_offset_s) {
-    @autoreleasepool {
-        if (utc_offset_s) *utc_offset_s = NSTimeZone.localTimeZone.secondsFromGMT;
-        return (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+// Historical local UTC offset (seconds east of UTC) at a specific Unix epoch second, using POSIX
+// `localtime_r` so timestamps across DST transitions format with their own historical offset rather
+// than reusing today's offset.
+int64_t ravine_mac_utc_offset_at(int64_t epoch_s);
+uint64_t ravine_mac_format_local_time(int64_t ns, uint32_t with_millis, uint8_t *out, size_t cap);
+
+int64_t ravine_mac_utc_offset_at(int64_t epoch_s) {
+    time_t secs = (time_t)epoch_s;
+    struct tm broken;
+    if (!localtime_r(&secs, &broken)) return 0;
+    return (int64_t)broken.tm_gmtoff;
+}
+
+uint64_t ravine_mac_format_local_time(int64_t ns, uint32_t with_millis, uint8_t *out, size_t cap) {
+    const int64_t NS_PER_SEC = 1000000000LL;
+    int64_t secs = ns / NS_PER_SEC;
+    int64_t rem = ns % NS_PER_SEC;
+    if (rem < 0) { rem += NS_PER_SEC; secs -= 1; }
+    time_t t = (time_t)secs;
+    struct tm broken;
+    if (!localtime_r(&t, &broken)) return 0;
+    char buf[16];
+    int len = 0;
+    if (with_millis) {
+        int ms = (int)(rem / 1000000LL);
+        len = snprintf(buf, sizeof buf, "%02d:%02d:%02d.%03d", broken.tm_hour, broken.tm_min, broken.tm_sec, ms);
+    } else {
+        len = snprintf(buf, sizeof buf, "%02d:%02d:%02d", broken.tm_hour, broken.tm_min, broken.tm_sec);
     }
+    if (len <= 0 || !out || (size_t)len > cap) return 0;
+    memcpy(out, buf, (size_t)len);
+    return (uint64_t)len;
+}
+
+int64_t ravine_mac_clock(int64_t *utc_offset_s) {
+    int64_t now_ns = (int64_t)clock_gettime_nsec_np(CLOCK_REALTIME);
+    if (utc_offset_s) {
+        const int64_t NS_PER_SEC = 1000000000LL;
+        int64_t secs = now_ns / NS_PER_SEC;
+        if (now_ns < 0 && (now_ns % NS_PER_SEC) != 0) secs -= 1;
+        *utc_offset_s = ravine_mac_utc_offset_at(secs);
+    }
+    return now_ns;
 }
 
 uint32_t ravine_mac_key_char(uint32_t code) {

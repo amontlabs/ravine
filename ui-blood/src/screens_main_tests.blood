@@ -387,7 +387,7 @@ priv fn App.take(mut app: App, move msg: Msg) {
                 window: app.window, inspected: if app.inspected is .Some(inspected) { .Some(inspected) } else { .None }, ssh: app.ssh
                 host: 0, computer: 1, last
                 diff: if app.diff.value is .Some(d) { .Some(d) } else { .None }
-                hosts: app.totals, exchanges: app.exchanges
+                hosts: app.totals, exchanges: app.exchanges, bench: .Some(app.bench)
             }
             if event is .ExportFile { format, pin, host, computer, from, to } {
                 assert pin == ravine.state.Pin.of(app.state, 0) && host == 0 && computer == 1
@@ -1031,13 +1031,13 @@ test "the lens bar lists reports or leaves them out, counts them, and agrees wit
     show(mut w, app)
     press(mut w, mut app, "Reports · 9")
     assert app.state.filter == ravine.presenter.Filter { shown: .Fact }
-    // The kind of a report picked in the menu lists the reports, and the last kind taken off leaves the facts.
+    // `lens16`: toggling a kind in Kinds operates on the currently listed set (Facts = 1|2|4|8|16|32; All = |64).
     app.take(.Workspace(.Kind(.Report)))
-    assert app.state.filter == ravine.presenter.Filter { kinds: .Some(64) }
+    assert app.state.filter == ravine.presenter.Filter { shown: .All, kinds: .None }
     app.take(.Workspace(.Kind(.ModelCall)))
-    assert app.state.filter == ravine.presenter.Filter { kinds: .Some(64 | 1) }
+    assert app.state.filter == ravine.presenter.Filter { shown: .All, kinds: .Some(2 | 4 | 8 | 16 | 32 | 64) }
     app.take(.Workspace(.Kind(.Report)))
-    assert app.state.filter == ravine.presenter.Filter { shown: .Fact, kinds: .Some(1) }
+    assert app.state.filter == ravine.presenter.Filter { shown: .Fact, kinds: .Some(2 | 4 | 8 | 16 | 32) }
     app.take(.Workspace(.Kind(.ModelCall)))
     assert app.state.filter == ravine.presenter.Filter { shown: .Fact }
     // Until the engine counted them, those held stand for them, and say when there may be more.
@@ -1330,7 +1330,7 @@ test "a line of the chamber opens the record at it, and what it counts of a kind
         play(mut o, mut of, click(o.rect_of(node(["aperture_preview", "place", "card", "inside", "words"]).index(i)) ?? ui.Rect.zero()))
         assert of.state.place == .Workspace { host: 0, computer: 4 } && of.state.lens == .Record
         let narrowed = App.at(.Dark, .Record)
-        narrowed.take(.Workspace(.Kind(kinds[i])))
+        narrowed.take(.Workspace(.Stratum(kinds[i])))
         assert of.state.filter == narrowed.state.filter && of.state.filter.kinds is .Some(_)
     }
 }
@@ -1382,7 +1382,7 @@ test "the four lenses are a press away, each with its own rows" {
     press(mut w, mut app, "Network")
     assert app.state.lens == .Network && draws(w, "telemetry.example.com") && draws(w, "≥ 7") && draws(w, "≥ 6")
     press(mut w, mut app, "Traffic")
-    assert app.state.lens == .Traffic && draws(w, "claude-opus-5-6") && draws(w, "≥ 1 tool call") && draws(w, "Spend today")
+    assert app.state.lens == .Traffic && draws(w, "claude-opus-5-6") && draws(w, "1 tool call") && draws(w, "Spend today")
     press(mut w, mut app, "Record")
     assert app.state.lens == .Record && !draws(w, "Spend today")
 }
@@ -1452,18 +1452,18 @@ test "the filter narrows the hosts of Network, however they are written, and a r
 test "the filter narrows the calls of Traffic by model, tool and reply, and leaves what each counts whole" {
     let app = calling(.Dark, .Traffic)
     let w = open(app)
-    let all = drawn(w, "≥ 1 tool call")
+    let all = drawn(w, "1 tool call")
     assert all == 7 && app.exchanges.len() == 7 && drawn(w, "gemini-4") == 1
     search(mut w, mut app, "CLAUDE")
-    assert drawn(w, "claude-opus-5-6") == 6 && drawn(w, "≥ 1 tool call") == 6 && drawn(w, "gemini-4") == 0
+    assert drawn(w, "claude-opus-5-6") == 6 && drawn(w, "1 tool call") == 6 && drawn(w, "gemini-4") == 0
     // The tools a call used are not on its row.
     search(mut w, mut app, "Browser")
-    assert drawn(w, "gemini-4") == 1 && drawn(w, "≥ 1 tool call") == 1
+    assert drawn(w, "gemini-4") == 1 && drawn(w, "1 tool call") == 1
     let call = app.exchanges[0].call.clone()
     press(mut w, mut app, call)
     assert app.state.rows[3].selected == .Some(ravine.state.LineSelection.at(app.exchanges[0].seq))
     search(mut w, mut app, "PYTEST")
-    assert drawn(w, "≥ 1 tool call") == 6 && drawn(w, "gemini-4") == 0
+    assert drawn(w, "1 tool call") == 6 && drawn(w, "gemini-4") == 0
     search(mut w, mut app, "no such call")
     assert drawn(w, "No calls match") == 1 && draws(w, "Spend today")
     app.exchanges = []
@@ -1533,6 +1533,8 @@ test "the words on the spine can be read on its well, which the lint does not se
 test "a total is exact when the record is whole" {
     let app = App.at(.Dark, .Network)
     app.window.has_gap = false
+    app.window.unreadable_count = 0
+    app.window.is_cut = false
     let w = open(app)
     assert draws(w, "pypi.org") && !draws(w, "≥") && !draws(w, "missing")
 }
@@ -1564,7 +1566,8 @@ test "what a program says leans in its row and in the inspector, and nothing tha
     app.inspected = .Some(inspected(1199))
     let w = open(app)
     let said = leaning(w)
-    assert !said.is_empty() && said.all({ words => REPORT.starts_with(words) || words == "…" || words == UNCHECKED })
+    let quoted_report = "“$REPORT”"
+    assert !said.is_empty() && said.all({ words => quoted_report.starts_with(words) || REPORT.starts_with(words) || words == "…" || words == UNCHECKED })
     assert said.contains(UNCHECKED)
     // That a record is damaged is Ravine's own word, on a report as on any line.
     app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1199, at_ns: T0 + 50 * MINUTE }))
@@ -1687,9 +1690,13 @@ test "of two lines under one number, only the one pressed is picked" {
     let w = open(app)
     press(mut w, mut app, UNREAD)
     assert picked_rows(w) == [UNREAD]
-    press(mut w, mut app, "3 lines missing")
-    assert picked_rows(w) == ["3 lines missing"]
-    press(mut w, mut app, "3 lines missing")
+    press(mut w, mut app, "3 lines missing from the record")
+    assert picked_rows(w) == ["3 lines missing from the record"]
+    // Plain click keeps picked (`lens12`); Command-click deselects.
+    press(mut w, mut app, "3 lines missing from the record")
+    assert picked_rows(w) == ["3 lines missing from the record"]
+    app.take(.Workspace(.GuardedPick { target: .RecordLine { seq: 1197, sub: 0 }, clicked_ns: .None, cmd: true }))
+    show(mut w, app)
     assert picked_rows(w).is_empty()
 }
 
@@ -1838,16 +1845,16 @@ test "the chamber reads the particle under the pointer, and a click goes to its 
 test "the kinds and the search narrow the record and nothing else of the filter" {
     let app = App.at(.Dark, .Record)
     let w = open(app)
+    // `lens16`: Kinds starts with Facts listed (1|2|4|8|16|32); clicking Tool and Gap turns those two off (leaving 4 kinds).
     press(mut w, mut app, "Kinds")
     press(mut w, mut app, "Tool")
     press(mut w, mut app, "Gap")
-    press(mut w, mut app, "Facts only")
-    assert app.state.filter.kinds == .Some(2 | 32) && app.state.filter.shown == .Fact
+    assert app.state.filter.kinds == .Some(1 | 4 | 8 | 16) && app.state.filter.shown == .Fact
     app.told(.Popover(.None))
     show(mut w, app)
-    press(mut w, mut app, "Kinds · 2")
-    press(mut w, mut app, "Tool")
-    press(mut w, mut app, "Gap")
+    press(mut w, mut app, "4 kinds")
+    // Clicking "Facts only" clears stale `kinds` back to default facts (`lens16`).
+    press(mut w, mut app, "Facts only")
     assert app.state.filter.kinds is .None && app.state.filter.shown == .Fact
     app.told(.Popover(.None))
     show(mut w, app)
@@ -1860,7 +1867,7 @@ test "the kinds and the search narrow the record and nothing else of the filter"
 test "a line is put in words once, and says nothing the record does not hold" {
     let words = [ravine.workspace.Words.of(l, 0) for l in lines(9)]
     assert [w.metric.clone() for w in words] == ["1.8 s", "", "↑ 18 KB", "", "↑ 812 B  ↓ 2.0 MB", "", "", "", ""]
-    assert words[6].summary == "telemetry.example.com refused" && words[7].summary == "3 lines missing" && words[8].kind == "—"
+    assert words[6].summary == "telemetry.example.com refused" && words[7].summary == "3 lines missing from the record" && words[8].kind == "—"
     assert words[0].call == words[1].call && words[0].call == words[2].call && words[3].call == ""
     assert ravine.workspace.size_words(999) == "999 B" && ravine.workspace.size_words(999_950) == "1.0 MB" && ravine.workspace.size_words(4_200) == "4.2 KB"
     let calls = ravine.workspace.exchanges_at(lines(9), words, 0)
@@ -1956,7 +1963,7 @@ test "VoiceOver hears what Ravine vouches for with each line: a report, a gap, a
     let app = App.at(.Dark, .Record)
     let w = open(app)
     assert value_of(w, REPORT) == "${ravine.copy.EPISTEMIC_BADGES_REPORT}, Report, line 1,199, 10:19:59"
-    assert value_of(w, "3 lines missing").starts_with("${ravine.copy.EPISTEMIC_BADGES_GAP}, Gap, line 1,197")
+    assert value_of(w, "3 lines missing from the record").starts_with("${ravine.copy.EPISTEMIC_BADGES_GAP}, Gap, line 1,197")
     assert value_of(w, UNREAD).starts_with(ravine.copy.EPISTEMIC_BADGES_UNREADABLE)
     // A fact says its kind, its number, its time and what it measured, and no tag.
     assert value_of(w, "reply 200") == "Model, line 1,204, 10:20:04, 1.8 s"
@@ -1964,7 +1971,7 @@ test "VoiceOver hears what Ravine vouches for with each line: a report, a gap, a
     app.bench = bench(.None, .Some(ravine.workspace.Damage { seq: 1199, at_ns: T0 + 50 * MINUTE }))
     show(mut w, app)
     assert value_of(w, REPORT) == "${ravine.copy.EPISTEMIC_BADGES_REPORT}, Report, line 1,199, 10:19:59, ${ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED}"
-    assert value_of(w, "reply 200").ends_with(", record damaged") && !value_of(w, "3 lines missing").contains("damaged")
+    assert value_of(w, "reply 200").ends_with(", record damaged") && !value_of(w, "3 lines missing from the record").contains("damaged")
     // The words beside the aperture are read as they stand.
     let cap = ui.key("window").child("page").child("spine").child("spine_bar").child("left").child("meta")
     assert w.a11y.node(cap.child("name")) is .Some(_) && draws(w, "1,204 lines")
@@ -1994,7 +2001,7 @@ test "a line that does not read shows the start the presenter made of it, and ne
         row: .Some(ravine.presenter.RecordRow { seq: 9, time_ns: T0, shown: .Fact, query: .HostReached, outcome: .Some(.Failed) })
     }
     let words = ravine.workspace.Words.of(failed, 0)
-    assert words.kind == ravine.copy.KINDS_HOST_REACHED_LABEL && words.summary == "db.internal not reached"
+    assert words.kind == ravine.copy.KINDS_HOST_REACHED_LABEL && words.summary == "Did not reach db.internal"
 }
 
 test "Escape closes what hangs over the screen, whichever screen hung it" {
@@ -2523,10 +2530,10 @@ test "diff lens scopes carmine strictly at bad_seq on Since #N rows and inline g
     assert rail_marks(w, "write src/early.zig")[0].fill != bad
     assert rail_marks(w, "write src/break.zig")[0].fill == bad
     assert rail_marks(w, "write src/late.zig")[0].fill == bad
-    // Pre-damage gap (seq 40 -> "2 lines missing") is amber; post-damage gap (seq 55 -> "5 lines missing") is carmine!
-    assert rail_marks(w, "2 lines missing")[0].fill == amber
-    assert rail_marks(w, "5 lines missing")[0].fill == bad
-    // Excluded non-disk count gap ("4 lines missing") is NOT rendered!
+    // Pre-damage gap (seq 40 -> "2 lines missing from the record") is amber; post-damage gap (seq 55 -> "5 lines missing from the record") is carmine!
+    assert rail_marks(w, "2 lines missing from the record")[0].fill == amber
+    assert rail_marks(w, "5 lines missing from the record")[0].fill == bad
+    // Excluded non-disk count gap ("4 lines missing from the record") is NOT rendered!
     assert !draws(w, "4 lines missing")
     // Snapshot DiffRow draws no epistemic rail and never paints carmine.
     assert rail_marks(w, "src/app/server/routes.py").is_empty()
@@ -2771,7 +2778,7 @@ test "Pass 2A HIGH #2: Since.of does not leak lifetime file_gaps into Since #N" 
     assert draws(w, "≥ 1 file")
     let gap_rows: u64 = 0
     for ix in 0..w.slab.v.decl.len() {
-        if w.slab.v.decl.kind[ix] is .Button && spoken(w, ix) == "2 lines missing" { gap_rows += 1 }
+        if w.slab.v.decl.kind[ix] is .Button && spoken(w, ix) == "2 lines missing from the record" { gap_rows += 1 }
     }
     assert gap_rows == 1
 }
@@ -2855,12 +2862,14 @@ test "Pass 2A LOW #5: alerts_of prefers Projection over stale waiting_asks, insp
     show(mut nw, net_app)
     assert draws(nw, "Nothing picked") && !says(nw, "Boundary")
 
-    // 3. Index-only selections (selected_diff/selected_host == None) toggle off cleanly on a single click.
+    // 3. Index-only selections (`lens12`): plain click keeps selected, Command-click deselects!
     let idx_diff = App.at(.Dark, .Diff)
     idx_diff.told(.Select(.Some(ravine.state.LineSelection.at(0))))
     assert idx_diff.workspace.selected_diff is .None && idx_diff.state.rows[1].selected == .Some(ravine.state.LineSelection.at(0))
     let idw = open(idx_diff)
     press(mut idw, mut idx_diff, "src/app/server/routes.py")
+    assert idx_diff.state.rows[1].selected == .Some(ravine.state.LineSelection.at(0))
+    idx_diff.take(.Workspace(.GuardedPick { target: .DiffRow(0), clicked_ns: .None, cmd: true }))
     assert idx_diff.state.rows[1].selected is .None && idx_diff.workspace.selected_diff is .None
 
     let idx_net = App.at(.Dark, .Network)
@@ -2868,6 +2877,8 @@ test "Pass 2A LOW #5: alerts_of prefers Projection over stale waiting_asks, insp
     assert idx_net.workspace.selected_host is .None && idx_net.state.rows[2].selected == .Some(ravine.state.LineSelection.at(0))
     let inw = open(idx_net)
     press(mut inw, mut idx_net, "pypi.org")
+    assert idx_net.state.rows[2].selected == .Some(ravine.state.LineSelection.at(0))
+    idx_net.take(.Workspace(.GuardedPick { target: .HostRow(0), clicked_ns: .None, cmd: true }))
     assert idx_net.state.rows[2].selected is .None && idx_net.workspace.selected_host is .None
 }
 
@@ -3070,9 +3081,9 @@ test "HIGH #3, #4 & #5: parent-first fork grouping, Diff section header & RECORD
     }, 0)
     let dw = open(diff)
     assert draws(dw, "Disk at") && draws(dw, "Δ size")
-    let rows_id = node(["page", "body", "stage", "workspace", "lens", "rows", "Diff", "rows"])
-    let head_r = dw.rect_of(rows_id.child("since_head").child("heading")) ?? ui.Rect.zero()
-    let tag_r = dw.rect_of(rows_id.child("since_head").child("tag")) ?? ui.Rect.zero()
+    let since_head_id = node(["page", "body", "stage", "workspace", "lens", "rows", "Diff", "since_panel", "since_head"])
+    let head_r = dw.rect_of(since_head_id.child("heading")) ?? ui.Rect.zero()
+    let tag_r = dw.rect_of(since_head_id.child("tag")) ?? ui.Rect.zero()
     assert head_r.w > 0.0 && tag_r.w > 0.0 && (tag_r.x - head_r.right()) <= 16.0
     assert rail_marks(dw, "src/app/server/routes.py").is_empty()
 
@@ -3241,4 +3252,155 @@ test "explicit ravine.* AXIdentifiers emit on Overview and Workspace (Spine, Len
     }, 0)
     let bw = open(blank)
     assert has_ax_id(packed_ax_ids(bw), "ravine.workspace.blank") && draws(bw, "No lines yet")
+}
+
+priv struct TallTrafficFixture { app: App, cards: Vec<ravine.workspace.PanelCard> }
+
+priv fn draw_tall_traffic(f: TallTrafficFixture, mut v: ui.View<Msg>) {
+    let base_d = workspace_data(f.app)
+    let d = ravine.workspace.WorkspaceData { panel_cards: .Some(f.cards), ..base_d }
+    ravine.workspace.draw_workspace(mut v, f.app.state, d, f.app.look) { move e => .Workspace(e) }
+}
+
+test "Wave B1 lens5/lens6/lens17/ext3/shor1/dism16/spin1/spin2/spin23/ext12: Diff states, unread lenses, Extension Strip 260pt cap, workspace keys, Spine receipt ends, and More>Boundary" {
+    // 1. `lens5`: Diff distinguishes unread, <2 checkpoints, and actual empty comparison!
+    let d_unread = App.at(.Dark, .Diff)
+    d_unread.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false, value: .None }
+    let duw = open(d_unread)
+    assert draws(duw, "Reading the diff of #9 → #12") && !draws(duw, "No changes on disk")
+
+    let d_few = App.at(.Dark, .Diff)
+    d_few.hosts[0].projection.computers[0].last_checkpoint = .None
+    d_few.bench = ravine.workspace.Bench.of([
+        ravine.workspace.Stretch { computer: 1, name: "atlas", from_ns: T0, to_ns: T0 + 60 * MINUTE, checkpoints: [taken(1, 10)] }
+    ], .None)
+    d_few.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false, value: .Some(ravine.presenter.Diff { rows: [] }) }
+    let dfw = open(d_few)
+    assert draws(dfw, "Save two checkpoints") && !draws(dfw, "No changes on disk")
+
+    let d_empty = App.at(.Dark, .Diff)
+    d_empty.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, value: .Some(ravine.presenter.Diff { rows: [] }) }
+    assert draws(open(d_empty), "No changes on disk")
+
+    // 2. `lens6`: Network & Traffic never say "No hosts yet" / "No calls yet" when unread or disconnected!
+    for lens in [ravine.presenter.Lens.Network, .Traffic] {
+        let u = App.at(.Dark, lens)
+        u.totals = []
+        u.exchanges = []
+        u.window.answer.is_read = false
+        u.window.answer.code = 0
+        u.fleet.hosts[0].phase = .Disconnected
+        let uw = open(u)
+        assert !draws(uw, "No hosts yet") && !draws(uw, ravine.copy.PANELS_EMPTY) && draws(uw, "Ravine's engine is not running.")
+        u.fleet.hosts[0].name = .Some("build-box")
+        show(mut uw, u)
+        assert draws(uw, "Not connected to the server.")
+        u.fleet.hosts[0].phase = .Live
+        show(mut uw, u)
+        assert draws(uw, "Reading the record")
+    }
+
+    // 3. `lens17`: Empty Record with hidden reports offers "Show N reports"; filtered empty Record offers "Reset filters"!
+    let r_rep = App.at(.Dark, .Record)
+    r_rep.window = ravine.workspace.Window.of(0, 0, ravine.presenter.RecordRows {
+        rows: [], has_more: false, is_read: true, code: 0, held: 0, may_lack_lines: false
+        total_lines: 0, total_reports: 4, disk: ravine.presenter.DiskReading {}
+    }, 0)
+    let rw = open(r_rep)
+    assert says(rw, "Show 4 reports")
+    r_rep.told(.Filter(ravine.presenter.Filter { shown: .Fact, search: "nope" }))
+    show(mut rw, r_rep)
+    assert says(rw, "Reset filters")
+
+    // 4. `ext3`: Tall Extension card (30 rows) in live Traffic is capped at `PANEL_STRIP_MAX_H` (260 pt) with internal scroll!
+    let tall_tr = App.at(.Dark, .Traffic)
+    let tall_rows: Vec<Vec<str>> = [["item $i", "$i"] for i in 0..30u64]
+    let tall_card = ravine.workspace.PanelCard {
+        id: "big", extension: "claude-code", badge: "Claude Code", title: "Anthropic Activity"
+        widgets: [.List {
+            id: "l1"
+            columns: [ravine.workspace.PanelGridColumn { id: "a", label: "Event" }, ravine.workspace.PanelGridColumn { id: "b", label: "Count", right_align: true }]
+            rows: tall_rows, seen: 30, truncated: false, more_badge: ""
+        }]
+    }
+    let tw = ui.Scene.open<Msg>(1024, 1280.0, 800.0)
+    tw.prefer(.Instant)
+    let _ = tw.step_with(TallTrafficFixture { app: tall_tr, cards: [tall_card] }, mut ui.FakeShell {}, ui.OutlineText {}, draw_tall_traffic)
+    let strip_id = ui.key("workspace").child("lens").child("rows").child("Traffic").child("panels").child("panels_scroll")
+    let .Some(strip_rect) = tw.rect_of(strip_id) else { assert false; return }
+    assert strip_rect.h > 100.0 && strip_rect.h <= ravine.workspace.PANEL_STRIP_MAX_H + 1.0
+
+    // 5. `shor1`: Workspace-level `Left`/`Right`, `⌘C`, and `Enter` work even when NO row holds focus!
+    let sk = App.at(.Dark, .Record)
+    sk.told(.Span(.Receipt { from: 9, to: 12 }))
+    let skw = open(sk)
+    play(mut skw, mut sk, [.Focus { id: ui.Id.none() }, .Key { key: .Left }])
+    assert sk.state.span == .Receipt { from: 5, to: 9 }
+    // Re-select after span rewind, then verify `⌘C` and `Enter` work with focus cleared!
+    sk.told(.Select(.Some(ravine.state.LineSelection.at(1204))))
+    show(mut skw, sk)
+    play(mut skw, mut sk, [.Focus { id: ui.Id.none() }, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }])
+    assert sk.effects.any { e => e == ravine.state.Effect.CopyLine(ravine.state.LineSelection.at(1204)) }
+    play(mut skw, mut sk, [.Focus { id: ui.Id.none() }, .Key { key: .Enter }])
+    assert sk.state.shows_inspector()
+
+    // 6. `dism16`: More > Boundary (in a receipt span) closes the More popover AND opens Boundary dock!
+    let mb = App.at(.Dark, .Record)
+    mb.told(.Span(.Receipt { from: 9, to: 12 }))
+    mb.told(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
+    let mbw = open(mb)
+    press(mut mbw, mut mb, "Boundary")
+    assert mb.state.popover is .None && mb.state.dock == .Some(.Boundary)
+
+    // 7. `spin1` + `spin2` + `spin6` + `spin23` + `ext12`: Spine state words, receipt ends, remote SSH, and import warnings!
+    let paused_row = ravine.presenter.ComputerRow { state: .Paused, pause_cause: .Some(.DiskFull), ..row(2, "borealis", .Paused) }
+    let paused_m = ravine.spine.build_model(
+        sk.state, sk.fleet.hosts[0], paused_row, sk.bench.checkpoints,
+        [taken_of(9, 35, .Some(5)), taken_of(12, 55, .Some(9))], "atlas-base", [], .None, .On, "", "", sk.spine_draft,
+    )
+    assert paused_m.live_detail == "Paused: disk full"
+    // `spin2`: Receipt `{ from: 0, to: 12 }` resolves `parent_of` -> `#9 → #12` (NOT `"Up to #12"`), and `.PickStart(0)` is rejected!
+    let rec0 = App.at(.Dark, .Record)
+    rec0.told(.Span(.Receipt { from: 0, to: 12 }))
+    let rec0_m = ravine.spine.build_model(
+        rec0.state, rec0.fleet.hosts[0], rec0.hosts[0].projection.computers[0], rec0.bench.checkpoints,
+        [taken_of(9, 35, .Some(5)), taken_of(12, 55, .Some(9))], "atlas-base", [], .None, .On, "", "", rec0.spine_draft,
+    )
+    assert rec0_m.ends_label == "#9 → #12"
+    let rej = rec0.spine_draft.apply(
+        rec0.state, 0, .Some(HISTORY), rec0.hosts[0].projection.computers[0], rec0.fleet.hosts[0].computers,
+        [], rec0.bench.checkpoints, .None, .On, rec0_m, .PickStart(0),
+    )
+    assert !rej.msgs.any({ m => m is .Span(_) })
+    // `spin2` + `spin6`: receipt ends popover omits `"Start of record"` when parent exists, lists start checkpoints newest-first (#9 above #5), and hides unreachable ends (#9 when from=#9)!
+    rec0.spine_model = rec0_m
+    rec0.told(.Popover(.Some(.Menu(ravine.spine.MENU_ENDS))))
+    let epw = open(rec0)
+    assert !draws(epw, "Start of record")
+    let ep_scroll = ui.key("window").child("ends_popover").child("place").child("card").child("ends_scroll")
+    let .Some(r_from_9) = epw.rect_of(ep_scroll.child("from_cp").index(9)) else { assert false; return }
+    let .Some(r_from_5) = epw.rect_of(ep_scroll.child("from_cp").index(5)) else { assert false; return }
+    assert r_from_9.y < r_from_5.y
+    assert epw.rect_of(ep_scroll.child("to_cp").index(12)) is .Some(_) && epw.rect_of(ep_scroll.child("to_cp").index(9)) is .None
+
+    // `spin23`: remote SSH qualifies `<alias>.<server>` and titles `"SSH · <name>"`.
+    let rem_host = ravine.presenter.FleetHost { name: .Some("build-box"), ..sk.fleet.hosts[0].clone() }
+    let rem_ssh = ravine.presenter.SshInfo { ssh_alias: "api", user: "ravine", config_installed: true, ssh_command: "ssh api.build-box" }
+    let rem_m = ravine.spine.build_model(
+        sk.state, rem_host, row(1, "api", .Running), sk.bench.checkpoints, [], "", [], .Some(rem_ssh), .On, "/tmp/ravine.conf", "/tmp/data", sk.spine_draft,
+    )
+    assert rem_m.ssh_title == "SSH · api" && rem_m.ssh_alias_shown == "api.build-box" && rem_m.ssh_is_remote
+
+    // `ext12`: `.env` skipped / rewritten remotes are informational (NOT amber warning), while kept SSH remotes / retries ARE warnings!
+    let info_imp = ravine.presenter.ImportRow {
+        computer: 1, op: 1, state: .Ended
+        event: r#"{"computer":1,"op":1,"spec":{"source":"proj","dest":"proj"},"outcome":{"kind":"done"},"summary":{"files":10,"bytes":4096,"skipped_env":2,"remotes_rewritten":1,"ssh_remotes":1,"attempts":1}}"#
+    }
+    let imp_rep = ravine.spine.parse_import_row(info_imp)
+    assert !imp_rep.is_failure && !imp_rep.has_warnings && !imp_rep.left_chips.is_empty()
+    let warn_imp = ravine.presenter.ImportRow {
+        computer: 1, op: 2, state: .Ended
+        event: r#"{"computer":1,"op":2,"spec":{"source":"proj","dest":"proj"},"outcome":{"kind":"done"},"summary":{"files":10,"bytes":4096,"ssh_remotes":2,"remotes_rewritten":1,"attempts":1}}"#
+    }
+    assert ravine.spine.parse_import_row(warn_imp).has_warnings
 }

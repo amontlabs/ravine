@@ -206,9 +206,10 @@ priv fn history_event(
 }
 
 priv fn rec_line(seq: u64, minute_off: i64, shown: ravine.presenter.Shown, query: ravine.presenter.RecordKind, rest: str) -> ravine.presenter.RecordLine {
-    let is_refused = rest.contains("denied")
+    let is_refused = rest.contains("\"denied\":true") || rest.contains("\"outcome\":\"refused\"")
+    let is_word = match shown { .Report => "report", _ => "fact" }
     ravine.presenter.RecordLine {
-        seq, raw: "{\"v\":1,\"seq\":$seq,\"is\":\"fact\",$rest}"
+        seq, raw: "{\"v\":1,\"seq\":$seq,\"is\":\"$is_word\",$rest}"
         row: .Some(ravine.presenter.RecordRow {
             seq, time_ns: T0 + minute_off * MINUTE, shown, query
             outcome: if is_refused { .Some(.Refused) } else { .None }
@@ -216,27 +217,34 @@ priv fn rec_line(seq: u64, minute_off: i64, shown: ravine.presenter.Shown, query
     }
 }
 
+/// Engine-shaped record lines matching `engine/src/record/` and `probes/variants.blood` (`side`+`fact`,
+/// separate `reply` status line, `file_change` with `size`, `process` exec report, `gap`, `disk_gap`,
+/// `host_reached`, and `computer_checkpoint` control row).
 priv fn sample_record_lines() -> Vec<ravine.presenter.RecordLine> {
     [
-        rec_line(146, 58, .Fact, .ModelCall, "\"kind\":\"model_call\",\"model\":\"claude-opus-4-6\",\"status\":200,\"ms\":1420,\"bytes_out\":18240,\"bytes_in\":6420,\"conversation\":\"c1\",\"request\":14"),
-        rec_line(145, 57, .Fact, .ToolCall, "\"kind\":\"tool_call\",\"tool\":\"bash\",\"command\":\"pytest -q tests/test_auth.py --maxfail=1\",\"ms\":840,\"conversation\":\"c1\",\"request\":14"),
-        rec_line(144, 56, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/app/server/routes.py\",\"bytes_out\":4820"),
-        rec_line(143, 55, .Report, .Report, "\"kind\":\"report\",\"text\":\"Updated OAuth token verification and added unit tests\""),
-        rec_line(142, 54, .Gap, .Gap, "\"kind\":\"gap\",\"missing\":3"),
-        rec_line(141, 52, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"api.github.com\",\"bytes_out\":1240,\"bytes_in\":9820"),
+        rec_line(146, 58, .Fact, .ModelCall, "\"kind\":\"model_call\",\"id\":14,\"request\":1,\"side\":\"reply\",\"host\":\"api.anthropic.com\",\"fact\":\"tokens.output=640\""),
+        rec_line(145, 58, .Fact, .ModelCall, "\"kind\":\"model_call\",\"id\":14,\"request\":1,\"side\":\"reply\",\"host\":\"api.anthropic.com\",\"fact\":\"tokens.input=5120\""),
+        rec_line(144, 57, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/app/server/routes.py\",\"size\":4820"),
+        rec_line(143, 57, .Fact, .ToolCall, "\"kind\":\"tool_call\",\"id\":14,\"request\":1,\"side\":\"reply\",\"fact\":\"tool_call index=0 runs=program kind=tool_use id=toolu_01 name=\\\"bash\\\"\""),
+        rec_line(142, 56, .Fact, .Control, "\"kind\":\"reply\",\"id\":14,\"request\":1,\"status\":200,\"coding\":\"identity\",\"body\":\"length\",\"host\":\"api.anthropic.com\""),
+        rec_line(141, 56, .Fact, .ModelCall, "\"kind\":\"model_call\",\"id\":14,\"request\":1,\"side\":\"request\",\"host\":\"api.anthropic.com\",\"fact\":\"model_asked=\\\"claude-opus-4-6\\\"\""),
+        rec_line(140, 55, .Report, .Report, "\"kind\":\"process\",\"op\":\"exec\",\"pid\":912,\"argv\":[\"pytest\",\"-q\",\"tests/test_auth.py\",\"--maxfail=1\"]"),
+        rec_line(139, 54, .Gap, .Gap, "\"kind\":\"gap\",\"dropped\":3"),
+        rec_line(138, 52, .Fact, .HostReached, "\"kind\":\"host_reached\",\"id\":15,\"host\":\"api.github.com\",\"way\":\"closed\",\"bytes_out\":1240,\"bytes_in\":9820"),
         ravine.presenter.RecordLine {
-            seq: 140, sub: 1, unreadable: .Some("the line is not one JSON object")
+            seq: 137, sub: 1, unreadable: .Some("the line is not one JSON object")
             text: .Some("\\x80\\xff malformed record bytes"), text_more: 12
-            spoken: .Some("malformed record bytes"), raw: "{\"v\":1,\"seq\":140,\u{1}\u{2}"
+            spoken: .Some("malformed record bytes"), raw: "{\"v\":1,\"seq\":137,\u{1}\u{2}"
         },
-        rec_line(139, 49, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"telemetry.example.com\",\"denied\":true"),
-        rec_line(138, 46, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/app/auth/oauth.py\",\"bytes_out\":3210"),
-        rec_line(137, 43, .Fact, .ModelCall, "\"kind\":\"model_call\",\"model\":\"claude-opus-4-6\",\"status\":200,\"ms\":1180,\"bytes_out\":12400,\"bytes_in\":4980,\"conversation\":\"c1\",\"request\":13"),
-        rec_line(136, 40, .Fact, .ToolCall, "\"kind\":\"tool_call\",\"tool\":\"read\",\"path\":\"src/app/auth/oauth.py\",\"ms\":45,\"conversation\":\"c1\",\"request\":13"),
-        rec_line(135, 36, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"api.anthropic.com\",\"bytes_out\":19800,\"bytes_in\":11200"),
-        rec_line(134, 33, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"pypi.org\",\"bytes_out\":920,\"bytes_in\":2048000"),
-        rec_line(133, 30, .Fact, .HostReached, "\"kind\":\"host_reached\",\"host\":\"registry.npmjs.org\",\"bytes_out\":640,\"bytes_in\":412000"),
-        rec_line(132, 26, .Fact, .ModelCall, "\"kind\":\"model_call\",\"model\":\"claude-sonnet-4-6\",\"status\":200,\"ms\":920,\"bytes_out\":8420,\"bytes_in\":3120,\"conversation\":\"c1\",\"request\":12"),
+        rec_line(136, 49, .Fact, .HostReached, "\"kind\":\"host_reached\",\"id\":16,\"host\":\"telemetry.example.com\",\"outcome\":\"refused\",\"rule\":\"unlisted\",\"denied\":true"),
+        rec_line(135, 48, .Fact, .Control, "\"kind\":\"computer_checkpoint\",\"checkpoint\":3,\"trigger\":\"asked\",\"label\":\"tests\",\"by\":\"you\""),
+        rec_line(134, 46, .Fact, .FileChange, "\"kind\":\"file_change\",\"op\":\"write\",\"path\":\"src/app/auth/oauth.py\",\"size\":3210"),
+        rec_line(133, 43, .Fact, .ModelCall, "\"kind\":\"model_call\",\"id\":13,\"request\":1,\"side\":\"reply\",\"host\":\"api.anthropic.com\",\"fact\":\"tokens.output=410\""),
+        rec_line(132, 43, .Fact, .Control, "\"kind\":\"reply\",\"id\":13,\"request\":1,\"status\":200,\"coding\":\"identity\",\"body\":\"length\",\"host\":\"api.anthropic.com\""),
+        rec_line(131, 42, .Fact, .ModelCall, "\"kind\":\"model_call\",\"id\":13,\"request\":1,\"side\":\"request\",\"host\":\"api.anthropic.com\",\"fact\":\"model_asked=\\\"claude-sonnet-4-6\\\"\""),
+        rec_line(130, 36, .Fact, .HostReached, "\"kind\":\"host_reached\",\"id\":14,\"host\":\"api.anthropic.com\",\"way\":\"closed\",\"bytes_out\":19800,\"bytes_in\":11200"),
+        rec_line(129, 33, .Fact, .HostReached, "\"kind\":\"host_reached\",\"id\":12,\"host\":\"pypi.org\",\"way\":\"closed\",\"bytes_out\":920,\"bytes_in\":2048000"),
+        rec_line(128, 30, .Fact, .HostReached, "\"kind\":\"host_reached\",\"id\":11,\"host\":\"registry.npmjs.org\",\"way\":\"closed\",\"bytes_out\":640,\"bytes_in\":412000"),
     ]
 }
 
@@ -510,7 +518,7 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
     ]
     h_app.totals = ravine.workspace.host_totals_at(h_app.window.answer.rows, 0)
     h_app.exchanges = ravine.workspace.exchanges_at(h_app.window.answer.rows, h_app.window.words, 0)
-    h_app.conversations = ravine.workspace.traffic_conversations(h_app.exchanges, "api")
+    h_app.conversations = ravine.workspace.traffic_conversations(h_app.exchanges, "api", [])
     h_app.panels = [
         ravine.workspace.Panel { title: "Spend today", value: "$$1.84" },
         ravine.workspace.Panel { title: "Tokens", value: "48.2K" },

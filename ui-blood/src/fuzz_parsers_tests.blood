@@ -94,13 +94,13 @@ priv fn try_decode_all_wire(raw: [u8], which: u64) -> u64 {
     ok
 }
 
-/// Generates multibyte UTF-8 text biased to cross the 400-byte `SUMMARY_MAX` boundary with 1/2/3/4-byte scalars.
+/// Generates multibyte UTF-8 text biased to cross the 600-char `SUMMARY_MAX` boundary with 1/2/3/4-byte scalars.
 priv fn draw_multibyte_text(mut t: std.Tape) -> str {
     let chunks: [str; 8] = ["a", "Z", " ", "é", "Ω", "中", "🚀", "👨‍👩‍👧"]
     let target = match t.pick(4) {
         0 => t.uint_span(0u64, 32u64)
-        1 => t.uint_span(390u64, 420u64) // right across SUMMARY_MAX (400 bytes)!
-        2 => t.uint_span(400u64, 520u64)
+        1 => t.uint_span(590u64, 620u64) // right across SUMMARY_MAX (600 chars)!
+        2 => t.uint_span(600u64, 720u64)
         _ => t.uint_span(0u64, 120u64)
     }
     let out = ""
@@ -406,11 +406,13 @@ test "Exp 5B: fuzz Words.of UTF-8 SUMMARY_MAX slicing and Inspected.of on arbitr
         seq: 1, row, text: if t.bool() { .Some(text.clone()) } else { .None }, raw: raw_str.clone()
     }
     let w = ravine.workspace.Words.of(line, t.int_span(-43200i64, 43200i64))
-    assert w.summary.len() <= 400u64
-    // Confirm valid UTF-8 scalar iteration over sliced summary.
+    // Confirm valid UTF-8 scalar iteration over clipped summary (`SUMMARY_MAX = 600` chars + optional `"…"`, `lens40`)
+    // and zero unescaped BiDi/invisible/control scalars (`lens28`).
     let chars: u64 = 0
     for _ in w.summary.chars() { chars += 1 }
+    assert chars <= 601u64
     assert chars <= w.summary.len()
+    assert !ravine.workspace.has_unsafe_shown(w.summary)
 
     let insp = ravine.workspace.Inspected.of(ravine.presenter.InspectedLine {
         seq: 1, row, text: line.text.clone(), raw: raw_str
@@ -858,20 +860,22 @@ priv fn DiffRenderHarness.new(move dc: DiffCase) -> (DiffRenderHarness, u64, boo
         .Some(ravine.presenter.Diff { gaps: fgaps, rows: dc.diff_rows })
     } else { .None }
 
-    let since_rows: u64 = if dc.is_live && since is .Some(sn) {
-        let m: u64 = 0
-        for f in sn.files { if ravine.workspace.contains_ci(f.path, dc.search) { m += 1 } }
-        1u64 + m + (if m == 0u64 { 1u64 } else { 0u64 })
-    } else { 0u64 }
-    let gap_rows: u64 = if !diff_gaps.is_empty() { diff_gaps.len() } else if diff_val is .Some(d) { d.gaps.len() } else { 0u64 }
+    let has_since_panel = dc.is_live && since is .Some(_)
+    let gap_rows: u64 = diff_gaps.len() + (if diff_val is .Some(d) { d.gaps.len() } else { 0u64 })
     let file_rows: u64 = if diff_val is .Some(d) {
         let c: u64 = 0
         for r in d.rows { if ravine.workspace.contains_ci(r.path, dc.search) { c += 1 } }
         c
     } else { 0u64 }
-    let has_disk_head = diff_val is .Some(_) && (gap_rows > 0u64 || file_rows > 0u64)
-    let expect_total = since_rows + (if has_disk_head { 1u64 } else { 0u64 }) + gap_rows + file_rows
-    let expect_separator = dc.is_live && since is .Some(_) && has_disk_head
+    let has_disk_head = diff_val is .Some(_) && (gap_rows > 0u64 || file_rows > 0u64 || has_since_panel)
+    let expect_total: u64 = if diff_val is .Some(_) {
+        if gap_rows == 0u64 && file_rows == 0u64 {
+            if has_since_panel { 2u64 } else { 0u64 }
+        } else {
+            1u64 + gap_rows + file_rows
+        }
+    } else { 0u64 }
+    let expect_separator = has_since_panel
 
     let empty_rows = ravine.presenter.RecordRows {
         rows: [], has_more: false, is_read: true, code: 0, held: 0
@@ -938,27 +942,18 @@ priv fn verify_diff_scene(move dc: DiffCase) -> str {
     let theme: ui.tokens.Theme = if h.look.appearance.is_dark() { .Dark } else { .Light }
     ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, theme, mut fb)
 
-    let list_id = ui.key("workspace").child("lens").child("rows").child("Diff").child("rows")
+    let diff_root = ui.key("workspace").child("lens").child("rows").child("Diff")
+    let list_id = diff_root.child("body").child("rows")
     let disk_head_id = list_id.child("disk_head")
     let has_disk_head = w.rect_of(disk_head_id) is .Some(_)
     if has_disk_head != expect_disk_head {
         return "disk_head presence mismatch: got=$has_disk_head want=$expect_disk_head"
     }
 
-    // Check Diff separator hairline inside `disk_head`: present iff `has_since && disk_head`!
-    if w.rect_of(disk_head_id) is .Some(hr) {
-        let saw_hairline = false
-        for q in fb.quads {
-            let r = std.simd.f32x4.to_array(q.rect)
-            let (qx, qy, qw, qh) = (r[0], r[1], r[2], r[3])
-            if (qy - hr.y).abs() < 0.5 && (qh - 1.0).abs() < 0.2 && qw >= hr.w - 2.0 && qx >= hr.x - 1.0 {
-                let c = diff_quad_color(q)
-                if diff_color_close(c, h.look.palette.line) { saw_hairline = true }
-            }
-        }
-        if saw_hairline != expect_sep {
-            return "disk_head hairline separator mismatch: got=$saw_hairline want=$expect_sep"
-        }
+    // Check dedicated Live `since_panel` + `since_rule` separator above `"body"` (`lens23`).
+    let has_since_rule = w.rect_of(diff_root.child("since_panel").child("since_rule")) is .Some(_)
+    if has_since_rule != expect_sep {
+        return "since_panel rule separator mismatch: got=$has_since_rule want=$expect_sep"
     }
 
     // Check total rendered list height / child count matches `expect_total`.
@@ -988,7 +983,7 @@ priv fn verify_diff_scene(move dc: DiffCase) -> str {
         return "matched snapshot diff rows mismatch: got=$matched_files want=$expect_files"
     }
     if expect_total == 0u64 {
-        let none_id = ui.key("workspace").child("lens").child("rows").child("Diff").child("none")
+        let none_id = diff_root.child("body").child("none")
         if w.rect_of(none_id) is .None { return "missing empty placeholder when total==0" }
     }
 

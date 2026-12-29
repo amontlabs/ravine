@@ -272,7 +272,8 @@ priv fn verify_rendered_row_err(
     // `encode_gpu` leaves `fb.text` empty on the zero-copy fast path and indexes `w.slab.v.decl.bytes` directly.
     let text_bytes: [u8] = if fb.text.len() > 0 { fb.text.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let words = h.window.words[0]
-    if !words.summary.is_empty() {
+    let expected_run: view str = if !words.row_text.is_empty() { words.row_text } else { words.summary }
+    if !expected_run.is_empty() {
         let saw_summary = false
         for run in fb.runs {
             if run.size_milli == 0u16 { continue }
@@ -284,7 +285,7 @@ priv fn verify_rendered_row_err(
             let len = run.byte_len.to_u64()
             if off + len > text_bytes.len() { continue }
             let txt = std.text.from_utf8_lossy(text_bytes[off..off + len])
-            if txt == words.summary {
+            if txt == expected_run {
                 saw_summary = true
                 let is_upright_fact_style = run.face == h.look.mono_face && rgba_matches_color(run.rgba, h.look.palette.ink)
                 match expected_rail {
@@ -294,7 +295,7 @@ priv fn verify_rendered_row_err(
                 }
             }
         }
-        if !saw_summary { return "missing summary run '${words.summary}'" }
+        if !saw_summary { return "missing summary run '$expected_run'" }
     }
 
     // Verify Unreadable NEVER leaks `line.raw` into Words, Inspected, or ANY rendered text run on screen.

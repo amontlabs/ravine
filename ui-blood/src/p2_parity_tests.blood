@@ -630,7 +630,7 @@ test "P2 Traffic lens renders Summary/Table/List cards, Conversations, Request/R
         make_line(41, T_DAY1 + 41_000_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","call":"req-1","tool":"bash","side":"reply","exit_code":0,"target":"zig test","duration_ms":320}"#)
         make_line(42, T_DAY1 + 42_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","call":"req-1","conversation":"Refactor","model":"claude-3-7","model_answered":"claude-3-7-sonnet","side":"reply","status":200,"tokens_in":1800,"tokens_out":620,"duration_ms":1400}"#)
     ]
-    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0, [])
     assert exs.len() == 2 && convs.len() == 2
     let req1 = exs.find { e => e.call == "req-1" }
     let .Some(ex1) = req1 else { assert false; return }
@@ -804,7 +804,7 @@ test "P2 Inspector copyable & Copied 1.2s feedback, cross-lens jumps, shortcuts,
         value: .Some(ravine.presenter.Diff { rows: [ravine.presenter.DiffRow { path: "src/main.zig", kind: .Changed }] })
     }
     h.hosts = ravine.lens_reads.prepare_network([hr.clone()], 0)
-    let (exs, convs) = ravine.lens_reads.prepare_traffic([mc], "atlas", 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic([mc], "atlas", 0, [])
     h.exchanges = exs
     h.conversations = convs
 
@@ -923,7 +923,7 @@ test "P2 Responsive live resize, 4-appearance strict layout & contrast lint, and
         rows: [ravine.presenter.DiffRow { path: "src/server/handlers/auth.zig", kind: .Changed, size_before: .Some(1000), size_after: .Some(1420) }]
     }
     let hosts = ravine.lens_reads.prepare_network(lines, 0)
-    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0, [])
     let dlines = ravine.lens_reads.prepare_diff_lines(lines, 0)
     let card = ravine.workspace.PanelCard.of(
         ravine.presenter.PanelView {
@@ -1056,7 +1056,7 @@ test "P2 non-ASCII UTF-8 tool field parsing, Traffic connection keying, single t
         make_line(106, T_DAY1 + 6_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":20,"request":1,"conversation":"C2","provider":"openai","model":"gpt-4.1","side":"request","bytes_out":400}"#)
         make_line(107, T_DAY1 + 7_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":20,"request":1,"conversation":"C2","model":"gpt-4.1","side":"reply","status":200,"tokens_in":500,"tokens_out":100,"duration_ms":400}"#)
     ]
-    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0, [])
     assert exs.len() == 2 && convs.len() == 2
     // Sorted newest-first: seq 107 (conn 20) before seq 105 (conn 10)
     assert exs[0].seq == 107 && exs[1].seq == 105
@@ -1070,7 +1070,7 @@ test "P2 non-ASCII UTF-8 tool field parsing, Traffic connection keying, single t
     // Cross-fork exchanges with identical seq on different computers have distinct row_key
     let f1 = make_line(50, T_DAY1 + 10_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"model":"claude","side":"reply","status":200}"#, .Some(1))
     let f2 = make_line(50, T_DAY1 + 20_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"model":"claude","side":"reply","status":200}"#, .Some(2))
-    let (fexs, _) = ravine.lens_reads.prepare_traffic([f1, f2], "atlas", 0)
+    let (fexs, _) = ravine.lens_reads.prepare_traffic([f1, f2], "atlas", 0, [])
     assert fexs.len() == 2 && fexs[0].row_key != fexs[1].row_key
 }
 
@@ -1083,7 +1083,7 @@ test "P2 Filter and copyable focus prevent Up/Down row stepping and Left/Right s
         make_line(229, T_DAY1 + 29_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"conversation":"Long","provider":"anthropic","model":"claude-3-7","side":"request","bytes_out":1000}"#)
         make_line(228, T_DAY1 + 28_000_000_000, .Fact, .FileChange, raw_fc("src/main.zig"))
     ]
-    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(lines, "atlas", 0, [])
     let win = ravine.workspace.Window.of(0, lines.len(), make_rows(move lines), 0)
     let h = P2Harness.base(.Dark, win)
     h.size = ui.Size { w: 1280.0, h: 640.0 }
@@ -1186,7 +1186,7 @@ test "P2 Filter and copyable focus prevent Up/Down row stepping and Left/Right s
         row_key: ravine.workspace.scoped_row_key(.Some(1), 235)
     }
     h.exchanges = [reply_ex]
-    h.conversations = ravine.workspace.traffic_conversations(h.exchanges, "atlas")
+    h.conversations = ravine.workspace.traffic_conversations(h.exchanges, "atlas", [])
     redraw(mut w, h, mut shell)
     play_p2(mut w, mut h, mut shell, [.Key { key: .Down, mods: ui.Mods {} }])
     assert h.s.rows[3].selected == .Some(ravine.state.LineSelection.at(235))
@@ -1288,7 +1288,7 @@ test "P2 folding never folds ModelCall/Control or mixed outcomes, preserves open
         make_line(24, T_DAY1 + 24_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"reached"}"#)
         make_line(23, T_DAY1 + 23_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"refused"}"#)
         make_line(22, T_DAY1 + 22_000_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"a.io","outcome":"reached"}"#)
-        // Mixed file write vs delete -> NOT folded together
+        // Mixed file write vs delete in the same folder -> FOLDED together with op breakdown (`lens26`)!
         make_line(21, T_DAY1 + 21_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/a.zig"}"#)
         make_line(20, T_DAY1 + 20_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"delete","path":"src/b.zig"}"#)
         make_line(19, T_DAY1 + 19_000_000_000, .Fact, .FileChange, r#"{"kind":"file_change","is":"fact","op":"write","path":"src/c.zig"}"#)
@@ -1303,9 +1303,10 @@ test "P2 folding never folds ModelCall/Control or mixed outcomes, preserves open
         }
     ]
     let win = ravine.workspace.Window.of(0, lines.len(), make_rows(lines.clone(), false, 3), 0)
-    // 12 standalone + 1 folded report run + 1 unreadable = 14 entries
-    assert win.entries.len() == 14
-    assert win.entries[12] is .Folded(rep_run) && rep_run.is_report && rep_run.anchor_seq == 16
+    // 9 standalone + 1 folded file_change run (write+delete in src/) + 1 folded report run + 1 unreadable = 12 entries
+    assert win.entries.len() == 12
+    assert win.entries[9] is .Folded(fc_run) && !fc_run.is_report && fc_run.summary.contains("2 write") && fc_run.summary.contains("1 delete")
+    assert win.entries[10] is .Folded(rep_run) && rep_run.is_report && rep_run.anchor_seq == 16
 
     let h = P2Harness.base(.Dark, win)
     let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
@@ -1316,19 +1317,21 @@ test "P2 folding never folds ModelCall/Control or mixed outcomes, preserves open
 
     // Selecting interior member (seq 17) shows FoldedRun report inspector with unverified note & italic style
     let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(17))))
-    assert h.screen.selected_folded_index(h.s, h.window) == .Some(12)
+    assert h.screen.selected_folded_index(h.s, h.window) == .Some(10)
     let (w, _) = step_scene(h)
     assert scene_has_text(w, "Nobody checked it")
     assert scene_lint_findings(w, h.look) == ""
 
-    // Clicking the collapsed run while interior member (17) is selected deselects in 1 click!
+    // Plain click keeps selected (`lens12`); Command-click deselects in 1 click!
     let anchor16 = ravine.workspace.FoldAnchor { computer: .Some(1), seq: 16 }
     let _ = h.apply_event(.GuardedPick { target: .FoldedRun { anchor: anchor16, newest_seq: 18 }, clicked_ns: .None })
+    assert h.s.rows[0].selected is .Some(_)
+    let _ = h.apply_event(.GuardedPick { target: .FoldedRun { anchor: anchor16, newest_seq: 18 }, clicked_ns: .None, cmd: true })
     assert h.s.rows[0].selected is .None
 
     // Expand run [18,17,16], then arrive new line 31 AND load older report line 15 -> stays open AND collapses in 1 ToggleFold!
     let _ = h.apply_event(.ToggleFold(anchor16))
-    assert h.screen.active_entries(h.window).len() == 16
+    assert h.screen.active_entries(h.window).len() == 14
     let extended_lines: Vec<ravine.presenter.RecordLine> = [
         make_line(31, T_DAY1 + 31_000_000_000, .Fact, .FileChange, raw_fc("src/new.zig"))
     ]
@@ -1385,10 +1388,14 @@ test "P2 Network uncounted bytes & cross-fork TLS dedup, Diff exact path & disk-
     assert !scene_has_text(w, "No recorded line for this path.")
     assert !scene_has_text(w, ravine.copy.INSPECTOR_DIFF_GAP_CAVEAT)
 
-    // Fallback JSON for special path characters is valid escaped JSON
+    // `spin3`: Diff NEVER synthesizes fake JSON or shows RAW LINE buttons when no stored record line exists!
     let (raw_txt, _) = ravine.workspace.raw_pane_content(h.s, h.data())
-    assert raw_txt.contains("\\\"\\\\line\\n.txt")
-    assert (try std.json.decode<std.json.Value>(raw_txt)).ok() is .Some(_)
+    assert raw_txt == "" && !ravine.inspector.has_stored_raw(h.s, h.data())
+    assert !scene_has_text(w, "Show JSON") && !scene_has_text(w, "Copy JSON")
+    // When a real stored `file_change` line matches, `pretty_json` escapes special characters cleanly.
+    let pretty = ravine.workspace.pretty_json("{\"kind\":\"file_change\",\"path\":\"weird\\\"\\\\line\\n.txt\"}")
+    assert pretty.contains("\\\"\\\\line\\n.txt")
+    assert (try std.json.decode<std.json.Value>(pretty)).ok() is .Some(_)
 
     // Enabling diff_has_gap triggers the Diff gap caveat
     h.diff_has_gap = true
@@ -1457,9 +1464,11 @@ test "P2 settle clears scroll holds, offer_window is monotonic, ListScroll handl
     w.input_with(mut h, .Down { x: rx, y: ry }, draw_p2, on_p2)
     w.input_with(mut h, .Up { x: rx, y: ry }, draw_p2, on_p2)
     assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(10))
-    // Click again to deselect
+    // Plain second click keeps selected (`lens12`); Command-click deselects!
     w.input_with(mut h, .Down { x: rx, y: ry }, draw_p2, on_p2)
     w.input_with(mut h, .Up { x: rx, y: ry }, draw_p2, on_p2)
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(10))
+    let _ = h.apply_event(.GuardedPick { target: .RecordLine { seq: 10, sub: 0 }, clicked_ns: .None, cmd: true })
     assert h.s.rows[0].selected is .None
 
     // Streaming Arrived at top arms LensStanding unsettled cleanly (even after idle seconds!)
@@ -1640,7 +1649,7 @@ test "P2 H1 Inspector native v.scroll reaches the bottom of 2,000-char wrapped R
         t_lines.push(make_line(300 + i, T_DAY1 + (1 + i).to_i64() * 1_000_000_000, .Fact, .ToolCall, "{\"kind\":\"tool_call\",\"is\":\"fact\",\"conversation\":\"Deep\",\"request\":1,\"side\":\"request\",\"tool\":\"step_$i\"}"))
     }
     t_lines.push(make_line(320, T_DAY1 + 20_000_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","conversation":"Deep","request":1,"model":"claude-3-7","side":"reply","status":200,"tokens_in":1200,"tokens_out":400,"duration_ms":900}"#))
-    let (exs, convs) = ravine.lens_reads.prepare_traffic(t_lines, "atlas", 0)
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(t_lines, "atlas", 0, [])
     let win2 = ravine.workspace.Window.of(0, t_lines.len(), make_rows(move t_lines), 0)
     let h2 = P2Harness.base(.Dark, win2)
     h2.size = ui.Size { w: 1280.0, h: 480.0 }
@@ -1653,8 +1662,8 @@ test "P2 H1 Inspector native v.scroll reaches the bottom of 2,000-char wrapped R
 
     let (w2, shell2) = step_scene(h2)
     let .Some(fr2) = w2.rect_of(facts_id) else { assert false; return }
-    // `draw_links` renders up to LINKS_SHOWN (8) items from `window.words` -> last rendered link is seq 307 (index 7 of t_lines)!
-    let last_same_id = facts_id.child("same").index(307).child("pick")
+    // `draw_links` now lists up to LINKS_SHOWN (60, `spin30`) items keyed by `scoped_row_key` -> last rendered link is seq 320!
+    let last_same_id = facts_id.child("same").index(ravine.workspace.scoped_row_key(.Some(1), 320)).child("pick")
     let .Some(before_same) = w2.rect_of(last_same_id) else { assert false; return }
     assert before_same.y >= fr2.bottom()
     w2.input_with(mut h2, .Wheel { x: fr2.x + 40.0, y: fr2.y + 40.0, dy: 8000.0 }, draw_p2, on_p2)
@@ -1682,7 +1691,7 @@ test "P2 H2/M1/M2/M4 O(N) 2,000-line Traffic with count_open marks, cross-comput
     }
     let elapsed_ms: i64 = provide { std.sys.Clock.Live } {
         let t0 = std.sys.Clock.wall().ns
-        let (b_exs, b_convs) = ravine.lens_reads.prepare_traffic(bench_lines, "atlas", 0)
+        let (b_exs, b_convs) = ravine.lens_reads.prepare_traffic(bench_lines, "atlas", 0, [])
         let t1 = std.sys.Clock.wall().ns
         // All 999 requests paired cleanly across count c1 & c2 under the same helper-42 process!
         assert b_exs.len() == 999 && b_convs.len() == 1
@@ -1697,7 +1706,7 @@ test "P2 H2/M1/M2/M4 O(N) 2,000-line Traffic with count_open marks, cross-comput
         make_line(3, T_DAY1 + 3_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":5,"request":1,"count":{"id":"c1"},"provider":"anthropic","model":"claude-3-7","side":"request"}"#)
         make_line(4, T_DAY1 + 4_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":5,"request":1,"count":{"id":"c2"},"model":"claude-3-7","side":"reply","status":200}"#)
     ]
-    let (sc_exs, _) = ravine.lens_reads.prepare_traffic(split_count, "atlas", 0)
+    let (sc_exs, _) = ravine.lens_reads.prepare_traffic(split_count, "atlas", 0, [])
     assert sc_exs.len() == 1 && sc_exs[0].req_seq == .Some(3) && sc_exs[0].rep_seq == .Some(4)
     assert (ravine.lens_reads.KIND_TRAFFIC & ravine.lens_reads.KIND_CONTROL) != 0
 
@@ -1706,7 +1715,7 @@ test "P2 H2/M1/M2/M4 O(N) 2,000-line Traffic with count_open marks, cross-comput
         make_line(10, T_DAY1 + 10_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"provider":"anthropic","model":"claude-3-7","side":"reply","status":200}"#)
         make_line(11, T_DAY1 + 11_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":2,"request":1,"provider":"openai","model":"gpt-4.1","side":"reply","status":200}"#)
     ]
-    let (_, mixed_convs) = ravine.lens_reads.prepare_traffic(mixed_lines, "atlas", 0)
+    let (_, mixed_convs) = ravine.lens_reads.prepare_traffic(mixed_lines, "atlas", 0, [])
     assert mixed_convs.len() == 1
     assert mixed_convs[0].provider.is_empty() && mixed_convs[0].model_asked.is_empty()
     assert !mixed_convs[0].header.contains("anthropic") && !mixed_convs[0].header.contains("openai")
@@ -1718,7 +1727,7 @@ test "P2 H2/M1/M2/M4 O(N) 2,000-line Traffic with count_open marks, cross-comput
         make_line(50, T_DAY1 + 10_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":1,"request":1,"conversation":"Parent","provider":"anthropic","model":"claude-3-7","side":"reply","status":200}"#, .Some(1))
         make_line(1_000_000, T_DAY1 + 30_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":2,"request":1,"conversation":"HighSeq","provider":"anthropic","model":"claude-3-7","side":"reply","status":200}"#, .None)
     ]
-    let (c_exs, c_convs) = ravine.lens_reads.prepare_traffic(cross_lines, "atlas", 0)
+    let (c_exs, c_convs) = ravine.lens_reads.prepare_traffic(cross_lines, "atlas", 0, [])
     let c_win = ravine.workspace.Window.of(0, cross_lines.len(), make_rows(move cross_lines), 0)
     let ch = P2Harness.base(.Dark, c_win)
     ch.exchanges = c_exs
@@ -1813,4 +1822,176 @@ test "Fix 6: top_anchor skips Day headers without off-by-N jump and entry_index_
         return
     }
     assert new_idx == 3 && new_idx.saturating_sub(anc_idx) == 1
+}
+
+// ===========================================================================
+// Wave B1 Parity Tests: CRITICAL (lens0, lens2, lens5), HIGHs & Key MEDIUMs
+// ===========================================================================
+
+test "Wave B1 lens0/lens1/lens2/lens24: real engine side+fact rows, controlText, reply status join, and unknown-size diff deltas" {
+    // 1. `lens0`: real engine model_call / tool_call (`side` + `fact`) and inside reports (`process`/`file`/`connection`/`program_account`).
+    let m_req = make_line(10, T_DAY1 + 10_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":12,"request":1,"side":"request","host":"api.anthropic.com","fact":"model_asked=\"claude-sonnet-4\""}"#)
+    let m_rep_status = make_line(11, T_DAY1 + 11_000_000, .Fact, .Control, r#"{"kind":"reply","is":"fact","id":12,"request":1,"status":200,"coding":"identity","body":"length","host":"api.anthropic.com"}"#)
+    let m_ws_101 = make_line(12, T_DAY1 + 12_000_000, .Fact, .Control, r#"{"kind":"reply","is":"fact","id":99,"request":1,"status":101,"host":"api.openai.com"}"#)
+    let m_ws_req = make_line(13, T_DAY1 + 13_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":99,"request":1,"side":"request","host":"api.openai.com","fact":"model_asked=\"gpt-5\""}"#)
+    let m_tin = make_line(14, T_DAY1 + 14_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":12,"request":1,"side":"reply","fact":"tokens.input=5120"}"#)
+    let m_tout = make_line(15, T_DAY1 + 15_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":12,"request":1,"side":"reply","fact":"tokens.output=320"}"#)
+    let m_stop = make_line(16, T_DAY1 + 16_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":12,"request":1,"side":"reply","fact":"stop=\"end_turn\""}"#)
+    let m_unread = make_line(17, T_DAY1 + 17_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":12,"request":1,"side":"request","not_read":true}"#)
+    let t_client = make_line(18, T_DAY1 + 18_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","id":12,"request":1,"side":"reply","fact":"tool_call index=0 runs=client name=\"bash\""}"#)
+    let t_prov = make_line(19, T_DAY1 + 19_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","id":12,"request":1,"side":"reply","fact":"tool_call index=1 runs=provider name=\"web_search\""}"#)
+    let t_decl = make_line(20, T_DAY1 + 20_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","id":12,"request":1,"side":"request","fact":"tool_declared index=0 runs=client name=\"bash\""}"#)
+    let r_exec = make_line(21, T_DAY1 + 21_000_000, .Report, .Report, r#"{"kind":"process","is":"report","op":"exec","pid":912,"argv":["pytest","-q"]}"#)
+    let r_exit = make_line(22, T_DAY1 + 22_000_000, .Report, .Report, r#"{"kind":"process","is":"report","op":"exit","pid":912,"exit_code":1}"#)
+    let r_file = make_line(23, T_DAY1 + 23_000_000, .Report, .Report, r#"{"kind":"file","is":"report","op":"rename","old_name":"a.txt","name":"b.txt"}"#)
+    let r_conn = make_line(24, T_DAY1 + 24_000_000, .Report, .Report, r#"{"kind":"connection","is":"report","op":"connect","dst":"1.2.3.4","dport":443}"#)
+
+    assert ravine.workspace.Words.of(m_req, 0).summary == "asks for claude-sonnet-4"
+    assert ravine.workspace.Words.of(m_tin, 0).summary == "5120 input tokens"
+    assert ravine.workspace.Words.of(m_tout, 0).summary == "320 output tokens"
+    assert ravine.workspace.Words.of(m_stop, 0).summary == "stop: end_turn"
+    assert ravine.workspace.Words.of(m_unread, 0).summary == "not read: Ravine could not read this request"
+    assert ravine.workspace.Words.of(t_client, 0).summary == "calls bash"
+    assert ravine.workspace.Words.of(t_prov, 0).summary == "the provider runs web_search"
+    assert ravine.workspace.Words.of(t_decl, 0).summary == "offers bash"
+    assert ravine.workspace.Words.of(r_exec, 0).summary == "ran pytest -q"
+    assert ravine.workspace.Words.of(r_exit, 0).summary == "process 912 ended with 1"
+    assert ravine.workspace.Words.of(r_file, 0).summary == "rename a.txt → b.txt"
+    assert ravine.workspace.Words.of(r_conn, 0).summary == "connected to 1.2.3.4:443"
+
+    // 2. `lens1`: control rows render checkpoint numbers, failed outcomes, network mode, pause cause, and actor tail.
+    let c_cp = make_line(30, T_DAY1 + 30_000_000, .Fact, .Control, r#"{"kind":"computer_checkpoint","is":"fact","checkpoint":3,"label":"tests","by":"you"}"#)
+    let c_fail = make_line(31, T_DAY1 + 31_000_000, .Fact, .Control, r#"{"kind":"operation_finished","is":"fact","op":1,"outcome":{"kind":"failed","data":"driver_failed"}}"#)
+    let c_mode = make_line(32, T_DAY1 + 32_000_000, .Fact, .Control, r#"{"kind":"network_mode","is":"fact","mode":"limited","by":"you"}"#)
+    let c_pause = make_line(33, T_DAY1 + 33_000_000, .Fact, .Control, r#"{"kind":"computer_state","is":"fact","state":"paused","pause_cause":"disk_full"}"#)
+    let w_cp = ravine.workspace.Words.of(c_cp, 0)
+    let w_fail = ravine.workspace.Words.of(c_fail, 0)
+    let w_mode = ravine.workspace.Words.of(c_mode, 0)
+    let w_pause = ravine.workspace.Words.of(c_pause, 0)
+    assert w_cp.summary.contains("Checkpoint #3") && w_cp.summary.contains("tests") && w_cp.tail == " · by you"
+    assert w_fail.summary.contains("Operation #1 failed") && w_fail.summary.contains("driver failed") && w_fail.is_alert
+    assert w_mode.summary.contains("limited") && w_mode.tail == " · by you"
+    assert w_pause.summary.contains("Paused") && w_pause.summary.contains("disk full")
+
+    // 3. `lens2`: separate `kind:"reply"` status 200 joins into Exchange; HTTP 101 upgrade is skipped.
+    let traffic_lines: Vec<ravine.presenter.RecordLine> = [m_stop, m_tout, m_tin, t_prov, t_client, t_decl, m_unread, m_rep_status, m_req, m_ws_req, m_ws_101]
+    let (exs, convs) = ravine.lens_reads.prepare_traffic(traffic_lines, "atlas", 0, [])
+    assert exs.len() == 2 && convs.len() == 1
+    let .Some(ans) = exs.find({ e => e.model == "claude-sonnet-4" }) else { assert false; return }
+    assert ans.status == "200" && ans.reply_text == "reply 200"
+    assert ans.provider == "api.anthropic.com" && ans.tokens_in == .Some(5120) && ans.tokens_out == .Some(320)
+    assert ans.tools == 2 && !ans.unread.is_empty()
+    let .Some(ws_only) = exs.find({ e => e.model == "gpt-5" }) else { assert false; return }
+    assert ws_only.status == "" && ws_only.reply_text == "no reply line"
+
+    // 4. `lens24`: changed file with unknown `size_before` or removed file with unknown `size_before` shows `"–"`.
+    assert ravine.workspace.diff_delta_words(ravine.presenter.DiffRow { path: "a", kind: .Changed, size_before: .None, size_after: .Some(4800) }) == "–"
+    assert ravine.workspace.diff_delta_words(ravine.presenter.DiffRow { path: "b", kind: .Removed, size_before: .None, size_after: .None }) == "–"
+    assert ravine.workspace.diff_delta_words(ravine.presenter.DiffRow { path: "c", kind: .Changed, size_before: .Some(1000), size_after: .Some(1000) }) == "0 B"
+    assert ravine.workspace.diff_delta_words(ravine.presenter.DiffRow { path: "d", kind: .Added, size_before: .None, size_after: .Some(4800) }) == "+4.8 KB"
+}
+
+test "Wave B1 lens3/lens4/lens28/lens-M0/spin-M0/ext2/ext19: partial totals, cut vs gap, BiDi escaping, live folding, SAME REQUEST isolation, and extension cards" {
+    // 1. `lens3`: `has_more`/partial marks Network totals and Traffic conversations with `≥`, never `"≥ 0 B"`.
+    let hr_line = make_line(1, T_DAY1 + 1_000_000, .Fact, .HostReached, r#"{"kind":"host_reached","is":"fact","host":"api.github.com","bytes_out":1200,"bytes_in":0}"#)
+    let net_partial = ravine.lens_reads.prepare_network([hr_line], 0, true)
+    assert net_partial.len() == 1 && net_partial[0].may_lack_lines
+    assert ravine.workspace.network_bytes_text(true, 1200, 0) == "≥ 1.2 KB"
+    assert ravine.workspace.network_bytes_text(true, 0, 0) == "0 B"
+    let mc_line = make_line(2, T_DAY1 + 2_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":5,"request":1,"side":"request","fact":"model_asked=\"claude-sonnet-4\""}"#)
+    let (p_exs, p_convs) = ravine.lens_reads.prepare_traffic([mc_line], "atlas", 0, [], .Partial)
+    assert p_exs.len() == 1 && p_exs[0].may_lack_lines
+    assert p_convs.len() == 1 && p_convs[0].header.contains("≥ 1 request") && p_convs[0].header.contains("PARTIAL")
+
+    // 2. `lens4`: trimmed/evicted (`may_lack_lines: true`, no gap lines) sets `is_cut = true` & `has_gap = false` — NO amber "Lines missing" banner!
+    let clean_lines = [make_line(10 - i, T_DAY1 + (10 - i).to_i64() * 1_000_000, .Fact, .FileChange, raw_fc("src/f$i.zig")) for i in 0..5u64]
+    let cut_rows = ravine.presenter.RecordRows {
+        rows: clean_lines, has_more: false, is_read: true, code: 0, held: 5, may_lack_lines: true
+        total_lines: 12_000, total_reports: 0, disk: ravine.presenter.DiskReading {}
+    }
+    let cut_win = ravine.workspace.Window.of(0, 5, cut_rows, 0)
+    assert !cut_win.has_gap && cut_win.is_cut && cut_win.unreadable_count == 0 && cut_win.may_lack_lines()
+    let cut_h = P2Harness.base(.Dark, cut_win)
+    let (cut_w, _) = step_scene(cut_h)
+    assert !scene_has_text(cut_w, "Lines missing") && scene_has_text(cut_w, "Older lines are past what the app holds.")
+
+    // 3. `lens28` + `ext-M3`: BiDi RLO (`U+202E`), zero-width invisibles, and BEL/ESC are escaped everywhere.
+    let bidi_fc = make_line(50, T_DAY1 + 50_000_000, .Fact, .FileChange, "{\"kind\":\"file_change\",\"is\":\"fact\",\"op\":\"write\",\"path\":\"src/invoice_\u{202e}gpj.exe\"}")
+    let bidi_w = ravine.workspace.Words.of(bidi_fc, 0)
+    assert bidi_w.summary.contains("\\u{202e}") && !ravine.workspace.has_unsafe_shown(bidi_w.summary)
+    let bidi_card = ravine.workspace.PanelCard.of(ravine.presenter.PanelView {
+        id: "p", title: "Spend \u{202e}fake", counted: 1
+        widgets: [ravine.presenter.PanelWidget {
+            kind: "summary", id: .Some("s")
+            items: [
+                ravine.presenter.PanelItem { id: .Some("a"), label: "Cost", value: std.json.Value.Number(std.json.Number { text: "12345.0000" }) }
+                ravine.presenter.PanelItem { id: .Some("b"), label: "Ok", value: std.json.Value.Bool(true) }
+                ravine.presenter.PanelItem { id: .Some("c"), label: "None", value: std.json.Value.Null }
+                ravine.presenter.PanelItem { id: .Some("d"), label: "Name", value: std.json.Value.Str("pay\u{200b}load\u{0007}") }
+            ]
+        }]
+    }, "ext", "Ext")
+    assert bidi_card.title.contains("\\u{202e}") && !ravine.workspace.has_unsafe_shown(bidi_card.title)
+    if bidi_card.widgets[0] is .Summary { items, .. } {
+        // `ext19`: thin-space integer grouping + trailing `.0000` trimmed + bool `"yes"` + null `"—"` + escaped string!
+        assert items[0].value == "12\u{2009}345" && items[1].value == "yes" && items[2].value == "—"
+        assert items[3].value.contains("\\u{200b}") && items[3].value.contains("\\x07")
+    } else { assert false }
+
+    // 4. `lens-M0`: live Record with 40 reports + 3 invisible checkpoint marks (`count = held = 44 > rows.len() = 41`, `has_more = false`) STILL FOLDS!
+    let build_rows: Vec<ravine.presenter.RecordLine> = [make_line(200, T_DAY1 + 200_000_000, .Fact, .FileChange, raw_fc("dist/app.js"))]
+    for n in 0..40u64 {
+        build_rows.push(make_line(199 - n, T_DAY1 + (199 - n).to_i64() * 1_000_000, .Report, .Report, r#"{"kind":"process","is":"report","op":"exec","argv":["cc","x.c"]}"#))
+    }
+    let fold_rr = ravine.presenter.RecordRows {
+        rows: build_rows, has_more: false, is_read: true, code: 0, held: 44, may_lack_lines: false
+        total_lines: 44, total_reports: 40, disk: ravine.presenter.DiskReading {}
+    }
+    let fold_win = ravine.workspace.Window.of(0, 44, fold_rr, 0)
+    assert !fold_win.is_paged() && fold_win.entries.len() == 2
+    assert fold_win.entries[1] is .Folded(rr) && rr.is_report && rr.members.len() == 40
+
+    // 5. `spin-M0`: 4 calls on distinct connection IDs (`id: 11..14`) all with `request: 1` NEVER collide in SAME REQUEST!
+    let conn_lines: Vec<ravine.presenter.RecordLine> = [
+        make_line(148, T_DAY1 + 48_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":14,"request":1,"side":"request","fact":"model_asked=\"claude-opus\""}"#)
+        make_line(146, T_DAY1 + 46_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":13,"request":1,"side":"request","fact":"model_asked=\"gpt-5\""}"#)
+        make_line(145, T_DAY1 + 45_000_000, .Fact, .ToolCall, r#"{"kind":"tool_call","is":"fact","id":12,"request":1,"side":"reply","fact":"tool_call index=0 runs=client name=\"bash\""}"#)
+        make_line(144, T_DAY1 + 44_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":12,"request":1,"side":"request","fact":"model_asked=\"claude-sonnet\""}"#)
+        make_line(143, T_DAY1 + 43_000_000, .Fact, .ModelCall, r#"{"kind":"model_call","is":"fact","id":11,"request":1,"side":"request","fact":"model_asked=\"claude-haiku\""}"#)
+    ]
+    let conn_win = ravine.workspace.Window.of(0, 5, make_rows(conn_lines.clone()), 0)
+    assert conn_win.words[2].call_key == conn_win.words[3].call_key
+    assert conn_win.words[0].call_key != conn_win.words[3].call_key
+    assert conn_win.words[1].call_key != conn_win.words[3].call_key
+    assert conn_win.words[4].call_key != conn_win.words[3].call_key
+    let ch = P2Harness.base(.Dark, conn_win)
+    ch.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(conn_lines[3], ""), 0))
+    let _ = ravine.state.reduce(mut ch.s, .ToggleInspector)
+    let _ = ravine.state.reduce(mut ch.s, .Select(.Some(ravine.state.LineSelection.at(144))))
+    let (cw, _) = step_scene(ch)
+    let same_root = ravine.workspace.inspector_facts_id(ui.Id.root()).child("same")
+    assert cw.rect_of(same_root.index(ravine.workspace.scoped_row_key(.Some(1), 144))) is .Some(_)
+    assert cw.rect_of(same_root.index(ravine.workspace.scoped_row_key(.Some(1), 145))) is .Some(_)
+    assert cw.rect_of(same_root.index(ravine.workspace.scoped_row_key(.Some(1), 148))) is .None
+    assert cw.rect_of(same_root.index(ravine.workspace.scoped_row_key(.Some(1), 146))) is .None
+    assert cw.rect_of(same_root.index(ravine.workspace.scoped_row_key(.Some(1), 143))) is .None
+
+    // 6. `ext2`: `enabled_traffic_panel_refs` returns ONLY panels of extensions enabled on `computer`.
+    let plist = ravine.presenter.PanelList { panels: [
+        ravine.presenter.PanelRow { extension: "claude-code", panel: "spend", screen: .Some(.Traffic) }
+        ravine.presenter.PanelRow { extension: "openai-codex", panel: "usage", screen: .Some(.Traffic) }
+        ravine.presenter.PanelRow { extension: "disabled-ext", panel: "x", screen: .Some(.Traffic) }
+        ravine.presenter.PanelRow { extension: "claude-code", panel: "refused_p", screen: .Some(.Traffic), refused: .Some("bad") }
+    ] }
+    let proj = ravine.presenter.Projection {
+        history: "h", seq: 1
+        computers: [], secrets: [], attachments: [], links: [], ports: [], operations: [], ask_lines: []
+        extensions: [
+            ravine.presenter.ExtensionRow { computer: 1, id: "claude-code", enabled: true }
+            ravine.presenter.ExtensionRow { computer: 2, id: "openai-codex", enabled: true }
+            ravine.presenter.ExtensionRow { computer: 1, id: "disabled-ext", enabled: false }
+        ]
+    }
+    let refs = ravine.lens_reads.enabled_traffic_panel_refs(plist, 1, .Some(proj), .None)
+    assert refs.len() == 1 && refs[0].extension == "claude-code" && refs[0].panel == "spend"
 }
