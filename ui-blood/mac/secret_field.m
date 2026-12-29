@@ -7,10 +7,14 @@
 #define __STDC_WANT_LIB_EXT1__ 1
 #include "ravine_mac.h"
 #include <limits.h>
+#include <stdatomic.h>
 #include <string.h>
 
 @interface RavineSecretField : NSSecureTextField
 @end
+
+// The field that has the keyboard, never followed: only whether there is one is asked, and from any thread.
+static _Atomic(const void *) g_typed_in;
 
 // Overwrites the characters of `text` where Core Foundation keeps them. A string short enough to be held
 // in its own pointer has no place to overwrite, and goes with the pointer. A constant of the program is in
@@ -54,6 +58,11 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
     self.stringValue = @"";
 }
 
+- (void)letsKeyboardGo {
+    const void *here = (__bridge const void *)self;
+    atomic_compare_exchange_strong(&g_typed_in, &here, NULL);
+}
+
 - (void)stopWatching {
     for (NSNotificationName name in @[NSWindowWillCloseNotification, NSApplicationWillHideNotification]) {
         [NSNotificationCenter.defaultCenter removeObserver:self name:name object:nil];
@@ -62,6 +71,7 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
 
 // A window that closes and an app that hides keep their views where they are, and tell them nothing.
 - (void)viewWillMoveToWindow:(NSWindow *)window {
+    [self letsKeyboardGo];
     [self stopWatching];
     if (window) {
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
@@ -78,7 +88,10 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
     [self wipe];
 }
 
-- (void)dealloc { [self stopWatching]; }
+- (void)dealloc {
+    [self letsKeyboardGo];
+    [self stopWatching];
+}
 
 - (void)viewDidHide {
     [super viewDidHide];
@@ -100,6 +113,7 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
 
 - (BOOL)becomeFirstResponder {
     if (![super becomeFirstResponder]) return NO;
+    atomic_store(&g_typed_in, (__bridge const void *)self);
     [self harden];
     rv_push(RAVINE_MAC_SECRET_FOCUS, 1);
     return YES;
@@ -116,6 +130,7 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
     NSUInteger length = editor.textStorage.length;
     [super textDidEndEditing:note];
     wipe_editor(editor, length);
+    [self letsKeyboardGo];
     rv_push(RAVINE_MAC_SECRET_FOCUS, 0);
 }
 
@@ -197,6 +212,22 @@ static NSString *sanitize_secret_value(NSString *value, BOOL *rejected, BOOL *cr
 @end
 
 static RavineSecretField *field_of(uint64_t host) { return rv_overlay(host, RavineSecretField.class); }
+
+bool rv_secret_field_is_mounted(void) { return rv_is_mounted(RavineSecretField.class); }
+
+// The main thread also looks at who has the keyboard in each window, so that a field whose notice was missed is
+// still found.
+bool rv_secret_field_is_focused(void) {
+    if (atomic_load(&g_typed_in)) return true;
+    if (!NSThread.isMainThread) return false;
+    for (NSWindow *window in NSApp.windows) {
+        NSResponder *typing = window.firstResponder;
+        NSView *view = [typing isKindOfClass:NSView.class] ? (NSView *)typing : nil;
+        while (view && ![view isKindOfClass:RavineSecretField.class]) view = view.superview;
+        if (view) return true;
+    }
+    return false;
+}
 
 void ravine_mac_secret_show(uint64_t host, float x, float y, float w, float h, bool dark) {
     @autoreleasepool {

@@ -1233,6 +1233,7 @@ static void test_sigusr1_dump(void) {
         if (OFF_MODES[i][0]) setenv("RAVINE_TRACE", OFF_MODES[i], 1);
         else unsetenv("RAVINE_TRACE");
         setenv("RAVINE_TRACE_FILE", untouched, 1);
+        rv_trace_reset_for_test();
 
         int kept = dup(STDERR_FILENO);
         int efd = open(errors_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -1250,6 +1251,7 @@ static void test_sigusr1_dump(void) {
     /* Enabled dump writes 0600 JSONL with no secret bytes! */
     setenv("RAVINE_TRACE", "full", 1);
     setenv("RAVINE_TRACE_FILE", trace_file, 1);
+    rv_trace_reset_for_test();
     ravine_linux_configure_main_window(1);
     ravine_linux_set_window_geometry(1, true, 10, 20, 800, 600);
     ravine_linux_set_appearance(RAVINE_LINUX_LOOK_DARK);
@@ -1322,6 +1324,7 @@ static void test_sigusr1_dump(void) {
         rv_linux_sleep_ms(1050);
         setenv("RAVINE_TRACE", "full", 1);
         setenv("RAVINE_TRACE_FILE", bad_paths[i], 1);
+        rv_trace_reset_for_test();
         int kept = dup(STDERR_FILENO);
         int efd = open(errors_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
         dup2(efd, STDERR_FILENO);
@@ -1343,6 +1346,7 @@ static void test_sigusr1_dump(void) {
     rv_linux_sleep_ms(1050);
     unsetenv("RAVINE_TRACE_FILE");
     setenv("RAVINE_TRACE", "input, focus", 1);
+    rv_trace_reset_for_test();
     int kept = dup(STDERR_FILENO);
     int efd = open(errors_file, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     dup2(efd, STDERR_FILENO);
@@ -1355,6 +1359,7 @@ static void test_sigusr1_dump(void) {
     /* Broken stderr pipe with SIGPIPE == SIG_DFL must not terminate the process! */
     rv_linux_sleep_ms(1050);
     setenv("RAVINE_TRACE", "debug", 1);
+    rv_trace_reset_for_test();
     int p[2] = { -1, -1 };
     CHECK(rv_linux_pipe_cloexec(p) == 0);
     close(p[0]);
@@ -1369,6 +1374,849 @@ static void test_sigusr1_dump(void) {
 
     unsetenv("RAVINE_TRACE");
     unsetenv("RAVINE_TRACE_FILE");
+    rv_trace_reset_for_test();
+    rm_rf(dir);
+}
+
+/* --------------------------------------------------------------------------
+ * The flight recorder
+ * -------------------------------------------------------------------------- */
+
+/* Past the value of strict JSON that `p` begins with, or NULL when there is none. */
+static const char *json_end(const char *p) {
+    if (*p == '"') {
+        for (p++; *p && *p != '"'; p++) {
+            if ((unsigned char)*p < 0x20) return NULL;
+            if (*p != '\\') continue;
+            p++;
+            if (*p == 'u') {
+                for (int i = 0; i < 4; i++) {
+                    if (!isxdigit((unsigned char)*++p)) return NULL;
+                }
+            } else if (!*p || !strchr("\"\\/bfnrt", *p)) {
+                return NULL;
+            }
+        }
+        return *p ? p + 1 : NULL;
+    }
+    if (*p == '{' || *p == '[') {
+        char close = *p == '{' ? '}' : ']';
+        p += 1 + strspn(p + 1, " \t\r\n");
+        if (*p == close) return p + 1;
+        for (;;) {
+            if (close == '}') {
+                p = *p == '"' ? json_end(p) : NULL;
+                if (!p) return NULL;
+                p += strspn(p, " \t\r\n");
+                if (*p++ != ':') return NULL;
+                p += strspn(p, " \t\r\n");
+            }
+            p = json_end(p);
+            if (!p) return NULL;
+            p += strspn(p, " \t\r\n");
+            if (*p == close) return p + 1;
+            if (*p++ != ',') return NULL;
+            p += strspn(p, " \t\r\n");
+        }
+    }
+    static const char *const words[] = { "true", "false", "null" };
+    for (size_t i = 0; i < 3; i++) {
+        if (strncmp(p, words[i], strlen(words[i])) == 0) return p + strlen(words[i]);
+    }
+    if (*p == '-') p++;
+    if (!isdigit((unsigned char)*p)) return NULL;
+    p += *p == '0' ? 1 : strspn(p, "0123456789");
+    if (*p == '.') {
+        if (!isdigit((unsigned char)*++p)) return NULL;
+        p += strspn(p, "0123456789");
+    }
+    if (*p == 'e' || *p == 'E') {
+        p++;
+        if (*p == '+' || *p == '-') p++;
+        if (!isdigit((unsigned char)*p)) return NULL;
+        p += strspn(p, "0123456789");
+    }
+    return p;
+}
+
+/* Whether `line` is one object of JSON and nothing after it. */
+static bool is_object(const char *line) {
+    const char *end = line && *line == '{' ? json_end(line) : NULL;
+    return end && !*end;
+}
+
+/* The text of what is at `path` in a line, for free(): "trace.seq" is a member of a member, "ring.0" the first of a
+ * list, "ring.#" how many it has. NULL when there is none. */
+static char *json_at(const char *json, const char *path) {
+    const char *at = json;
+    while (at && *path) {
+        size_t size = strcspn(path, ".");
+        bool list = *at == '[';
+        if (*at != '{' && !list) return NULL;
+        const char *p = at + 1 + strspn(at + 1, " \t\r\n"), *found = NULL;
+        size_t count = 0, wanted = (size_t)strtoul(path, NULL, 10);
+        while (*p != '}' && *p != ']') {
+            bool named = false;
+            if (!list) {
+                const char *key = p + 1;
+                p = json_end(p);
+                if (!p) return NULL;
+                named = (size_t)(p - 1 - key) == size && strncmp(key, path, size) == 0;
+                p += strspn(p, " \t\r\n");
+                p += 1 + strspn(p + 1, " \t\r\n");
+            }
+            if (named || (list && path[0] != '#' && count == wanted)) found = p;
+            count++;
+            p = json_end(p);
+            if (!p) return NULL;
+            p += strspn(p, " \t\r\n,");
+        }
+        if (list && path[0] == '#') {
+            char number[24];
+            snprintf(number, sizeof number, "%zu", count);
+            return strdup(number);
+        }
+        at = found;
+        path += size + (path[size] == '.');
+    }
+    const char *end = at ? json_end(at) : NULL;
+    return end ? strndup(at, (size_t)(end - at)) : NULL;
+}
+
+static bool says(const char *json, const char *path, const char *want) {
+    char *got = json ? json_at(json, path) : NULL;
+    bool same = got ? strcmp(got, want) == 0 : false;
+    if (!same) fprintf(stderr, "  %s is %.200s\n", path, got ? got : "(none)");
+    free(got);
+    return same;
+}
+
+static bool says_nothing_of(const char *json, const char *path) {
+    char *got = json_at(json, path);
+    free(got);
+    return got == NULL;
+}
+
+/* The line numbered `which` of a file, the last when that is negative, for free(). NULL when it has none. */
+static char *line_of(const char *file, int which) {
+    char *text = read_entire_file(file, NULL);
+    if (!text) return NULL;
+    int count = (int)count_lines(file);
+    if (which < 0) which = count - 1;
+    char *line = text;
+    for (int i = 0; i < which && line; i++) line = strchr(line, '\n') ? strchr(line, '\n') + 1 : NULL;
+    char *end = line && which >= 0 ? strchr(line, '\n') : NULL;
+    char *copy = end ? strndup(line, (size_t)(end - line)) : NULL;
+    free(text);
+    return copy;
+}
+
+/* The numbers of the events in a file, each a line of its own. Answers how many there are. */
+static size_t seqs_in(const char *file, uint64_t *seqs, size_t cap) {
+    char *text = read_entire_file(file, NULL);
+    if (!text) return 0;
+    size_t count = 0;
+    for (char *line = text, *end; (end = strchr(line, '\n')) != NULL; line = end + 1) {
+        *end = 0;
+        CHECK(is_object(line));
+        char *seq = is_object(line) ? json_at(line, "seq") : NULL;
+        if (count < cap) seqs[count] = seq ? strtoull(seq, NULL, 10) : 0;
+        free(seq);
+        count++;
+    }
+    free(text);
+    return count;
+}
+
+/* Whether a file holds the events `first` to `last` and no other, in their order. */
+static bool runs(const char *file, uint64_t first, uint64_t last) {
+    static uint64_t seqs[1024];
+    size_t count = seqs_in(file, seqs, 1024);
+    bool all = count == last - first + 1 && count <= 1024;
+    for (size_t i = 0; all && i < count; i++) all = seqs[i] == first + i;
+    if (!all) fprintf(stderr, "  %zu events, from %llu\n", count, count ? (unsigned long long)seqs[0] : 0ull);
+    return all;
+}
+
+static void set_or_unset(const char *name, const char *value) {
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+}
+
+/* Has the recorder read its variables again, unset where NULL. */
+static void trace_with(const char *mode, const char *file) {
+    set_or_unset("RAVINE_TRACE", mode);
+    set_or_unset("RAVINE_TRACE_FILE", file);
+    rv_trace_reset_for_test();
+}
+
+static void trace_off(void) {
+    unsetenv("RAVINE_TRACE_RING");
+    unsetenv("RAVINE_TRACE_MAX_EVENTS");
+    unsetenv("RAVINE_TRACE_MAX_BYTES");
+    trace_with(NULL, NULL);
+}
+
+static void say(uint32_t kind, const char *json) {
+    ravine_linux_trace_event(kind, (const uint8_t *)json, strlen(json));
+}
+
+static void hold(const char *json, uint32_t natives) {
+    ravine_linux_trace_state((const uint8_t *)json, strlen(json), natives);
+}
+
+/* A dump of now, for free(). */
+static char *dumped_to(const char *file) {
+    size_t before = count_lines(file);
+    CHECK(rv_trace_dump_req("r-1", "test") && count_lines(file) == before + 1);
+    char *line = line_of(file, -1);
+    CHECK(is_object(line));
+    return line;
+}
+
+static bool dump_says(const char *file, const char *path, const char *want) {
+    char *line = dumped_to(file);
+    bool same = says(line, path, want);
+    free(line);
+    return same;
+}
+
+/* From here on standard error goes to `file`, until heard() has it back. */
+static int listen_to(const char *file) {
+    fflush(stderr);
+    int kept = dup(STDERR_FILENO), here = open(file, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+    dup2(here, STDERR_FILENO);
+    close(here);
+    return kept;
+}
+
+static void heard(int kept) {
+    dup2(kept, STDERR_FILENO);
+    close(kept);
+}
+
+/* `text` with `len` times `fill` between its two halves. */
+static char *stuffed(const char *before, char fill, size_t len, const char *after) {
+    size_t head = strlen(before), tail = strlen(after);
+    char *all = malloc(head + len + tail + 1);
+    memcpy(all, before, head);
+    memset(all + head, fill, len);
+    memcpy(all + head + len, after, tail + 1);
+    return all;
+}
+
+static void test_trace_mask(void) {
+    CHECK(RAVINE_LINUX_TRACE_INPUT == 1 && RAVINE_LINUX_TRACE_FOCUS == 2 && RAVINE_LINUX_TRACE_PANEL == 4 && RAVINE_LINUX_TRACE_STORE == 8);
+    CHECK(RAVINE_LINUX_TRACE_HOT == 16 && RAVINE_LINUX_TRACE_INVARIANTS == 32 && RAVINE_LINUX_TRACE_DUMP == 64);
+    char *longer = stuffed("", 'i', 400, "");
+    const struct { const char *mode; uint32_t kinds; } modes[] = {
+        { NULL, 0 }, { "", 0 }, { " ", 0 }, { "0", 0 }, { "off", 0 }, { "false", 0 }, { "no", 0 }, { "disabled", 0 }, { ",", 0 }, { "verbose", 0 },
+        { "inputs", 0 }, { "input,verbose", 0 }, { "full,input", 0 }, { "off,input", 0 }, { "input focus", 0 }, { longer, 0 },
+        { "debug", 63 }, { "1", 63 }, { "on", 63 }, { "true", 63 }, { "yes", 63 }, { "full", 63 }, { "all", 63 }, { " DEBUG\n", 63 },
+        { "input", 1 }, { "hittest", 1 }, { "focus", 2 }, { "panel", 4 }, { "store", 8 }, { "hot", 16 }, { "invariants", 32 },
+        { "input,focus", 3 }, { " Store , hot ,", 24 }, { "input,all", 63 }, { "hittest,input", 1 },
+    };
+    for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
+        trace_with(modes[i].mode, NULL);
+        uint32_t got = ravine_linux_trace_mask();
+        if (got != modes[i].kinds) fprintf(stderr, "  RAVINE_TRACE=%s is %u\n", modes[i].mode ? modes[i].mode : "(unset)", got);
+        CHECK(got == modes[i].kinds && ravine_host_trace_mask() == got);
+    }
+    free(longer);
+    /* It is read once: the app has one answer from its start to its end. */
+    trace_with(NULL, NULL);
+    CHECK(ravine_linux_trace_mask() == 0);
+    setenv("RAVINE_TRACE", "full", 1);
+    CHECK(ravine_linux_trace_mask() == 0);
+
+    char dir[PATH_MAX], file[PATH_MAX], stream[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace-mask"));
+    snprintf(file, sizeof file, "%s/t.jsonl", dir);
+    snprintf(stream, sizeof stream, "%s/t.events.jsonl", dir);
+    trace_with("off", file);
+    say(63 | RAVINE_LINUX_TRACE_DUMP, "{\"event\":\"x\"}");
+    hold("{}", 3);
+    CHECK(!rv_trace_dump_req("a", "b") && access(file, F_OK) != 0 && access(stream, F_OK) != 0);
+
+    /* How many events a dump has, and what is no number. */
+    static const struct { const char *ring, *kept; } rings[] = {
+        { "3", "3" }, { "0", "1" }, { "none", "1" }, { " 7 ", "7" }, { "9999999", "70" }, { "-5", "64" }, { "1e3", "64" }, { "3,4", "64" }, { "", "64" },
+    };
+    for (size_t i = 0; i < sizeof rings / sizeof *rings; i++) {
+        setenv("RAVINE_TRACE_RING", rings[i].ring, 1);
+        trace_with("full", file);
+        for (int k = 0; k < 70; k++) say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"x\"}");
+        char *dump = dumped_to(file), last[32];
+        snprintf(last, sizeof last, "ring.%d.seq", atoi(rings[i].kept) - 1);
+        CHECK(says(dump, "ring.#", rings[i].kept) && says(dump, last, "70"));
+        free(dump);
+    }
+
+    /* A dump is never longer than 128 KiB: it has the newest events that fit. */
+    setenv("RAVINE_TRACE_RING", "99999", 1);
+    trace_with("full", file);
+    char *event = stuffed("{\"event\":\"", 'e', 950, "\"}");
+    for (int i = 0; i < 4200; i++) say(RAVINE_LINUX_TRACE_HOT, event);
+    char *state = stuffed("{\"s\":\"", 's', 16384 - 8, "\"}");
+    hold(state, 0);
+    char *dump = dumped_to(file);
+    size_t size = dump ? strlen(dump) + 1 : 0;
+    char *count = dump ? json_at(dump, "ring.#") : NULL, last[32];
+    CHECK(size <= 128 << 10 && size > (128 << 10) - 1200 && count && atoi(count) > 100);
+    snprintf(last, sizeof last, "ring.%d.seq", count ? atoi(count) - 1 : 0);
+    CHECK(says(dump, last, "4200"));
+    char *app = dump ? json_at(dump, "app.s") : NULL;
+    CHECK(app && strlen(app) == 16384 - 8 + 2 && !says_nothing_of(dump, "native.first_responder"));
+    free(app);
+    free(count);
+    free(dump);
+    free(state);
+    free(event);
+    trace_off();
+    rm_rf(dir);
+}
+
+static void *say_many(void *arg) {
+    char json[64];
+    snprintf(json, sizeof json, "{\"event\":\"x\",\"thread\":%d}", *(int *)arg);
+    for (int i = 0; i < 125; i++) say(RAVINE_LINUX_TRACE_HOT, json);
+    return NULL;
+}
+
+static void test_trace_stream(void) {
+    char dir[PATH_MAX], file[PATH_MAX], stream[PATH_MAX], old[PATH_MAX], errors[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace"));
+    snprintf(file, sizeof file, "%s/trace.jsonl", dir);
+    snprintf(stream, sizeof stream, "%s/trace.events.jsonl", dir);
+    snprintf(old, sizeof old, "%s/trace.events.jsonl.1", dir);
+    snprintf(errors, sizeof errors, "%s/errors", dir);
+    trace_with("input,store,invariants", file);
+    time_t began = time(NULL);
+    ravine_host_trace_event(RAVINE_HOST_TRACE_INPUT, (const uint8_t *)"{\"event\":\"input.click\",\"ok\":true,\"x\":1.5e2}", 43);
+    say(RAVINE_LINUX_TRACE_FOCUS, "{\"event\":\"focus.lost\"}");
+    /* What the event calls its own number, time and kind is not believed, and a line stays one line. */
+    say(RAVINE_LINUX_TRACE_STORE, " { \"seq\" : 99 ,\n \"event\":\"store.set\",\r\n\t\"cat\":\"input\", \"ts_ms\":0, \"list\":[ {\"seq\":1}, null ] } ");
+    say(RAVINE_LINUX_TRACE_STORE, "{}");
+    CHECK(runs(stream, 1, 3) && access(file, F_OK) != 0);
+    char *first = line_of(stream, 0), *second = line_of(stream, 1), *third = line_of(stream, 2);
+    CHECK(says(first, "cat", "\"input\"") && says(first, "event", "\"input.click\"") && says(first, "ok", "true") && says(first, "x", "1.5e2"));
+    CHECK(first && strncmp(first, "{\"seq\":1,\"ts_ms\":", 17) == 0);
+    long long at = first && strlen(first) > 17 ? strtoll(first + 17, NULL, 10) : 0;
+    CHECK(at >= (long long)began * 1000 && at < ((long long)time(NULL) + 1) * 1000);
+    CHECK(says(second, "cat", "\"store\"") && says(second, "event", "\"store.set\"") && says(second, "list.0.seq", "1") && says(second, "list.1", "null"));
+    CHECK(second && strstr(second, "99") == NULL && strstr(second, "\"ts_ms\":0") == NULL);
+    CHECK(third && strstr(third, "\"cat\":\"store\"}") != NULL);
+    free(first);
+    free(second);
+    free(third);
+    struct stat is, was;
+    CHECK(stat(stream, &is) == 0 && (is.st_mode & 0777) == 0600);
+
+    /* What is no object of JSON, or a longer one than is taken, is counted and leaves the next line whole. */
+    char *most = stuffed("{\"event\":\"", 'y', 4096 - 12, "\"}"), *more = stuffed("{\"event\":\"", 'y', 4096 - 11, "\"}");
+    char *deep = stuffed("{\"a\":", '[', 40, "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    CHECK(strlen(most) == 4096 && is_object(deep));
+    const char *bad[] = { "", " ", "[]", "\"x\"", "1", "{", "}", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "{\"a\":01}", "{\"a\":1.}", "{\"a\":.5}",
+        "{\"a\":+1}", "{\"a\":1e}", "{\"a\":tru}", "{\"a\":\"\n\"}", "{\"a\":\"\\x\"}", "{\"a\":\"\\u12g4\"}", "{\"a\":\"\xC0\xAF\"}", "{\"a\":\"\xED\xA0\x80\"}",
+        "{\"a\":\"\xF4\x90\x80\x80\"}", "{\"a\":\"\xE2\x82\"}", "{} {}", "{}\n{\"seq\":1}", "{\"a\":[1 2]}", "{\"a\":\"b", "{\"a\":'b'}", "\xEF\xBB\xBF{}", more, deep };
+    const char *good[] = { "{\"a\":\"\\u00e9\\\\\\\"\\/\\b\\f\\n\\r\\t\",\"b\":[],\"c\":{ },\"d\":-0.5E-3,\"e\":0}", "{\"a\":\"\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\"}", most };
+    size_t bads = sizeof bad / sizeof *bad, goods = sizeof good / sizeof *good;
+    for (size_t i = 0; i < bads; i++) say(RAVINE_LINUX_TRACE_STORE, bad[i]);
+    ravine_linux_trace_event(RAVINE_LINUX_TRACE_STORE, NULL, 0);
+    ravine_linux_trace_event(RAVINE_LINUX_TRACE_STORE, NULL, 9);
+    ravine_linux_trace_event(RAVINE_LINUX_TRACE_STORE, (const uint8_t *)"{}\0", 3);
+    CHECK(count_lines(stream) == 3);
+    for (size_t i = 0; i < goods; i++) say(RAVINE_LINUX_TRACE_STORE, good[i]);
+    CHECK(runs(stream, 1, 3 + goods));
+    char *dump = dumped_to(file), number[24];
+    snprintf(number, sizeof number, "%zu", bads + 3);
+    CHECK(says(dump, "trace.dropped_events", number) && says(dump, "trace.seq", "6") && says(dump, "trace.failed", "0") && says(dump, "trace.refusals", "0"));
+    free(dump);
+
+    /* An invariant that broke, a store that refused. */
+    static const char *const broke[] = { "{\"ok\":false}", "{\"failed\":true}", "{\"broken\" : true}", "{\"event\":\"invariant.broken\"}", "{\"event\":\"invariant.fail\"}" };
+    for (size_t i = 0; i < 5; i++) {
+        say(RAVINE_LINUX_TRACE_INVARIANTS, broke[i]);
+        say(RAVINE_LINUX_TRACE_STORE, broke[i]);
+    }
+    say(RAVINE_LINUX_TRACE_INVARIANTS, "{\"ok\":true,\"failed\":false,\"event\":\"checked\"}");
+    say(RAVINE_LINUX_TRACE_INVARIANTS, "{\"deep\":{\"ok\":false}}");
+    say(RAVINE_LINUX_TRACE_STORE, "{\"refusal\":\"invalid\"}");
+    say(RAVINE_LINUX_TRACE_STORE, "{\"event\":\"store.refusal\"}");
+    say(RAVINE_LINUX_TRACE_INPUT, "{\"refusal\":\"invalid\"}");
+    dump = dumped_to(file);
+    CHECK(says(dump, "trace.failed", "5") && says(dump, "trace.refusals", "2") && says(dump, "trace.dumps", "2"));
+    free(dump);
+
+    /* A full file makes way for an empty one, and only the last full one stays beside it. */
+    setenv("RAVINE_TRACE_MAX_EVENTS", "3", 1);
+    (void)unlink(stream);
+    trace_with("full", file);
+    for (int i = 0; i < 10; i++) say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"x\"}");
+    CHECK(runs(stream, 10, 10) && runs(old, 7, 9) && stat(stream, &is) == 0 && (is.st_mode & 0777) == 0600);
+    /* Taken away by someone, it is made again, and counted from there. */
+    (void)unlink(stream);
+    for (int i = 0; i < 3; i++) say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"x\"}");
+    CHECK(runs(stream, 11, 13) && runs(old, 7, 9));
+
+    setenv("RAVINE_TRACE_MAX_EVENTS", "none", 1);
+    setenv("RAVINE_TRACE_MAX_BYTES", "1000", 1);
+    (void)unlink(stream);
+    (void)unlink(old);
+    trace_with("full", file);
+    for (int i = 0; i < 50; i++) say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"0123456789\"}");
+    CHECK(stat(stream, &is) == 0 && is.st_size > 0 && is.st_size <= 1000 && stat(old, &was) == 0 && was.st_size > 900 && was.st_size <= 1000);
+    uint64_t kept_seqs[64] = { 0 };
+    size_t in_old = seqs_in(old, kept_seqs, 64), in_new = seqs_in(stream, kept_seqs + in_old, 64 - in_old);
+    CHECK(in_old > 0 && in_new > 0 && runs(old, 51 - in_new - in_old, 50 - in_new) && runs(stream, 51 - in_new, 50));
+    /* A line longer than the most a file may have is written all the same, alone. */
+    say(RAVINE_LINUX_TRACE_HOT, most);
+    say(RAVINE_LINUX_TRACE_HOT, "{}");
+    CHECK(runs(old, 51, 51) && runs(stream, 52, 52));
+    /* With no other name to give it, the file is emptied: recording does not stop, and does not grow. */
+    char inside[PATH_MAX + 8];
+    snprintf(inside, sizeof inside, "%s/in", old);
+    CHECK(unlink(old) == 0 && mkdir(old, 0700) == 0 && mkdir(inside, 0700) == 0);
+    for (int i = 0; i < 50; i++) say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"0123456789\"}");
+    char *line = line_of(stream, -1);
+    CHECK(says(line, "seq", "102") && stat(stream, &is) == 0 && is.st_size <= 1000);
+    free(line);
+    rm_rf(old);
+    unsetenv("RAVINE_TRACE_MAX_BYTES");
+
+    /* No limit at all, and a file with another ending. */
+    char plain[PATH_MAX], beside[PATH_MAX + 16];
+    snprintf(plain, sizeof plain, "%s/plain.log", dir);
+    snprintf(beside, sizeof beside, "%s.events.jsonl", plain);
+    setenv("RAVINE_TRACE_MAX_EVENTS", "0", 1);
+    trace_with("full", plain);
+    for (int i = 0; i < 20; i++) say(RAVINE_LINUX_TRACE_HOT, "{}");
+    CHECK(runs(beside, 1, 20));
+
+    /* From many threads at once, each event is a whole line with a number of its own. */
+    setenv("RAVINE_TRACE_MAX_EVENTS", "700", 1);
+    (void)unlink(stream);
+    trace_with("full", file);
+    pthread_t threads[8];
+    int names[8];
+    for (int i = 0; i < 8; i++) {
+        names[i] = i;
+        CHECK(pthread_create(&threads[i], NULL, say_many, &names[i]) == 0);
+    }
+    for (int i = 0; i < 8; i++) pthread_join(threads[i], NULL);
+    CHECK(runs(old, 1, 700) && runs(stream, 701, 1000));
+    trace_off();
+
+    /* A stream that is not this user's own file, closed to others and with one name, is left alone, and nothing is said
+     * on standard error in its place. What was recorded is still in a dump. */
+    char victim[PATH_MAX];
+    snprintf(victim, sizeof victim, "%s/victim", dir);
+    enum { SYMLINK, HARD_LINK, OPEN_TO_OTHERS, FIFO, FOLDER, WAYS };
+    for (int how = 0; how < WAYS; how++) {
+        rm_rf(stream);
+        (void)unlink(victim);
+        CHECK(write_file_mode(victim, "", 0600));
+        if (how == SYMLINK) CHECK(symlink(victim, stream) == 0);
+        if (how == HARD_LINK) CHECK(link(victim, stream) == 0);
+        if (how == OPEN_TO_OTHERS) CHECK(write_file_mode(stream, "", 0640));
+        if (how == FIFO) CHECK(mkfifo(stream, 0600) == 0);
+        if (how == FOLDER) CHECK(mkdir(stream, 0700) == 0);
+        int reading = how == FIFO ? open(stream, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+        trace_with("full", file);
+        int kept = listen_to(errors);
+        say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"x\"}");
+        heard(kept);
+        CHECK(stat(errors, &is) == 0 && is.st_size == 0 && stat(victim, &is) == 0 && is.st_size == 0);
+        char byte;
+        CHECK(reading < 0 || read(reading, &byte, 1) <= 0);
+        if (reading >= 0) close(reading);
+        if (how == OPEN_TO_OTHERS) CHECK(stat(stream, &is) == 0 && is.st_size == 0);
+        CHECK(dump_says(file, "ring.#", "1"));
+    }
+    /* The other way round: a refused dump says so, and the stream goes on. */
+    rm_rf(stream);
+    CHECK(chmod(file, 0644) == 0 && stat(file, &was) == 0);
+    trace_with("full", file);
+    say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"x\"}");
+    CHECK(!rv_trace_dump_req("a", "b") && stat(file, &is) == 0 && is.st_size == was.st_size && runs(stream, 1, 1));
+
+    /* With no file, events go to standard error up to the same limit, and dumps after it. */
+    setenv("RAVINE_TRACE_MAX_EVENTS", "2", 1);
+    trace_with("hot", NULL);
+    int kept = listen_to(errors);
+    for (int i = 0; i < 5; i++) say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"x\"}");
+    bool dumped = rv_trace_dump_req("a", "b");
+    heard(kept);
+    CHECK(dumped && count_lines(errors) == 3);
+    first = line_of(errors, 0);
+    second = line_of(errors, 1);
+    third = line_of(errors, 2);
+    CHECK(says(first, "seq", "1") && says(second, "seq", "2") && says(third, "req", "\"a\"") && says(third, "ring.#", "5"));
+    free(first);
+    free(second);
+    free(third);
+
+    /* A pipe that is full takes a part of a line, or none: nobody waits, and the next line begins on its own. */
+    int full[2] = { -1, -1 };
+    CHECK(rv_linux_pipe_cloexec(full) == 0 && fcntl(full[1], F_SETFL, O_NONBLOCK) == 0 && fcntl(full[0], F_SETFL, O_NONBLOCK) == 0);
+    static char filler[4096];
+    memset(filler, '\n', sizeof filler);
+    while (write(full[1], filler, sizeof filler) > 0 || write(full[1], filler, 1) > 0) {}
+    CHECK(fcntl(full[1], F_SETFL, 0) == 0);
+    setenv("RAVINE_TRACE_MAX_EVENTS", "none", 1);
+    trace_with("hot", NULL);
+    fflush(stderr);
+    kept = dup(STDERR_FILENO);
+    dup2(full[1], STDERR_FILENO);
+    uint64_t asked = rv_linux_mono_ns();
+    for (int i = 0; i < 40; i++) {
+        if (i == 5) (void)!read(full[0], filler, sizeof filler);
+        say(RAVINE_LINUX_TRACE_HOT, most);
+    }
+    bool quick = rv_linux_mono_ns() - asked < 2000000000ull, blocking = (fcntl(STDERR_FILENO, F_GETFL) & O_NONBLOCK) == 0;
+    while (read(full[0], filler, sizeof filler) > 0) {}
+    say(RAVINE_LINUX_TRACE_HOT, "{\"event\":\"last\"}");
+    ssize_t got = read(full[0], filler, sizeof filler - 1);
+    heard(kept);
+    close(full[0]);
+    close(full[1]);
+    CHECK(quick && blocking && got > 0);
+    filler[got > 0 ? got : 0] = 0;
+    char *last = filler + (filler[0] == '\n');
+    last[strcspn(last, "\n")] = 0;
+    CHECK(is_object(last) && says(last, "event", "\"last\""));
+    free(most);
+    free(more);
+    free(deep);
+    trace_off();
+    rm_rf(dir);
+}
+
+typedef struct { const char *json; bool focused; } Elsewhere;
+
+static void *say_elsewhere(void *arg) {
+    Elsewhere *it = arg;
+    it->focused = rv_secret_field_is_focused();
+    say(RAVINE_LINUX_TRACE_INPUT, it->json);
+    return NULL;
+}
+
+/* Typed in the secret field, a key leaves nothing in the recorder: neither what it was, nor that there was one. */
+static void test_trace_secret(void) {
+    char dir[PATH_MAX], file[PATH_MAX], stream[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace-secret"));
+    snprintf(file, sizeof file, "%s/trace.jsonl", dir);
+    snprintf(stream, sizeof stream, "%s/trace.events.jsonl", dir);
+    const uint64_t host = 301, deck = 302, other = 303;
+    CHECK(ravine_linux_configure_main_window(host) == 1 && ravine_linux_configure_deck(deck) == 1);
+    trace_with("full", file);
+    static const char *const typed[] = { "{\"event\":\"input.edit\",\"key\":\"s\"}", "{\"event\":\"input.key\",\"char\":\"s\"}", "{\"event\":\"input.key\",\"text\":\"hunter2\"}",
+        "{\"event\":\"input.key\",\"key\":\"s\"}", "{\"event\":\"input.key\",\"key\":\"tab\",\"text\":\"hunter2\"}", "{\"event\":\"Edit\",\"key\":\"escape\"}",
+        "{\"event\":\"input.key\",\"key\":\"tab\",\"\\u0074ext\":\"hunter2\"}", "{\"event\":\"input.key\",\"tab\":\"hunter2\"}", "hunter2" };
+    static const char *const keys[] = { "{\"event\":\"input.key\",\"key\":\"Escape\"}", "{\"key\":\"return\"}", "{\"key\":\"enter\"}", "{\"key\":\"tab\"}", "{\"key\":\"backtab\"}", "{\"key\":\"shift-tab\"}" };
+    const size_t types = sizeof typed / sizeof *typed, controls = sizeof keys / sizeof *keys;
+
+    CHECK(!rv_secret_field_is_mounted() && !rv_secret_field_is_focused());
+    for (size_t i = 0; i < types - 1; i++) say(RAVINE_LINUX_TRACE_INPUT, typed[i]);
+    CHECK(count_lines(stream) == types - 1); /* with the keyboard elsewhere, each of them is recorded */
+    ravine_linux_secret_show(host, 500, 60, 200, 28, true);
+    CHECK(rv_secret_field_is_mounted() && !rv_secret_field_is_focused());
+    say(RAVINE_LINUX_TRACE_INPUT, typed[0]);
+    CHECK(count_lines(stream) == types);
+
+    ravine_linux_secret_focus(host);
+    CHECK(rv_secret_field_is_focused());
+    char *before = dumped_to(file);
+    CHECK(says(before, "native.first_responder", "\"secret\"") && says(before, "native.secret_mounted", "true"));
+    uint8_t masked[20];
+    fill_random_masked(masked, sizeof masked, 0x5EC2E7u);
+    for (size_t i = 0; i < sizeof masked; i++) {
+        insert_masked(host, masked + i, 1);
+        char json[64];
+        snprintf(json, sizeof json, "{\"event\":\"input.edit\",\"key\":\"%c\"}", (char)(uint8_t)~masked[i]);
+        say(RAVINE_LINUX_TRACE_INPUT, json);
+        say(RAVINE_LINUX_TRACE_INPUT | RAVINE_LINUX_TRACE_FOCUS | RAVINE_LINUX_TRACE_DUMP, json);
+        rv_linux_secure_zero(json, sizeof json);
+    }
+    for (size_t i = 0; i < types; i++) {
+        say(RAVINE_LINUX_TRACE_INPUT, typed[i]);
+        Elsewhere it = { typed[i], false };
+        pthread_t thread;
+        CHECK(pthread_create(&thread, NULL, say_elsewhere, &it) == 0 && pthread_join(thread, NULL) == 0 && it.focused);
+    }
+    char *after = dumped_to(file), *seq = before ? json_at(before, "trace.seq") : NULL, *dropped = before ? json_at(before, "trace.dropped_events") : NULL;
+    CHECK(count_lines(stream) == types && count_lines(file) == 2);
+    CHECK(seq && says(after, "trace.seq", seq) && dropped && says(after, "trace.dropped_events", dropped));
+    free(before);
+    free(after);
+    free(seq);
+    free(dropped);
+    /* No other kind is held back, and the keys that type nothing are told. */
+    say(RAVINE_LINUX_TRACE_FOCUS, "{\"event\":\"focus.kept\"}");
+    for (size_t i = 0; i < controls; i++) say(RAVINE_LINUX_TRACE_INPUT, keys[i]);
+    CHECK(count_lines(stream) == types + 1 + controls);
+    uint8_t clear[sizeof masked];
+    for (size_t i = 0; i < sizeof masked; i++) clear[i] = (uint8_t)~masked[i];
+    const char *const files[] = { stream, file };
+    for (size_t f = 0; f < 2; f++) {
+        size_t len = 0;
+        char *all = read_entire_file(files[f], &len);
+        bool leaked = false;
+        for (size_t i = 0; all && i + sizeof clear <= len; i++) leaked |= memcmp(all + i, clear, sizeof clear) == 0;
+        CHECK(all && len > 0 && !leaked);
+        free(all);
+    }
+    rv_linux_secure_zero(clear, sizeof clear);
+
+    /* Each way a field lets the keyboard go: given back, hidden, and gone with its window, whichever window that is. */
+    ravine_linux_secret_resign(host);
+    CHECK(!rv_secret_field_is_focused());
+    ravine_linux_secret_focus(host);
+    CHECK(rv_secret_field_is_focused());
+    ravine_linux_secret_hide(host);
+    CHECK(!rv_secret_field_is_focused() && !rv_secret_field_is_mounted());
+    ravine_linux_secret_show(deck, 0, 0, 200, 28, true);
+    ravine_linux_secret_show(other, 0, 0, 200, 28, true);
+    ravine_linux_secret_focus(deck);
+    ravine_linux_secret_focus(other);
+    CHECK(rv_secret_field_is_focused() && rv_secret_field_is_mounted());
+    ravine_linux_note_window_closed(deck);
+    CHECK(rv_secret_field_is_focused() && !rv_secret_field_is_mounted());
+    ravine_linux_note_window_closed(other);
+    CHECK(!rv_secret_field_is_focused());
+    ravine_linux_note_window_closed(other);
+    ravine_linux_secret_show(host, 0, 0, 200, 28, true);
+    ravine_linux_secret_focus(host);
+    CHECK(rv_secret_field_is_focused());
+    ravine_linux_note_window_closed(host);
+    CHECK(!rv_secret_field_is_focused());
+    drain_events();
+    trace_off();
+    rm_rf(dir);
+}
+
+static void test_trace_dump(void) {
+    char dir[PATH_MAX], file[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace-dump"));
+    snprintf(file, sizeof file, "%s/trace.jsonl", dir);
+    const uint64_t host = 311, deck = 312;
+    CHECK(ravine_linux_configure_main_window(host) == 1);
+    drain_events();
+    trace_with("full", file);
+    char *said = dumped_to(file);
+    CHECK(says(said, "event", "\"ravine_linux.dump\"") && says(said, "req", "\"r-1\"") && says(said, "reason", "\"test\""));
+    static const char *const members[] = { "pid", "main", "deck", "previews", "events", "look", "dark", "more_contrast", "less_motion", "connected",
+        "waiting", "computers", "materials", "native.first_responder", "native.key_window", "native.secret_mounted", "native.pane_mounted" };
+    for (size_t i = 0; said && i < sizeof members / sizeof *members; i++) CHECK(!says_nothing_of(said, members[i]));
+    CHECK(says(said, "app", "null") && says(said, "ring", "[]"));
+    CHECK(says(said, "trace", "{\"seq\":0,\"failed\":0,\"refusals\":0,\"dumps\":1,\"dropped_events\":0,\"native_orphan\":false}"));
+    free(said);
+
+    /* The app's own state, as it was last told, one after the other and none too long. */
+    ravine_host_trace_state((const uint8_t *)"{ \"panel\":\"secrets\",\n\"n\":[1,2] }", 32, 0);
+    CHECK(dump_says(file, "app.panel", "\"secrets\"") && dump_says(file, "app.n", "[1,2]"));
+    hold("{\"n\":", 0);
+    hold("", 0);
+    hold("[]", 0);
+    char *longest = stuffed("{\"a\":\"", 'z', 16384 - 8, "\"}"), *longer = stuffed("{\"a\":\"", 'z', 16384 - 7, "\"}");
+    CHECK(strlen(longest) == 16384);
+    hold(longer, 0);
+    said = dumped_to(file);
+    CHECK(says(said, "app.panel", "\"secrets\"") && says(said, "trace.dropped_events", "3"));
+    free(said);
+    hold(longest, 0);
+    said = dumped_to(file);
+    char *app = said ? json_at(said, "app") : NULL;
+    CHECK(app && strcmp(app, longest) == 0);
+    free(app);
+    free(said);
+    free(longest);
+    free(longer);
+    hold("{\"n\":3}", 0);
+    CHECK(dump_says(file, "app", "{\"n\":3}"));
+    /* An id is text in the line, whatever it holds. */
+    CHECK(rv_trace_dump_req("a\"},\n{", "b\\"));
+    said = line_of(file, -1);
+    CHECK(is_object(said) && says(said, "req", "\"a\\\"},\\n{\"") && says(said, "reason", "\"b\\\\\""));
+    free(said);
+    CHECK(!rv_trace_dump_req(NULL, "b") && !rv_trace_dump_req("a", NULL));
+
+    /* The signal is answered once a second, and what is asked by name each time. */
+    trace_with("full", file);
+    size_t before = count_lines(file);
+    trigger_sigusr1();
+    trigger_sigusr1();
+    CHECK(count_lines(file) == before + 1);
+    said = line_of(file, -1);
+    CHECK(is_object(said) && says(said, "event", "\"ravine_linux.sigusr1\"") && says_nothing_of(said, "req") && says_nothing_of(said, "reason"));
+    CHECK(says(said, "ring", "[]") && says(said, "app", "null") && says(said, "trace.dumps", "1"));
+    free(said);
+    for (int i = 0; i < 5; i++) CHECK(rv_trace_dump_req("again", "test"));
+    CHECK(count_lines(file) == before + 6);
+
+    /* Who has the keyboard, and in which window. */
+    ravine_linux_note_app_active(false);
+    CHECK(dump_says(file, "native", "{\"first_responder\":\"none\",\"key_window\":\"none\",\"pane_mounted\":false,\"secret_mounted\":false}"));
+    ravine_linux_note_app_active(true);
+    CHECK(dump_says(file, "native", "{\"first_responder\":\"blood\",\"key_window\":\"main\",\"pane_mounted\":false,\"secret_mounted\":false}"));
+    ravine_linux_text_pane_show(host, 440, 100, 340, 400, (const uint8_t *)"text", 4, false, true);
+    CHECK(rv_text_pane_is_mounted());
+    CHECK(dump_says(file, "native", "{\"first_responder\":\"other\",\"key_window\":\"main\",\"pane_mounted\":true,\"secret_mounted\":false}"));
+    ravine_linux_secret_show(host, 500, 60, 200, 28, true);
+    ravine_linux_secret_focus(host);
+    CHECK(dump_says(file, "native", "{\"first_responder\":\"secret\",\"key_window\":\"main\",\"pane_mounted\":true,\"secret_mounted\":true}"));
+    ravine_linux_secret_hide(host);
+    ravine_linux_text_pane_hide(host);
+    CHECK(!rv_text_pane_is_mounted() && ravine_linux_configure_deck(deck) == 1);
+    ravine_linux_set_window_geometry(deck, true, 0, 0, 300, 400);
+    CHECK(dump_says(file, "native.key_window", "\"deck\""));
+    ravine_linux_set_window_geometry(deck, false, 0, 0, 300, 400);
+    CHECK(dump_says(file, "native.key_window", "\"main\""));
+    ravine_linux_note_window_closed(deck);
+    ravine_linux_note_app_active(false);
+    drain_events();
+
+    /* By itself, a dump comes at most every ten seconds for a kind, sixty-four times in all, and from any thread. */
+    trace_with("invariants,store", file);
+    before = count_lines(file);
+    say(RAVINE_LINUX_TRACE_INVARIANTS | RAVINE_LINUX_TRACE_DUMP, "{\"event\":\"invariant.broken\",\"ok\":false}");
+    CHECK(count_lines(file) == before + 1);
+    said = line_of(file, -1);
+    CHECK(says(said, "event", "\"ravine_linux.dump\"") && says(said, "reason", "\"invariants\"") && said && says_nothing_of(said, "req"));
+    CHECK(says(said, "ring.#", "1") && says(said, "trace.failed", "1"));
+    free(said);
+    say(RAVINE_LINUX_TRACE_INVARIANTS | RAVINE_LINUX_TRACE_DUMP, "{\"event\":\"invariant.broken\",\"ok\":false}");
+    CHECK(count_lines(file) == before + 1);
+    /* A kind that is off records nothing, and may still ask; so may no kind at all, with or without an event. */
+    say(RAVINE_LINUX_TRACE_HOT | RAVINE_LINUX_TRACE_DUMP, "{\"event\":\"x\"}");
+    ravine_linux_trace_event(RAVINE_LINUX_TRACE_DUMP, NULL, 0);
+    said = line_of(file, -1);
+    CHECK(count_lines(file) == before + 3 && says(said, "reason", "\"dump\"") && says(said, "trace.seq", "2") && says(said, "trace.dropped_events", "0"));
+    free(said);
+    rv_trace_advance_for_test(10001);
+    say(RAVINE_LINUX_TRACE_DUMP, "{\"event\":\"asked\"}");
+    said = line_of(file, -1);
+    CHECK(count_lines(file) == before + 4 && says(said, "ring.2.cat", "\"dump\"") && says(said, "ring.2.event", "\"asked\""));
+    free(said);
+    for (int i = 0; i < 70; i++) {
+        rv_trace_advance_for_test(10001);
+        say(RAVINE_LINUX_TRACE_INVARIANTS | RAVINE_LINUX_TRACE_DUMP, "{\"ok\":true}");
+    }
+    CHECK(count_lines(file) == before + 64);
+    CHECK(rv_trace_dump_req("still", "asked") && count_lines(file) == before + 65);
+    ravine_linux_note_window_closed(host);
+    drain_events();
+    trace_off();
+    rm_rf(dir);
+}
+
+static void *ask_elsewhere(void *arg) {
+    say(RAVINE_LINUX_TRACE_STORE | RAVINE_LINUX_TRACE_DUMP, "{\"refusal\":\"x\"}");
+    *(bool *)arg = rv_trace_dump_req("not", "here");
+    return NULL;
+}
+
+/* A dump asked for on another thread wakes the main one, which writes it. */
+static void test_trace_dump_elsewhere(int wake_read_fd) {
+    char dir[PATH_MAX], file[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace-else"));
+    snprintf(file, sizeof file, "%s/trace.jsonl", dir);
+    drain_events();
+    char byte[64];
+    while (read(wake_read_fd, byte, sizeof byte) > 0) {}
+    trace_with("full", file);
+    pthread_t thread;
+    bool answered = true;
+    CHECK(pthread_create(&thread, NULL, ask_elsewhere, &answered) == 0 && pthread_join(thread, NULL) == 0);
+    CHECK(!answered && access(file, F_OK) != 0);
+    struct pollfd waited = { .fd = wake_read_fd, .events = POLLIN };
+    CHECK(poll(&waited, 1, 1000) == 1);
+    CHECK(ravine_linux_poll_event(NULL) == RAVINE_LINUX_NONE && count_lines(file) == 1);
+    char *said = line_of(file, 0);
+    CHECK(is_object(said) && says(said, "reason", "\"store\"") && says(said, "trace.refusals", "1"));
+    free(said);
+    CHECK(ravine_linux_poll_event(NULL) == RAVINE_LINUX_NONE && count_lines(file) == 1);
+    while (read(wake_read_fd, byte, sizeof byte) > 0) {}
+    trace_off();
+    rm_rf(dir);
+}
+
+/* A native view that is there when the app does not mean it to be, or the other way round, breaks an invariant once. */
+static void test_trace_orphan(void) {
+    char dir[PATH_MAX], file[PATH_MAX], stream[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace-orphan"));
+    snprintf(file, sizeof file, "%s/trace.jsonl", dir);
+    snprintf(stream, sizeof stream, "%s/trace.events.jsonl", dir);
+    const uint64_t host = 321;
+    CHECK(ravine_linux_configure_main_window(host) == 1);
+    trace_with("full", file);
+    for (int i = 0; i < 3; i++) hold("{}", 0);
+    CHECK(dump_says(file, "trace.native_orphan", "false"));
+    /* The view comes one call after it is asked for, and goes one call late. */
+    hold("{}", 1);
+    ravine_linux_secret_show(host, 500, 60, 200, 28, true);
+    for (int i = 0; i < 3; i++) hold("{}", 1);
+    hold("{}", 0);
+    ravine_linux_secret_hide(host);
+    for (int i = 0; i < 3; i++) hold("{}", 0);
+    CHECK(dump_says(file, "trace.native_orphan", "false") && dump_says(file, "trace.failed", "0") && count_lines(stream) == 0);
+
+    ravine_linux_secret_show(host, 500, 60, 200, 28, true);
+    hold("{}", 0);
+    CHECK(dump_says(file, "trace.native_orphan", "false"));
+    for (int i = 0; i < 4; i++) hold("{}", 0);
+    CHECK(dump_says(file, "trace.native_orphan", "true") && dump_says(file, "trace.failed", "1") && count_lines(stream) == 1);
+    char *broken = line_of(stream, 0);
+    CHECK(is_object(broken) && says(broken, "cat", "\"invariants\"") && says(broken, "name", "\"native_orphan\"") && says(broken, "ok", "false"));
+    CHECK(says(broken, "secret_mounted", "true") && says(broken, "secret_expected", "false") && says(broken, "pane_mounted", "false"));
+    free(broken);
+    ravine_linux_secret_hide(host);
+    hold("{}", 0);
+    CHECK(dump_says(file, "trace.native_orphan", "false"));
+
+    /* The text pane is watched too, here meant to be shown and missing. */
+    hold("{}", 2);
+    hold("{}", 2);
+    CHECK(dump_says(file, "trace.native_orphan", "true") && dump_says(file, "trace.failed", "2"));
+    broken = line_of(stream, -1);
+    CHECK(is_object(broken) && says(broken, "pane_expected", "true") && says(broken, "pane_mounted", "false"));
+    free(broken);
+    ravine_linux_text_pane_show(host, 440, 100, 340, 400, (const uint8_t *)"text", 4, false, true);
+    hold("{}", 2);
+    CHECK(dump_says(file, "trace.native_orphan", "false"));
+    ravine_linux_text_pane_hide(host);
+    ravine_linux_note_window_closed(host);
+    drain_events();
+    trace_off();
+    rm_rf(dir);
+}
+
+/* The app is told of what its queue lost: the first time in the stream, and every time in the count. */
+static void test_trace_queue(void) {
+    char dir[PATH_MAX], file[PATH_MAX], stream[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace-queue"));
+    snprintf(file, sizeof file, "%s/trace.jsonl", dir);
+    snprintf(stream, sizeof stream, "%s/trace.events.jsonl", dir);
+    drain_events();
+    trace_with("full", file);
+    for (int i = 0; i < 256; i++) CHECK(ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, 27));
+    CHECK(dump_says(file, "trace.dropped_events", "0"));
+    CHECK(!ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, 27) && !ravine_linux_push_event(RAVINE_LINUX_PANE_KEY, 27));
+    CHECK(count_lines(stream) == 1);
+    CHECK(ravine_linux_push_event(RAVINE_LINUX_QUIT, 0)); /* it arrives, in the place of the oldest key */
+    char *said = dumped_to(file), *told = line_of(stream, 0);
+    CHECK(says(said, "trace.dropped_events", "3") && says(said, "trace.failed", "1") && says(said, "events", "256"));
+    CHECK(count_lines(stream) == 1 && says(told, "cat", "\"invariants\"") && says(told, "name", "\"event_queue_full\""));
+    free(said);
+    free(told);
+    /* What is pushed with the queue's lock held is counted the next time the app looks for events. */
+    rv_linux_lock();
+    bool pushed = rv_linux_push_locked(RAVINE_LINUX_PANE_KEY, 27);
+    rv_linux_unlock();
+    CHECK(!pushed && ravine_linux_poll_event(NULL) != RAVINE_LINUX_NONE && dump_says(file, "trace.dropped_events", "4"));
+    (void)ravine_linux_answer_quit(false);
+    drain_events();
+    trace_off();
     rm_rf(dir);
 }
 
@@ -2095,6 +2943,7 @@ static void test_desktop_host_misc(void) {
     rv_linux_sleep_ms(1050);
     setenv("RAVINE_TRACE", "full", 1);
     setenv("RAVINE_TRACE_FILE", deck_trace, 1);
+    rv_trace_reset_for_test();
     trigger_sigusr1();
     char *djson = read_entire_file(deck_trace, NULL);
     CHECK(djson != NULL && strstr(djson, "\"deck\":{\"frame\":[0.0,0.0,-12.5,460.0],\"visible\":true}") != NULL);
@@ -2102,6 +2951,7 @@ static void test_desktop_host_misc(void) {
     ravine_linux_note_window_closed(77);
     unsetenv("RAVINE_TRACE");
     unsetenv("RAVINE_TRACE_FILE");
+    rv_trace_reset_for_test();
 
     /* Engine launcher resolve request JSON & invalid UTF-8 replacement (MEDIUM 14). */
     char req_json[4096];
@@ -2442,7 +3292,8 @@ static const AbiEntry ABI_TABLE[] = {
     ABI(start_engine), ABI(engine_answered), ABI(stop_unconnected_engine),
     ABI(run_recipe), ABI(recipe_is_running), ABI(stop_recipe), ABI(recipe_error),
     ABI(text_check), ABI(hosts_infer_name), ABI(version_info),
-    ABI(extension_files_check), ABI(extension_refusal_about)
+    ABI(extension_files_check), ABI(extension_refusal_about),
+    ABI(trace_mask), ABI(trace_event), ABI(trace_state)
 };
 #undef ABI
 
@@ -2599,7 +3450,7 @@ static long constant_value(const Constant *list, size_t count, const char *name)
 }
 
 static void test_abi_full_parity(void) {
-    CHECK(ABI_COUNT == 45);
+    CHECK(ABI_COUNT == 48);
     bool all_there = true;
     for (size_t i = 0; i < ABI_COUNT; i++) {
         if (!ABI_TABLE[i].linux_fn || !ABI_TABLE[i].host_fn || ABI_TABLE[i].linux_fn == ABI_TABLE[i].host_fn) {
@@ -4163,6 +5014,7 @@ static void test_wave_c_linux_regressions(int wake_r, int wake_w) {
         snprintf(trace_file, sizeof trace_file, "%s/trace.jsonl", dir);
         setenv("RAVINE_TRACE", "full", 1);
         setenv("RAVINE_TRACE_FILE", trace_file, 1);
+        rv_trace_reset_for_test();
         const uint64_t cids[2] = { 1, 2 };
         const char *cnames = "alpha-box\nbeta-box";
         ravine_linux_set_menus(cids, 2, (const uint8_t *)cnames, strlen(cnames), 0);
@@ -4182,6 +5034,7 @@ static void test_wave_c_linux_regressions(int wake_r, int wake_w) {
         ravine_linux_set_status_item(0, false);
         unsetenv("RAVINE_TRACE");
         unsetenv("RAVINE_TRACE_FILE");
+        rv_trace_reset_for_test();
         rm_rf(dir);
     }
 
@@ -4328,6 +5181,13 @@ int main(int argc, char **argv) {
     RUN_TEST(test_text_pane());
     RUN_TEST(test_text_pane_styled());
     RUN_TEST(test_sigusr1_dump());
+    RUN_TEST(test_trace_mask());
+    RUN_TEST(test_trace_stream());
+    RUN_TEST(test_trace_secret());
+    RUN_TEST(test_trace_dump());
+    RUN_TEST(test_trace_dump_elsewhere(wake[0]));
+    RUN_TEST(test_trace_orphan());
+    RUN_TEST(test_trace_queue());
     RUN_TEST(test_recipe_basic_and_tail());
     RUN_TEST(test_recipe_timeouts_and_deadline());
     RUN_TEST(test_recipe_stop());

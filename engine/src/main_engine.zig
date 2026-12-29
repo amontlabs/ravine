@@ -2,7 +2,7 @@
 //! the server of its clients and the recorder, in one process, until it is told to stop.
 //!
 //! ```
-//! ravine-engine [--data <dir>] [--keychain-in-memory] [--managed-by-app]
+//! ravine-engine [--data <dir>] [--keychain-in-memory | --keychain-file] [--managed-by-app]
 //!             [--driver local|helper] [--helper <path>] [--base-disk <path>]
 //!             [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd]
 //!             [--systemd-scope]
@@ -11,7 +11,9 @@
 //! The values of secrets are kept in the Mac's Keychain, and on a Linux host, which has none,
 //! in an encrypted file of the data directory (`io.keychain.File`). `--keychain-in-memory` keeps
 //! them in the engine's memory alone, lost when it stops: for tests, which never reach the
-//! Keychain of the Mac they run on.
+//! Keychain of the Mac they run on. `--keychain-file` keeps them on a Mac in the encrypted file
+//! Linux uses: for a development engine, whose secrets outlive it and never reach the Keychain
+//! either. On Linux it asks for what the engine does already. The two are refused together.
 //!
 //! `--driver` names what carries effects out: `local`, when it is not given, completes the
 //! effects that change only the engine's own metadata and fails the others; `helper` runs every
@@ -69,7 +71,8 @@ const DriverKind = enum { local, helper };
 /// What the command line asks for.
 const Args = union(enum) {
     /// Run, on the data directory given with `--data`, or on the default one when null; with
-    /// the values of secrets in memory alone when `--keychain-in-memory` is given.
+    /// the values of secrets in memory alone when `--keychain-in-memory` is given, and in an
+    /// encrypted file of the data directory when `--keychain-file` is.
     run: Run,
     /// `--data` with nothing after it, or a flag in its directory's place.
     data_without_dir,
@@ -81,6 +84,8 @@ const Args = union(enum) {
     helper_needs: []const u8,
     /// A flag of the helper driver given with the local one.
     helper_only: []const u8,
+    /// `--keychain-in-memory` and `--keychain-file`, which name two places for the same values.
+    conflicting_keychain,
     /// An argument the program does not take.
     unknown: []const u8,
 };
@@ -88,6 +93,7 @@ const Args = union(enum) {
 const Run = struct {
     data: ?[]const u8 = null,
     keychain_in_memory: bool = false,
+    keychain_file: bool = false,
     managed_by_app: bool = false,
     driver: DriverKind = .local,
     helper: ?[]const u8 = null,
@@ -122,6 +128,8 @@ fn parseArgs(it: anytype) Args {
             run.data = dir;
         } else if (std.mem.eql(u8, arg, "--keychain-in-memory")) {
             run.keychain_in_memory = true;
+        } else if (std.mem.eql(u8, arg, "--keychain-file")) {
+            run.keychain_file = true;
         } else if (std.mem.eql(u8, arg, "--managed-by-app")) {
             run.managed_by_app = true;
         } else if (std.mem.eql(u8, arg, "--driver")) {
@@ -147,6 +155,7 @@ fn parseArgs(it: anytype) Args {
             return .{ .unknown = arg };
         }
     }
+    if (run.keychain_in_memory and run.keychain_file) return .conflicting_keychain;
     switch (run.driver) {
         .local => if (helper_flag) |flag| return .{ .helper_only = flag },
         .helper => {
@@ -157,7 +166,7 @@ fn parseArgs(it: anytype) Args {
     return .{ .run = run };
 }
 
-const usage = "usage: ravine-engine [--data <dir>] [--keychain-in-memory] [--managed-by-app] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd] [--systemd-scope]";
+const usage = "usage: ravine-engine [--data <dir>] [--keychain-in-memory | --keychain-file] [--managed-by-app] [--driver local|helper] [--helper <path>] [--base-disk <path>] [--libkrun <path>] [--gvproxy <path>] [--kernel <path>] [--launchd] [--systemd-scope]";
 
 /// The `ravine` program beside `ravine-engine`, for the SSH entries' proxy: beside the program as the
 /// system names it, whatever path it was started by, else beside `argv0` when that names it by an
@@ -315,6 +324,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             say("ravine-engine: {s} is for --driver helper", .{flag});
             return 2;
         },
+        .conflicting_keychain => {
+            say("ravine-engine: --keychain-file and --keychain-in-memory exclude each other: one keeps the values of secrets in the data directory, the other in memory alone", .{});
+            return 2;
+        },
         .unknown => |arg| {
             say("ravine-engine: unknown argument {s}\n" ++ usage, .{arg});
             return 2;
@@ -406,8 +419,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     // The helper driver is freed after the engine, which lets it go first.
     defer if (helper) |h| h.deinit();
     const chosen = if (helper) |h| h.driver() else local.driver();
-    // On a Linux host, an encrypted file of the data directory stands in for the Keychain.
-    var vault: ?io.keychain.File = if (builtin.os.tag == .linux and !run.keychain_in_memory)
+    // On a Linux host, and on a Mac asked for it, an encrypted file of the data directory stands
+    // in for the Keychain.
+    var vault: ?io.keychain.File = if ((builtin.os.tag == .linux or run.keychain_file) and !run.keychain_in_memory)
         io.keychain.File.init(gpa, dir, default_data.Env.process) catch |err| switch (err) {
             error.NameTooLong => {
                 say("ravine-engine: name_too_long", .{});
@@ -540,6 +554,26 @@ test "the arguments: --data and its directory, nothing, a missing directory, an 
     try testing.expectEqualDeep(Args{ .unknown = "--verbose" }, parsed(&.{"--verbose"}));
     try testing.expectEqualDeep(Args{ .unknown = "/d" }, parsed(&.{"/d"}));
     try testing.expectEqualDeep(Args{ .unknown = "-x" }, parsed(&.{ "--data", "/d", "-x" }));
+}
+
+test "the Keychain in a file: asked for by its flag, and refused with the Keychain in memory" {
+    try testing.expectEqualDeep(Args{ .run = .{ .keychain_file = true } }, parsed(&.{"--keychain-file"}));
+    try testing.expectEqualDeep(Args{ .run = .{ .data = "/d", .keychain_file = true, .managed_by_app = true } }, parsed(&.{ "--keychain-file", "--managed-by-app", "--data", "/d" }));
+    // Given twice, it asks for the same thing.
+    try testing.expectEqualDeep(Args{ .run = .{ .keychain_file = true } }, parsed(&.{ "--keychain-file", "--keychain-file" }));
+    // It is a flag of either driver.
+    const helper = parsed(&.{ "--driver", "helper", "--helper", "/h", "--base-disk", "/b", "--keychain-file" });
+    try testing.expect(helper.run.keychain_file and !helper.run.keychain_in_memory);
+    // Neither one is on unless its own flag is given.
+    try testing.expect(!parsed(&.{}).run.keychain_file);
+    try testing.expect(!parsed(&.{"--keychain-in-memory"}).run.keychain_file);
+    // Both at once are refused in either order, with either driver, and never one silently chosen.
+    try testing.expectEqualDeep(Args.conflicting_keychain, parsed(&.{ "--keychain-file", "--keychain-in-memory" }));
+    try testing.expectEqualDeep(Args.conflicting_keychain, parsed(&.{ "--keychain-in-memory", "--data", "/d", "--keychain-file" }));
+    try testing.expectEqualDeep(Args.conflicting_keychain, parsed(&.{ "--driver", "helper", "--helper", "/h", "--base-disk", "/b", "--keychain-in-memory", "--keychain-file" }));
+    // In the place of a directory it is a directory missing, as any flag is.
+    try testing.expectEqualDeep(Args.data_without_dir, parsed(&.{ "--data", "--keychain-file" }));
+    try testing.expectEqualDeep(Args{ .unknown = "--keychain-files" }, parsed(&.{"--keychain-files"}));
 }
 
 test "the driver: local when not given, the helper with its paths, and launchd only when asked" {

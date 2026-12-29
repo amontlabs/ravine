@@ -482,6 +482,15 @@ plutil -replace CFBundleDisplayName -string "$product_name" "$plist"
 plutil -replace CFBundleShortVersionString -string "$stamp_version" "$plist"
 plutil -replace CFBundleVersion -string "$stamp_build" "$plist"
 plutil -replace RavineConfiguration -string "$config" "$plist"
+# A debug app opened from the Finder, where no RAVINE_TRACE can be given, records what it does in
+# ~/Library/Logs/Ravine (mac/shell_shim.m). A release records nothing it was not asked to.
+if [[ "$config" == "debug" ]]; then
+  plutil -replace RavineDebugDefaultTrace -bool true "$plist"
+else
+  plutil -remove RavineDebugDefaultTrace "$plist" >/dev/null 2>&1 || true
+  ! plutil -extract RavineDebugDefaultTrace raw "$plist" >/dev/null 2>&1 ||
+    die "release Info.plist still has RavineDebugDefaultTrace"
+fi
 
 plutil -replace CFBundleShortVersionString -string "$stamp_version" "$engine_plist"
 plutil -replace CFBundleVersion -string "$stamp_build" "$engine_plist"

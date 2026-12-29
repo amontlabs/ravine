@@ -65,6 +65,18 @@ int32_t ravine_presenter_close(RavinePresenter p, int32_t quit_mode, uint32_t ti
     return 0;
 }
 
+static char g_stub_dump_req[128];
+static char g_stub_dump_reason[32];
+static bool g_stub_dump_ret = true;
+static uint32_t g_stub_dump_calls = 0;
+
+bool rv_trace_dump_req(const char *req_id, const char *reason) {
+    g_stub_dump_calls++;
+    strlcpy(g_stub_dump_req, req_id, sizeof g_stub_dump_req);
+    strlcpy(g_stub_dump_reason, reason, sizeof g_stub_dump_reason);
+    return g_stub_dump_ret;
+}
+
 // MARK: Helpers
 
 static void write_str_fd(int fd, const char *s) {
@@ -943,6 +955,152 @@ static void test_structured_confirmation_logs(const char *tmp_dir) {
     clear_hot_env();
 }
 
+static bool query_is(const char *wanted) {
+    uint8_t got[RAVINE_HOT_MAX_REQ_BYTES + 16] = { 0 };
+    uint64_t len = ravine_mac_hot_query(got, sizeof got);
+    return len == strlen(wanted) && memcmp(got, wanted, len) == 0;
+}
+
+// `dump` is answered in the host, `query` waits for Blood, and what is neither of them well said is refused.
+static void test_dump_and_query_commands(void) {
+    clear_hot_env();
+    ravine_mac_hot_reset();
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0);
+    char fd_str[32], captured[8192];
+    snprintf(fd_str, sizeof fd_str, "%d", pipe_fds[0]);
+    setenv("RAVINE_HOT_CTL_FD", fd_str, 1);
+    CHECK(query_is(""));
+
+    StderrCapture cap;
+    g_stub_dump_calls = 0;
+    g_stub_dump_ret = true;
+    CHECK(stderr_capture_begin(&cap));
+    write_str_fd(pipe_fds[1], "dump req_1-A\r\n");
+    uint32_t cmd = ravine_mac_hot_poll_cmd();
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(cmd == RAVINE_HOT_CMD_NONE);
+    CHECK(g_stub_dump_calls == 1 && strcmp(g_stub_dump_req, "req_1-A") == 0 && strcmp(g_stub_dump_reason, "ctl") == 0);
+    CHECK(strcmp(captured, "[ravine-hot] dump_confirmed req=req_1-A\n") == 0);
+
+    g_stub_dump_ret = false;
+    CHECK(stderr_capture_begin(&cap));
+    write_str_fd(pipe_fds[1], "dump r2\n");
+    (void)ravine_mac_hot_poll_cmd();
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(g_stub_dump_calls == 2 && strcmp(captured, "[ravine-hot] dump_failed req=r2\n") == 0);
+    g_stub_dump_ret = true;
+
+    // 64 bytes are the longest id, and each of these is no request: nothing of it is acted on or answered.
+    char id64[65], line[256];
+    memset(id64, 'x', 64);
+    id64[64] = '\0';
+    CHECK(stderr_capture_begin(&cap));
+    snprintf(line, sizeof line, "dump %s\n", id64);
+    write_str_fd(pipe_fds[1], line);
+    snprintf(line, sizeof line, "dump %sx\n", id64);
+    write_str_fd(pipe_fds[1], line);
+    write_str_fd(pipe_fds[1], "dump\ndump \ndump a b\ndump a/b\ndump \xC3\xA9\ndump a \n");
+    write_str_fd(pipe_fds[1], "query r1\nquery r1 \nquery  lint\nquery r1 rm\nquery r1 lint x\nquery r.1 lint\nquery r1  lint\n");
+    snprintf(line, sizeof line, "query %sx lint\n", id64);
+    write_str_fd(pipe_fds[1], line);
+    cmd = ravine_mac_hot_poll_cmd();
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(cmd == RAVINE_HOT_CMD_NONE && g_stub_dump_calls == 3 && strcmp(g_stub_dump_req, id64) == 0);
+    CHECK(strstr(captured, "[ravine-hot] dump_confirmed req=x") == captured && strstr(captured + 1, "[ravine-hot]") == NULL);
+
+    // Every verb, one at a time and in order, beside a command of another kind.
+    write_str_fd(pipe_fds[1], "query a lint\nquery b_2 a11y\ncheckpoint\nquery c metrics\nquery d-4 dump\n");
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_QUERY && query_is("a lint") && query_is("a lint"));
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_CHECKPOINT && query_is("a lint"));
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_QUERY && query_is("b_2 a11y"));
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_QUERY && query_is("c metrics"));
+    uint8_t small[8];
+    CHECK(ravine_mac_hot_query(small, sizeof small) == 0 && ravine_mac_hot_query(NULL, 64) == 0);
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_QUERY && query_is("d-4 dump"));
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_NONE);
+
+    // The longest query is whole, and one more than can wait is refused, not put in another's place.
+    snprintf(line, sizeof line, "%s metrics", id64);
+    CHECK(stderr_capture_begin(&cap));
+    write_str_fd(pipe_fds[1], "query ");
+    write_str_fd(pipe_fds[1], line);
+    write_str_fd(pipe_fds[1], "\n");
+    for (int i = 1; i <= RAVINE_HOT_MAX_QUERIES; i++) {
+        char one[32];
+        snprintf(one, sizeof one, "query q%d lint\n", i);
+        write_str_fd(pipe_fds[1], one);
+    }
+    cmd = ravine_mac_hot_poll_cmd();
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(cmd == RAVINE_HOT_CMD_QUERY && query_is(line) && strstr(captured, "rejected query: 8 wait already") != NULL);
+    for (int i = 1; i < RAVINE_HOT_MAX_QUERIES; i++) {
+        char one[32];
+        snprintf(one, sizeof one, "q%d lint", i);
+        CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_QUERY && query_is(one));
+    }
+    CHECK(ravine_mac_hot_poll_cmd() == RAVINE_HOT_CMD_NONE);
+
+    ravine_mac_hot_reset();
+    CHECK(query_is(""));
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    clear_hot_env();
+}
+
+static void test_reply_and_frame_ready(void) {
+    ravine_mac_hot_reset();
+    StderrCapture cap;
+    char captured[8192];
+
+    // A reply is one line whatever it holds, so nothing in it can pass for a line of the host's own.
+    const char forged[] = "{\"req\":\"r1\",\r\n\t\"a\":\"x\n[ravine-hot] swap_confirmed gen=9\n\",\"b\":\"\xE2\x80\xA8[ravine-hot] frame_ready\xE2\x80\xA9 \xE2\x80\xA6\"}";
+    CHECK(stderr_capture_begin(&cap));
+    uint32_t replied = ravine_mac_hot_reply((const uint8_t *)forged, sizeof forged - 1);
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(replied == 1);
+    CHECK(strcmp(captured, "[ravine-hot] query_reply {\"req\":\"r1\",\"a\":\"x[ravine-hot] swap_confirmed gen=9\","
+        "\"b\":\"\\u2028[ravine-hot] frame_ready\\u2029 \xE2\x80\xA6\"}\n") == 0);
+    CHECK(stderr_capture_begin(&cap));
+    uint32_t none = ravine_mac_hot_reply(NULL, 3) + ravine_mac_hot_reply((const uint8_t *)"{}", 0);
+    CHECK(stderr_capture_end(&cap, captured, sizeof captured) == 0 && none == 0);
+
+    // The longest reply passes whole through a pipe that holds much less, here one that does not block its writer.
+    size_t most = RAVINE_HOT_MAX_REPLY_BYTES;
+    uint8_t *big = malloc(most + 1);
+    memset(big, 'z', most + 1);
+    CHECK(stderr_capture_begin(&cap));
+    (void)fcntl(STDERR_FILENO, F_SETFL, fcntl(STDERR_FILENO, F_GETFL) | O_NONBLOCK);
+    __block size_t got = 0, ends = 0;
+    int from = cap.read_fd;
+    dispatch_group_t reader = dispatch_group_create();
+    dispatch_group_async(reader, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char part[16384];
+        struct pollfd more = { .fd = from, .events = POLLIN };
+        while (ends == 0 && poll(&more, 1, 5000) > 0) {
+            ssize_t n = read(from, part, sizeof part);
+            if (n <= 0) break;
+            got += (size_t)n;
+            for (ssize_t i = 0; i < n; i++) ends += part[i] == '\n';
+        }
+    });
+    uint32_t whole = ravine_mac_hot_reply(big, most);
+    dispatch_group_wait(reader, DISPATCH_TIME_FOREVER);
+    uint32_t longer = ravine_mac_hot_reply(big, most + 1);
+    CHECK(stderr_capture_end(&cap, captured, sizeof captured) == 0);
+    CHECK(whole == 1 && longer == 0 && ends == 1 && got == strlen("[ravine-hot] query_reply ") + most + 1);
+    free(big);
+
+    // Every frame may say it, and each generation is heard of once.
+    CHECK(stderr_capture_begin(&cap));
+    static const uint32_t gens[] = { 0, 0, 1, 1, 3, 3, 1, 4 };
+    for (size_t i = 0; i < sizeof gens / sizeof *gens; i++) ravine_mac_hot_frame_ready(gens[i]);
+    (void)stderr_capture_end(&cap, captured, sizeof captured);
+    CHECK(strcmp(captured, "[ravine-hot] frame_ready gen=0\n[ravine-hot] frame_ready gen=1\n"
+        "[ravine-hot] frame_ready gen=3\n[ravine-hot] frame_ready gen=4\n") == 0);
+    ravine_mac_hot_reset();
+}
+
 static void test_wave_c_hardening_regressions(const char *tmp_dir) {
     clear_hot_env();
     ravine_mac_hot_reset();
@@ -1074,6 +1232,8 @@ int main(void) {
         test_detached_windows_table();
         test_real_dylib_reload_loop_and_fallback(tmp_dir);
         test_structured_confirmation_logs(tmp_dir);
+        test_dump_and_query_commands();
+        test_reply_and_frame_ready();
         test_wave_c_hardening_regressions(tmp_dir);
 
         NSString *nsTmp = [NSString stringWithUTF8String:tmp_dir];

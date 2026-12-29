@@ -22,6 +22,7 @@ enum {
     RAVINE_HOT_CMD_MATERIALS = 2,
     RAVINE_HOT_CMD_CHECKPOINT = 3,
     RAVINE_HOT_CMD_TOAST = 4,
+    RAVINE_HOT_CMD_QUERY = 5,
 };
 
 // Exit codes returned by the hot-reloaded dylib's `@export("ravine_mac_hot_run")` entry point.
@@ -39,6 +40,9 @@ enum {
     RAVINE_HOT_MAX_METALLIB_BYTES = 16 * 1024 * 1024, // 16 MiB
     RAVINE_HOT_MAX_CMD_LINE = 4096,
     RAVINE_HOT_MAX_TOAST_BYTES = 1024,
+    RAVINE_HOT_MAX_REQ_BYTES = 64,
+    RAVINE_HOT_MAX_QUERIES = 8,                       // queries that wait for a poll
+    RAVINE_HOT_MAX_REPLY_BYTES = 512 * 1024,          // 512 KiB
 };
 
 // Control channel (`RAVINE_HOT_CTL_FD` or Unix domain socket `RAVINE_HOT_CTL_SOCK`).
@@ -46,8 +50,26 @@ enum {
 int32_t ravine_mac_hot_fd(void);
 
 // Drains available bytes from the control channel, parses complete newline-delimited commands,
-// updates pending paths/toast, and pops one `RAVINE_HOT_CMD_*` code per call (loop until NONE).
+// updates pending paths/toast/queries, and pops one `RAVINE_HOT_CMD_*` code per call (loop until NONE).
+//
+// `dump <req_id>` never reaches Blood: the flight recorder answers it here, and stderr then has
+// `[ravine-hot] dump_confirmed req=<req_id>`, or `dump_failed` when tracing is off or its file is refused.
+// `query <req_id> <verb>` (`lint`, `a11y`, `metrics` or `dump`) is a `RAVINE_HOT_CMD_QUERY` for each query,
+// in the order they came. A `req_id` is 1 to 64 of `A-Z a-z 0-9 _ -`; a line that is not so is refused.
 uint32_t ravine_mac_hot_poll_cmd(void);
+
+// Copies `<req_id> <verb>` of the query that the last `RAVINE_HOT_CMD_QUERY` stands for. Returns the byte
+// length written: 0 when there is none, or when `cap` is shorter.
+uint64_t ravine_mac_hot_query(uint8_t *out, size_t cap);
+
+// Answers a query: writes `[ravine-hot] query_reply <json>` to stderr as one line, whatever `json` has in it.
+// Its line ends are left out, and what a reader could take for one inside a string is escaped. Returns 1 when
+// the line was written, 0 when `json` is empty or longer than `RAVINE_HOT_MAX_REPLY_BYTES`.
+uint32_t ravine_mac_hot_reply(const uint8_t *json, size_t len);
+
+// Says that generation `gen` has drawn its first frame: `[ravine-hot] frame_ready gen=<gen>` on stderr. Call it
+// on any frame: it is said once for a generation, and never for one older than the last.
+void ravine_mac_hot_frame_ready(uint32_t gen);
 
 // Copies the latest dev toast UTF-8 text into `out[0..cap]`, truncating on a valid UTF-8 boundary
 // if `cap` is smaller than the stored message. Returns the byte length written (0 if empty or null).

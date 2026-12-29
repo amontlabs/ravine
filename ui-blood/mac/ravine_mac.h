@@ -2,7 +2,8 @@
 //
 // Every UI and event function runs on the main thread; the stateless libravine_client wrappers
 // (ravine_mac_text_check, ravine_mac_hosts_infer_name, ravine_mac_version_info,
-// ravine_mac_extension_files_check and ravine_mac_extension_refusal_about) may run off the main thread.
+// ravine_mac_extension_files_check and ravine_mac_extension_refusal_about), ravine_mac_trace_mask and
+// ravine_mac_trace_event may run off the main thread.
 // Text is UTF-8, given as a pointer and a length and copied before the call returns. `host` is Blood's
 // window handle; a window with no NSWindow (a headless one) is left alone. A function that answers
 // `uint32_t` answers 0 when it did nothing.
@@ -73,8 +74,8 @@ uint32_t ravine_mac_configure_main_window(uint64_t host);
 // is duplicated and made non-blocking. Called again, this only replaces the descriptor (-1 for none). It
 // answers 0, and keeps the descriptor it had, when `wake_fd` cannot be duplicated. From then on SIGUSR1 ends
 // the app no more: when RAVINE_TRACE enables tracing, it adds one line of JSON on the windows, live host
-// connection/waiting state, Go-menu computer names and queued events to the file RAVINE_TRACE_FILE names (or
-// to standard error when RAVINE_TRACE_FILE is unset), at most once per second.
+// connection/waiting state, Go-menu computer names, queued events and what the flight recorder holds to the file
+// RAVINE_TRACE_FILE names (or to standard error when RAVINE_TRACE_FILE is unset), at most once per second.
 uint32_t ravine_mac_install_menus(int32_t wake_fd);
 
 // What the menus show: the computers of the Go menu in their order, by id and by name (one name a
@@ -234,6 +235,39 @@ uint64_t ravine_mac_extension_refusal_about(
     const uint8_t *field, size_t field_len,
     uint8_t *out, size_t cap);
 
+// The flight recorder: what the app did last, kept in the program itself so that a reloaded library loses none of
+// it. RAVINE_TRACE turns it on, for every kind (debug, full, all, 1, on, true, yes) or for a list with commas (input,
+// hittest, focus, panel, store, hot, invariants, all). Unset, 0, off, false, no, disabled or an unknown word leave
+// it off, except that a debug bundle, whose Info.plist has RavineDebugDefaultTrace, records all when RAVINE_TRACE is
+// unset, to ~/Library/Logs/Ravine/ravine-debug.jsonl. It is read once, on the first call.
+//
+// RAVINE_TRACE_FILE holds the dumps alone, each a line. Each event is added at once to the file beside it, named
+// <name>.events.jsonl, which becomes <name>.events.jsonl.1 when it has RAVINE_TRACE_MAX_EVENTS events (100000) or
+// would pass RAVINE_TRACE_MAX_BYTES bytes (67108864); 0 or none is no limit. Both must be files of this user, with one
+// name and closed to everyone else, or nothing is written. With no RAVINE_TRACE_FILE all goes to standard error, and
+// the events stop there at those limits. A dump has the last RAVINE_TRACE_RING events, 64 unless told, 4096 at most.
+enum {
+    RAVINE_MAC_TRACE_INPUT = 1,
+    RAVINE_MAC_TRACE_FOCUS = 2,
+    RAVINE_MAC_TRACE_PANEL = 4,
+    RAVINE_MAC_TRACE_STORE = 8,
+    RAVINE_MAC_TRACE_HOT = 16,
+    RAVINE_MAC_TRACE_INVARIANTS = 32,
+    RAVINE_MAC_TRACE_DUMP = 64, // beside a kind or alone: also dump, at most every 10 seconds for a kind and 64 times in all
+};
+// The kinds that are recorded, 0 when tracing is off: make no event of any other.
+uint32_t ravine_mac_trace_mask(void);
+// Records `event`, a JSON object of 4096 bytes at most, such as {"event":"panel.open","ok":true}. Its line has its
+// members after `seq`, `ts_ms` and `cat`, which it cannot set. An invariants event counts as failed when its `ok` is
+// false, its `failed` or `broken` is true, or its `event` says `broken` or `fail`. What is no such object is left out
+// and counted. While the secret field has the keyboard, an input event is left out, uncounted, unless it only names
+// Escape, Return or Tab: nothing here says how much was typed.
+void ravine_mac_trace_event(uint32_t kind, const uint8_t *event, size_t event_len);
+// Keeps `state`, a JSON object of 16384 bytes at most, for the `app` of the next dumps; an empty one keeps the last.
+// `natives` says which views of this folder the app means to show, 1 the secret field and 2 the text pane: when two
+// calls in a row find others, one is orphaned, and the invariant is broken until a call finds them as they should be.
+void ravine_mac_trace_state(const uint8_t *state, size_t state_len, uint32_t natives);
+
 #ifdef __OBJC__
 #import <AppKit/AppKit.h>
 #if __has_include("../lib/ravine_client.h")
@@ -281,4 +315,16 @@ void rv_resign(NSWindow *window);
 void rv_remove(NSView *view);
 // How many previews are open.
 NSUInteger rv_preview_count(void);
+// Whether a view of class `kind` is laid over Blood's in any window. Main thread only, as the two after it.
+bool rv_is_mounted(Class kind);
+bool rv_secret_field_is_mounted(void);
+bool rv_text_pane_is_mounted(void);
+// Whether the secret field has the keyboard, asked from any thread.
+bool rv_secret_field_is_focused(void);
+
+// Adds a dump that carries `req_id` and `reason` now, however soon after another. Main thread only. Answers false when
+// tracing is off or the line could not be written.
+bool rv_trace_dump_req(const char *req_id, const char *reason);
+// Forgets all the recorder holds and gives back the signals it took, so that the next call reads the environment again.
+void rv_trace_reset_for_test(void);
 #endif

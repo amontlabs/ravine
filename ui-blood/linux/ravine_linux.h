@@ -9,7 +9,7 @@
  * - Every UI and event function runs on the main thread. run_recipe spawns an off-thread
  *   worker and posts RAVINE_LINUX_RECIPE_DONE when done; the stateless libravine_client
  *   wrappers (text_check, hosts_infer_name, version_info, extension_files_check and
- *   extension_refusal_about) may run off the main thread.
+ *   extension_refusal_about), trace_mask and trace_event may run off the main thread.
  * - Text is UTF-8 passed as (pointer, length) and copied before the call returns.
  * - `host` is Blood's window handle; 0 or an unknown handle is a safe no-op returning 0.
  * - Both `ravine_linux_*` and platform-neutral `ravine_host_*` symbols are exported with
@@ -65,6 +65,9 @@
  * 43 | ravine_mac_version_info            | ravine_linux_version_info / ravine_host_version_info
  * 44 | ravine_mac_extension_files_check   | ravine_linux_extension_files_check / ravine_host_extension_files_check
  * 45 | ravine_mac_extension_refusal_about | ravine_linux_extension_refusal_about / ravine_host_extension_refusal_about
+ * 46 | ravine_mac_trace_mask              | ravine_linux_trace_mask / ravine_host_trace_mask
+ * 47 | ravine_mac_trace_event             | ravine_linux_trace_event / ravine_host_trace_event
+ * 48 | ravine_mac_trace_state             | ravine_linux_trace_state / ravine_host_trace_state
  * ======================================================================================
  */
 #ifndef RAVINE_LINUX_H
@@ -169,6 +172,13 @@ enum {
 #define RAVINE_MAC_SECRETS        RAVINE_HOST_SECRETS
 #define RAVINE_MAC_RECONNECT      RAVINE_HOST_RECONNECT
 #define RAVINE_MAC_QUIT_OTHER     RAVINE_HOST_QUIT_OTHER
+#define RAVINE_MAC_TRACE_INPUT      RAVINE_HOST_TRACE_INPUT
+#define RAVINE_MAC_TRACE_FOCUS      RAVINE_HOST_TRACE_FOCUS
+#define RAVINE_MAC_TRACE_PANEL      RAVINE_HOST_TRACE_PANEL
+#define RAVINE_MAC_TRACE_STORE      RAVINE_HOST_TRACE_STORE
+#define RAVINE_MAC_TRACE_HOT        RAVINE_HOST_TRACE_HOT
+#define RAVINE_MAC_TRACE_INVARIANTS RAVINE_HOST_TRACE_INVARIANTS
+#define RAVINE_MAC_TRACE_DUMP       RAVINE_HOST_TRACE_DUMP
 #endif
 
 /* Appearance bits (arg of RAVINE_HOST_APPEARANCE; look choice occupies bits 8..9). */
@@ -188,6 +198,25 @@ enum {
     RAVINE_LINUX_LOOK_SYSTEM = 0,
     RAVINE_LINUX_LOOK_DARK = 1,
     RAVINE_LINUX_LOOK_LIGHT = 2
+};
+
+/* What trace_event records, and the bits of trace_mask. DUMP, beside a kind or alone, also asks for
+ * a dump: at most every 10 seconds for a kind, and 64 times in all. */
+enum {
+    RAVINE_HOST_TRACE_INPUT = 1,
+    RAVINE_HOST_TRACE_FOCUS = 2,
+    RAVINE_HOST_TRACE_PANEL = 4,
+    RAVINE_HOST_TRACE_STORE = 8,
+    RAVINE_HOST_TRACE_HOT = 16,
+    RAVINE_HOST_TRACE_INVARIANTS = 32,
+    RAVINE_HOST_TRACE_DUMP = 64,
+    RAVINE_LINUX_TRACE_INPUT = 1,
+    RAVINE_LINUX_TRACE_FOCUS = 2,
+    RAVINE_LINUX_TRACE_PANEL = 4,
+    RAVINE_LINUX_TRACE_STORE = 8,
+    RAVINE_LINUX_TRACE_HOT = 16,
+    RAVINE_LINUX_TRACE_INVARIANTS = 32,
+    RAVINE_LINUX_TRACE_DUMP = 64
 };
 
 /* Menu state bits passed to set_menus. */
@@ -333,6 +362,14 @@ uint64_t ravine_linux_extension_refusal_about(
     const uint8_t *field, size_t field_len,
     uint8_t *out, size_t cap);
 
+/* The flight recorder, as ravine_mac.h tells it: RAVINE_TRACE turns it on, dumps go to RAVINE_TRACE_FILE
+ * and events to <name>.events.jsonl beside it, or all to standard error when it is unset. Here it is off
+ * whenever RAVINE_TRACE is unset, a crash leaves no line of its own, and a dump is 128 KiB at most, with
+ * the oldest events left out of it when they do not fit. */
+uint32_t ravine_linux_trace_mask(void);
+void     ravine_linux_trace_event(uint32_t kind, const uint8_t *event, size_t event_len);
+void     ravine_linux_trace_state(const uint8_t *state, size_t state_len, uint32_t natives);
+
 /* --------------------------------------------------------------------------
  * Platform-neutral host ABI symbols (ravine_host_* forwarding to ravine_linux_*)
  * -------------------------------------------------------------------------- */
@@ -406,6 +443,9 @@ uint64_t ravine_host_extension_refusal_about(
     const uint8_t *reason, size_t reason_len,
     const uint8_t *field, size_t field_len,
     uint8_t *out, size_t cap);
+uint32_t ravine_host_trace_mask(void);
+void     ravine_host_trace_event(uint32_t kind, const uint8_t *event, size_t event_len);
+void     ravine_host_trace_state(const uint8_t *state, size_t state_len, uint32_t natives);
 
 /* --------------------------------------------------------------------------
  * Linux desktop integration & input-routing helpers
@@ -417,6 +457,19 @@ bool     ravine_linux_service_sigusr1(void);
 void     ravine_linux_set_window_geometry(
     uint64_t host, bool visible, float x, float y, float w, float h);
 void     ravine_linux_note_window_closed(uint64_t host);
+
+/* Whether the secret field or the text pane is shown in the main window or the panel (main thread), and
+ * whether a secret field has the keyboard (any thread). */
+bool     rv_secret_field_is_mounted(void);
+bool     rv_text_pane_is_mounted(void);
+bool     rv_secret_field_is_focused(void);
+/* Adds a dump that carries `req_id` and `reason` now, however soon after another. Main thread only.
+ * Answers false when tracing is off or the line could not be written. */
+bool     rv_trace_dump_req(const char *req_id, const char *reason);
+/* Forgets all the recorder holds, so that the next call reads the environment again. */
+void     rv_trace_reset_for_test(void);
+/* Has the time between two dumps an event asked for pass by `ms`. */
+void     rv_trace_advance_for_test(uint64_t ms);
 
 /* Sleep, wake and activation. The windowing host calls note_app_active with whether one of the app's
  * windows has the keyboard: RAVINE_LINUX_BECAME_ACTIVE is pushed each time that turns true.

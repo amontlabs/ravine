@@ -17,6 +17,7 @@
 #include <limits.h>
 #include <math.h>
 #include <os/lock.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,8 +47,9 @@ static size_t g_line_len = 0;
 static bool g_line_overflow = false;
 static bool g_line_has_nul = false;
 
-// Coalesced FIFO pending command queue (at most one slot per command kind 1..4).
-static uint32_t g_cmd_order[4];
+// Coalesced FIFO pending command queue (at most one slot per command kind 1..5).
+enum { HOT_CMD_KINDS = RAVINE_HOT_CMD_QUERY };
+static uint32_t g_cmd_order[HOT_CMD_KINDS];
 static size_t g_cmd_order_len = 0;
 
 static char g_loaded_dylib[PATH_MAX];
@@ -61,6 +63,16 @@ static char g_pending_toast[RAVINE_HOT_MAX_TOAST_BYTES + 1];
 static size_t g_pending_toast_len = 0;
 static char g_active_toast[RAVINE_HOT_MAX_TOAST_BYTES + 1];
 static size_t g_active_toast_len = 0;
+
+// Queries oldest first, each `<req_id> <verb>`, and the one Blood was last told of.
+enum { HOT_QUERY_CAP = RAVINE_HOT_MAX_REQ_BYTES + 16 };
+static char g_pending_queries[RAVINE_HOT_MAX_QUERIES][HOT_QUERY_CAP];
+static size_t g_pending_query_count = 0;
+static char g_active_query[HOT_QUERY_CAP];
+
+// The newest generation that said it is on screen.
+static bool g_frame_said = false;
+static uint32_t g_frame_gen = 0;
 
 // Resident application state across dylib generations (guarded by g_hot_lock).
 static uint64_t g_hot_presenter = 0;
@@ -452,7 +464,7 @@ static void enqueue_cmd_locked(uint32_t kind) {
     for (size_t i = 0; i < g_cmd_order_len; i++) {
         if (g_cmd_order[i] == kind) return;
     }
-    if (g_cmd_order_len < 4) {
+    if (g_cmd_order_len < HOT_CMD_KINDS) {
         g_cmd_order[g_cmd_order_len++] = kind;
     }
 }
@@ -467,6 +479,20 @@ static void remove_cmd_locked(uint32_t kind) {
             return;
         }
     }
+}
+
+// The length of the request id `text` starts with, or 0 when what is there is none.
+static size_t req_id_len(const char *text) {
+    size_t len = strspn(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+    return len <= RAVINE_HOT_MAX_REQ_BYTES && (text[len] == '\0' || text[len] == ' ') ? len : 0;
+}
+
+static bool is_query_verb(const char *verb) {
+    static const char *const verbs[] = { "lint", "a11y", "metrics", "dump" };
+    for (size_t i = 0; i < sizeof verbs / sizeof *verbs; i++) {
+        if (strcmp(verb, verbs[i]) == 0) return true;
+    }
+    return false;
 }
 
 static void handle_ctl_line(const char *line, size_t len) {
@@ -537,6 +563,31 @@ static void handle_ctl_line(const char *line, size_t len) {
         g_pending_toast_len = mlen;
         enqueue_cmd_locked(RAVINE_HOT_CMD_TOAST);
         os_unfair_lock_unlock(&g_hot_lock);
+    } else if (strncmp(copy, "dump ", 5) == 0) {
+        const char *req = copy + 5;
+        size_t req_len = req_id_len(req);
+        if (req_len == 0 || req[req_len] != '\0') {
+            fprintf(stderr, "ravine hot host: rejected dump request\n");
+            return;
+        }
+        bool written = rv_trace_dump_req(req, "ctl");
+        fprintf(stderr, "[ravine-hot] dump_%s req=%s\n", written ? "confirmed" : "failed", req);
+        fflush(stderr);
+    } else if (strncmp(copy, "query ", 6) == 0) {
+        const char *query = copy + 6;
+        size_t req_len = req_id_len(query);
+        if (req_len == 0 || query[req_len] != ' ' || !is_query_verb(query + req_len + 1)) {
+            fprintf(stderr, "ravine hot host: rejected query\n");
+            return;
+        }
+        os_unfair_lock_lock(&g_hot_lock);
+        bool full = g_pending_query_count == RAVINE_HOT_MAX_QUERIES;
+        if (!full) {
+            strlcpy(g_pending_queries[g_pending_query_count++], query, HOT_QUERY_CAP);
+            enqueue_cmd_locked(RAVINE_HOT_CMD_QUERY);
+        }
+        os_unfair_lock_unlock(&g_hot_lock);
+        if (full) fprintf(stderr, "ravine hot host: rejected query: %d wait already\n", RAVINE_HOT_MAX_QUERIES);
     }
 }
 
@@ -647,9 +698,90 @@ uint32_t ravine_mac_hot_poll_cmd(void) {
             if (g_pending_toast_len > 0) memcpy(g_active_toast, g_pending_toast, g_pending_toast_len);
             g_active_toast[g_pending_toast_len] = '\0';
             g_active_toast_len = g_pending_toast_len;
+        } else if (cmd == RAVINE_HOT_CMD_QUERY && g_pending_query_count > 0) {
+            memcpy(g_active_query, g_pending_queries[0], HOT_QUERY_CAP);
+            g_pending_query_count--;
+            memmove(g_pending_queries[0], g_pending_queries[1], g_pending_query_count * HOT_QUERY_CAP);
+            // Each query is a command of its own: Blood answers one before it is told of the next.
+            if (g_pending_query_count > 0) enqueue_cmd_locked(RAVINE_HOT_CMD_QUERY);
         }
         os_unfair_lock_unlock(&g_hot_lock);
         return cmd;
+    }
+}
+
+uint64_t ravine_mac_hot_query(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        if (!out) return 0;
+        os_unfair_lock_lock(&g_hot_lock);
+        size_t len = strlen(g_active_query);
+        if (len > cap) len = 0;
+        if (len > 0) memcpy(out, g_active_query, len);
+        os_unfair_lock_unlock(&g_hot_lock);
+        return (uint64_t)len;
+    }
+}
+
+// Writes a whole line to stderr, which may be a pipe much shorter than it. A reader that takes nothing for five
+// seconds is given up on.
+static bool write_stderr_line(const char *line, size_t len) {
+    size_t wrote = 0;
+    fflush(stderr);
+    flockfile(stderr);
+    while (wrote < len) {
+        ssize_t n = write(STDERR_FILENO, line + wrote, len - wrote);
+        if (n > 0) {
+            wrote += (size_t)n;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd room = { .fd = STDERR_FILENO, .events = POLLOUT };
+            if (poll(&room, 1, 5000) <= 0 && errno != EINTR) break;
+        } else if (n == 0 || errno != EINTR) {
+            break;
+        }
+    }
+    funlockfile(stderr);
+    return wrote == len;
+}
+
+uint32_t ravine_mac_hot_reply(const uint8_t *json, size_t len) {
+    @autoreleasepool {
+        static const char head[] = "[ravine-hot] query_reply ";
+        if (!json || len == 0 || len > RAVINE_HOT_MAX_REPLY_BYTES) return 0;
+        char *line = malloc(sizeof head + 2 * len + 1);
+        if (!line) return 0;
+        size_t used = sizeof head - 1;
+        memcpy(line, head, used);
+        for (size_t i = 0; i < len; i++) {
+            // JSON has these bytes between two values only, where they mean nothing.
+            if (json[i] < 0x20) continue;
+            // U+2028 and U+2029 may be in a string, and are ends of line to some readers.
+            if (len - i >= 3 && json[i] == 0xE2 && json[i + 1] == 0x80 && (json[i + 2] == 0xA8 || json[i + 2] == 0xA9)) {
+                memcpy(line + used, json[i + 2] == 0xA8 ? "\\u2028" : "\\u2029", 6);
+                used += 6;
+                i += 2;
+                continue;
+            }
+            line[used++] = (char)json[i];
+        }
+        line[used++] = '\n';
+        bool written = write_stderr_line(line, used);
+        free(line);
+        return written;
+    }
+}
+
+void ravine_mac_hot_frame_ready(uint32_t gen) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_hot_lock);
+        bool told = g_frame_said && gen <= g_frame_gen;
+        if (!told) {
+            g_frame_said = true;
+            g_frame_gen = gen;
+        }
+        os_unfair_lock_unlock(&g_hot_lock);
+        if (told) return;
+        fprintf(stderr, "[ravine-hot] frame_ready gen=%u\n", gen);
+        fflush(stderr);
     }
 }
 
@@ -1235,6 +1367,10 @@ void ravine_mac_hot_reset(void) {
     g_pending_toast_len = 0;
     g_active_toast[0] = '\0';
     g_active_toast_len = 0;
+    g_pending_query_count = 0;
+    g_active_query[0] = '\0';
+    g_frame_said = false;
+    g_frame_gen = 0;
     g_hot_presenter = 0;
     g_hot_materials_ready = 0;
     free(g_handoff_buf);

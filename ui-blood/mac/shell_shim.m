@@ -1,6 +1,7 @@
 // Fonts, materials, the main window's chrome, the menus, the menu bar item and its panel, and what macOS says to
-// the app, each event kept in one queue that Blood polls; what the app says of itself on SIGUSR1; and what the
-// window asks of the Mac beside: its clock, its keyboard, the app's folders and the start of the engine.
+// the app, each event kept in one queue that Blood polls; the flight recorder, with what the app says of itself on
+// SIGUSR1; and what the window asks of the Mac beside: its clock, its keyboard, the app's folders and the start of the
+// engine.
 // Each function that Blood calls has an autorelease pool of its own, so that what it makes ends with the call.
 #if !__has_feature(objc_arc)
 #error "ui-blood/mac requires -fobjc-arc"
@@ -10,15 +11,20 @@
 #import <CoreText/CoreText.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <math.h>
 #include <os/lock.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -32,6 +38,7 @@ enum { EVENT_CAP = 256 };
 static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static struct { uint32_t kind; uint64_t arg; } g_events[EVENT_CAP];
 static uint32_t g_first, g_count;
+static uint64_t g_lost; // events that found no room, or gave theirs to a later one
 static int g_wake = -1, g_waited_on = -1;
 static bool g_installed;
 
@@ -64,6 +71,7 @@ static bool evict_matching_locked(bool include_lifecycle) {
         g_events[(g_first + i) % EVENT_CAP] = g_events[(g_first + i + 1) % EVENT_CAP];
     }
     g_count--;
+    g_lost++;
     return true;
 }
 
@@ -85,13 +93,20 @@ static bool push_locked(uint32_t kind, uint64_t arg) {
         if (g_count == 1) wake_locked();
         return true;
     }
+    g_lost++;
     return false;
 }
 
+// Tells the flight recorder that the queue lost an event. Not under g_lock.
+static void trace_queue_lost(void);
+
 bool rv_push(uint32_t kind, uint64_t arg) {
     os_unfair_lock_lock(&g_lock);
+    uint64_t lost = g_lost;
     bool queued = push_locked(kind, arg);
+    lost = g_lost - lost;
     os_unfair_lock_unlock(&g_lock);
+    if (lost > 0) trace_queue_lost();
     return queued;
 }
 
@@ -183,12 +198,28 @@ void rv_place(uint64_t host, NSView *view, NSRect rect, bool dark, NSAutoresizin
     if (view.superview != root) [root addSubview:view];
 }
 
-static bool is_laid_over(NSResponder *responder) {
-    Class field = NSClassFromString(@"RavineSecretField"), pane = NSClassFromString(@"RavineTextPane");
+// Whether `responder` is a view of the class named `name` or lies in one.
+static bool is_in(NSResponder *responder, NSString *name) {
+    Class kind = NSClassFromString(name);
     NSView *view = [responder isKindOfClass:NSView.class] ? (NSView *)responder : nil;
-    while (view && ![view isKindOfClass:field] && ![view isKindOfClass:pane]) view = view.superview;
+    while (view && ![view isKindOfClass:kind]) view = view.superview;
     return view != nil;
 }
+
+static bool is_laid_over(NSResponder *responder) {
+    return is_in(responder, @"RavineSecretField") || is_in(responder, @"RavineTextPane");
+}
+
+bool rv_is_mounted(Class kind) {
+    for (NSWindow *window in NSApp.windows) {
+        for (NSView *view in window.contentView.subviews) {
+            if ([view isKindOfClass:kind]) return true;
+        }
+    }
+    return false;
+}
+
+bool rv_text_pane_is_mounted(void) { return rv_is_mounted(NSClassFromString(@"RavineTextPane")); }
 
 // Blood's own view is the first that takes the keyboard. It must have it back, not the window: the
 // input methods and dead keys of Blood's fields go through the view that has the keyboard.
@@ -524,60 +555,713 @@ uint32_t ravine_mac_answer_quit(bool quit) {
 
 // MARK: What the app says of itself
 
+static const uint64_t SIGNAL_DUMP_INTERVAL_NS = 1000000000ULL;
+static uint64_t g_last_signal_dump_ns;
+static NSString *home(void);
+
+// The flight recorder. What it holds is static: the program outlives the library Blood reloads. g_trace_lock guards
+// all of it but the mask, which is read on every call, and what a crash reads.
+enum {
+    TRACE_ALL = RAVINE_MAC_TRACE_INPUT | RAVINE_MAC_TRACE_FOCUS | RAVINE_MAC_TRACE_PANEL | RAVINE_MAC_TRACE_STORE
+        | RAVINE_MAC_TRACE_HOT | RAVINE_MAC_TRACE_INVARIANTS,
+    TRACE_KINDS = 7,
+    TRACE_RING = 64,
+    TRACE_RING_MOST = 4096,
+    TRACE_EVENT_CAP = 4096,
+    TRACE_STATE_CAP = 16 << 10,
+    TRACE_CRASH_CAP = 128 << 10,
+    TRACE_AUTO_DUMPS = 64,
+    TRACE_JSON_DEPTH = 32,
+};
+static const uint64_t TRACE_AUTO_INTERVAL_NS = 10000000000ULL;
+static const uint64_t TRACE_LOOK_INTERVAL_NS = 250000000ULL;
+static const char *const TRACE_NAMES[TRACE_KINDS] = { "input", "focus", "panel", "store", "hot", "invariants", "dump" };
+
+typedef struct { size_t len; char bytes[]; } TraceLine;
+
+static os_unfair_lock g_trace_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic uint32_t g_trace_mask;
+static atomic_bool g_trace_ready;
+static struct {
+    char *dump_path, *event_path, *old_event_path; // NULL when all goes to standard error
+    uint64_t max_events, max_bytes;                // 0 for no limit
+    uint64_t file_events, said_bytes;
+    TraceLine **ring;
+    uint32_t ring_cap, ring_first, ring_count;
+    uint64_t seq, failed, refusals, dumps, dropped;
+    uint64_t auto_dumps, auto_at[TRACE_KINDS];
+    uint32_t apart; // how many calls in a row the native views were not those the app means to show
+    bool drop_told;
+    char *looks; // what the main thread last saw of AppKit, as the members of a JSON object
+    size_t looks_len;
+    uint64_t looked_at;
+    size_t state_len;
+    char state[TRACE_STATE_CAP];
+} g_trace;
+
+// MARK: JSON of an event, which goes in a line as it is
+
+static const uint8_t *json_space(const uint8_t *p, const uint8_t *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+// Each of these answers where what starts at `p` ends, or NULL when it is not strict JSON in UTF-8.
+static const uint8_t *json_string(const uint8_t *p, const uint8_t *end) {
+    if (p == end || *p++ != '"') return NULL;
+    while (p < end) {
+        uint8_t c = *p++;
+        if (c == '"') return p;
+        if (c < 0x20) return NULL;
+        if (c == '\\') {
+            if (p == end || !*p || !strchr("\"\\/bfnrtu", *p)) return NULL;
+            int digits = *p++ == 'u' ? 4 : 0;
+            for (; digits > 0; digits--, p++) {
+                if (p == end || !isxdigit(*p)) return NULL;
+            }
+        } else if (c >= 0x80) {
+            int more = c >= 0xC2 && c <= 0xDF ? 1 : c >= 0xE0 && c <= 0xEF ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0;
+            // The second byte rules out the long forms, the surrogates and what is past the last character.
+            uint8_t low = c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80, high = c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF;
+            if (more == 0 || end - p < more || *p < low || *p > high) return NULL;
+            for (p++, more--; more > 0; more--, p++) {
+                if ((*p & 0xC0) != 0x80) return NULL;
+            }
+        }
+    }
+    return NULL;
+}
+
+static const uint8_t *json_digits(const uint8_t *p, const uint8_t *end) {
+    const uint8_t *from = p;
+    while (p < end && isdigit(*p)) p++;
+    return p > from ? p : NULL;
+}
+
+static const uint8_t *json_number(const uint8_t *p, const uint8_t *end) {
+    if (p < end && *p == '-') p++;
+    p = p < end && *p == '0' ? p + 1 : json_digits(p, end);
+    if (p && p < end && *p == '.') p = json_digits(p + 1, end);
+    if (p && p < end && (*p == 'e' || *p == 'E')) {
+        p++;
+        if (p < end && (*p == '+' || *p == '-')) p++;
+        p = json_digits(p, end);
+    }
+    return p;
+}
+
+static const uint8_t *json_value(const uint8_t *p, const uint8_t *end, int depth);
+
+static const uint8_t *json_member(const uint8_t *p, const uint8_t *end, int depth, const uint8_t **value) {
+    p = json_string(p, end);
+    if (p) p = json_space(p, end);
+    if (!p || p == end || *p != ':') return NULL;
+    *value = json_space(p + 1, end);
+    return json_value(*value, end, depth);
+}
+
+static const uint8_t *json_value(const uint8_t *p, const uint8_t *end, int depth) {
+    static const char *const words[] = { "true", "false", "null" };
+    if (p == end) return NULL;
+    if (*p == '"') return json_string(p, end);
+    if (*p != '{' && *p != '[') {
+        for (size_t i = 0; i < sizeof words / sizeof *words; i++) {
+            size_t size = strlen(words[i]);
+            if ((size_t)(end - p) >= size && memcmp(p, words[i], size) == 0) return p + size;
+        }
+        return json_number(p, end);
+    }
+    if (depth == 0) return NULL;
+    uint8_t close = *p == '{' ? '}' : ']';
+    p = json_space(p + 1, end);
+    if (p < end && *p == close) return p + 1;
+    while (p) {
+        const uint8_t *value;
+        p = close == '}' ? json_member(p, end, depth - 1, &value) : json_value(p, end, depth - 1);
+        if (p) p = json_space(p, end);
+        if (!p || p == end) return NULL;
+        if (*p == close) return p + 1;
+        p = *p == ',' ? json_space(p + 1, end) : NULL;
+    }
+    return NULL;
+}
+
+static bool json_is_object(const uint8_t *json, size_t len) {
+    if (!json || len == 0) return false;
+    const uint8_t *end = json + len, *p = json_space(json, end);
+    if (p == end || *p != '{') return false;
+    p = json_value(p, end, TRACE_JSON_DEPTH);
+    return p && json_space(p, end) == end;
+}
+
+// Between two values, a new line is only space.
+static void json_flatten(char *json, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (json[i] == '\n' || json[i] == '\r' || json[i] == '\t') json[i] = ' ';
+    }
+}
+
+static bool json_is(const uint8_t *from, const uint8_t *to, const char *text) {
+    return (size_t)(to - from) == strlen(text) && memcmp(from, text, (size_t)(to - from)) == 0;
+}
+
+static bool has_text(const char *bytes, size_t len, const char *text) {
+    size_t size = strlen(text);
+    for (size_t i = 0; i + size <= len; i++) {
+        if (strncasecmp(bytes + i, text, size) == 0) return true;
+    }
+    return false;
+}
+
+typedef struct { bool broke, control; } TraceSaid;
+
+// Copies in `out` the members of `event`, an object of strict JSON, each after a comma and none named as what the
+// recorder adds itself. Answers how many bytes that is, at most one more than `len`.
+static size_t trace_members(char *out, const uint8_t *event, size_t len, TraceSaid *said) {
+    static const char *const keys[] = { "\"escape\"", "\"esc\"", "\"return\"", "\"enter\"", "\"tab\"", "\"backtab\"", "\"shift-tab\"", "\"shift_tab\"" };
+    const uint8_t *end = event + len, *p = json_space(json_space(event, end) + 1, end);
+    size_t used = 0;
+    *said = (TraceSaid){ 0 };
+    while (*p == '"') {
+        const uint8_t *key = p, *key_end = json_string(p, end), *value;
+        p = json_member(p, end, TRACE_JSON_DEPTH, &value);
+        if (json_is(key, key_end, "\"ok\"")) said->broke |= json_is(value, p, "false");
+        if (json_is(key, key_end, "\"failed\"") || json_is(key, key_end, "\"broken\"")) said->broke |= json_is(value, p, "true");
+        if (json_is(key, key_end, "\"event\"")) {
+            said->broke |= has_text((const char *)value, (size_t)(p - value), "broken") || has_text((const char *)value, (size_t)(p - value), "fail");
+        }
+        for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+            said->control |= (size_t)(p - value) == strlen(keys[i]) && strncasecmp((const char *)value, keys[i], strlen(keys[i])) == 0;
+        }
+        if (!json_is(key, key_end, "\"seq\"") && !json_is(key, key_end, "\"ts_ms\"") && !json_is(key, key_end, "\"cat\"")) {
+            out[used++] = ',';
+            memcpy(out + used, key, (size_t)(p - key));
+            used += (size_t)(p - key);
+        }
+        p = json_space(p, end);
+        if (*p == ',') p = json_space(p + 1, end);
+    }
+    json_flatten(out, used);
+    return used;
+}
+
+// MARK: What RAVINE_TRACE asks for
+
+// The next word of a list with commas, in small letters and with no space around it: "?" when it is longer than any
+// known one. Answers false past the last.
+static bool next_word(const char **list, char word[32]) {
+    const char *at = *list;
+    if (!at) return false;
+    size_t size = strcspn(at, ",");
+    *list = at[size] ? at + size + 1 : NULL;
+    while (size > 0 && isspace((unsigned char)*at)) at++, size--;
+    while (size > 0 && isspace((unsigned char)at[size - 1])) size--;
+    if (size > 31) at = "?", size = 1;
+    for (size_t i = 0; i < size; i++) word[i] = (char)tolower((unsigned char)at[i]);
+    word[size] = 0;
+    return true;
+}
+
+static uint32_t trace_mask_of(const char *list) {
+    static const struct { const char *word; uint32_t kinds; bool alone; } known[] = {
+        { "debug", TRACE_ALL, true }, { "1", TRACE_ALL, true }, { "on", TRACE_ALL, true }, { "true", TRACE_ALL, true },
+        { "yes", TRACE_ALL, true }, { "full", TRACE_ALL, true }, { "all", TRACE_ALL, false },
+        { "input", RAVINE_MAC_TRACE_INPUT, false }, { "hittest", RAVINE_MAC_TRACE_INPUT, false },
+        { "focus", RAVINE_MAC_TRACE_FOCUS, false }, { "panel", RAVINE_MAC_TRACE_PANEL, false },
+        { "store", RAVINE_MAC_TRACE_STORE, false }, { "hot", RAVINE_MAC_TRACE_HOT, false },
+        { "invariants", RAVINE_MAC_TRACE_INVARIANTS, false },
+    };
+    bool alone = list && !strchr(list, ',');
+    uint32_t mask = 0;
+    for (char word[32]; next_word(&list, word);) {
+        if (!word[0]) continue;
+        uint32_t kinds = 0;
+        for (size_t i = 0; i < sizeof known / sizeof *known; i++) {
+            if (strcmp(word, known[i].word) == 0 && (alone || !known[i].alone)) kinds = known[i].kinds;
+        }
+        if (kinds == 0) return 0;
+        mask |= kinds;
+    }
+    return mask;
+}
+
+// The number the variable `name` holds, 0 for none, or `otherwise` when it holds no number.
+static uint64_t trace_number(const char *name, uint64_t otherwise) {
+    const char *list = getenv(name);
+    char word[32];
+    if (!next_word(&list, word) || list || !word[0]) return otherwise;
+    if (strcmp(word, "none") == 0) return 0;
+    return word[strspn(word, "0123456789")] ? otherwise : strtoull(word, NULL, 10);
+}
+
+// `path` with no space around it, for free(), or NULL when nothing is left.
+static char *trace_path(const char *path) {
+    if (!path) return NULL;
+    while (isspace((unsigned char)*path)) path++;
+    size_t size = strlen(path);
+    while (size > 0 && isspace((unsigned char)path[size - 1])) size--;
+    return size > 0 ? strndup(path, size) : NULL;
+}
+
+// MARK: Its files. A crash calls what is down to trace_say, so only what a signal handler may call is called there.
+
+static int trace_open(const char *path, struct stat *is) {
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    if (fstat(fd, is) == 0 && S_ISREG(is->st_mode) && is->st_uid == geteuid() && (is->st_mode & 0077) == 0 && is->st_nlink == 1) return fd;
+    close(fd);
+    return -1;
+}
+
+// Answers how many bytes were taken: what cannot be written at once is dropped, since nobody here waits for a reader.
+static size_t trace_write(int fd, const char *bytes, size_t len) {
+    size_t wrote = 0;
+    while (wrote < len) {
+        ssize_t n = write(fd, bytes + wrote, len - wrote);
+        if (n > 0) wrote += (size_t)n;
+        else if (n == 0 || errno != EINTR) break;
+    }
+    return wrote;
+}
+
+// Adds a line to the file whole or, on a full disk, not at all, and closes it.
+static bool trace_add(int fd, const struct stat *is, const char *line, size_t len) {
+    size_t wrote = trace_write(fd, line, len);
+    if (wrote > 0 && wrote < len) (void)ftruncate(fd, is->st_size);
+    close(fd);
+    return wrote == len;
+}
+
+// Writes a line to standard error, and first ends the one before when that was cut.
+static bool trace_say(const char *line, size_t len) {
+    static bool cut;
+    int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) return false;
+    // A copy of a descriptor shares its flags with every process that has the same standard error, such as the shell
+    // Ravine was started from: they are put back once the line is written.
+    int flags = fcntl(fd, F_GETFL);
+    (void)fcntl(fd, F_SETNOSIGPIPE, 1);
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (cut && trace_write(fd, "\n", 1) == 1) cut = false;
+    size_t wrote = cut ? 0 : trace_write(fd, line, len);
+    if (wrote > 0 && wrote < len) cut = true;
+    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags);
+    close(fd);
+    return wrote == len;
+}
+
+// Adds an event's line to the stream. A full file gives its name to an empty one and is kept beside it, in place of
+// the one kept before, so that recording goes on and at most two are there. Its name is taken from it only while it is
+// still the file just checked; when it cannot be, the file is emptied.
+static void trace_stream_locked(const char *line, size_t len) {
+    uint64_t most = g_trace.max_events ?: UINT64_MAX, room = g_trace.max_bytes ?: UINT64_MAX;
+    if (!g_trace.event_path) {
+        if (g_trace.file_events >= most || len > room || g_trace.said_bytes > room - len) return;
+        g_trace.file_events++;
+        g_trace.said_bytes += len;
+        (void)trace_say(line, len);
+        return;
+    }
+    struct stat is, named;
+    int fd = trace_open(g_trace.event_path, &is);
+    if (fd < 0) return;
+    if (is.st_size == 0) g_trace.file_events = 0;
+    if (is.st_size > 0 && (g_trace.file_events >= most || len > room || (uint64_t)is.st_size > room - len)) {
+        bool mine = lstat(g_trace.event_path, &named) == 0 && named.st_dev == is.st_dev && named.st_ino == is.st_ino;
+        if (mine && rename(g_trace.event_path, g_trace.old_event_path) != 0) {
+            if (ftruncate(fd, 0) != 0) {
+                close(fd);
+                return;
+            }
+            is.st_size = 0;
+        } else {
+            close(fd);
+            fd = trace_open(g_trace.event_path, &is);
+            if (fd < 0) return;
+        }
+        g_trace.file_events = 0;
+    }
+    if (trace_add(fd, &is, line, len)) g_trace.file_events++;
+}
+
+// MARK: A dump's line
+
+typedef struct { char *at, *end; } TracePage;
+
+static void trace_put(TracePage *page, const char *bytes, size_t len) {
+    if (len == 0 || len > (size_t)(page->end - page->at)) return;
+    memcpy(page->at, bytes, len);
+    page->at += len;
+}
+
+// The most bytes trace_rest_locked can need.
+static size_t trace_rest_size_locked(void) {
+    size_t size = g_trace.looks_len + g_trace.state_len + 512;
+    for (uint32_t i = 0; i < g_trace.ring_count; i++) size += g_trace.ring[(g_trace.ring_first + i) % g_trace.ring_cap]->len;
+    return size;
+}
+
+// Writes in `out` a dump's members but its first ones, the end of the object and that of the line. When `cap` is too
+// small for all of it, the oldest events are left out. Answers how many bytes that is.
+static size_t trace_rest_locked(char *out, size_t cap) {
+    TracePage page = { out, out + cap };
+    char counts[256];
+    int size = snprintf(counts, sizeof counts,
+        "\"trace\":{\"seq\":%" PRIu64 ",\"failed\":%" PRIu64 ",\"refusals\":%" PRIu64 ",\"dumps\":%" PRIu64
+        ",\"dropped_events\":%" PRIu64 ",\"native_orphan\":%s},\"app\":",
+        g_trace.seq, g_trace.failed, g_trace.refusals, g_trace.dumps, g_trace.dropped, g_trace.apart >= 2 ? "true" : "false");
+    if (g_trace.looks_len > 0 && g_trace.looks_len + g_trace.state_len + 512 <= cap) {
+        trace_put(&page, g_trace.looks, g_trace.looks_len);
+        trace_put(&page, ",", 1);
+    }
+    trace_put(&page, counts, (size_t)size);
+    if (g_trace.state_len > 0) trace_put(&page, g_trace.state, g_trace.state_len);
+    else trace_put(&page, "null", 4);
+    trace_put(&page, ",\"ring\":[", 9);
+    size_t room = (size_t)(page.end - page.at) - 3;
+    uint32_t first = g_trace.ring_count;
+    while (first > 0) {
+        size_t next = g_trace.ring[(g_trace.ring_first + first - 1) % g_trace.ring_cap]->len;
+        if (next > room) break;
+        room -= next;
+        first--;
+    }
+    for (uint32_t i = first; i < g_trace.ring_count; i++) {
+        TraceLine *line = g_trace.ring[(g_trace.ring_first + i) % g_trace.ring_cap];
+        if (i > first) trace_put(&page, ",", 1);
+        trace_put(&page, line->bytes, line->len - 1);
+    }
+    trace_put(&page, "]}\n", 3);
+    return (size_t)(page.at - out);
+}
+
+// MARK: A crash
+//
+// A signal handler may take no lock and allocate nothing, so all but the first members of its line are written ahead,
+// each time the recorder changes, in the one of two pages that g_crash_page does not name. Once a crash has begun no
+// page is started any more: the one it names stays whole, even when the crash is in the writing of the other.
+static const int CRASH_SIGNALS[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL };
+enum { CRASH_COUNT = sizeof CRASH_SIGNALS / sizeof *CRASH_SIGNALS };
+static struct sigaction g_crash_before[CRASH_COUNT];
+static bool g_crash_watched;
+static struct { size_t len; char bytes[TRACE_CRASH_CAP]; } g_crash_pages[2];
+static atomic_int g_crash_page;
+static atomic_bool g_crash_begun, g_crash_said;
+static char g_crash_path[PATH_MAX]; // empty for standard error
+
+static void trace_ready_for_crash_locked(void) {
+    if (!g_crash_watched || atomic_load(&g_crash_begun)) return;
+    int other = !atomic_load(&g_crash_page);
+    g_crash_pages[other].len = trace_rest_locked(g_crash_pages[other].bytes, TRACE_CRASH_CAP);
+    atomic_store(&g_crash_page, other);
+}
+
+static void crash_number(TracePage *page, uint64_t number) {
+    char digits[20];
+    size_t at = sizeof digits;
+    do digits[--at] = (char)('0' + number % 10);
+    while ((number /= 10) > 0);
+    trace_put(page, digits + at, sizeof digits - at);
+}
+
+static void crash_say(int sig) {
+    static char line[TRACE_CRASH_CAP + 128];
+    TracePage page = { line, line + sizeof line };
+    trace_put(&page, "{\"event\":\"ravine_mac.crash\",\"sig\":", 34);
+    crash_number(&page, (uint64_t)sig);
+    trace_put(&page, ",\"pid\":", 7);
+    crash_number(&page, (uint64_t)getpid());
+    trace_put(&page, ",", 1);
+    int ahead = atomic_load(&g_crash_page);
+    trace_put(&page, g_crash_pages[ahead].bytes, g_crash_pages[ahead].len);
+    size_t len = (size_t)(page.at - line);
+    struct stat is;
+    int fd = g_crash_path[0] ? trace_open(g_crash_path, &is) : -1;
+    if (fd >= 0) (void)trace_add(fd, &is, line, len);
+    else if (!g_crash_path[0]) (void)trace_say(line, len);
+}
+
+// The first thread to crash writes the line, and another that crashes meanwhile leaves it half a second to. Then
+// whoever had the signal before has it, with all that came with it. When nobody had, it is left to macOS: a fault at
+// an address happens again when this returns, and macOS reports where it was. Any other is sent again, since nothing
+// that comes with it tells one that happened from one that was sent.
+static void crashed(int sig, siginfo_t *info, void *context) {
+    int kept = errno;
+    struct sigaction before = { .sa_handler = SIG_DFL };
+    if (!atomic_exchange(&g_crash_begun, true)) {
+        crash_say(sig);
+        atomic_store(&g_crash_said, true);
+    }
+    for (int i = 0; i < 50 && !atomic_load(&g_crash_said); i++) (void)poll(NULL, 0, 10);
+    for (size_t i = 0; i < CRASH_COUNT; i++) {
+        if (CRASH_SIGNALS[i] == sig) before = g_crash_before[i];
+    }
+    (void)sigaction(sig, &before, NULL);
+    errno = kept;
+    if ((before.sa_flags & SA_SIGINFO) && before.sa_sigaction) {
+        before.sa_sigaction(sig, info, context);
+    } else if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) {
+        before.sa_handler(sig);
+    } else if ((sig != SIGSEGV && sig != SIGBUS) || !info->si_addr) {
+        (void)raise(sig);
+    }
+}
+
+static void watch_crashes_locked(void) {
+    // A stack that overflowed has no room for the handler. Each thread has its own to say, and only the main one never
+    // ends: another could be done with this one's, or have it taken apart, while the app still runs.
+    static char stack[64 << 10];
+    stack_t now;
+    if (NSThread.isMainThread && sigaltstack(NULL, &now) == 0 && (now.ss_flags & SS_DISABLE)) {
+        (void)sigaltstack(&(stack_t){ .ss_sp = stack, .ss_size = sizeof stack }, NULL);
+    }
+    struct sigaction take = { .sa_flags = SA_SIGINFO | SA_ONSTACK };
+    take.sa_sigaction = crashed;
+    sigemptyset(&take.sa_mask);
+    for (size_t i = 0; i < CRASH_COUNT; i++) sigaddset(&take.sa_mask, CRASH_SIGNALS[i]);
+    g_crash_path[0] = 0;
+    if (g_trace.dump_path) (void)strlcpy(g_crash_path, g_trace.dump_path, sizeof g_crash_path);
+    g_crash_watched = true;
+    trace_ready_for_crash_locked();
+    for (size_t i = 0; i < CRASH_COUNT; i++) (void)sigaction(CRASH_SIGNALS[i], &take, &g_crash_before[i]);
+}
+
+static void unwatch_crashes_locked(void) {
+    for (size_t i = 0; g_crash_watched && i < CRASH_COUNT; i++) {
+        struct sigaction now;
+        if (sigaction(CRASH_SIGNALS[i], NULL, &now) == 0 && now.sa_sigaction == crashed) {
+            (void)sigaction(CRASH_SIGNALS[i], &g_crash_before[i], NULL);
+        }
+    }
+    g_crash_watched = false;
+    atomic_store(&g_crash_begun, false);
+    atomic_store(&g_crash_said, false);
+}
+
+// MARK: Recording
+
+// Where a debug bundle records when nobody said. Its folder is the engine's too.
+static NSString *debug_trace_file(void) {
+    if (![NSBundle.mainBundle.infoDictionary[@"RavineDebugDefaultTrace"] isEqual:@YES]) return nil;
+    NSString *folder = [home() stringByAppendingPathComponent:@"Library/Logs/Ravine"];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES
+        attributes:@{ NSFilePosixPermissions: @0700 } error:nil];
+    return [folder stringByAppendingPathComponent:@"ravine-debug.jsonl"];
+}
+
+static void trace_load_locked(void) {
+    const char *asked = getenv("RAVINE_TRACE");
+    uint32_t mask = trace_mask_of(asked);
+    char *file = trace_path(getenv("RAVINE_TRACE_FILE"));
+    if (!asked) {
+        NSString *own = debug_trace_file();
+        if (own) mask = TRACE_ALL;
+        if (own && !file) file = strdup(own.fileSystemRepresentation);
+    }
+    if (mask != 0) {
+        uint64_t ring = trace_number("RAVINE_TRACE_RING", TRACE_RING);
+        g_trace.ring_cap = ring < 1 ? 1 : ring > TRACE_RING_MOST ? TRACE_RING_MOST : (uint32_t)ring;
+        g_trace.ring = calloc(g_trace.ring_cap, sizeof *g_trace.ring);
+        g_trace.max_events = trace_number("RAVINE_TRACE_MAX_EVENTS", 100000);
+        g_trace.max_bytes = trace_number("RAVINE_TRACE_MAX_BYTES", 64 << 20);
+        if (file) {
+            size_t size = strlen(file), stem = size >= 6 && strcmp(file + size - 6, ".jsonl") == 0 ? size - 6 : size;
+            (void)asprintf(&g_trace.event_path, "%.*s.events.jsonl", (int)stem, file);
+            (void)asprintf(&g_trace.old_event_path, "%.*s.events.jsonl.1", (int)stem, file);
+            g_trace.dump_path = file;
+            file = NULL;
+        }
+        if (!g_trace.ring) mask = 0;
+        else watch_crashes_locked();
+    }
+    free(file);
+    atomic_store(&g_trace_mask, mask);
+    atomic_store(&g_trace_ready, true);
+}
+
+uint32_t ravine_mac_trace_mask(void) {
+    if (atomic_load(&g_trace_ready)) return atomic_load(&g_trace_mask);
+    @autoreleasepool {
+        os_unfair_lock_lock(&g_trace_lock);
+        if (!atomic_load(&g_trace_ready)) trace_load_locked();
+        os_unfair_lock_unlock(&g_trace_lock);
+        return atomic_load(&g_trace_mask);
+    }
+}
+
+void rv_trace_reset_for_test(void) {
+    os_unfair_lock_lock(&g_trace_lock);
+    unwatch_crashes_locked();
+    for (uint32_t i = 0; i < g_trace.ring_cap && g_trace.ring; i++) free(g_trace.ring[i]);
+    free(g_trace.ring);
+    free(g_trace.dump_path);
+    free(g_trace.event_path);
+    free(g_trace.old_event_path);
+    free(g_trace.looks);
+    memset(&g_trace, 0, sizeof g_trace);
+    g_last_signal_dump_ns = 0;
+    atomic_store(&g_trace_mask, 0);
+    atomic_store(&g_trace_ready, false);
+    os_unfair_lock_unlock(&g_trace_lock);
+}
+
+// Records one event of the kind numbered `kind`. `guarded` says that the secret field has the keyboard: only an event
+// that names a key which types nothing is then recorded, and none of the others is counted, for that would say how
+// much was typed. Answers whether the event may also dump.
+static bool trace_record(uint32_t kind, const uint8_t *event, size_t len, bool guarded) {
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int64_t ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+    bool good = len <= TRACE_EVENT_CAP && json_is_object(event, len);
+    TraceSaid said = { 0 };
+    TraceLine *line = good ? malloc(sizeof *line + len + 128) : NULL;
+    size_t used = 0;
+    if (line) used = trace_members(line->bytes + 100, event, len, &said);
+    if (guarded && !(said.control && !memchr(event, '\\', len) && !has_text((const char *)event, len, "edit")
+            && !has_text((const char *)event, len, "char") && !has_text((const char *)event, len, "text"))) {
+        free(line);
+        return false;
+    }
+    os_unfair_lock_lock(&g_trace_lock);
+    if (!line || !g_trace.ring) {
+        g_trace.dropped++;
+        os_unfair_lock_unlock(&g_trace_lock);
+        free(line);
+        return true;
+    }
+    int head = snprintf(line->bytes, 100, "{\"seq\":%" PRIu64 ",\"ts_ms\":%" PRId64 ",\"cat\":\"%s\"", ++g_trace.seq, ms, TRACE_NAMES[kind]);
+    memmove(line->bytes + head, line->bytes + 100, used);
+    line->len = (size_t)head + used;
+    memcpy(line->bytes + line->len, "}\n", 2);
+    line->len += 2;
+    if (1u << kind == RAVINE_MAC_TRACE_INVARIANTS && said.broke) g_trace.failed++;
+    if (1u << kind == RAVINE_MAC_TRACE_STORE && has_text((const char *)event, len, "refusal\"")) g_trace.refusals++;
+    uint32_t at = (g_trace.ring_first + g_trace.ring_count) % g_trace.ring_cap;
+    if (g_trace.ring_count == g_trace.ring_cap) g_trace.ring_first = (g_trace.ring_first + 1) % g_trace.ring_cap;
+    else g_trace.ring_count++;
+    free(g_trace.ring[at]);
+    g_trace.ring[at] = line;
+    trace_stream_locked(line->bytes, line->len);
+    trace_ready_for_crash_locked();
+    os_unfair_lock_unlock(&g_trace_lock);
+    return true;
+}
+
+// Whether a line can be written on its own, at any time.
+static bool trace_write_dump(NSDictionary *first);
+
+// Dumps on behalf of an event of the kind numbered `kind`.
+static void trace_dump_by_itself(uint32_t kind) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_trace_lock);
+    uint64_t last = g_trace.auto_at[kind];
+    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (last == 0 || now - last >= TRACE_AUTO_INTERVAL_NS);
+    if (due) {
+        g_trace.auto_dumps++;
+        g_trace.auto_at[kind] = now;
+    }
+    os_unfair_lock_unlock(&g_trace_lock);
+    if (!due) return;
+    NSDictionary *first = @{ @"event": @"ravine_mac.dump", @"pid": @(getpid()), @"reason": @(TRACE_NAMES[kind]) };
+    if (NSThread.isMainThread) (void)trace_write_dump(first);
+    else dispatch_async(dispatch_get_main_queue(), ^{ @autoreleasepool { (void)trace_write_dump(first); } });
+}
+
+static void trace_look(uint64_t interval_ns);
+
+void ravine_mac_trace_event(uint32_t kind, const uint8_t *event, size_t event_len) {
+    uint32_t mask = ravine_mac_trace_mask(), wanted = kind & mask;
+    bool dumps = mask != 0 && (kind & RAVINE_MAC_TRACE_DUMP) != 0;
+    if (wanted == 0 && !dumps) return;
+    @autoreleasepool {
+        if (NSThread.isMainThread) trace_look(TRACE_LOOK_INTERVAL_NS);
+        bool guarded = (kind & RAVINE_MAC_TRACE_INPUT) != 0 && rv_secret_field_is_focused();
+        uint32_t of = kind & TRACE_ALL ? kind & TRACE_ALL : RAVINE_MAC_TRACE_DUMP;
+        // An event of a kind that is off is not recorded, and may still ask for a dump. A dump may come with no event.
+        if (wanted != 0) of = wanted;
+        bool alone = of == RAVINE_MAC_TRACE_DUMP;
+        if (wanted != 0 || (alone && event_len > 0)) {
+            if (!trace_record((uint32_t)__builtin_ctz(of), event, event_len, guarded)) return;
+        } else if (guarded) {
+            return;
+        }
+        if (dumps) trace_dump_by_itself((uint32_t)__builtin_ctz(of));
+    }
+}
+
+static void trace_queue_lost(void) {
+    if (ravine_mac_trace_mask() == 0) return;
+    os_unfair_lock_lock(&g_trace_lock);
+    g_trace.dropped++;
+    bool first = !g_trace.drop_told;
+    g_trace.drop_told = true;
+    os_unfair_lock_unlock(&g_trace_lock);
+    static const char said[] = "{\"event\":\"invariant.broken\",\"name\":\"event_queue_full\",\"ok\":false}";
+    if (first) ravine_mac_trace_event(RAVINE_MAC_TRACE_INVARIANTS, (const uint8_t *)said, sizeof said - 1);
+}
+
+void ravine_mac_trace_state(const uint8_t *state, size_t state_len, uint32_t natives) {
+    if (ravine_mac_trace_mask() == 0) return;
+    @autoreleasepool {
+        bool secret = rv_secret_field_is_mounted(), pane = rv_text_pane_is_mounted();
+        bool wants_secret = (natives & 1) != 0, wants_pane = (natives & 2) != 0;
+        bool good = state_len > 0 && state_len <= TRACE_STATE_CAP && json_is_object(state, state_len);
+        trace_look(0);
+        os_unfair_lock_lock(&g_trace_lock);
+        if (good) {
+            memcpy(g_trace.state, state, state_len);
+            json_flatten(g_trace.state, state_len);
+            g_trace.state_len = state_len;
+        } else if (state_len > 0) {
+            g_trace.dropped++;
+        }
+        // The view comes and goes just after Blood says so: once is not enough.
+        bool apart = secret != wants_secret || pane != wants_pane, was = g_trace.apart >= 2;
+        g_trace.apart = !apart ? 0 : was ? g_trace.apart : g_trace.apart + 1;
+        bool orphaned = !was && g_trace.apart >= 2;
+        trace_ready_for_crash_locked();
+        os_unfair_lock_unlock(&g_trace_lock);
+        if (!orphaned) return;
+        char said[256];
+        int size = snprintf(said, sizeof said,
+            "{\"event\":\"invariant.broken\",\"name\":\"native_orphan\",\"ok\":false,\"secret_expected\":%s,\"secret_mounted\":%s,"
+            "\"pane_expected\":%s,\"pane_mounted\":%s}",
+            wants_secret ? "true" : "false", secret ? "true" : "false", wants_pane ? "true" : "false", pane ? "true" : "false");
+        ravine_mac_trace_event(RAVINE_MAC_TRACE_INVARIANTS, (const uint8_t *)said, (size_t)size);
+    }
+}
+
+// MARK: What it sees of AppKit
+
 static id place_of(NSWindow *window) {
     if (!window) return NSNull.null;
     NSRect at = window.frame;
     return @{ @"visible": @(window.visible), @"frame": @[@(NSMinX(at)), @(NSMinY(at)), @(NSWidth(at)), @(NSHeight(at))] };
 }
 
-static const uint64_t SIGNAL_DUMP_INTERVAL_NS = 1000000000ULL;
-static uint64_t g_last_signal_dump_ns;
-
-// Matches app/Scripts/launch-traced.sh and AppTracer.TracerConfig.fromEnvironment: unset or
-// 0/off/false/no/disabled leaves tracing off; presets or valid comma-separated categories turn it on.
-static bool trace_enabled(NSString *raw) {
-    NSString *mode = [[raw ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] lowercaseString];
-    if (mode.length == 0) return false;
-    if ([@[@"0", @"off", @"false", @"no", @"disabled"] containsObject:mode]) return false;
-    if ([@[@"1", @"on", @"true", @"yes", @"debug", @"full", @"all"] containsObject:mode]) return true;
-    NSSet<NSString *> *known = [NSSet setWithObjects:@"input", @"hittest", @"focus", @"panel", @"store", @"invariants", @"all", nil];
-    bool any = false;
-    for (NSString *part in [mode componentsSeparatedByString:@","]) {
-        NSString *token = [part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        if (token.length == 0) continue;
-        if (![known containsObject:token]) return false;
-        any = true;
-    }
-    return any;
+// Who has the keyboard, and what is laid over Blood's own view.
+static NSDictionary *natives(void) {
+    NSWindow *key = NSApp.keyWindow, *window = key ?: NSApp.mainWindow ?: g_main;
+    NSResponder *typing = window.firstResponder;
+    NSString *who = !typing || typing == window ? @"none"
+        : is_in(typing, @"RavineSecretField") ? @"secret"
+        : is_in(typing, @"RavineTextPane") ? @"pane"
+        : [typing isKindOfClass:NSClassFromString(@"UiMetalView")] ? @"blood" : @"other";
+    NSString *where = !key ? @"none" : key == g_main ? @"main" : key == g_deck ? @"deck"
+        : [key.identifier isEqualToString:@"ravine.preview.window"] ? @"preview" : @"other";
+    return @{ @"first_responder": who, @"key_window": where,
+        @"secret_mounted": @(rv_secret_field_is_mounted()), @"pane_mounted": @(rv_text_pane_is_mounted()) };
 }
 
-// One line of JSON, with nothing in it that a person typed or that a computer answered. Only written when
-// RAVINE_TRACE enables tracing and at most once per second. When RAVINE_TRACE_FILE is set, it must be a
-// single-link regular file owned by this user with no group/other permissions; rejected paths are refused
-// without falling back to standard error. What cannot be written at once is dropped: the main thread waits for no reader.
-static void dump(void) {
-    NSDictionary<NSString *, NSString *> *environment = NSProcessInfo.processInfo.environment;
-    if (!trace_enabled(environment[@"RAVINE_TRACE"])) return;
+// Keeps what a dump says of the windows, with nothing in it that a person typed or that a computer answered, unless it
+// was looked at less than `interval_ns` ago.
+static void trace_look(uint64_t interval_ns) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (g_last_signal_dump_ns != 0 && now - g_last_signal_dump_ns < SIGNAL_DUMP_INTERVAL_NS) return;
-    g_last_signal_dump_ns = now;
-
-    NSString *file NS_VALID_UNTIL_END_OF_SCOPE =
-        [environment[@"RAVINE_TRACE_FILE"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-    int fd = -1, flags = -1;
-    if (file.length > 0) {
-        fd = open(file.fileSystemRepresentation, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
-        if (fd < 0) return;
-        struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) != 0 || st.st_nlink != 1) {
-            close(fd);
-            return;
-        }
-    } else {
-        fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 0);
-        if (fd < 0) return;
-        flags = fcntl(fd, F_GETFL);
-    }
+    os_unfair_lock_lock(&g_trace_lock);
+    bool fresh = g_trace.looked_at != 0 && now - g_trace.looked_at < interval_ns;
+    if (!fresh) g_trace.looked_at = now;
+    os_unfair_lock_unlock(&g_trace_lock);
+    if (fresh) return;
 
     os_unfair_lock_lock(&g_lock);
     uint32_t events = g_count;
@@ -589,39 +1273,70 @@ static void dump(void) {
             [computers addObject:item.title ?: @""];
         }
     }
-    NSMutableData *line NS_VALID_UNTIL_END_OF_SCOPE = [[NSJSONSerialization dataWithJSONObject:@{
-        @"event": @"ravine_mac.sigusr1", @"pid": @(getpid()), @"main": place_of(g_main), @"deck": place_of(g_deck),
-        @"previews": @(rv_preview_count()), @"events": @(events), @"look": g_look_names[g_look],
+    NSData *said NS_VALID_UNTIL_END_OF_SCOPE = [NSJSONSerialization dataWithJSONObject:@{
+        @"main": place_of(g_main), @"deck": place_of(g_deck),
+        @"previews": @(rv_preview_count()), @"events": @(events), @"look": g_look_names ? g_look_names[g_look] : @"system",
         @"dark": @((looks & RAVINE_MAC_DARK) != 0), @"more_contrast": @((looks & RAVINE_MAC_MORE_CONTRAST) != 0),
         @"less_motion": @((looks & RAVINE_MAC_LESS_MOTION) != 0),
         @"connected": @((BOOL)g_status_connected), @"waiting": @(g_status_waiting), @"computers": computers,
-        @"materials": g_materials_used_metallib ? @"metallib" : @"msl",
-    } options:NSJSONWritingSortedKeys error:nil] mutableCopy];
-    if (!line) {
-        close(fd);
-        return;
-    }
-    [line appendBytes:"\n" length:1];
+        @"materials": g_materials_used_metallib ? @"metallib" : @"msl", @"native": natives(),
+    } options:NSJSONWritingSortedKeys error:nil];
+    char *members = said.length > 2 ? malloc(said.length - 2) : NULL;
+    if (!members) return;
+    memcpy(members, (const char *)said.bytes + 1, said.length - 2);
+    os_unfair_lock_lock(&g_trace_lock);
+    free(g_trace.looks);
+    g_trace.looks = members;
+    g_trace.looks_len = said.length - 2;
+    os_unfair_lock_unlock(&g_trace_lock);
+}
 
-    (void)fcntl(fd, F_SETNOSIGPIPE, 1);
-    // A copy of a descriptor shares its flags with every process that has the same standard error, such as the shell
-    // Ravine was started from: they are put back once the line is written.
-    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
-    const uint8_t *p = line.bytes;
-    size_t left = line.length;
-    while (left > 0) {
-        ssize_t n = write(fd, p, left);
-        if (n > 0) {
-            p += (size_t)n;
-            left -= (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            break;
-        }
+// MARK: Dumps
+
+// Writes one line: the members of `first`, then all the recorder holds. When RAVINE_TRACE_FILE is set, it must be a
+// single-link regular file owned by this user with no group/other permissions; rejected paths are refused without
+// falling back to standard error. Main thread only.
+static bool trace_write_dump(NSDictionary *first) {
+    if (ravine_mac_trace_mask() == 0) return false;
+    trace_look(0);
+    NSData *head NS_VALID_UNTIL_END_OF_SCOPE = [NSJSONSerialization dataWithJSONObject:first options:NSJSONWritingSortedKeys error:nil];
+    if (head.length <= 2) return false;
+    os_unfair_lock_lock(&g_trace_lock);
+    g_trace.dumps++;
+    size_t size = head.length + trace_rest_size_locked();
+    char *line = malloc(size);
+    bool written = false;
+    if (line) {
+        memcpy(line, head.bytes, head.length - 1);
+        line[head.length - 1] = ',';
+        size_t len = head.length + trace_rest_locked(line + head.length, size - head.length);
+        struct stat is;
+        int fd = g_trace.dump_path ? trace_open(g_trace.dump_path, &is) : -1;
+        if (fd >= 0) written = trace_add(fd, &is, line, len);
+        else if (!g_trace.dump_path) written = trace_say(line, len);
+        free(line);
     }
-    if (flags >= 0) (void)fcntl(fd, F_SETFL, flags);
-    close(fd);
+    if (!written) g_trace.dumps--;
+    os_unfair_lock_unlock(&g_trace_lock);
+    return written;
+}
+
+bool rv_trace_dump_req(const char *req_id, const char *reason) {
+    @autoreleasepool {
+        if (!req_id || !reason || !NSThread.isMainThread) return false;
+        NSString *asked = [NSString stringWithUTF8String:req_id], *why = [NSString stringWithUTF8String:reason];
+        if (!asked || !why) return false;
+        return trace_write_dump(@{ @"event": @"ravine_mac.dump", @"pid": @(getpid()), @"req": asked, @"reason": why });
+    }
+}
+
+// At most once per second, so that whoever sends the signal over and over fills no disk.
+static void dump(void) {
+    if (ravine_mac_trace_mask() == 0) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    if (g_last_signal_dump_ns != 0 && now - g_last_signal_dump_ns < SIGNAL_DUMP_INTERVAL_NS) return;
+    g_last_signal_dump_ns = now;
+    (void)trace_write_dump(@{ @"event": @"ravine_mac.sigusr1", @"pid": @(getpid()) });
 }
 
 // Ignore SIGUSR1 from process startup before main() runs so an early `kill -USR1` probe never
@@ -770,6 +1485,8 @@ uint32_t ravine_mac_install_menus(int32_t wake_fd) {
         g_installed = true;
 
         answer_signal();
+        // Read now, so that a crash before the first event leaves its line too.
+        if (ravine_mac_trace_mask() != 0) trace_look(0);
         [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:&kAppearanceKVO];
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         [workspace addObserver:shim() selector:@selector(displayOptionsChanged:)
@@ -1824,8 +2541,11 @@ uint32_t ravine_mac_run_recipe(
                 g_recipe_wake_fd = -1;
                 g_recipe_stop_requested = false;
                 g_recipe_running = false;
+                uint64_t lost = g_lost;
                 push_locked(RAVINE_MAC_RECIPE_DONE, ok ? 1 : 0);
+                lost = g_lost - lost;
                 os_unfair_lock_unlock(&g_lock);
+                if (lost > 0) trace_queue_lost();
             }
         });
         return 1;

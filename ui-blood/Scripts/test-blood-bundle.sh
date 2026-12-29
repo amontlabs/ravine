@@ -1067,6 +1067,13 @@ chmod +x "$tree/app/.zig-out/bin/ravine"
 rm -rf "$codesign_state"/*
 rm -f "${TMPDIR:-/tmp}/ravine-engine-entitlements.XXXXXX.plist" "${TMPDIR:-/tmp}/ravine-profile.XXXXXX.plist"
 
+# `true`, or whatever else RavineDebugDefaultTrace is in an app's Info.plist, and nothing when it is absent.
+traces_by_default() {
+  plutil -extract RavineDebugDefaultTrace raw "$1/Contents/Info.plist" 2>/dev/null || true
+}
+# Releases are built from a template that has the key, so that one which only does not add it is caught.
+plutil -replace RavineDebugDefaultTrace -bool true "$tree/app/Resources/Info.plist"
+
 env PATH="$stubs:$PATH" \
   HOME="$tmp/empty-home" \
   RUNNER_TOOL_CACHE="$tmp/release-cache" \
@@ -1102,6 +1109,8 @@ rel_app="$tree/ui-blood/dist/Ravine.app"
   fail "Ravine.app CFBundleVersion != 42"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :RavineConfiguration' "$rel_app/Contents/Info.plist")" == "release" ]] ||
   fail "Ravine.app RavineConfiguration != release"
+[[ "$(plutil -extract RavineDebugDefaultTrace raw -expect bool "$tree/app/Resources/Info.plist")" == true && -z "$(traces_by_default "$rel_app")" ]] ||
+  fail "release Ravine.app records by default (RavineDebugDefaultTrace)"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$rel_app/Contents/Helpers/RavineEngine.app/Contents/Info.plist")" == "$engine_version" ]] ||
   fail "RavineEngine.app CFBundleShortVersionString mismatch"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$rel_app/Contents/Helpers/RavineEngine.app/Contents/Info.plist")" == "42" ]] ||
@@ -1207,6 +1216,10 @@ env PATH="$stubs:$PATH" \
 rel_blood_app="$tree/ui-blood/dist/RavineBlood.app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$rel_blood_app/Contents/Info.plist")" == "com.amontlabs.ravine.blood" ]] ||
   fail "RavineBlood.app CFBundleIdentifier != com.amontlabs.ravine.blood"
+[[ -z "$(traces_by_default "$rel_blood_app")" ]] ||
+  fail "release RavineBlood.app records by default (RavineDebugDefaultTrace)"
+# A debug build adds the key to a template that has none.
+plutil -remove RavineDebugDefaultTrace "$tree/app/Resources/Info.plist"
 
 env PATH="$stubs:$PATH" \
   BLOOD="$fake_tc/blood" \
@@ -1219,6 +1232,10 @@ env PATH="$stubs:$PATH" \
   }
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$tree/ui-blood/dist/Ravine Staging.app/Contents/Info.plist")" == "com.amontlabs.ravine.ravine-staging" ]] ||
   fail "custom product name bundle ID derivation mismatch"
+[[ "$(plutil -extract RavineDebugDefaultTrace raw -expect bool "$tree/ui-blood/dist/Ravine Staging.app/Contents/Info.plist")" == true ]] ||
+  fail "debug bundle does not record by default (RavineDebugDefaultTrace)"
+[[ -z "$(traces_by_default "$tree/ui-blood/dist/Ravine Staging.app/Contents/Helpers/RavineEngine.app")" ]] ||
+  fail "RavineEngine.app has RavineDebugDefaultTrace, which is the app's alone"
 
 env PATH="$stubs:$PATH" \
   BLOOD="$fake_tc/blood" \

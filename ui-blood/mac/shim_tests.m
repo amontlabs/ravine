@@ -26,9 +26,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1969,6 +1971,23 @@ static void test_leaves_nothing(void) {
     LEAVES_NOTHING(ravine_mac_version_info(into, 256));
     LEAVES_NOTHING(ravine_mac_extension_files_check(NULL, 0, (const uint8_t *)"{}", 2, into, 256));
     LEAVES_NOTHING(ravine_mac_extension_refusal_about((const uint8_t *)"a.json", 6, (const uint8_t *)"{}", 2, (const uint8_t *)"badHost", 7, NULL, 0, into, 256));
+    // The recorder, off and then on.
+    for (int on = 0; on < 2; on++) {
+        const uint8_t *event = (const uint8_t *)"{\"event\":\"x\"}";
+        NSString *file = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        setenv("RAVINE_TRACE", on ? "full" : "off", 1);
+        setenv("RAVINE_TRACE_FILE", file.UTF8String, 1);
+        rv_trace_reset_for_test();
+        LEAVES_NOTHING(ravine_mac_trace_mask());
+        LEAVES_NOTHING(ravine_mac_trace_state(event, 13, 1));
+        LEAVES_NOTHING(ravine_mac_trace_state(event, 13, 1));
+        LEAVES_NOTHING(ravine_mac_trace_event(RAVINE_MAC_TRACE_INPUT | RAVINE_MAC_TRACE_DUMP, event, 13));
+        LEAVES_NOTHING(CHECK(rv_trace_dump_req("a", "b") == (on == 1)));
+        for (NSString *path in @[file, [file stringByAppendingString:@".events.jsonl"]]) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    }
+    unsetenv("RAVINE_TRACE");
+    unsetenv("RAVINE_TRACE_FILE");
+    rv_trace_reset_for_test();
     drain();
 }
 
@@ -2605,6 +2624,7 @@ static void test_signal(void) {
         if (mode.length > 0) setenv("RAVINE_TRACE", mode.UTF8String, 1);
         else unsetenv("RAVINE_TRACE");
         setenv("RAVINE_TRACE_FILE", untouched.UTF8String, 1);
+        rv_trace_reset_for_test();
         int kept = dup(STDERR_FILENO), err_fd = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         dup2(err_fd, STDERR_FILENO);
         close(err_fd);
@@ -2619,6 +2639,7 @@ static void test_signal(void) {
 
     setenv("RAVINE_TRACE", "full", 1);
     setenv("RAVINE_TRACE_FILE", file.UTF8String, 1);
+    rv_trace_reset_for_test();
 
     ravine_mac_configure_main_window(g_host);
     ravine_mac_set_appearance(RAVINE_MAC_LOOK_DARK);
@@ -2699,6 +2720,7 @@ static void test_signal(void) {
         wait_up_to(1.05, ^bool { return false; });
         setenv("RAVINE_TRACE", "full", 1);
         setenv("RAVINE_TRACE_FILE", bad.UTF8String, 1);
+        rv_trace_reset_for_test();
         int kept = dup(STDERR_FILENO), err_fd = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         dup2(err_fd, STDERR_FILENO);
         close(err_fd);
@@ -2722,6 +2744,7 @@ static void test_signal(void) {
     wait_up_to(1.05, ^bool { return false; });
     unsetenv("RAVINE_TRACE_FILE");
     setenv("RAVINE_TRACE", "input,focus", 1);
+    rv_trace_reset_for_test();
     int kept = dup(STDERR_FILENO), other = open(errors.UTF8String, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     dup2(other, STDERR_FILENO);
     close(other);
@@ -2763,6 +2786,7 @@ static void test_signal(void) {
     // With nobody at the other end of standard error, this program goes on: SIGPIPE would end it here.
     wait_up_to(1.05, ^bool { return false; });
     setenv("RAVINE_TRACE", "debug", 1);
+    rv_trace_reset_for_test();
     int ends[2];
     kept = dup(STDERR_FILENO);
     CHECK(pipe(ends) == 0 && close(ends[0]) == 0);
@@ -2776,6 +2800,793 @@ static void test_signal(void) {
     close(kept);
     unsetenv("RAVINE_TRACE");
     unsetenv("RAVINE_TRACE_FILE");
+    rv_trace_reset_for_test();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// MARK: The flight recorder
+
+static NSString *a_folder(void) {
+    NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+    return folder;
+}
+
+static void set_or_unset(const char *name, NSString *value) {
+    if (value) setenv(name, value.UTF8String, 1);
+    else unsetenv(name);
+}
+
+// Has the recorder read its variables again, unset where nil.
+static void trace_with(NSString *mode, NSString *file) {
+    set_or_unset("RAVINE_TRACE", mode);
+    set_or_unset("RAVINE_TRACE_FILE", file);
+    rv_trace_reset_for_test();
+}
+
+static void trace_off(void) {
+    for (NSString *name in @[@"RAVINE_TRACE_RING", @"RAVINE_TRACE_MAX_EVENTS", @"RAVINE_TRACE_MAX_BYTES"]) unsetenv(name.UTF8String);
+    trace_with(nil, nil);
+}
+
+static void say(uint32_t kind, const char *json) { ravine_mac_trace_event(kind, (const uint8_t *)json, strlen(json)); }
+
+static void hold(const char *json, uint32_t natives) { ravine_mac_trace_state((const uint8_t *)json, strlen(json), natives); }
+
+static NSDictionary *parsed(NSString *line) {
+    id value = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    return [value isKindOfClass:NSDictionary.class] ? value : nil;
+}
+
+// What each line of `file` says. A line that is no object of its own is a failed check.
+static NSArray<NSDictionary *> *told_in(NSString *file) {
+    NSMutableArray *all = [NSMutableArray new];
+    for (NSString *line in lines_of(file)) {
+        NSDictionary *one = parsed(line);
+        CHECK(one != nil);
+        if (one) [all addObject:one];
+    }
+    return all;
+}
+
+static NSArray *seqs(NSArray<NSDictionary *> *events) { return [events valueForKey:@"seq"]; }
+
+static NSDictionary *dumped_to(NSString *file) {
+    NSUInteger before = lines_of(file).count;
+    CHECK(rv_trace_dump_req("r-1", "test") && lines_of(file).count == before + 1);
+    return parsed(lines_of(file).lastObject);
+}
+
+// What `call` writes to standard error.
+static NSString *said_aloud(void (^call)(void)) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"errors"];
+    int kept = dup(STDERR_FILENO), here = open(file.UTF8String, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
+    dup2(here, STDERR_FILENO);
+    close(here);
+    call();
+    dup2(kept, STDERR_FILENO);
+    close(kept);
+    NSString *text = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+    return text;
+}
+
+static void test_trace_mask(void) {
+    const uint32_t all = RAVINE_MAC_TRACE_INPUT | RAVINE_MAC_TRACE_FOCUS | RAVINE_MAC_TRACE_PANEL | RAVINE_MAC_TRACE_STORE
+        | RAVINE_MAC_TRACE_HOT | RAVINE_MAC_TRACE_INVARIANTS;
+    CHECK(all == 63 && RAVINE_MAC_TRACE_DUMP == 64);
+    NSDictionary<NSString *, NSNumber *> *modes = @{
+        @"": @0, @" ": @0, @"0": @0, @"off": @0, @"false": @0, @"no": @0, @"disabled": @0, @",": @0, @"verbose": @0, @"inputs": @0,
+        @"input,verbose": @0, @"full,input": @0, @"off,input": @0, @"input focus": @0,
+        @"debug": @(all), @"1": @(all), @"on": @(all), @"true": @(all), @"yes": @(all), @"full": @(all), @"all": @(all), @" DEBUG\n": @(all),
+        @"input": @1, @"hittest": @1, @"focus": @2, @"panel": @4, @"store": @8, @"hot": @16, @"invariants": @32,
+        @"input,focus": @3, @" Store , hot ,": @24, @"input,all": @(all), @"hittest,input": @1,
+        [@"" stringByPaddingToLength:400 withString:@"input" startingAtIndex:0]: @0,
+    };
+    for (NSString *mode in modes) {
+        trace_with(mode, nil);
+        uint32_t got = ravine_mac_trace_mask();
+        if (got != modes[mode].unsignedIntValue) printf("  RAVINE_TRACE=%s is %u\n", mode.UTF8String, got);
+        CHECK(got == modes[mode].unsignedIntValue);
+    }
+    trace_with(nil, nil);
+    CHECK(ravine_mac_trace_mask() == 0);
+    // It is read once: the app has one answer from its start to its end.
+    setenv("RAVINE_TRACE", "full", 1);
+    CHECK(ravine_mac_trace_mask() == 0);
+
+    // Off, no call does a thing, and nobody is told of a crash.
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"t.jsonl"];
+    trace_with(@"off", file);
+    say(63 | RAVINE_MAC_TRACE_DUMP, "{\"event\":\"x\"}");
+    hold("{}", 3);
+    CHECK(!rv_trace_dump_req("a", "b") && [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:nil].count == 0);
+    struct sigaction now;
+    CHECK(sigaction(SIGABRT, NULL, &now) == 0 && now.sa_handler == SIG_DFL);
+
+    // How many events a dump has, and what is no number.
+    for (NSArray *ring in @[@[@"3", @3], @[@"0", @1], @[@"none", @1], @[@" 7 ", @7], @[@"9999999", @70], @[@"-5", @64], @[@"1e3", @64], @[@"3,4", @64], @[@"", @64]]) {
+        setenv("RAVINE_TRACE_RING", [ring[0] UTF8String], 1);
+        [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+        trace_with(@"full", file);
+        for (int i = 0; i < 70; i++) say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+        NSArray *kept = dumped_to(file)[@"ring"];
+        CHECK(kept.count == [ring[1] unsignedIntegerValue] && [[kept.lastObject valueForKey:@"seq"] isEqual:@70]);
+    }
+    setenv("RAVINE_TRACE_RING", "99999", 1);
+    trace_with(@"full", file);
+    for (int i = 0; i < 4100; i++) say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+    CHECK([dumped_to(file)[@"ring"] count] == 4096);
+    trace_off();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+static void test_trace_stream(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    NSString *stream = [folder stringByAppendingPathComponent:@"trace.events.jsonl"], *old = [stream stringByAppendingString:@".1"];
+    trace_with(@"input,store,invariants", file);
+    int64_t began = (int64_t)(NSDate.now.timeIntervalSince1970 * 1000);
+    say(RAVINE_MAC_TRACE_INPUT, "{\"event\":\"input.click\",\"ok\":true,\"x\":1.5e2}");
+    say(RAVINE_MAC_TRACE_FOCUS, "{\"event\":\"focus.lost\"}");
+    // What the event calls its own number, time and kind is not believed, and a line stays one line.
+    say(RAVINE_MAC_TRACE_STORE, " { \"seq\" : 99 ,\n \"event\":\"store.set\",\r\n\t\"cat\":\"input\", \"ts_ms\":0, \"list\":[ {\"seq\":1}, null ] } ");
+    say(RAVINE_MAC_TRACE_STORE, "{}");
+    NSArray<NSDictionary *> *events = told_in(stream);
+    CHECK(events.count == 3 && [seqs(events) isEqual:@[@1, @2, @3]]);
+    int64_t at = [events[0][@"ts_ms"] longLongValue], ended = (int64_t)(NSDate.now.timeIntervalSince1970 * 1000);
+    CHECK(at >= began && at <= ended);
+    CHECK([events[0][@"cat"] isEqual:@"input"] && [events[0][@"event"] isEqual:@"input.click"] && [events[0][@"ok"] isEqual:@YES] && [events[0][@"x"] isEqual:@150]);
+    CHECK([events[1][@"cat"] isEqual:@"store"] && [events[1][@"event"] isEqual:@"store.set"] && [events[1][@"ts_ms"] longLongValue] >= began);
+    CHECK([events[1][@"list"] isEqual:(@[@{@"seq": @1}, NSNull.null])] && [events[2] count] == 3);
+    CHECK([lines_of(stream)[0] hasPrefix:@"{\"seq\":1,\"ts_ms\":"]);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:file]);
+    struct stat is;
+    CHECK(stat(stream.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600);
+
+    // What is no object of JSON, or a longer one than is taken, is counted and leaves the next line whole.
+    char most[4200], more[4200];
+    snprintf(most, sizeof most, "{\"event\":\"%s\"}", [@"" stringByPaddingToLength:4096 - 12 withString:@"y" startingAtIndex:0].UTF8String);
+    snprintf(more, sizeof more, "{\"event\":\"%s\"}", [@"" stringByPaddingToLength:4096 - 11 withString:@"y" startingAtIndex:0].UTF8String);
+    CHECK(strlen(most) == 4096 && strlen(more) == 4097);
+    const char *bad[] = { "", " ", "[]", "\"x\"", "1", "{", "}", "{\"a\"}", "{\"a\":}", "{\"a\":1,}", "{a:1}", "{\"a\":01}", "{\"a\":1.}", "{\"a\":.5}",
+        "{\"a\":+1}", "{\"a\":1e}", "{\"a\":tru}", "{\"a\":\"\n\"}", "{\"a\":\"\\x\"}", "{\"a\":\"\\u12g4\"}", "{\"a\":\"\xC0\xAF\"}", "{\"a\":\"\xED\xA0\x80\"}",
+        "{\"a\":\"\xF4\x90\x80\x80\"}", "{\"a\":\"\xE2\x82\"}", "{} {}", "{}\n{\"seq\":1}", "{\"a\":[1 2]}", "{\"a\":\"b", "{\"a\":'b'}", "\xEF\xBB\xBF{}", more };
+    const char *good[] = { "{\"a\":\"\\u00e9\\\\\\\"\\/\\b\\f\\n\\r\\t\",\"b\":[],\"c\":{ },\"d\":-0.5E-3,\"e\":0}", "{\"a\":\"\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\"}", most };
+    NSUInteger bads = sizeof bad / sizeof *bad, goods = sizeof good / sizeof *good;
+    for (NSUInteger i = 0; i < bads; i++) say(RAVINE_MAC_TRACE_STORE, bad[i]);
+    CHECK(lines_of(stream).count == 3);
+    ravine_mac_trace_event(RAVINE_MAC_TRACE_STORE, NULL, 0);
+    ravine_mac_trace_event(RAVINE_MAC_TRACE_STORE, NULL, 9);
+    ravine_mac_trace_event(RAVINE_MAC_TRACE_STORE, (const uint8_t *)"{}\0", 3);
+    NSString *deep = [[@"" stringByPaddingToLength:40 withString:@"[" startingAtIndex:0] stringByAppendingString:[@"" stringByPaddingToLength:40 withString:@"]" startingAtIndex:0]];
+    say(RAVINE_MAC_TRACE_STORE, [NSString stringWithFormat:@"{\"a\":%@}", deep].UTF8String);
+    for (NSUInteger i = 0; i < goods; i++) say(RAVINE_MAC_TRACE_STORE, good[i]);
+    events = told_in(stream);
+    CHECK(events.count == 3 + goods && [events[3][@"a"] isEqual:@"\u00e9\\\"/\b\f\n\r\t"] && [events.lastObject[@"event"] length] == 4096 - 12);
+    NSDictionary *trace = dumped_to(file)[@"trace"];
+    CHECK([trace[@"dropped_events"] isEqual:@(bads + 4)] && [trace[@"seq"] isEqual:@(3 + goods)] && [trace[@"failed"] isEqual:@0] && [trace[@"refusals"] isEqual:@0]);
+
+    // An invariant that broke, a store that refused.
+    for (NSString *json in @[@"{\"ok\":false}", @"{\"failed\":true}", @"{\"broken\" : true}", @"{\"event\":\"invariant.broken\"}", @"{\"event\":\"invariant.fail\"}"]) {
+        say(RAVINE_MAC_TRACE_INVARIANTS, json.UTF8String);
+        say(RAVINE_MAC_TRACE_STORE, json.UTF8String);
+    }
+    for (NSString *json in @[@"{\"ok\":true,\"failed\":false,\"event\":\"checked\"}", @"{\"deep\":{\"ok\":false}}"]) say(RAVINE_MAC_TRACE_INVARIANTS, json.UTF8String);
+    say(RAVINE_MAC_TRACE_STORE, "{\"refusal\":\"invalid\"}");
+    say(RAVINE_MAC_TRACE_STORE, "{\"event\":\"store.refusal\"}");
+    say(RAVINE_MAC_TRACE_INPUT, "{\"refusal\":\"invalid\"}");
+    trace = dumped_to(file)[@"trace"];
+    CHECK([trace[@"failed"] isEqual:@5] && [trace[@"refusals"] isEqual:@2] && [trace[@"dumps"] isEqual:@2]);
+
+    // A full file makes way for an empty one, and only the last full one stays beside it.
+    setenv("RAVINE_TRACE_MAX_EVENTS", "3", 1);
+    [NSFileManager.defaultManager removeItemAtPath:stream error:nil];
+    trace_with(@"full", file);
+    for (int i = 0; i < 10; i++) say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+    CHECK([seqs(told_in(stream)) isEqual:@[@10]] && [seqs(told_in(old)) isEqual:(@[@7, @8, @9])]);
+    CHECK(stat(stream.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600);
+    // Taken away by someone, it is made again, and counted from there.
+    [NSFileManager.defaultManager removeItemAtPath:stream error:nil];
+    for (int i = 0; i < 3; i++) say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+    CHECK([seqs(told_in(stream)) isEqual:(@[@11, @12, @13])] && [seqs(told_in(old)) isEqual:(@[@7, @8, @9])]);
+
+    setenv("RAVINE_TRACE_MAX_EVENTS", "none", 1);
+    setenv("RAVINE_TRACE_MAX_BYTES", "1000", 1);
+    [NSFileManager.defaultManager removeItemAtPath:stream error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:old error:nil];
+    trace_with(@"full", file);
+    for (int i = 0; i < 50; i++) say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"0123456789\"}");
+    struct stat was;
+    CHECK(stat(stream.UTF8String, &is) == 0 && is.st_size > 0 && is.st_size <= 1000 && stat(old.UTF8String, &was) == 0 && was.st_size > 900 && was.st_size <= 1000);
+    NSArray *both = [seqs(told_in(old)) arrayByAddingObjectsFromArray:seqs(told_in(stream))];
+    CHECK([both.lastObject isEqual:@50] && [both.lastObject integerValue] - [both.firstObject integerValue] == (NSInteger)both.count - 1);
+    // A line longer than the most a file may have is written all the same, alone.
+    say(RAVINE_MAC_TRACE_HOT, most);
+    say(RAVINE_MAC_TRACE_HOT, "{}");
+    CHECK([seqs(told_in(old)) isEqual:@[@51]] && [seqs(told_in(stream)) isEqual:@[@52]]);
+    // With no other name to give it, the file is emptied: recording does not stop, and does not grow.
+    [NSFileManager.defaultManager removeItemAtPath:old error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:[old stringByAppendingPathComponent:@"in the way"] withIntermediateDirectories:YES attributes:nil error:nil];
+    for (int i = 0; i < 50; i++) say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"0123456789\"}");
+    CHECK([[seqs(told_in(stream)) lastObject] isEqual:@102] && stat(stream.UTF8String, &is) == 0 && is.st_size <= 1000);
+    [NSFileManager.defaultManager removeItemAtPath:old error:nil];
+    unsetenv("RAVINE_TRACE_MAX_BYTES");
+
+    // No limit at all, and a file with another ending.
+    setenv("RAVINE_TRACE_MAX_EVENTS", "0", 1);
+    trace_with(@"full", [folder stringByAppendingPathComponent:@"plain.log"]);
+    for (int i = 0; i < 20; i++) say(RAVINE_MAC_TRACE_HOT, "{}");
+    CHECK(told_in([folder stringByAppendingPathComponent:@"plain.log.events.jsonl"]).count == 20);
+
+    // From many threads at once, each event is a whole line with a number of its own.
+    setenv("RAVINE_TRACE_MAX_EVENTS", "700", 1);
+    [NSFileManager.defaultManager removeItemAtPath:stream error:nil];
+    trace_with(@"full", file);
+    dispatch_apply(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t thread) {
+        char json[64];
+        snprintf(json, sizeof json, "{\"event\":\"x\",\"thread\":%zu}", thread);
+        for (int i = 0; i < 125; i++) say(RAVINE_MAC_TRACE_HOT, json);
+    });
+    NSArray *numbers = [seqs(told_in(old)) arrayByAddingObjectsFromArray:seqs(told_in(stream))];
+    CHECK(numbers.count == 1000 && [numbers.firstObject isEqual:@1] && [numbers.lastObject isEqual:@1000] && [NSSet setWithArray:numbers].count == 1000);
+    trace_off();
+
+    // A stream that is not this user's own file, closed to others and with one name, is left alone, and nothing is
+    // said on standard error in its place. What was recorded is still in a dump.
+    NSString *victim = [folder stringByAppendingPathComponent:@"victim"];
+    for (NSString *how in @[@"symlink", @"hard link", @"open to others", @"fifo", @"folder"]) {
+        for (NSString *path in @[stream, victim, file]) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        CHECK([NSData.data writeToFile:victim atomically:NO] && chmod(victim.UTF8String, 0600) == 0);
+        if ([how isEqual:@"symlink"]) CHECK(symlink(victim.UTF8String, stream.UTF8String) == 0);
+        if ([how isEqual:@"hard link"]) CHECK(link(victim.UTF8String, stream.UTF8String) == 0);
+        if ([how isEqual:@"open to others"]) CHECK([NSData.data writeToFile:stream atomically:NO] && chmod(stream.UTF8String, 0640) == 0);
+        if ([how isEqual:@"fifo"]) CHECK(mkfifo(stream.UTF8String, 0600) == 0);
+        if ([how isEqual:@"folder"]) CHECK(mkdir(stream.UTF8String, 0700) == 0);
+        int reading = [how isEqual:@"fifo"] ? open(stream.UTF8String, O_RDONLY | O_NONBLOCK) : -1;
+        trace_with(@"full", file);
+        NSString *aloud = said_aloud(^{ say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}"); });
+        CHECK(aloud.length == 0 && stat(victim.UTF8String, &is) == 0 && is.st_size == 0);
+        char byte;
+        CHECK(reading < 0 || read(reading, &byte, 1) <= 0);
+        if (reading >= 0) close(reading);
+        if ([how isEqual:@"open to others"]) CHECK(stat(stream.UTF8String, &is) == 0 && is.st_size == 0);
+        CHECK([dumped_to(file)[@"ring"] count] == 1);
+    }
+    // The other way round: a refused dump says so, and the stream goes on.
+    [NSFileManager.defaultManager removeItemAtPath:stream error:nil];
+    CHECK(chmod(file.UTF8String, 0644) == 0 && stat(file.UTF8String, &was) == 0);
+    trace_with(@"full", file);
+    say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+    CHECK(!rv_trace_dump_req("a", "b") && stat(file.UTF8String, &is) == 0 && is.st_size == was.st_size && told_in(stream).count == 1);
+
+    // With no file, events go to standard error up to the same limit, and dumps after it.
+    setenv("RAVINE_TRACE_MAX_EVENTS", "2", 1);
+    trace_with(@"hot", nil);
+    NSString *aloud = said_aloud(^{
+        for (int i = 0; i < 5; i++) say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+        CHECK(rv_trace_dump_req("a", "b"));
+    });
+    NSArray<NSString *> *spoken = [aloud componentsSeparatedByString:@"\n"];
+    CHECK(spoken.count == 4 && [seqs(@[parsed(spoken[0]) ?: @{}, parsed(spoken[1]) ?: @{}]) isEqual:(@[@1, @2])]);
+    CHECK([parsed(spoken[2])[@"req"] isEqual:@"a"] && [parsed(spoken[2])[@"ring"] count] == 5);
+
+    // A pipe that is full takes a part of a line, or none: nobody waits, and the next line begins on its own.
+    int full[2];
+    CHECK(pipe(full) == 0 && fcntl(full[1], F_SETFL, O_NONBLOCK) == 0 && fcntl(full[0], F_SETFL, O_NONBLOCK) == 0);
+    static char filler[4096];
+    memset(filler, '\n', sizeof filler);
+    while (write(full[1], filler, sizeof filler) > 0 || write(full[1], filler, 1) > 0) {}
+    CHECK(fcntl(full[1], F_SETFL, 0) == 0);
+    int kept = dup(STDERR_FILENO);
+    dup2(full[1], STDERR_FILENO);
+    setenv("RAVINE_TRACE_MAX_EVENTS", "none", 1);
+    trace_with(@"hot", nil);
+    NSDate *asked = NSDate.now;
+    for (int i = 0; i < 40; i++) {
+        if (i == 5) (void)read(full[0], filler, 4096);
+        say(RAVINE_MAC_TRACE_HOT, most);
+    }
+    CHECK(-asked.timeIntervalSinceNow < 2 && (fcntl(STDERR_FILENO, F_GETFL) & O_NONBLOCK) == 0);
+    NSMutableData *through = [NSMutableData new];
+    for (ssize_t n; (n = read(full[0], filler, sizeof filler)) > 0;) [through appendBytes:filler length:(NSUInteger)n];
+    say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"last\"}");
+    for (ssize_t n; (n = read(full[0], filler, sizeof filler)) > 0;) [through appendBytes:filler length:(NSUInteger)n];
+    dup2(kept, STDERR_FILENO);
+    close(kept);
+    close(full[0]);
+    close(full[1]);
+    NSString *all = [[NSString alloc] initWithData:through encoding:NSUTF8StringEncoding];
+    CHECK([parsed([all componentsSeparatedByString:@"\n"][[all componentsSeparatedByString:@"\n"].count - 2])[@"event"] isEqual:@"last"]);
+    trace_off();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// Typed in the secret field, a key leaves nothing in the recorder: neither what it was, nor that there was one.
+static void test_trace_secret(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    NSString *stream = [folder stringByAppendingPathComponent:@"trace.events.jsonl"];
+    ravine_mac_configure_main_window(g_host);
+    trace_with(@"full", file);
+    const char *typed[] = { "{\"event\":\"input.edit\",\"key\":\"s\"}", "{\"event\":\"input.key\",\"char\":\"s\"}", "{\"event\":\"input.key\",\"text\":\"hunter2\"}",
+        "{\"event\":\"input.key\",\"key\":\"s\"}", "{\"event\":\"input.key\",\"key\":\"tab\",\"text\":\"hunter2\"}", "{\"event\":\"Edit\",\"key\":\"escape\"}",
+        "{\"event\":\"input.key\",\"key\":\"tab\",\"\\u0074ext\":\"hunter2\"}", "{\"event\":\"input.key\",\"tab\":\"hunter2\"}", "hunter2" };
+    const char *keys[] = { "{\"event\":\"input.key\",\"key\":\"Escape\"}", "{\"key\":\"return\"}", "{\"key\":\"enter\"}", "{\"key\":\"tab\"}", "{\"key\":\"backtab\"}", "{\"key\":\"shift-tab\"}" };
+    NSUInteger types = sizeof typed / sizeof *typed, controls = sizeof keys / sizeof *keys;
+
+    CHECK(!rv_secret_field_is_mounted() && !rv_secret_field_is_focused());
+    for (NSUInteger i = 0; i < types - 1; i++) say(RAVINE_MAC_TRACE_INPUT, typed[i]);
+    CHECK(lines_of(stream).count == types - 1); // with the keyboard elsewhere, each of them is recorded
+    ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
+    CHECK(rv_secret_field_is_mounted() && !rv_secret_field_is_focused());
+    say(RAVINE_MAC_TRACE_INPUT, typed[0]);
+    CHECK(lines_of(stream).count == types);
+
+    ravine_mac_secret_focus(g_host);
+    __block bool elsewhere = false;
+    dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ elsewhere = rv_secret_field_is_focused(); });
+    CHECK(rv_secret_field_is_focused() && elsewhere);
+    NSDictionary *before = dumped_to(file);
+    CHECK([before[@"native"][@"first_responder"] isEqual:@"secret"] && [before[@"native"][@"secret_mounted"] isEqual:@YES]);
+    uint8_t masked[20];
+    for (size_t i = 0; i < sizeof masked; i++) masked[i] = (uint8_t)~("abcdefghijklmnopqrstuvwxyz234567"[arc4random_uniform(32)]);
+    for (size_t i = 0; i < sizeof masked; i++) {
+        type(masked + i, 1);
+        char json[64];
+        snprintf(json, sizeof json, "{\"event\":\"input.edit\",\"key\":\"%c\"}", (char)~masked[i]);
+        say(RAVINE_MAC_TRACE_INPUT, json);
+        say(RAVINE_MAC_TRACE_INPUT | RAVINE_MAC_TRACE_FOCUS | RAVINE_MAC_TRACE_DUMP, json);
+        memset_s(json, sizeof json, 0, sizeof json);
+    }
+    for (NSUInteger i = 0; i < types; i++) {
+        const char *key = typed[i];
+        say(RAVINE_MAC_TRACE_INPUT, key);
+        dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ say(RAVINE_MAC_TRACE_INPUT, key); });
+    }
+    NSDictionary *after = dumped_to(file);
+    CHECK(lines_of(stream).count == types && lines_of(file).count == 2);
+    CHECK([after[@"trace"][@"seq"] isEqual:before[@"trace"][@"seq"]] && [after[@"trace"][@"dropped_events"] isEqual:before[@"trace"][@"dropped_events"]]);
+    // No other kind is held back, and the keys that type nothing are told.
+    say(RAVINE_MAC_TRACE_FOCUS, "{\"event\":\"focus.kept\"}");
+    for (NSUInteger i = 0; i < controls; i++) say(RAVINE_MAC_TRACE_INPUT, keys[i]);
+    CHECK(lines_of(stream).count == types + 1 + controls);
+    NSMutableData *all NS_VALID_UNTIL_END_OF_SCOPE = [NSMutableData dataWithContentsOfFile:stream];
+    [all appendData:[NSData dataWithContentsOfFile:file]];
+    uint8_t clear[sizeof masked];
+    for (size_t i = 0; i < sizeof masked; i++) clear[i] = (uint8_t)~masked[i];
+    CHECK(all.length > 0 && !memmem(all.bytes, all.length, clear, sizeof clear));
+    memset_s(clear, sizeof clear, 0, sizeof clear);
+
+    // Each way the field lets the keyboard go: given back, hidden, and moved away with its window.
+    ravine_mac_secret_resign(g_host);
+    CHECK(!rv_secret_field_is_focused());
+    ravine_mac_secret_focus(g_host);
+    CHECK(rv_secret_field_is_focused());
+    ravine_mac_secret_hide(g_host);
+    CHECK(!rv_secret_field_is_focused() && !rv_secret_field_is_mounted());
+    @autoreleasepool {
+        NSWindow *own = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 200, 60) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
+        own.releasedWhenClosed = NO;
+        RavineSecretField *field = [RavineSecretField new];
+        [own.contentView addSubview:field];
+        CHECK([own makeFirstResponder:field] && rv_secret_field_is_focused());
+        [field removeFromSuperview];
+        CHECK(!atomic_load(&g_typed_in));
+        [own.contentView addSubview:field];
+        CHECK([own makeFirstResponder:field] && atomic_load(&g_typed_in));
+        // Even when the field's own word is lost, the main thread sees who has the keyboard.
+        atomic_store(&g_typed_in, NULL);
+        CHECK(rv_secret_field_is_focused());
+        [own makeFirstResponder:nil];
+        [own close];
+    }
+    CHECK(!rv_secret_field_is_focused());
+    drain();
+    trace_off();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+static NSWindow *g_key_window;
+
+static void test_trace_dump(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    ravine_mac_configure_main_window(g_host);
+    trace_with(@"full", file);
+    NSDictionary *said = dumped_to(file);
+    CHECK([said[@"event"] isEqual:@"ravine_mac.dump"] && [said[@"req"] isEqual:@"r-1"] && [said[@"reason"] isEqual:@"test"] && [said[@"pid"] isEqual:@(getpid())]);
+    for (NSString *key in @[@"main", @"deck", @"previews", @"events", @"look", @"dark", @"more_contrast", @"less_motion", @"connected", @"waiting",
+            @"computers", @"materials", @"native", @"trace", @"app", @"ring"]) {
+        CHECK(said[key] != nil);
+    }
+    CHECK(said[@"app"] == NSNull.null && [said[@"ring"] isEqual:@[]]);
+    CHECK([said[@"trace"] isEqual:(@{@"seq": @0, @"failed": @0, @"refusals": @0, @"dumps": @1, @"dropped_events": @0, @"native_orphan": @NO})]);
+
+    // The app's own state, as it was last told, one after the other and none too long.
+    hold("{ \"panel\":\"secrets\",\n\"n\":[1,2] }", 0);
+    CHECK([dumped_to(file)[@"app"] isEqual:(@{@"panel": @"secrets", @"n": @[@1, @2]})]);
+    hold("{\"n\":", 0);
+    hold("", 0);
+    hold("[]", 0);
+    NSString *longest = [NSString stringWithFormat:@"{\"a\":\"%@\"}", [@"" stringByPaddingToLength:16384 - 8 withString:@"z" startingAtIndex:0]];
+    CHECK(longest.length == 16384);
+    hold([longest stringByAppendingString:@" "].UTF8String, 0);
+    said = dumped_to(file);
+    CHECK([said[@"app"][@"panel"] isEqual:@"secrets"] && [said[@"trace"][@"dropped_events"] isEqual:@3]);
+    hold(longest.UTF8String, 0);
+    CHECK([dumped_to(file)[@"app"][@"a"] length] == 16384 - 8);
+    hold("{\"n\":3}", 0);
+    CHECK([dumped_to(file)[@"app"] isEqual:@{@"n": @3}]);
+    // An id is text in the line, whatever it holds.
+    CHECK(rv_trace_dump_req("a\"},\n{", "b\\") && [told_in(file).lastObject[@"req"] isEqual:@"a\"},\n{"]);
+    CHECK(!rv_trace_dump_req(NULL, "b") && !rv_trace_dump_req("a", NULL) && !rv_trace_dump_req("\xFF", "b"));
+
+    // The signal is answered once a second, and what is asked by name each time.
+    trace_with(@"full", file);
+    said = told(file);
+    CHECK([said[@"event"] isEqual:@"ravine_mac.sigusr1"] && !said[@"req"] && !said[@"reason"] && [said[@"ring"] isEqual:@[]] && said[@"native"] && said[@"trace"]);
+    NSUInteger before = lines_of(file).count;
+    CHECK(kill(getpid(), SIGUSR1) == 0);
+    wait_up_to(0.2, ^bool { return false; });
+    CHECK(lines_of(file).count == before);
+    for (int i = 0; i < 5; i++) CHECK(rv_trace_dump_req("again", "test"));
+    CHECK(lines_of(file).count == before + 5);
+
+    // Who has the keyboard, and in which window.
+    Method key_window = class_getInstanceMethod(NSApplication.class, @selector(keyWindow));
+    IMP real = method_setImplementation(key_window, imp_implementationWithBlock(^NSWindow *(id self) { (void)self; return g_key_window; }));
+    NSDictionary *(^native)(NSWindow *) = ^NSDictionary *(NSWindow *key) {
+        g_key_window = key;
+        NSDictionary *now = dumped_to(file)[@"native"];
+        g_key_window = nil;
+        return now;
+    };
+    CHECK([native(nil)[@"key_window"] isEqual:@"none"]);
+    ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
+    ravine_mac_secret_focus(g_host);
+    CHECK([native(window()) isEqual:(@{@"first_responder": @"secret", @"key_window": @"main", @"secret_mounted": @YES, @"pane_mounted": @NO})]);
+    ravine_mac_secret_resign(g_host);
+    CHECK([native(window())[@"first_responder"] isEqual:@"blood"]);
+    ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, (const uint8_t *)"text", 4, false, true);
+    [window() makeFirstResponder:((NSScrollView *)rv_overlay(g_host, NSClassFromString(@"RavineTextPane"))).documentView];
+    CHECK([native(window()) isEqual:(@{@"first_responder": @"pane", @"key_window": @"main", @"secret_mounted": @YES, @"pane_mounted": @YES})]);
+    ravine_mac_text_pane_hide(g_host);
+    ravine_mac_secret_hide(g_host);
+    [window() makeFirstResponder:nil];
+    CHECK([native(window()) isEqual:(@{@"first_responder": @"none", @"key_window": @"main", @"secret_mounted": @NO, @"pane_mounted": @NO})]);
+    rv_resign(window());
+    uint64_t deck = open_deck();
+    ravine_mac_configure_deck(deck);
+    CHECK([native((__bridge NSWindow *)blood_mac_nswindow(deck))[@"key_window"] isEqual:@"deck"]);
+    blood_ui_close(deck);
+    NSWindow *other = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 90, 60) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:YES];
+    other.releasedWhenClosed = NO;
+    NSTextField *box = [NSTextField new];
+    [other.contentView addSubview:box];
+    [other makeFirstResponder:box];
+    CHECK([native(other)[@"key_window"] isEqual:@"other"] && [native(other)[@"first_responder"] isEqual:@"other"]);
+    other.identifier = @"ravine.preview.window";
+    CHECK([native(other)[@"key_window"] isEqual:@"preview"]);
+    [other close];
+    method_setImplementation(key_window, real);
+
+    // By itself, a dump comes at most every ten seconds for a kind, sixty-four times in all, and from any thread.
+    trace_with(@"invariants,store", file);
+    before = lines_of(file).count;
+    say(RAVINE_MAC_TRACE_INVARIANTS | RAVINE_MAC_TRACE_DUMP, "{\"event\":\"invariant.broken\",\"ok\":false}");
+    CHECK(lines_of(file).count == before + 1);
+    said = told_in(file).lastObject;
+    CHECK([said[@"event"] isEqual:@"ravine_mac.dump"] && [said[@"reason"] isEqual:@"invariants"] && !said[@"req"]);
+    CHECK([said[@"ring"] count] == 1 && [said[@"trace"][@"failed"] isEqual:@1]);
+    say(RAVINE_MAC_TRACE_INVARIANTS | RAVINE_MAC_TRACE_DUMP, "{\"event\":\"invariant.broken\",\"ok\":false}");
+    CHECK(lines_of(file).count == before + 1);
+    dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ say(RAVINE_MAC_TRACE_STORE | RAVINE_MAC_TRACE_DUMP, "{\"refusal\":\"x\"}"); });
+    CHECK(wait_for(^bool { return lines_of(file).count == before + 2; }) && [told_in(file).lastObject[@"reason"] isEqual:@"store"]);
+    // A kind that is off records nothing, and may still ask; so may no kind at all, with or without an event.
+    say(RAVINE_MAC_TRACE_HOT | RAVINE_MAC_TRACE_DUMP, "{\"event\":\"x\"}");
+    ravine_mac_trace_event(RAVINE_MAC_TRACE_DUMP, NULL, 0);
+    said = told_in(file).lastObject;
+    CHECK(lines_of(file).count == before + 4 && [said[@"reason"] isEqual:@"dump"] && [said[@"trace"][@"seq"] isEqual:@3] && [said[@"trace"][@"dropped_events"] isEqual:@0]);
+    g_ahead_ms += 10001;
+    say(RAVINE_MAC_TRACE_DUMP, "{\"event\":\"asked\"}");
+    said = told_in(file).lastObject;
+    CHECK(lines_of(file).count == before + 5 && [[said[@"ring"] lastObject][@"cat"] isEqual:@"dump"] && [[said[@"ring"] lastObject][@"event"] isEqual:@"asked"]);
+    for (int i = 0; i < 70; i++) {
+        g_ahead_ms += 10001;
+        say(RAVINE_MAC_TRACE_INVARIANTS | RAVINE_MAC_TRACE_DUMP, "{\"ok\":true}");
+    }
+    CHECK(lines_of(file).count == before + 64);
+    CHECK(rv_trace_dump_req("still", "asked") && lines_of(file).count == before + 65);
+    g_ahead_ms = 0;
+    trace_off();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// A native view that is there when the app does not mean it to be, or the other way round, breaks an invariant once.
+static void test_trace_orphan(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    NSString *stream = [folder stringByAppendingPathComponent:@"trace.events.jsonl"];
+    trace_with(@"full", file);
+    NSDictionary *(^trace)(void) = ^{ return (NSDictionary *)dumped_to(file)[@"trace"]; };
+    for (int i = 0; i < 3; i++) hold("{}", 0);
+    CHECK([trace()[@"native_orphan"] isEqual:@NO]);
+    // The view comes one call after it is asked for, and goes one call late.
+    hold("{}", 1);
+    ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
+    for (int i = 0; i < 3; i++) hold("{}", 1);
+    hold("{}", 0);
+    ravine_mac_secret_hide(g_host);
+    for (int i = 0; i < 3; i++) hold("{}", 0);
+    CHECK([trace()[@"native_orphan"] isEqual:@NO] && [trace()[@"failed"] isEqual:@0] && lines_of(stream).count == 0);
+
+    ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
+    hold("{}", 0);
+    CHECK([trace()[@"native_orphan"] isEqual:@NO]);
+    for (int i = 0; i < 4; i++) hold("{}", 0);
+    NSDictionary *now = trace();
+    CHECK([now[@"native_orphan"] isEqual:@YES] && [now[@"failed"] isEqual:@1]);
+    NSArray<NSDictionary *> *broken = told_in(stream);
+    CHECK(broken.count == 1 && [broken[0][@"cat"] isEqual:@"invariants"] && [broken[0][@"name"] isEqual:@"native_orphan"] && [broken[0][@"ok"] isEqual:@NO]);
+    CHECK([broken[0][@"secret_mounted"] isEqual:@YES] && [broken[0][@"secret_expected"] isEqual:@NO] && [broken[0][@"pane_mounted"] isEqual:@NO]);
+    ravine_mac_secret_hide(g_host);
+    hold("{}", 0);
+    CHECK([trace()[@"native_orphan"] isEqual:@NO]);
+
+    // The text pane is watched too, here meant to be shown and missing.
+    hold("{}", 2);
+    hold("{}", 2);
+    now = trace();
+    CHECK([now[@"native_orphan"] isEqual:@YES] && [now[@"failed"] isEqual:@2] && [told_in(stream).lastObject[@"pane_expected"] isEqual:@YES]);
+    ravine_mac_text_pane_show(g_host, 440, 100, 340, 400, (const uint8_t *)"text", 4, false, true);
+    hold("{}", 2);
+    CHECK([trace()[@"native_orphan"] isEqual:@NO]);
+    ravine_mac_text_pane_hide(g_host);
+    trace_off();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// The app is told of what its queue lost: the first time in the stream, and every time in the count.
+static void test_trace_queue(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    NSString *stream = [folder stringByAppendingPathComponent:@"trace.events.jsonl"];
+    drain();
+    trace_with(@"full", file);
+    for (int i = 0; i < 256; i++) CHECK(rv_push(RAVINE_MAC_PANE_KEY, 27));
+    CHECK([dumped_to(file)[@"trace"][@"dropped_events"] isEqual:@0]);
+    CHECK(!rv_push(RAVINE_MAC_PANE_KEY, 27) && !rv_push(RAVINE_MAC_PANE_KEY, 27));
+    CHECK(rv_push(RAVINE_MAC_QUIT, 0)); // it arrives, in the place of the oldest key
+    NSDictionary *said = dumped_to(file);
+    CHECK([said[@"trace"][@"dropped_events"] isEqual:@3] && [said[@"trace"][@"failed"] isEqual:@1] && [said[@"events"] isEqual:@256]);
+    NSArray<NSDictionary *> *told = told_in(stream);
+    CHECK(told.count == 1 && [told[0][@"cat"] isEqual:@"invariants"] && [told[0][@"name"] isEqual:@"event_queue_full"]);
+    drain();
+    trace_off();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// Runs `end` in a copy of this process and answers how that ended, as waitpid says it. macOS makes no report of it.
+static int ends_with(void (^end)(void)) {
+    fflush(stdout);
+    pid_t child = fork();
+    if (child == 0) {
+        (void)task_set_exception_ports(mach_task_self(), EXC_MASK_ALL | EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY, MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
+        alarm(20);
+        end();
+        _exit(99);
+    }
+    int status = -1;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    return status;
+}
+
+static void *g_fault_at;
+static volatile size_t g_length;
+
+static void had_it_before(int sig, siginfo_t *info, void *context) {
+    _exit(context && info && info->si_signo == sig && (!g_fault_at || info->si_addr == g_fault_at) ? 40 + sig : 98);
+}
+
+static const char RACED[] = "{\"event\":\"hot.race\",\"long\":\"0123456789012345678901234567890123456789\"}";
+
+// Three threads record while this one ends in the middle of it. So many events are kept that most of the time goes to
+// writing them where a crash finds them.
+static int crash_race(const char *file, useconds_t after) {
+    setenv("RAVINE_TRACE", "full", 1);
+    setenv("RAVINE_TRACE_FILE", file, 1);
+    setenv("RAVINE_TRACE_RING", "1000", 1);
+    sigaction(SIGABRT, &(struct sigaction){ .sa_sigaction = had_it_before, .sa_flags = SA_SIGINFO }, NULL);
+    hold("{\"panel\":\"race\"}", 0);
+    for (int i = 0; i < 1000; i++) say(RAVINE_MAC_TRACE_HOT, RACED);
+    for (int i = 0; i < 3; i++) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            for (;;) say(RAVINE_MAC_TRACE_HOT, RACED);
+        });
+    }
+    usleep(after);
+    abort();
+}
+
+static void test_trace_crash(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    // The stack kept for a crash is the main thread's, whichever thread records first: another one ends, and what it
+    // had as its own may be taken apart with it.
+    trace_with(@"full", [folder stringByAppendingPathComponent:@"first.jsonl"]);
+    __block stack_t had = { 0 }, has = { 0 };
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        sigaltstack(NULL, &had);
+        say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+        sigaltstack(NULL, &has);
+        dispatch_semaphore_signal(done);
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    CHECK(had.ss_flags == has.ss_flags && had.ss_sp == has.ss_sp);
+    trace_with(@"full", [folder stringByAppendingPathComponent:@"first.jsonl"]);
+    CHECK(ravine_mac_trace_mask() != 0 && sigaltstack(NULL, &has) == 0 && !(has.ss_flags & SS_DISABLE));
+    trace_off();
+    struct sigaction first;
+    CHECK(sigaction(SIGABRT, NULL, &first) == 0);
+    ravine_mac_configure_main_window(g_host);
+    trace_with(@"full", file);
+    ravine_mac_set_status_item(2, true);
+    hold("{\"panel\":\"secrets\"}", 0);
+    say(RAVINE_MAC_TRACE_STORE, "{\"event\":\"store.set\",\"refusal\":\"no\"}");
+    say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"last.words\"}");
+    int status = ends_with(^{ abort(); });
+    CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    NSArray<NSDictionary *> *lines = told_in(file);
+    CHECK(lines.count == 1);
+    NSDictionary *said = lines.lastObject;
+    CHECK([said[@"event"] isEqual:@"ravine_mac.crash"] && [said[@"sig"] isEqual:@(SIGABRT)] && [said[@"pid"] intValue] > 0 && ![said[@"pid"] isEqual:@(getpid())]);
+    CHECK([said[@"app"] isEqual:@{@"panel": @"secrets"}] && [said[@"trace"][@"seq"] isEqual:@2] && [said[@"trace"][@"refusals"] isEqual:@1]);
+    CHECK([said[@"ring"] count] == 2 && [[said[@"ring"] lastObject][@"event"] isEqual:@"last.words"]);
+    CHECK([said[@"waiting"] isEqual:@2] && [said[@"main"][@"frame"] isEqual:sides(window().frame)] && said[@"native"] && said[@"computers"]);
+    struct stat is;
+    CHECK(stat(file.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600);
+    ravine_mac_set_status_item(0, false);
+
+    // When nobody had the signal before, it ends the app as it would have, whether it was sent or happened. Each
+    // signal says its own line. A sanitizer has some of them, and ends the app its own way.
+    static const int sent[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL };
+    char *closed = mmap(NULL, 16384, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+    __block NSUInteger said_so = 0;
+    NSString *report = said_aloud(^{
+        for (int i = 0; i < 4; i++) {
+            int sig = sent[i], how = ends_with(^{ raise(sig); });
+            CHECK(SANITIZED ? !WIFEXITED(how) || WEXITSTATUS(how) != 99 : WIFSIGNALED(how) && WTERMSIG(how) == sig);
+            CHECK([told_in(file).lastObject[@"sig"] isEqual:@(sig)] && lines_of(file).count == ++said_so);
+        }
+        void (^faults[])(void) = { ^{ *(volatile char *)closed = 1; }, ^{ g_length = strlen(g_fault_at); } };
+        for (int i = 0; i < 2; i++) {
+            int how = ends_with(faults[i]);
+            CHECK(SANITIZED ? !WIFEXITED(how) || WEXITSTATUS(how) != 99 : WIFSIGNALED(how) && (WTERMSIG(how) == SIGSEGV || WTERMSIG(how) == SIGBUS));
+            CHECK(lines_of(file).count == ++said_so);
+        }
+    });
+    CHECK(SANITIZED || report.length == 0);
+
+    // Whoever had it has it after, for a real fault as for a sent signal, and is told where the fault was.
+    trace_off();
+    struct sigaction kept[4], before = { .sa_sigaction = had_it_before, .sa_flags = SA_SIGINFO };
+    for (int i = 0; i < 4; i++) sigaction(sent[i], &before, &kept[i]);
+    trace_with(@"full", file);
+    say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+    for (int i = 0; i < 4; i++) {
+        int sig = sent[i];
+        status = ends_with(^{ raise(sig); });
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 40 + sig && [told_in(file).lastObject[@"sig"] isEqual:@(sig)]);
+    }
+    g_fault_at = closed;
+    status = ends_with(^{ *(volatile char *)closed = 1; });
+    g_fault_at = NULL;
+    munmap(closed, 16384);
+    int fault = WIFEXITED(status) ? WEXITSTATUS(status) - 40 : 0;
+    CHECK((fault == SIGSEGV || fault == SIGBUS) && [told_in(file).lastObject[@"sig"] isEqual:@(fault)] && lines_of(file).count == said_so + 5);
+
+    // A file that is not to be written is not, and nothing is said elsewhere. With no file, the line is on standard error.
+    CHECK(chmod(file.UTF8String, 0644) == 0);
+    NSString *aloud = said_aloud(^{ (void)ends_with(^{ abort(); }); });
+    CHECK(aloud.length == 0 && lines_of(file).count == said_so + 5);
+    trace_with(@"full", nil);
+    aloud = said_aloud(^{
+        say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+        (void)ends_with(^{ abort(); });
+    });
+    NSArray<NSString *> *spoken = [aloud componentsSeparatedByString:@"\n"];
+    CHECK(spoken.count == 3 && [parsed(spoken[1])[@"event"] isEqual:@"ravine_mac.crash"] && [parsed(spoken[1])[@"ring"] count] == 1);
+
+    // Events that are more than a crash's line can have: the last ones are in it, and it is whole.
+    setenv("RAVINE_TRACE_RING", "4096", 1);
+    [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+    trace_with(@"full", file);
+    NSString *wide = [NSString stringWithFormat:@"{\"event\":\"%@\"}", [@"" stringByPaddingToLength:4000 withString:@"w" startingAtIndex:0]];
+    for (int i = 0; i < 100; i++) say(RAVINE_MAC_TRACE_HOT, wide.UTF8String);
+    (void)ends_with(^{ abort(); });
+    said = told_in(file).lastObject;
+    CHECK([said[@"ring"] count] > 20 && [said[@"ring"] count] < 40 && [[said[@"ring"] lastObject][@"seq"] isEqual:@100]);
+
+    // Turned off, the signals are given back.
+    trace_off();
+    for (int i = 0; i < 4; i++) {
+        struct sigaction now;
+        CHECK(sigaction(sent[i], NULL, &now) == 0 && now.sa_sigaction == had_it_before);
+        sigaction(sent[i], &kept[i], NULL);
+    }
+    struct sigaction last;
+    CHECK(sigaction(SIGABRT, NULL, &last) == 0 && last.sa_handler == first.sa_handler);
+
+    // In the middle of three threads that record, the line is whole each time, and so are all but the last of the stream.
+    for (int i = 0; i < 12; i++) {
+        NSString *own = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"race%d.jsonl", i]];
+        NSTask *race = [NSTask new];
+        race.executableURL = NSBundle.mainBundle.executableURL;
+        race.arguments = @[@"--crash-race", own, @(1000 + 700 * i).stringValue];
+        CHECK([race launchAndReturnError:nil]);
+        [race waitUntilExit];
+        CHECK(race.terminationReason == NSTaskTerminationReasonExit && race.terminationStatus == 40 + SIGABRT);
+        said = told_in(own).lastObject;
+        CHECK(lines_of(own).count == 1 && [said[@"app"] isEqual:@{@"panel": @"race"}] && [said[@"ring"] count] == 1000);
+        uint64_t next = [[said[@"ring"] firstObject][@"seq"] unsignedLongLongValue];
+        bool in_order = true;
+        for (NSDictionary *event in said[@"ring"]) in_order &= [event[@"seq"] unsignedLongLongValue] == next++;
+        CHECK(in_order && [said[@"trace"][@"seq"] unsignedLongLongValue] == next - 1);
+    }
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// A debug bundle records when nobody said anything, and only then.
+static void test_trace_debug_default(void) {
+    NSString *folder = a_folder(), *logs = [folder stringByAppendingPathComponent:@"Library/Logs/Ravine"];
+    NSString *file = [logs stringByAppendingPathComponent:@"ravine-debug.jsonl"], *stream = [logs stringByAppendingPathComponent:@"ravine-debug.events.jsonl"];
+    NSString *was = NSProcessInfo.processInfo.environment[@"HOME"];
+    setenv("HOME", folder.UTF8String, 1);
+    trace_with(nil, nil);
+    CHECK(ravine_mac_trace_mask() == 0); // this program's bundle does not say it is one
+
+    __block id flag = @YES;
+    Method info = class_getInstanceMethod(NSBundle.class, @selector(infoDictionary));
+    IMP real = method_setImplementation(info, imp_implementationWithBlock(^NSDictionary *(id self) {
+        (void)self;
+        return flag ? @{@"RavineDebugDefaultTrace": flag} : @{};
+    }));
+    for (NSString *mode in @[@"off", @"0", @"no", @"", @"unknown"]) {
+        trace_with(mode, nil);
+        CHECK(ravine_mac_trace_mask() == 0 && ![NSFileManager.defaultManager fileExistsAtPath:logs]);
+    }
+    trace_with(@"focus", nil);
+    CHECK(ravine_mac_trace_mask() == RAVINE_MAC_TRACE_FOCUS && ![NSFileManager.defaultManager fileExistsAtPath:logs]);
+    for (id other in @[@NO, @"YES", @"true"]) {
+        flag = other;
+        trace_with(nil, nil);
+        CHECK(ravine_mac_trace_mask() == 0);
+    }
+    flag = nil;
+    trace_with(nil, nil);
+    CHECK(ravine_mac_trace_mask() == 0 && ![NSFileManager.defaultManager fileExistsAtPath:logs]);
+
+    flag = @YES;
+    trace_with(nil, nil);
+    CHECK(ravine_mac_trace_mask() == 63);
+    say(RAVINE_MAC_TRACE_PANEL, "{\"event\":\"panel.open\"}");
+    CHECK(told_in(stream).count == 1 && [dumped_to(file)[@"ring"] count] == 1);
+    struct stat is;
+    CHECK(stat(logs.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0700);
+    CHECK(stat(file.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600 && stat(stream.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600);
+    // Its own file is held to what any other is.
+    NSString *victim = [folder stringByAppendingPathComponent:@"victim"];
+    CHECK([NSData.data writeToFile:victim atomically:NO] && chmod(victim.UTF8String, 0600) == 0);
+    for (NSString *path in @[file, stream]) {
+        [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        CHECK(symlink(victim.UTF8String, path.UTF8String) == 0);
+    }
+    trace_with(nil, nil);
+    NSString *aloud = said_aloud(^{
+        say(RAVINE_MAC_TRACE_PANEL, "{\"event\":\"panel.open\"}");
+        CHECK(!rv_trace_dump_req("a", "b"));
+    });
+    CHECK(aloud.length == 0 && stat(victim.UTF8String, &is) == 0 && is.st_size == 0);
+    method_setImplementation(info, real);
+    set_or_unset("HOME", was);
+    trace_off();
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
@@ -3118,6 +3929,7 @@ int main(int argc, char **argv) {
         if (argc == 4 && !strcmp(argv[1], "--ask")) return ask(atoi(argv[2]), (AEEventID)strtoul(argv[3], NULL, 10));
         if (argc == 4 && !strcmp(argv[1], "--starve")) return starve(atoi(argv[2]), argv[3]);
         if (argc == 4 && !strcmp(argv[1], "--fork-race")) return fork_race(argv[2], atoi(argv[3]));
+        if (argc == 4 && !strcmp(argv[1], "--crash-race")) return crash_race(argv[2], (useconds_t)atoi(argv[3]));
         if (argc < 2) return printf("usage: shim_tests <folder of fonts> [materials.png]\n"), 2;
         // Windows are ordered in and out for the checks, and never drawn over what the person does.
         method_setImplementation(class_getInstanceMethod(NSWindow.class, @selector(makeKeyAndOrderFront:)),
@@ -3167,6 +3979,14 @@ int main(int argc, char **argv) {
         RUN(test_recipe_says_why());
         RUN(test_leaves_nothing());
         RUN(test_signal());
+        RUN(test_trace_mask());
+        RUN(test_trace_stream());
+        RUN(test_trace_secret());
+        RUN(test_trace_dump());
+        RUN(test_trace_orphan());
+        RUN(test_trace_queue());
+        RUN(test_trace_crash());
+        RUN(test_trace_debug_default());
         RUN(test_preview_policy());
         RUN(test_preview_ui_delegate());
         RUN(test_preview());
