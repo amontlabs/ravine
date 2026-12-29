@@ -2942,6 +2942,28 @@ static void test_trace_stream(void) {
     CHECK(![NSFileManager.defaultManager fileExistsAtPath:file]);
     struct stat is;
     CHECK(stat(stream.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600);
+    [NSFileManager.defaultManager removeItemAtPath:stream error:nil];
+
+    // Nor is it when it spells one of the three with escapes. A name that only looks like one of them stays.
+    trace_with(@"store,invariants", file);
+    const char *taken[] = { "\"s\\u0065q\":999999", "\"c\\u0061t\":\"x\"", "\"ts_\\u006ds\":1", "\"ts_\\u006Ds\":1", "\"\\u0073\\u0065\\u0071\":999999",
+        "\"\\u0063\\u0061\\u0074\":\"x\"", "\"\\u0074\\u0073\\u005f\\u006d\\u0073\":1", "\"ts\\u005F\\u006ds\" : 1", "\"seq\":999999" };
+    NSUInteger takens = sizeof taken / sizeof *taken;
+    for (NSUInteger i = 0; i < takens; i++) say(RAVINE_MAC_TRACE_STORE, [NSString stringWithFormat:@"{%s,\"event\":\"e\",%s}", taken[i], taken[i]].UTF8String);
+    events = told_in(stream);
+    CHECK(events.count == takens);
+    for (NSUInteger i = 0; i < events.count; i++) {
+        CHECK(events[i].count == 4 && [events[i][@"seq"] isEqual:@(i + 1)] && [events[i][@"cat"] isEqual:@"store"] && [events[i][@"ts_ms"] longLongValue] >= began);
+        CHECK(![lines_of(stream)[i] containsString:@"\\u"] && ![lines_of(stream)[i] containsString:@"999999"]);
+    }
+    say(RAVINE_MAC_TRACE_STORE, "{\"se\\u0171\":1,\"seq\\u0000\":2,\"\\u0053eq\":3,\"c\\\\u0061t\":4,\"ca\\t\":5,\"se\":6,\"seqs\":7,\"in\":{\"s\\u0065q\":8}}");
+    CHECK(told_in(stream).lastObject.count == 3 + 8 && [told_in(stream).lastObject[@"in"] isEqual:@{@"seq": @8}]);
+    // What says that an invariant broke is read the same way.
+    say(RAVINE_MAC_TRACE_INVARIANTS, "{\"\\u006fk\":false}");
+    CHECK([dumped_to(file)[@"trace"][@"failed"] isEqual:@1]);
+    for (NSString *path in @[file, stream]) [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+    trace_with(@"input,store,invariants", file);
+    for (int i = 0; i < 3; i++) say(RAVINE_MAC_TRACE_STORE, "{}");
 
     // What is no object of JSON, or a longer one than is taken, is counted and leaves the next line whole.
     char most[4200], more[4200];
@@ -3300,7 +3322,62 @@ static void test_trace_dump(void) {
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
-// A native view that is there when the app does not mean it to be, or the other way round, breaks an invariant once.
+// Each invariant has ten seconds of its own between two dumps, so that one which breaks hides no other.
+static void test_trace_dump_each_invariant(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    trace_with(@"full", file);
+    const uint32_t both = RAVINE_MAC_TRACE_INVARIANTS | RAVINE_MAC_TRACE_DUMP;
+    // How many dumps `json` adds.
+    NSUInteger (^adds)(const char *) = ^NSUInteger(const char *json) {
+        NSUInteger before = lines_of(file).count;
+        say(both, json);
+        return lines_of(file).count - before;
+    };
+    NSDate *began = NSDate.now;
+    CHECK(adds("{\"event\":\"invariant.broken\",\"name\":\"SlowTurn\",\"ok\":false,\"detail_a\":1}") == 1);
+    CHECK(adds("{\"event\":\"invariant.broken\",\"name\":\"FocusOrphan\",\"ok\":false}") == 1);
+    CHECK(-began.timeIntervalSinceNow < 1);
+    NSDictionary *said = told_in(file).lastObject;
+    CHECK([said[@"reason"] isEqual:@"invariants"] && [[said[@"ring"] lastObject][@"name"] isEqual:@"FocusOrphan"] && [said[@"trace"][@"failed"] isEqual:@2]);
+    // The same one again, whatever else it says and however its name is spelled.
+    CHECK(adds("{\"event\":\"invariant.broken\",\"name\":\"SlowTurn\",\"ok\":false,\"detail_a\":2}") == 0);
+    CHECK(adds(" { \"detail_a\" : 3, \"n\\u0061me\" : \"Slow\\u0054urn\" } ") == 0);
+    CHECK(adds("{\"name\":\"FocusOrphan\"}") == 0);
+    // One with no name is known by its kind, or by its event. What is inside a member names nothing.
+    CHECK(adds("{\"event\":\"invariant.broken\",\"kind\":\"a\"}") == 1 && adds("{\"kind\":\"b\"}") == 1 && adds("{\"kind\":\"a\",\"of\":{\"name\":\"c\"}}") == 0);
+    CHECK(adds("{\"event\":\"one.fail\"}") == 1 && adds("{\"event\":\"two.fail\"}") == 1 && adds("{\"event\":\"one.fail\"}") == 0);
+    CHECK(adds("{\"ok\":false}") == 1 && adds("{\"name\":3}") == 0 && adds("not json") == 0 && adds("") == 0);
+    // Time passes for all of them alike.
+    g_ahead_ms += 9000;
+    CHECK(adds("{\"name\":\"SlowTurn\"}") == 0 && adds("{\"name\":\"FocusOrphan\"}") == 0 && adds("{\"name\":\"PendingLost\"}") == 1);
+    g_ahead_ms += 1001;
+    CHECK(adds("{\"name\":\"SlowTurn\"}") == 1 && adds("{\"name\":\"FocusOrphan\"}") == 1 && adds("{\"name\":\"PendingLost\"}") == 0);
+    CHECK(adds("{\"name\":\"SlowTurn\"}") == 0 && adds("{\"name\":\"FocusOrphan\"}") == 0);
+    // Of more of them than are remembered, the ones dumped for last are.
+    g_ahead_ms += 10001;
+    for (int i = 0; i < 20; i++) CHECK(adds([NSString stringWithFormat:@"{\"name\":\"n%d\"}", i].UTF8String) == 1);
+    for (int i = 4; i < 20; i++) CHECK(adds([NSString stringWithFormat:@"{\"name\":\"n%d\"}", i].UTF8String) == 0);
+    // From another thread too, and the other kinds still have ten seconds each.
+    NSUInteger before = lines_of(file).count;
+    dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (int i = 0; i < 2; i++) for (int k = 0; k < 2; k++) say(both, k ? "{\"name\":\"away.a\"}" : "{\"name\":\"away.b\"}");
+    });
+    CHECK(wait_for(^bool { return lines_of(file).count >= before + 2; }));
+    wait_up_to(0.1, ^bool { return false; });
+    CHECK(lines_of(file).count == before + 2);
+    say(RAVINE_MAC_TRACE_STORE | RAVINE_MAC_TRACE_DUMP, "{\"name\":\"a\"}");
+    say(RAVINE_MAC_TRACE_STORE | RAVINE_MAC_TRACE_DUMP, "{\"name\":\"b\"}");
+    CHECK(lines_of(file).count == before + 3);
+    // All of them together still have sixty-four.
+    for (int i = 0; i < 70; i++) say(both, [NSString stringWithFormat:@"{\"name\":\"last%d\"}", i].UTF8String);
+    CHECK(lines_of(file).count == 64);
+    g_ahead_ms = 0;
+    trace_off();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// A native view that is there when the app does not mean it to be, or the other way round, breaks an invariant once,
+// with a dump, and says when it holds again.
 static void test_trace_orphan(void) {
     NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
     NSString *stream = [folder stringByAppendingPathComponent:@"trace.events.jsonl"];
@@ -3320,15 +3397,24 @@ static void test_trace_orphan(void) {
     ravine_mac_secret_show(g_host, 500, 60, 200, 28, true);
     hold("{}", 0);
     CHECK([trace()[@"native_orphan"] isEqual:@NO]);
+    NSUInteger before = lines_of(file).count;
     for (int i = 0; i < 4; i++) hold("{}", 0);
+    NSDictionary *dump = told_in(file).lastObject;
+    CHECK(lines_of(file).count == before + 1 && [dump[@"reason"] isEqual:@"invariants"] && [dump[@"trace"][@"native_orphan"] isEqual:@YES]);
+    CHECK([[dump[@"ring"] lastObject][@"name"] isEqual:@"native_orphan"] && [dump[@"native"][@"secret_mounted"] isEqual:@YES]);
     NSDictionary *now = trace();
     CHECK([now[@"native_orphan"] isEqual:@YES] && [now[@"failed"] isEqual:@1]);
     NSArray<NSDictionary *> *broken = told_in(stream);
     CHECK(broken.count == 1 && [broken[0][@"cat"] isEqual:@"invariants"] && [broken[0][@"name"] isEqual:@"native_orphan"] && [broken[0][@"ok"] isEqual:@NO]);
+    CHECK([broken[0][@"event"] isEqual:@"invariant.broken"] && [broken[0][@"broken"] isEqual:@YES]);
     CHECK([broken[0][@"secret_mounted"] isEqual:@YES] && [broken[0][@"secret_expected"] isEqual:@NO] && [broken[0][@"pane_mounted"] isEqual:@NO]);
     ravine_mac_secret_hide(g_host);
-    hold("{}", 0);
-    CHECK([trace()[@"native_orphan"] isEqual:@NO]);
+    before = lines_of(file).count;
+    for (int i = 0; i < 3; i++) hold("{}", 0);
+    CHECK(lines_of(file).count == before && [trace()[@"native_orphan"] isEqual:@NO] && [trace()[@"failed"] isEqual:@1]);
+    broken = told_in(stream);
+    CHECK(broken.count == 2 && [broken[1][@"event"] isEqual:@"invariant.clear"] && [broken[1][@"name"] isEqual:@"native_orphan"] && [broken[1][@"cat"] isEqual:@"invariants"]);
+    CHECK([broken.lastObject[@"broken"] isEqual:@NO] && [broken.lastObject[@"ok"] isEqual:@YES] && [broken.lastObject[@"secret_mounted"] isEqual:@NO]);
 
     // The text pane is watched too, here meant to be shown and missing.
     hold("{}", 2);
@@ -3339,6 +3425,20 @@ static void test_trace_orphan(void) {
     hold("{}", 2);
     CHECK([trace()[@"native_orphan"] isEqual:@NO]);
     ravine_mac_text_pane_hide(g_host);
+    hold("{}", 0);
+    CHECK([[told_in(stream) valueForKey:@"broken"] isEqual:(@[@YES, @NO, @YES, @NO])]);
+    // Back and forth, it never breaks twice without holding in between.
+    for (int i = 0; i < 40; i++) hold("{}", i % 7 < 4 ? 1 : 0);
+    hold("{}", 0);
+    NSArray *turns = [told_in(stream) valueForKey:@"broken"];
+    CHECK(turns.count == 16);
+    for (NSUInteger i = 0; i < turns.count; i++) CHECK([turns[i] isEqual:@(i % 2 == 0)]);
+    // With invariants off, it is neither said nor dumped.
+    [NSFileManager.defaultManager removeItemAtPath:file error:nil];
+    trace_with(@"input", file);
+    for (int i = 0; i < 3; i++) hold("{}", 1);
+    hold("{}", 0);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:file] && told_in(stream).count == 16);
     trace_off();
     [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
@@ -3384,6 +3484,30 @@ static void had_it_before(int sig, siginfo_t *info, void *context) {
     _exit(context && info && info->si_signo == sig && (!g_fault_at || info->si_addr == g_fault_at) ? 40 + sig : 98);
 }
 
+// Where the two below say that they were called.
+static int g_called = -1;
+static volatile sig_atomic_t g_calls;
+
+// Does what the handler of Blood's own runtime does: it says where the crash was and ends the app by the same signal,
+// and called again before that it only ends it, by a status.
+static void as_blood_does(int sig, siginfo_t *info, void *context) {
+    if (g_calls++ > 0 || !info || !context) _exit(128 + sig);
+    (void)write(g_called, "x", 1);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, sig);
+    sigprocmask(SIG_UNBLOCK, &one, NULL);
+    raise(sig);
+    _exit(128 + sig);
+}
+
+// Leaves the signal it raises waiting until it returns.
+static void raises_it(int sig) {
+    if (g_calls++ > 0) _exit(128 + sig);
+    (void)write(g_called, "x", 1);
+    raise(sig);
+}
+
 static const char RACED[] = "{\"event\":\"hot.race\",\"long\":\"0123456789012345678901234567890123456789\"}";
 
 // Three threads record while this one ends in the middle of it. So many events are kept that most of the time goes to
@@ -3402,6 +3526,95 @@ static int crash_race(const char *file, useconds_t after) {
     }
     usleep(after);
     abort();
+}
+
+enum { CRASHES = 6 };
+static const int SENT[CRASHES] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE };
+
+// Whoever had the signal before and ends the app by it still does, so that macOS makes its report: it is called once,
+// and the app ends by the signal, not by a status.
+static void test_trace_crash_raised_again(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"], *calls = [folder stringByAppendingPathComponent:@"calls"];
+    g_called = open(calls.UTF8String, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    char *closed = mmap(NULL, 16384, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    struct sigaction kept[CRASHES];
+    for (int i = 0; i < CRASHES; i++) CHECK(sigaction(SENT[i], NULL, &kept[i]) == 0);
+    struct sigaction before[] = {
+        { .sa_sigaction = as_blood_does, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND },
+        { .sa_handler = raises_it, .sa_flags = SA_RESETHAND },
+        { .sa_handler = raises_it },
+    };
+    __block NSUInteger said_so = 0;
+    for (size_t b = 0; b < sizeof before / sizeof *before; b++) {
+        trace_off();
+        for (int i = 0; i < CRASHES; i++) sigaction(SENT[i], &before[b], NULL);
+        trace_with(@"full", file);
+        say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
+        void (^ends_by)(int, void (^)(void)) = ^(int sig, void (^end)(void)) {
+            int how = ends_with(end), ended = WIFSIGNALED(how) ? WTERMSIG(how) : 0;
+            struct stat is;
+            NSArray<NSDictionary *> *lines = told_in(file);
+            bool right = sig ? ended == sig : ended == SIGSEGV || ended == SIGBUS || ended == SIGTRAP || ended == SIGILL;
+            if (!right) printf("  handler %zu, signal %d: %s %d\n", b, sig, ended ? "signal" : "status", ended ?: WEXITSTATUS(how));
+            CHECK(right && lines.count == ++said_so && [lines.lastObject[@"event"] isEqual:@"ravine_mac.crash"] && [lines.lastObject[@"sig"] isEqual:@(ended)]);
+            CHECK(fstat(g_called, &is) == 0 && is.st_size == (off_t)said_so);
+        };
+        for (int i = 0; i < CRASHES; i++) {
+            int sig = SENT[i];
+            ends_by(sig, ^{ raise(sig); });
+        }
+        ends_by(SIGABRT, ^{ abort(); });
+        ends_by(0, ^{ *(volatile char *)closed = 1; });
+        ends_by(0, ^{ __builtin_trap(); });
+    }
+    trace_off();
+    for (int i = 0; i < CRASHES; i++) sigaction(SENT[i], &kept[i], NULL);
+    munmap(closed, 16384);
+    close(g_called);
+    g_called = -1;
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+}
+
+// Before anything is recorded, a crash says what the app last told macOS.
+static void test_trace_crash_before_events(void) {
+    NSString *folder = a_folder(), *file = [folder stringByAppendingPathComponent:@"trace.jsonl"];
+    NSDictionary *(^crashed)(void) = ^NSDictionary *(void) {
+        (void)ends_with(^{ abort(); });
+        NSDictionary *said = told_in(file).lastObject;
+        CHECK([said[@"event"] isEqual:@"ravine_mac.crash"] && [said[@"trace"][@"seq"] isEqual:@0] && said[@"app"] == NSNull.null);
+        return said;
+    };
+    NSRect was = window().frame;
+    trace_with(@"full", file);
+    CHECK(ravine_mac_trace_mask() == 63);
+    ravine_mac_configure_main_window(g_host);
+    CHECK([crashed()[@"main"][@"frame"] isEqual:sides(window().frame)]);
+    ravine_mac_set_status_item(3, true);
+    NSDictionary *said = crashed();
+    CHECK([said[@"waiting"] isEqual:@3] && [said[@"connected"] isEqual:@YES]);
+    ravine_mac_set_status_item(0, false);
+    said = crashed();
+    CHECK([said[@"waiting"] isEqual:@0] && [said[@"connected"] isEqual:@NO]);
+    const uint64_t ids[] = { 7, 8 };
+    ravine_mac_set_menus(ids, 2, (const uint8_t *)"alpha\nbeta", 10, 0);
+    CHECK([crashed()[@"computers"] isEqual:(@[@"alpha", @"beta"])]);
+    ravine_mac_set_menus(NULL, 0, NULL, 0, 0);
+    CHECK([crashed()[@"computers"] isEqual:@[]]);
+    ravine_mac_set_appearance(RAVINE_MAC_LOOK_DARK);
+    CHECK([crashed()[@"look"] isEqual:@"dark"]);
+    ravine_mac_set_appearance(RAVINE_MAC_LOOK_SYSTEM);
+    CHECK([crashed()[@"look"] isEqual:@"system"]);
+    uint64_t deck = open_deck();
+    ravine_mac_configure_deck(deck);
+    CHECK([crashed()[@"deck"][@"frame"] isEqual:sides(((__bridge NSWindow *)blood_mac_nswindow(deck)).frame)]);
+    blood_ui_close(deck);
+    // What a dump saw, a crash after it says too.
+    [window() setFrame:NSOffsetRect(was, 11, 7) display:NO];
+    CHECK(rv_trace_dump_req("a", "b") && [crashed()[@"main"][@"frame"] isEqual:sides(NSOffsetRect(was, 11, 7))]);
+    [window() setFrame:was display:NO];
+    trace_off();
+    drain();
+    [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
 }
 
 static void test_trace_crash(void) {
@@ -3445,20 +3658,19 @@ static void test_trace_crash(void) {
 
     // When nobody had the signal before, it ends the app as it would have, whether it was sent or happened. Each
     // signal says its own line. A sanitizer has some of them, and ends the app its own way.
-    static const int sent[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL };
     char *closed = mmap(NULL, 16384, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
     [NSFileManager.defaultManager removeItemAtPath:file error:nil];
     __block NSUInteger said_so = 0;
     NSString *report = said_aloud(^{
-        for (int i = 0; i < 4; i++) {
-            int sig = sent[i], how = ends_with(^{ raise(sig); });
+        for (int i = 0; i < CRASHES; i++) {
+            int sig = SENT[i], how = ends_with(^{ raise(sig); });
             CHECK(SANITIZED ? !WIFEXITED(how) || WEXITSTATUS(how) != 99 : WIFSIGNALED(how) && WTERMSIG(how) == sig);
             CHECK([told_in(file).lastObject[@"sig"] isEqual:@(sig)] && lines_of(file).count == ++said_so);
         }
-        void (^faults[])(void) = { ^{ *(volatile char *)closed = 1; }, ^{ g_length = strlen(g_fault_at); } };
-        for (int i = 0; i < 2; i++) {
-            int how = ends_with(faults[i]);
-            CHECK(SANITIZED ? !WIFEXITED(how) || WEXITSTATUS(how) != 99 : WIFSIGNALED(how) && (WTERMSIG(how) == SIGSEGV || WTERMSIG(how) == SIGBUS));
+        void (^faults[])(void) = { ^{ *(volatile char *)closed = 1; }, ^{ g_length = strlen(g_fault_at); }, ^{ __builtin_trap(); } };
+        for (int i = 0; i < 3; i++) {
+            int how = ends_with(faults[i]), one = i < 2 ? SIGSEGV : SIGTRAP, other = i < 2 ? SIGBUS : SIGILL;
+            CHECK(SANITIZED ? !WIFEXITED(how) || WEXITSTATUS(how) != 99 : WIFSIGNALED(how) && (WTERMSIG(how) == one || WTERMSIG(how) == other));
             CHECK(lines_of(file).count == ++said_so);
         }
     });
@@ -3466,12 +3678,12 @@ static void test_trace_crash(void) {
 
     // Whoever had it has it after, for a real fault as for a sent signal, and is told where the fault was.
     trace_off();
-    struct sigaction kept[4], before = { .sa_sigaction = had_it_before, .sa_flags = SA_SIGINFO };
-    for (int i = 0; i < 4; i++) sigaction(sent[i], &before, &kept[i]);
+    struct sigaction kept[CRASHES], before = { .sa_sigaction = had_it_before, .sa_flags = SA_SIGINFO };
+    for (int i = 0; i < CRASHES; i++) sigaction(SENT[i], &before, &kept[i]);
     trace_with(@"full", file);
     say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
-    for (int i = 0; i < 4; i++) {
-        int sig = sent[i];
+    for (int i = 0; i < CRASHES; i++) {
+        int sig = SENT[i];
         status = ends_with(^{ raise(sig); });
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 40 + sig && [told_in(file).lastObject[@"sig"] isEqual:@(sig)]);
     }
@@ -3480,12 +3692,12 @@ static void test_trace_crash(void) {
     g_fault_at = NULL;
     munmap(closed, 16384);
     int fault = WIFEXITED(status) ? WEXITSTATUS(status) - 40 : 0;
-    CHECK((fault == SIGSEGV || fault == SIGBUS) && [told_in(file).lastObject[@"sig"] isEqual:@(fault)] && lines_of(file).count == said_so + 5);
+    CHECK((fault == SIGSEGV || fault == SIGBUS) && [told_in(file).lastObject[@"sig"] isEqual:@(fault)] && lines_of(file).count == said_so + CRASHES + 1);
 
     // A file that is not to be written is not, and nothing is said elsewhere. With no file, the line is on standard error.
     CHECK(chmod(file.UTF8String, 0644) == 0);
     NSString *aloud = said_aloud(^{ (void)ends_with(^{ abort(); }); });
-    CHECK(aloud.length == 0 && lines_of(file).count == said_so + 5);
+    CHECK(aloud.length == 0 && lines_of(file).count == said_so + CRASHES + 1);
     trace_with(@"full", nil);
     aloud = said_aloud(^{
         say(RAVINE_MAC_TRACE_HOT, "{\"event\":\"x\"}");
@@ -3506,10 +3718,10 @@ static void test_trace_crash(void) {
 
     // Turned off, the signals are given back.
     trace_off();
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < CRASHES; i++) {
         struct sigaction now;
-        CHECK(sigaction(sent[i], NULL, &now) == 0 && now.sa_sigaction == had_it_before);
-        sigaction(sent[i], &kept[i], NULL);
+        CHECK(sigaction(SENT[i], NULL, &now) == 0 && now.sa_sigaction == had_it_before);
+        sigaction(SENT[i], &kept[i], NULL);
     }
     struct sigaction last;
     CHECK(sigaction(SIGABRT, NULL, &last) == 0 && last.sa_handler == first.sa_handler);
@@ -3571,6 +3783,42 @@ static void test_trace_debug_default(void) {
     struct stat is;
     CHECK(stat(logs.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0700);
     CHECK(stat(file.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600 && stat(stream.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600);
+    // Its file of dumps makes way at 16 MiB, for a dump and for a crash, and only the last full one stays beside it.
+    const off_t most = 16 << 20;
+    NSString *old = [file stringByAppendingString:@".1"];
+    off_t (^size_of)(NSString *) = ^off_t(NSString *path) {
+        struct stat now;
+        return lstat(path.UTF8String, &now) == 0 ? now.st_size : -1;
+    };
+    off_t one = size_of(file);
+    CHECK(one > 0 && rv_trace_dump_req("a", "b") && size_of(file) > one && size_of(old) == -1);
+    CHECK(truncate(file.UTF8String, most) == 0 && rv_trace_dump_req("made-way", "b"));
+    CHECK(size_of(old) == most && told_in(file).count == 1 && [told_in(file)[0][@"req"] isEqual:@"made-way"]);
+    CHECK(stat(file.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600 && stat(old.UTF8String, &is) == 0 && (is.st_mode & 0777) == 0600);
+    // A line that would pass it, however little, goes in the empty one; one that ends short of it does not.
+    CHECK(truncate(file.UTF8String, most - 10) == 0 && rv_trace_dump_req("a", "b") && size_of(old) == most - 10 && told_in(file).count == 1);
+    CHECK(truncate(file.UTF8String, most / 2) == 0 && rv_trace_dump_req("a", "b") && size_of(file) > most / 2 && size_of(old) == most - 10);
+    CHECK(truncate(file.UTF8String, most) == 0);
+    (void)ends_with(^{ abort(); });
+    CHECK(size_of(old) == most && told_in(file).count == 1 && [told_in(file)[0][@"event"] isEqual:@"ravine_mac.crash"]);
+    // What is not to be written is not moved either, and a link in the old one's place goes without being followed.
+    NSString *other = [folder stringByAppendingPathComponent:@"other"];
+    CHECK(truncate(file.UTF8String, most + 1) == 0 && chmod(file.UTF8String, 0644) == 0 && !rv_trace_dump_req("a", "b"));
+    CHECK(size_of(file) == most + 1 && size_of(old) == most && chmod(file.UTF8String, 0600) == 0);
+    CHECK(link(file.UTF8String, other.UTF8String) == 0 && !rv_trace_dump_req("a", "b") && size_of(file) == most + 1 && size_of(old) == most);
+    CHECK(unlink(other.UTF8String) == 0 && [NSData.data writeToFile:other atomically:NO]);
+    CHECK(unlink(old.UTF8String) == 0 && symlink(other.UTF8String, old.UTF8String) == 0 && rv_trace_dump_req("a", "b"));
+    CHECK(size_of(old) == most + 1 && size_of(other) == 0 && told_in(file).count == 1);
+    // With no other name to give it, it is emptied.
+    CHECK(unlink(old.UTF8String) == 0 && mkdir(old.UTF8String, 0700) == 0 && mkdir([old stringByAppendingPathComponent:@"in"].UTF8String, 0700) == 0);
+    CHECK(truncate(file.UTF8String, most) == 0 && rv_trace_dump_req("a", "b") && told_in(file).count == 1);
+    [NSFileManager.defaultManager removeItemAtPath:old error:nil];
+    // A file that was named grows as it is told to, be it the same one.
+    trace_with(nil, file);
+    CHECK(truncate(file.UTF8String, most) == 0 && rv_trace_dump_req("a", "b") && size_of(file) > most && size_of(old) == -1);
+    trace_with(@"full", file);
+    CHECK(rv_trace_dump_req("a", "b") && size_of(file) > most && size_of(old) == -1);
+
     // Its own file is held to what any other is.
     NSString *victim = [folder stringByAppendingPathComponent:@"victim"];
     CHECK([NSData.data writeToFile:victim atomically:NO] && chmod(victim.UTF8String, 0600) == 0);
@@ -3983,9 +4231,12 @@ int main(int argc, char **argv) {
         RUN(test_trace_stream());
         RUN(test_trace_secret());
         RUN(test_trace_dump());
+        RUN(test_trace_dump_each_invariant());
         RUN(test_trace_orphan());
         RUN(test_trace_queue());
         RUN(test_trace_crash());
+        RUN(test_trace_crash_raised_again());
+        RUN(test_trace_crash_before_events());
         RUN(test_trace_debug_default());
         RUN(test_preview_policy());
         RUN(test_preview_ui_delegate());

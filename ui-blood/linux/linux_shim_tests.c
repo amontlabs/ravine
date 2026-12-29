@@ -1712,6 +1712,36 @@ static void test_trace_stream(void) {
     struct stat is, was;
     CHECK(stat(stream, &is) == 0 && (is.st_mode & 0777) == 0600);
 
+    /* Nor is it when it spells one of the three with escapes. A name that only looks like one of them stays. */
+    (void)unlink(stream);
+    trace_with("store,invariants", file);
+    static const char *const taken[] = { "\"s\\u0065q\":999999", "\"c\\u0061t\":\"x\"", "\"ts_\\u006ds\":1", "\"ts_\\u006Ds\":1", "\"\\u0073\\u0065\\u0071\":999999",
+        "\"\\u0063\\u0061\\u0074\":\"x\"", "\"\\u0074\\u0073\\u005f\\u006d\\u0073\":1", "\"ts\\u005F\\u006ds\" : 1", "\"seq\":999999" };
+    size_t takens = sizeof taken / sizeof *taken;
+    for (size_t i = 0; i < takens; i++) {
+        char json[256];
+        snprintf(json, sizeof json, "{%s,\"event\":\"e\",%s}", taken[i], taken[i]);
+        say(RAVINE_LINUX_TRACE_STORE, json);
+        char *line = line_of(stream, -1);
+        CHECK(line && strstr(line, ",\"cat\":\"store\",\"event\":\"e\"}") != NULL && strstr(line, "\\u") == NULL && strstr(line, "999999") == NULL);
+        free(line);
+    }
+    CHECK(runs(stream, 1, takens));
+    static const char near[] = "\"se\\u0171\":1,\"seq\\u0000\":2,\"\\u0053eq\":3,\"c\\\\u0061t\":4,\"ca\\t\":5,\"se\":6,\"seqs\":7,\"in\":{\"s\\u0065q\":8}}";
+    char near_all[sizeof near + 1];
+    snprintf(near_all, sizeof near_all, "{%s", near);
+    say(RAVINE_LINUX_TRACE_STORE, near_all);
+    char *kept_all = line_of(stream, -1);
+    CHECK(kept_all && strstr(kept_all, near) != NULL);
+    free(kept_all);
+    /* What says that an invariant broke is read the same way. */
+    say(RAVINE_LINUX_TRACE_INVARIANTS, "{\"\\u006fk\":false}");
+    CHECK(dump_says(file, "trace.failed", "1"));
+    (void)unlink(file);
+    (void)unlink(stream);
+    trace_with("input,store,invariants", file);
+    for (int i = 0; i < 3; i++) say(RAVINE_LINUX_TRACE_STORE, "{}");
+
     /* What is no object of JSON, or a longer one than is taken, is counted and leaves the next line whole. */
     char *most = stuffed("{\"event\":\"", 'y', 4096 - 12, "\"}"), *more = stuffed("{\"event\":\"", 'y', 4096 - 11, "\"}");
     char *deep = stuffed("{\"a\":", '[', 40, "]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
@@ -2110,6 +2140,77 @@ static void test_trace_dump(void) {
     rm_rf(dir);
 }
 
+/* How many dumps `json`, of an invariant, adds to `file`. */
+static size_t adds(const char *file, const char *json) {
+    size_t before = count_lines(file);
+    say(RAVINE_LINUX_TRACE_INVARIANTS | RAVINE_LINUX_TRACE_DUMP, json);
+    return count_lines(file) - before;
+}
+
+static size_t adds_numbered(const char *file, const char *name, int number) {
+    char json[64];
+    snprintf(json, sizeof json, "{\"name\":\"%s%d\"}", name, number);
+    return adds(file, json);
+}
+
+static void *break_elsewhere(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 2; i++) {
+        say(RAVINE_LINUX_TRACE_INVARIANTS | RAVINE_LINUX_TRACE_DUMP, "{\"name\":\"away.a\"}");
+        say(RAVINE_LINUX_TRACE_INVARIANTS | RAVINE_LINUX_TRACE_DUMP, "{\"name\":\"away.b\"}");
+    }
+    return NULL;
+}
+
+/* Each invariant has ten seconds of its own between two dumps, so that one which breaks hides no other. */
+static void test_trace_dump_each_invariant(void) {
+    char dir[PATH_MAX], file[PATH_MAX];
+    CHECK(make_temp_dir(dir, "trace-each"));
+    snprintf(file, sizeof file, "%s/trace.jsonl", dir);
+    drain_events();
+    trace_with("full", file);
+    uint64_t began = rv_linux_mono_ns();
+    CHECK(adds(file, "{\"event\":\"invariant.broken\",\"name\":\"SlowTurn\",\"ok\":false,\"detail_a\":1}") == 1);
+    CHECK(adds(file, "{\"event\":\"invariant.broken\",\"name\":\"FocusOrphan\",\"ok\":false}") == 1);
+    CHECK(rv_linux_mono_ns() - began < 1000000000u);
+    char *said = line_of(file, -1);
+    CHECK(says(said, "reason", "\"invariants\"") && says(said, "ring.1.name", "\"FocusOrphan\"") && says(said, "trace.failed", "2"));
+    free(said);
+    /* The same one again, whatever else it says and however its name is spelled. */
+    CHECK(adds(file, "{\"event\":\"invariant.broken\",\"name\":\"SlowTurn\",\"ok\":false,\"detail_a\":2}") == 0);
+    CHECK(adds(file, " { \"detail_a\" : 3, \"n\\u0061me\" : \"Slow\\u0054urn\" } ") == 0);
+    CHECK(adds(file, "{\"name\":\"FocusOrphan\"}") == 0);
+    /* One with no name is known by its kind, or by its event. What is inside a member names nothing. */
+    CHECK(adds(file, "{\"event\":\"invariant.broken\",\"kind\":\"a\"}") == 1 && adds(file, "{\"kind\":\"b\"}") == 1);
+    CHECK(adds(file, "{\"kind\":\"a\",\"of\":{\"name\":\"c\"}}") == 0);
+    CHECK(adds(file, "{\"event\":\"one.fail\"}") == 1 && adds(file, "{\"event\":\"two.fail\"}") == 1 && adds(file, "{\"event\":\"one.fail\"}") == 0);
+    CHECK(adds(file, "{\"ok\":false}") == 1 && adds(file, "{\"name\":3}") == 0 && adds(file, "not json") == 0 && adds(file, "") == 0);
+    /* Time passes for all of them alike. */
+    rv_trace_advance_for_test(9000);
+    CHECK(adds(file, "{\"name\":\"SlowTurn\"}") == 0 && adds(file, "{\"name\":\"FocusOrphan\"}") == 0 && adds(file, "{\"name\":\"PendingLost\"}") == 1);
+    rv_trace_advance_for_test(1001);
+    CHECK(adds(file, "{\"name\":\"SlowTurn\"}") == 1 && adds(file, "{\"name\":\"FocusOrphan\"}") == 1 && adds(file, "{\"name\":\"PendingLost\"}") == 0);
+    CHECK(adds(file, "{\"name\":\"SlowTurn\"}") == 0 && adds(file, "{\"name\":\"FocusOrphan\"}") == 0);
+    /* Of more of them than are remembered, the ones dumped for last are. */
+    rv_trace_advance_for_test(10001);
+    for (int i = 0; i < 20; i++) CHECK(adds_numbered(file, "n", i) == 1);
+    for (int i = 4; i < 20; i++) CHECK(adds_numbered(file, "n", i) == 0);
+    /* From another thread too, and the other kinds still have ten seconds each. */
+    size_t before = count_lines(file);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, break_elsewhere, NULL) == 0 && pthread_join(thread, NULL) == 0 && count_lines(file) == before);
+    CHECK(ravine_linux_poll_event(NULL) == RAVINE_LINUX_NONE && count_lines(file) == before + 2);
+    CHECK(ravine_linux_poll_event(NULL) == RAVINE_LINUX_NONE && count_lines(file) == before + 2);
+    say(RAVINE_LINUX_TRACE_STORE | RAVINE_LINUX_TRACE_DUMP, "{\"name\":\"a\"}");
+    say(RAVINE_LINUX_TRACE_STORE | RAVINE_LINUX_TRACE_DUMP, "{\"name\":\"b\"}");
+    CHECK(count_lines(file) == before + 3);
+    /* All of them together still have sixty-four. */
+    for (int i = 0; i < 70; i++) (void)adds_numbered(file, "last", i);
+    CHECK(count_lines(file) == 64);
+    trace_off();
+    rm_rf(dir);
+}
+
 static void *ask_elsewhere(void *arg) {
     say(RAVINE_LINUX_TRACE_STORE | RAVINE_LINUX_TRACE_DUMP, "{\"refusal\":\"x\"}");
     *(bool *)arg = rv_trace_dump_req("not", "here");
@@ -2141,7 +2242,8 @@ static void test_trace_dump_elsewhere(int wake_read_fd) {
     rm_rf(dir);
 }
 
-/* A native view that is there when the app does not mean it to be, or the other way round, breaks an invariant once. */
+/* A native view that is there when the app does not mean it to be, or the other way round, breaks an invariant once,
+ * with a dump, and says when it holds again. */
 static void test_trace_orphan(void) {
     char dir[PATH_MAX], file[PATH_MAX], stream[PATH_MAX];
     CHECK(make_temp_dir(dir, "trace-orphan"));
@@ -2164,15 +2266,26 @@ static void test_trace_orphan(void) {
     ravine_linux_secret_show(host, 500, 60, 200, 28, true);
     hold("{}", 0);
     CHECK(dump_says(file, "trace.native_orphan", "false"));
+    size_t before = count_lines(file);
     for (int i = 0; i < 4; i++) hold("{}", 0);
+    char *dump = line_of(file, -1);
+    CHECK(count_lines(file) == before + 1 && says(dump, "reason", "\"invariants\"") && says(dump, "trace.native_orphan", "true"));
+    CHECK(says(dump, "ring.0.name", "\"native_orphan\"") && says(dump, "native.secret_mounted", "true"));
+    free(dump);
     CHECK(dump_says(file, "trace.native_orphan", "true") && dump_says(file, "trace.failed", "1") && count_lines(stream) == 1);
     char *broken = line_of(stream, 0);
     CHECK(is_object(broken) && says(broken, "cat", "\"invariants\"") && says(broken, "name", "\"native_orphan\"") && says(broken, "ok", "false"));
+    CHECK(says(broken, "event", "\"invariant.broken\"") && says(broken, "broken", "true"));
     CHECK(says(broken, "secret_mounted", "true") && says(broken, "secret_expected", "false") && says(broken, "pane_mounted", "false"));
     free(broken);
     ravine_linux_secret_hide(host);
-    hold("{}", 0);
-    CHECK(dump_says(file, "trace.native_orphan", "false"));
+    before = count_lines(file);
+    for (int i = 0; i < 3; i++) hold("{}", 0);
+    CHECK(count_lines(file) == before && dump_says(file, "trace.native_orphan", "false") && dump_says(file, "trace.failed", "1"));
+    char *clear = line_of(stream, -1);
+    CHECK(count_lines(stream) == 2 && says(clear, "cat", "\"invariants\"") && says(clear, "event", "\"invariant.clear\"") && says(clear, "name", "\"native_orphan\""));
+    CHECK(says(clear, "broken", "false") && says(clear, "ok", "true") && says(clear, "secret_mounted", "false"));
+    free(clear);
 
     /* The text pane is watched too, here meant to be shown and missing. */
     hold("{}", 2);
@@ -2185,6 +2298,22 @@ static void test_trace_orphan(void) {
     hold("{}", 2);
     CHECK(dump_says(file, "trace.native_orphan", "false"));
     ravine_linux_text_pane_hide(host);
+    hold("{}", 0);
+    /* Back and forth, it never breaks twice without holding in between. */
+    for (int i = 0; i < 40; i++) hold("{}", i % 7 < 4 ? 1 : 0);
+    hold("{}", 0);
+    CHECK(count_lines(stream) == 16);
+    for (int i = 0; i < 16; i++) {
+        char *turn = line_of(stream, i);
+        CHECK(says(turn, "broken", i % 2 == 0 ? "true" : "false"));
+        free(turn);
+    }
+    /* With invariants off, it is neither said nor dumped. */
+    (void)unlink(file);
+    trace_with("input", file);
+    for (int i = 0; i < 3; i++) hold("{}", 1);
+    hold("{}", 0);
+    CHECK(access(file, F_OK) != 0 && count_lines(stream) == 16);
     ravine_linux_note_window_closed(host);
     drain_events();
     trace_off();
@@ -5185,6 +5314,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_trace_stream());
     RUN_TEST(test_trace_secret());
     RUN_TEST(test_trace_dump());
+    RUN_TEST(test_trace_dump_each_invariant());
     RUN_TEST(test_trace_dump_elsewhere(wake[0]));
     RUN_TEST(test_trace_orphan());
     RUN_TEST(test_trace_queue());

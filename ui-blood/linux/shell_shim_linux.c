@@ -1258,18 +1258,20 @@ enum {
     TRACE_LOOKS_CAP = 64 << 10,
     TRACE_DUMP_CAP = 128 << 10,
     TRACE_AUTO_DUMPS = 64,
+    TRACE_NAMED = 16,
     TRACE_JSON_DEPTH = 32,
 };
 static const uint64_t TRACE_AUTO_INTERVAL_NS = 10000000000ULL;
 static const char *const TRACE_NAMES[TRACE_KINDS] = { "input", "focus", "panel", "store", "hot", "invariants", "dump" };
 
 typedef struct { size_t len; char bytes[]; } TraceLine;
+typedef struct { uint64_t name, at; } TraceNamed; /* when what trace_name calls `name` last had a dump, 0 for never */
 
 static pthread_mutex_t g_trace_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint32_t g_trace_mask;
 static atomic_bool g_trace_ready;
-static _Atomic uint32_t g_trace_dumps_due; /* the kinds another thread asked to dump for */
-static _Atomic uint64_t g_trace_ahead_ns;  /* how much later than it is the time between two such dumps is taken to be */
+static _Atomic uint32_t g_trace_dumps_due[TRACE_KINDS]; /* how many dumps other threads asked for, for each kind */
+static _Atomic uint64_t g_trace_ahead_ns; /* how much later than it is the time between two such dumps is taken to be */
 static struct {
     char *dump_path, *event_path, *old_event_path; /* NULL when all goes to standard error */
     uint64_t max_events, max_bytes;                /* 0 for no limit */
@@ -1278,7 +1280,8 @@ static struct {
     TraceLine **ring;
     uint32_t ring_cap, ring_first, ring_count;
     uint64_t seq, failed, refusals, dumps, dropped;
-    uint64_t auto_dumps, auto_at[TRACE_KINDS];
+    uint64_t auto_dumps, auto_at[TRACE_KINDS]; /* when each kind last had one, but for the invariants */
+    TraceNamed named[TRACE_NAMED];             /* and when each of those did */
     uint32_t apart; /* how many calls in a row the native views were not those the app means to show */
     uint64_t lost_seen; /* how many of the events the queue lost are counted in `dropped` */
     bool drop_told;
@@ -1394,6 +1397,32 @@ static bool json_is(const uint8_t *from, const uint8_t *to, const char *text) {
     return (size_t)(to - from) == strlen(text) && memcmp(from, text, (size_t)(to - from)) == 0;
 }
 
+/* Takes one character of a JSON string's text at `p`: what an escape stands for, each half of a pair on its own, or
+ * else one byte. */
+static uint32_t json_next(const uint8_t **p) {
+    static const char letters[] = "bfnrt", controls[] = "\b\f\n\r\t";
+    uint8_t c = *(*p)++;
+    if (c != '\\') return c;
+    c = *(*p)++;
+    const char *control = strchr(letters, c);
+    if (control) return (uint8_t)controls[control - letters];
+    if (c != 'u') return c;
+    uint32_t value = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t digit = *(*p)++;
+        value = value << 4 | (uint32_t)(isdigit(digit) ? digit - '0' : tolower(digit) - 'a' + 10);
+    }
+    return value;
+}
+
+/* Whether a JSON string, with its quotes, has the text `text`, which is ASCII, however it is spelled. */
+static bool json_says(const uint8_t *from, const uint8_t *to, const char *text) {
+    for (const uint8_t *p = from + 1; p < to - 1; text++) {
+        if (!*text || json_next(&p) != (uint8_t)*text) return false;
+    }
+    return !*text;
+}
+
 static bool has_text(const char *bytes, size_t len, const char *text) {
     size_t size = strlen(text);
     for (size_t i = 0; i + size <= len; i++) {
@@ -1414,15 +1443,15 @@ static size_t trace_members(char *out, const uint8_t *event, size_t len, TraceSa
     while (*p == '"') {
         const uint8_t *key = p, *key_end = json_string(p, end), *value;
         p = json_member(p, end, TRACE_JSON_DEPTH, &value);
-        if (json_is(key, key_end, "\"ok\"")) said->broke |= json_is(value, p, "false");
-        if (json_is(key, key_end, "\"failed\"") || json_is(key, key_end, "\"broken\"")) said->broke |= json_is(value, p, "true");
-        if (json_is(key, key_end, "\"event\"")) {
+        if (json_says(key, key_end, "ok")) said->broke |= json_is(value, p, "false");
+        if (json_says(key, key_end, "failed") || json_says(key, key_end, "broken")) said->broke |= json_is(value, p, "true");
+        if (json_says(key, key_end, "event")) {
             said->broke |= has_text((const char *)value, (size_t)(p - value), "broken") || has_text((const char *)value, (size_t)(p - value), "fail");
         }
         for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
             said->control |= (size_t)(p - value) == strlen(keys[i]) && strncasecmp((const char *)value, keys[i], strlen(keys[i])) == 0;
         }
-        if (!json_is(key, key_end, "\"seq\"") && !json_is(key, key_end, "\"ts_ms\"") && !json_is(key, key_end, "\"cat\"")) {
+        if (!json_says(key, key_end, "seq") && !json_says(key, key_end, "ts_ms") && !json_says(key, key_end, "cat")) {
             out[used++] = ',';
             memcpy(out + used, key, (size_t)(p - key));
             used += (size_t)(p - key);
@@ -1432,6 +1461,29 @@ static size_t trace_members(char *out, const uint8_t *event, size_t len, TraceSa
     }
     json_flatten(out, used);
     return used;
+}
+
+/* Tells apart the invariants that events are about, by a hash of the text of `name`, or else of `kind` or of `event`.
+ * It is 0 for an event with none of them, or that is not taken. */
+static uint64_t trace_name(const uint8_t *event, size_t len) {
+    static const char *const keys[] = { "name", "kind", "event" };
+    if (len > TRACE_EVENT_CAP || !json_is_object(event, len)) return 0;
+    const uint8_t *end = event + len, *p = json_space(json_space(event, end) + 1, end);
+    size_t best = sizeof keys / sizeof *keys;
+    uint64_t hash = 0;
+    while (*p == '"') {
+        const uint8_t *key = p, *key_end = json_string(p, end), *value;
+        p = json_member(p, end, TRACE_JSON_DEPTH, &value);
+        for (size_t i = 0; *value == '"' && i < best; i++) {
+            if (!json_says(key, key_end, keys[i])) continue;
+            best = i;
+            hash = 0xCBF29CE484222325; /* FNV-1a */
+            for (const uint8_t *at = value + 1; at < p - 1;) hash = (hash ^ json_next(&at)) * 0x100000001B3;
+        }
+        p = json_space(p, end);
+        if (*p == ',') p = json_space(p + 1, end);
+    }
+    return hash;
 }
 
 /* ---- What RAVINE_TRACE asks for ---- */
@@ -1674,7 +1726,7 @@ void rv_trace_reset_for_test(void) {
     free(g_trace.looks);
     memset(&g_trace, 0, sizeof g_trace);
     g_last_signal_dump_ns = 0;
-    atomic_store(&g_trace_dumps_due, 0);
+    for (uint32_t kind = 0; kind < TRACE_KINDS; kind++) atomic_store(&g_trace_dumps_due[kind], 0);
     atomic_store(&g_trace_ahead_ns, 0);
     atomic_store(&g_trace_mask, 0);
     atomic_store(&g_trace_ready, false);
@@ -1736,16 +1788,29 @@ static bool on_main_thread(void) {
 
 static bool trace_write_dump(const char *event, const char *req, const char *reason);
 
-/* Dumps on behalf of an event of the kind numbered `kind`. What a dump says of the windows is the main thread's: for
- * another thread, it dumps from its next poll_event. */
-static void trace_dump_by_itself(uint32_t kind) {
+/* Where it is kept when the last dump by itself was: one time for a kind, and one for each invariant, so that one which
+ * breaks hides no other. An invariant with no place yet has that of the one dumped for longest ago. */
+static uint64_t *trace_last_auto_locked(uint32_t kind, uint64_t name) {
+    if (1u << kind != RAVINE_LINUX_TRACE_INVARIANTS) return &g_trace.auto_at[kind];
+    TraceNamed *place = g_trace.named;
+    for (TraceNamed *one = g_trace.named; one < g_trace.named + TRACE_NAMED; one++) {
+        if (one->at != 0 && one->name == name) return &one->at;
+        if (one->at < place->at) place = one;
+    }
+    *place = (TraceNamed){ .name = name };
+    return &place->at;
+}
+
+/* Dumps on behalf of an event of the kind numbered `kind`, which trace_name calls `name`. What a dump says of the
+ * windows is the main thread's: for another thread, it dumps from its next poll_event. */
+static void trace_dump_by_itself(uint32_t kind, uint64_t name) {
     uint64_t now = rv_linux_mono_ns() + atomic_load(&g_trace_ahead_ns);
     (void)pthread_mutex_lock(&g_trace_lock);
-    uint64_t last = g_trace.auto_at[kind];
-    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (last == 0 || now - last >= TRACE_AUTO_INTERVAL_NS);
+    uint64_t *last = trace_last_auto_locked(kind, name);
+    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (*last == 0 || now - *last >= TRACE_AUTO_INTERVAL_NS);
     if (due) {
         g_trace.auto_dumps++;
-        g_trace.auto_at[kind] = now;
+        *last = now;
     }
     (void)pthread_mutex_unlock(&g_trace_lock);
     if (!due) return;
@@ -1753,16 +1818,16 @@ static void trace_dump_by_itself(uint32_t kind) {
         (void)trace_write_dump("ravine_linux.dump", NULL, TRACE_NAMES[kind]);
         return;
     }
-    atomic_fetch_or(&g_trace_dumps_due, 1u << kind);
+    atomic_fetch_add(&g_trace_dumps_due[kind], 1);
     rv_linux_lock();
     wake_locked();
     rv_linux_unlock();
 }
 
 static void trace_service_due(void) {
-    uint32_t due = atomic_exchange(&g_trace_dumps_due, 0);
     for (uint32_t kind = 0; kind < TRACE_KINDS; kind++) {
-        if (due & (1u << kind)) (void)trace_write_dump("ravine_linux.dump", NULL, TRACE_NAMES[kind]);
+        uint32_t due = atomic_exchange(&g_trace_dumps_due[kind], 0);
+        for (; due > 0; due--) (void)trace_write_dump("ravine_linux.dump", NULL, TRACE_NAMES[kind]);
     }
 }
 
@@ -1780,7 +1845,7 @@ void ravine_linux_trace_event(uint32_t kind, const uint8_t *event, size_t event_
     } else if (guarded) {
         return;
     }
-    if (dumps) trace_dump_by_itself((uint32_t)__builtin_ctz(of));
+    if (dumps) trace_dump_by_itself((uint32_t)__builtin_ctz(of), trace_name(event, event_len));
 }
 
 /* Counts what the queue lost since this was last called: a recipe's end is pushed under the queue's lock, where nothing
@@ -1816,15 +1881,17 @@ void ravine_linux_trace_state(const uint8_t *state, size_t state_len, uint32_t n
     /* The view comes and goes just after Blood says so: once is not enough. */
     bool apart = secret != wants_secret || pane != wants_pane, was = g_trace.apart >= 2;
     g_trace.apart = !apart ? 0 : was ? g_trace.apart : g_trace.apart + 1;
-    bool orphaned = !was && g_trace.apart >= 2;
+    bool orphaned = g_trace.apart >= 2;
     (void)pthread_mutex_unlock(&g_trace_lock);
-    if (!orphaned) return;
+    /* Said when it breaks, with a dump, and when it holds again: never twice the same. */
+    if (orphaned == was || (ravine_linux_trace_mask() & RAVINE_LINUX_TRACE_INVARIANTS) == 0) return;
     char said[256];
     int size = snprintf(said, sizeof said,
-        "{\"event\":\"invariant.broken\",\"name\":\"native_orphan\",\"ok\":false,\"secret_expected\":%s,\"secret_mounted\":%s,"
+        "{\"event\":\"invariant.%s\",\"name\":\"native_orphan\",\"ok\":%s,\"broken\":%s,\"secret_expected\":%s,\"secret_mounted\":%s,"
         "\"pane_expected\":%s,\"pane_mounted\":%s}",
+        orphaned ? "broken" : "clear", orphaned ? "false" : "true", orphaned ? "true" : "false",
         wants_secret ? "true" : "false", secret ? "true" : "false", wants_pane ? "true" : "false", pane ? "true" : "false");
-    ravine_linux_trace_event(RAVINE_LINUX_TRACE_INVARIANTS, (const uint8_t *)said, (size_t)size);
+    ravine_linux_trace_event(RAVINE_LINUX_TRACE_INVARIANTS | (orphaned ? RAVINE_LINUX_TRACE_DUMP : 0), (const uint8_t *)said, (size_t)size);
 }
 
 /* ---- The views of this folder, looked for in the two windows that can hold them ---- */
@@ -1882,9 +1949,10 @@ static bool append_window_json(char *buf, size_t cap, size_t *pos, const WindowP
 
 /* ---- Dumps ---- */
 
-/* What a dump says of the windows, with nothing in it that a person typed or that a computer answered. The text pane
- * keeps to itself whether it has the keyboard: while one is shown, who has it is `other`. The host says whether the app
- * is in front, not which window is: the panel takes the keyboard whenever it is shown. */
+/* What a dump says of the windows. The names of the computers in the menu are in it. A secret or a text that was typed
+ * never is, nor what a computer answered. The text pane keeps to itself whether it has the keyboard: while one is
+ * shown, who has it is `other`. The host says whether the app is in front, not which window is: the panel takes the
+ * keyboard whenever it is shown. */
 static void trace_look(void) {
     char *looks = malloc(TRACE_LOOKS_CAP);
     if (!looks) return;

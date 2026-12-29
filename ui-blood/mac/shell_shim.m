@@ -526,6 +526,8 @@ static RavineShim *shim(void) {
     return one ?: (one = [RavineShim new]);
 }
 
+static void trace_changed(void);
+
 void ravine_mac_set_appearance(uint32_t look) {
     @autoreleasepool {
         if (look >= g_look_names.count) return;
@@ -534,6 +536,7 @@ void ravine_mac_set_appearance(uint32_t look) {
         NSAppearanceName name = look == RAVINE_MAC_LOOK_DARK ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
         NSApp.appearance = look == RAVINE_MAC_LOOK_SYSTEM ? nil : [NSAppearance appearanceNamed:name];
         push_appearance();
+        trace_changed();
     }
 }
 
@@ -571,6 +574,8 @@ enum {
     TRACE_STATE_CAP = 16 << 10,
     TRACE_CRASH_CAP = 128 << 10,
     TRACE_AUTO_DUMPS = 64,
+    TRACE_NAMED = 16,
+    TRACE_OWN_FILE_CAP = 16 << 20,
     TRACE_JSON_DEPTH = 32,
 };
 static const uint64_t TRACE_AUTO_INTERVAL_NS = 10000000000ULL;
@@ -578,18 +583,21 @@ static const uint64_t TRACE_LOOK_INTERVAL_NS = 250000000ULL;
 static const char *const TRACE_NAMES[TRACE_KINDS] = { "input", "focus", "panel", "store", "hot", "invariants", "dump" };
 
 typedef struct { size_t len; char bytes[]; } TraceLine;
+typedef struct { uint64_t name, at; } TraceNamed; // when what trace_name calls `name` last had a dump, 0 for never
 
 static os_unfair_lock g_trace_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic uint32_t g_trace_mask;
 static atomic_bool g_trace_ready;
 static struct {
     char *dump_path, *event_path, *old_event_path; // NULL when all goes to standard error
+    char *old_dump_path;                           // NULL when the file of dumps has no limit
     uint64_t max_events, max_bytes;                // 0 for no limit
     uint64_t file_events, said_bytes;
     TraceLine **ring;
     uint32_t ring_cap, ring_first, ring_count;
     uint64_t seq, failed, refusals, dumps, dropped;
-    uint64_t auto_dumps, auto_at[TRACE_KINDS];
+    uint64_t auto_dumps, auto_at[TRACE_KINDS]; // when each kind last had one, but for the invariants
+    TraceNamed named[TRACE_NAMED];             // and when each of those did
     uint32_t apart; // how many calls in a row the native views were not those the app means to show
     bool drop_told;
     char *looks; // what the main thread last saw of AppKit, as the members of a JSON object
@@ -705,6 +713,32 @@ static bool json_is(const uint8_t *from, const uint8_t *to, const char *text) {
     return (size_t)(to - from) == strlen(text) && memcmp(from, text, (size_t)(to - from)) == 0;
 }
 
+// Takes one character of a JSON string's text at `p`: what an escape stands for, each half of a pair on its own, or
+// else one byte.
+static uint32_t json_next(const uint8_t **p) {
+    static const char letters[] = "bfnrt", controls[] = "\b\f\n\r\t";
+    uint8_t c = *(*p)++;
+    if (c != '\\') return c;
+    c = *(*p)++;
+    const char *control = strchr(letters, c);
+    if (control) return (uint8_t)controls[control - letters];
+    if (c != 'u') return c;
+    uint32_t value = 0;
+    for (int i = 0; i < 4; i++) {
+        uint8_t digit = *(*p)++;
+        value = value << 4 | (uint32_t)(isdigit(digit) ? digit - '0' : tolower(digit) - 'a' + 10);
+    }
+    return value;
+}
+
+// Whether a JSON string, with its quotes, has the text `text`, which is ASCII, however it is spelled.
+static bool json_says(const uint8_t *from, const uint8_t *to, const char *text) {
+    for (const uint8_t *p = from + 1; p < to - 1; text++) {
+        if (!*text || json_next(&p) != (uint8_t)*text) return false;
+    }
+    return !*text;
+}
+
 static bool has_text(const char *bytes, size_t len, const char *text) {
     size_t size = strlen(text);
     for (size_t i = 0; i + size <= len; i++) {
@@ -725,15 +759,15 @@ static size_t trace_members(char *out, const uint8_t *event, size_t len, TraceSa
     while (*p == '"') {
         const uint8_t *key = p, *key_end = json_string(p, end), *value;
         p = json_member(p, end, TRACE_JSON_DEPTH, &value);
-        if (json_is(key, key_end, "\"ok\"")) said->broke |= json_is(value, p, "false");
-        if (json_is(key, key_end, "\"failed\"") || json_is(key, key_end, "\"broken\"")) said->broke |= json_is(value, p, "true");
-        if (json_is(key, key_end, "\"event\"")) {
+        if (json_says(key, key_end, "ok")) said->broke |= json_is(value, p, "false");
+        if (json_says(key, key_end, "failed") || json_says(key, key_end, "broken")) said->broke |= json_is(value, p, "true");
+        if (json_says(key, key_end, "event")) {
             said->broke |= has_text((const char *)value, (size_t)(p - value), "broken") || has_text((const char *)value, (size_t)(p - value), "fail");
         }
         for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
             said->control |= (size_t)(p - value) == strlen(keys[i]) && strncasecmp((const char *)value, keys[i], strlen(keys[i])) == 0;
         }
-        if (!json_is(key, key_end, "\"seq\"") && !json_is(key, key_end, "\"ts_ms\"") && !json_is(key, key_end, "\"cat\"")) {
+        if (!json_says(key, key_end, "seq") && !json_says(key, key_end, "ts_ms") && !json_says(key, key_end, "cat")) {
             out[used++] = ',';
             memcpy(out + used, key, (size_t)(p - key));
             used += (size_t)(p - key);
@@ -743,6 +777,29 @@ static size_t trace_members(char *out, const uint8_t *event, size_t len, TraceSa
     }
     json_flatten(out, used);
     return used;
+}
+
+// Tells apart the invariants that events are about, by a hash of the text of `name`, or else of `kind` or of `event`.
+// It is 0 for an event with none of them, or that is not taken.
+static uint64_t trace_name(const uint8_t *event, size_t len) {
+    static const char *const keys[] = { "name", "kind", "event" };
+    if (len > TRACE_EVENT_CAP || !json_is_object(event, len)) return 0;
+    const uint8_t *end = event + len, *p = json_space(json_space(event, end) + 1, end);
+    size_t best = sizeof keys / sizeof *keys;
+    uint64_t hash = 0;
+    while (*p == '"') {
+        const uint8_t *key = p, *key_end = json_string(p, end), *value;
+        p = json_member(p, end, TRACE_JSON_DEPTH, &value);
+        for (size_t i = 0; *value == '"' && i < best; i++) {
+            if (!json_says(key, key_end, keys[i])) continue;
+            best = i;
+            hash = 0xCBF29CE484222325; // FNV-1a
+            for (const uint8_t *at = value + 1; at < p - 1;) hash = (hash ^ json_next(&at)) * 0x100000001B3;
+        }
+        p = json_space(p, end);
+        if (*p == ',') p = json_space(p + 1, end);
+    }
+    return hash;
 }
 
 // MARK: What RAVINE_TRACE asks for
@@ -813,6 +870,29 @@ static int trace_open(const char *path, struct stat *is) {
     return -1;
 }
 
+// The file at `path`, open as `fd` and full, gives its name to an empty one, which this answers open. It is kept at
+// `old`, in place of the one kept there before, so that at most two are there. Its name is taken from it only while it
+// is still the file that was checked, and when it cannot be, the file is emptied. Answers -1 when neither can be done.
+static int trace_make_way(int fd, const char *path, const char *old, struct stat *is) {
+    struct stat named;
+    bool mine = lstat(path, &named) == 0 && named.st_dev == is->st_dev && named.st_ino == is->st_ino;
+    if (mine && rename(path, old) != 0) {
+        is->st_size = 0;
+        if (ftruncate(fd, 0) == 0) return fd;
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    return trace_open(path, is);
+}
+
+// Opens the file of dumps for a line of `len` bytes. With an `old`, it makes way before it would pass its limit.
+static int trace_open_dumps(const char *path, const char *old, size_t len, struct stat *is) {
+    int fd = trace_open(path, is);
+    bool full = fd >= 0 && old && is->st_size > 0 && (uint64_t)is->st_size + len > TRACE_OWN_FILE_CAP;
+    return full ? trace_make_way(fd, path, old, is) : fd;
+}
+
 // Answers how many bytes were taken: what cannot be written at once is dropped, since nobody here waits for a reader.
 static size_t trace_write(int fd, const char *bytes, size_t len) {
     size_t wrote = 0;
@@ -850,9 +930,7 @@ static bool trace_say(const char *line, size_t len) {
     return wrote == len;
 }
 
-// Adds an event's line to the stream. A full file gives its name to an empty one and is kept beside it, in place of
-// the one kept before, so that recording goes on and at most two are there. Its name is taken from it only while it is
-// still the file just checked; when it cannot be, the file is emptied.
+// Adds an event's line to the stream, whose file makes way when it is full, so that recording goes on.
 static void trace_stream_locked(const char *line, size_t len) {
     uint64_t most = g_trace.max_events ?: UINT64_MAX, room = g_trace.max_bytes ?: UINT64_MAX;
     if (!g_trace.event_path) {
@@ -862,23 +940,13 @@ static void trace_stream_locked(const char *line, size_t len) {
         (void)trace_say(line, len);
         return;
     }
-    struct stat is, named;
+    struct stat is;
     int fd = trace_open(g_trace.event_path, &is);
     if (fd < 0) return;
     if (is.st_size == 0) g_trace.file_events = 0;
     if (is.st_size > 0 && (g_trace.file_events >= most || len > room || (uint64_t)is.st_size > room - len)) {
-        bool mine = lstat(g_trace.event_path, &named) == 0 && named.st_dev == is.st_dev && named.st_ino == is.st_ino;
-        if (mine && rename(g_trace.event_path, g_trace.old_event_path) != 0) {
-            if (ftruncate(fd, 0) != 0) {
-                close(fd);
-                return;
-            }
-            is.st_size = 0;
-        } else {
-            close(fd);
-            fd = trace_open(g_trace.event_path, &is);
-            if (fd < 0) return;
-        }
+        fd = trace_make_way(fd, g_trace.event_path, g_trace.old_event_path, &is);
+        if (fd < 0) return;
         g_trace.file_events = 0;
     }
     if (trace_add(fd, &is, line, len)) g_trace.file_events++;
@@ -940,14 +1008,15 @@ static size_t trace_rest_locked(char *out, size_t cap) {
 // A signal handler may take no lock and allocate nothing, so all but the first members of its line are written ahead,
 // each time the recorder changes, in the one of two pages that g_crash_page does not name. Once a crash has begun no
 // page is started any more: the one it names stays whole, even when the crash is in the writing of the other.
-static const int CRASH_SIGNALS[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL };
+static const int CRASH_SIGNALS[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE };
 enum { CRASH_COUNT = sizeof CRASH_SIGNALS / sizeof *CRASH_SIGNALS };
 static struct sigaction g_crash_before[CRASH_COUNT];
 static bool g_crash_watched;
 static struct { size_t len; char bytes[TRACE_CRASH_CAP]; } g_crash_pages[2];
 static atomic_int g_crash_page;
 static atomic_bool g_crash_begun, g_crash_said;
-static char g_crash_path[PATH_MAX]; // empty for standard error
+static char g_crash_path[PATH_MAX];         // empty for standard error
+static char g_crash_old_path[PATH_MAX + 2]; // empty when the file has no limit
 
 static void trace_ready_for_crash_locked(void) {
     if (!g_crash_watched || atomic_load(&g_crash_begun)) return;
@@ -976,15 +1045,18 @@ static void crash_say(int sig) {
     trace_put(&page, g_crash_pages[ahead].bytes, g_crash_pages[ahead].len);
     size_t len = (size_t)(page.at - line);
     struct stat is;
-    int fd = g_crash_path[0] ? trace_open(g_crash_path, &is) : -1;
+    int fd = g_crash_path[0] ? trace_open_dumps(g_crash_path, g_crash_old_path[0] ? g_crash_old_path : NULL, len, &is) : -1;
     if (fd >= 0) (void)trace_add(fd, &is, line, len);
     else if (!g_crash_path[0]) (void)trace_say(line, len);
 }
 
 // The first thread to crash writes the line, and another that crashes meanwhile leaves it half a second to. Then
-// whoever had the signal before has it, with all that came with it. When nobody had, it is left to macOS: a fault at
-// an address happens again when this returns, and macOS reports where it was. Any other is sent again, since nothing
-// that comes with it tells one that happened from one that was sent.
+// whoever had the signal before is called, with all that came with it, and the signal is macOS's from there on: a
+// handler that ends by raising it again, as the one of Blood's runtime does, then ends the app by it, and macOS makes
+// its report. Were that handler set again instead, it would be called a second time and end the app by a status, with
+// no report. When nobody had the signal, it is left to macOS: a fault at an address happens again when this returns,
+// and macOS reports where it was. Any other is sent again, since nothing that comes with it tells one that happened
+// from one that was sent.
 static void crashed(int sig, siginfo_t *info, void *context) {
     int kept = errno;
     struct sigaction before = { .sa_handler = SIG_DFL };
@@ -996,11 +1068,13 @@ static void crashed(int sig, siginfo_t *info, void *context) {
     for (size_t i = 0; i < CRASH_COUNT; i++) {
         if (CRASH_SIGNALS[i] == sig) before = g_crash_before[i];
     }
-    (void)sigaction(sig, &before, NULL);
+    bool had = before.sa_flags & SA_SIGINFO ? before.sa_sigaction != NULL
+        : before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN;
+    (void)sigaction(sig, had ? &(struct sigaction){ .sa_handler = SIG_DFL } : &before, NULL);
     errno = kept;
-    if ((before.sa_flags & SA_SIGINFO) && before.sa_sigaction) {
+    if (had && (before.sa_flags & SA_SIGINFO)) {
         before.sa_sigaction(sig, info, context);
-    } else if (before.sa_handler != SIG_DFL && before.sa_handler != SIG_IGN) {
+    } else if (had) {
         before.sa_handler(sig);
     } else if ((sig != SIGSEGV && sig != SIGBUS) || !info->si_addr) {
         (void)raise(sig);
@@ -1019,8 +1093,8 @@ static void watch_crashes_locked(void) {
     take.sa_sigaction = crashed;
     sigemptyset(&take.sa_mask);
     for (size_t i = 0; i < CRASH_COUNT; i++) sigaddset(&take.sa_mask, CRASH_SIGNALS[i]);
-    g_crash_path[0] = 0;
-    if (g_trace.dump_path) (void)strlcpy(g_crash_path, g_trace.dump_path, sizeof g_crash_path);
+    (void)strlcpy(g_crash_path, g_trace.dump_path ?: "", sizeof g_crash_path);
+    (void)strlcpy(g_crash_old_path, g_trace.old_dump_path ?: "", sizeof g_crash_old_path);
     g_crash_watched = true;
     trace_ready_for_crash_locked();
     for (size_t i = 0; i < CRASH_COUNT; i++) (void)sigaction(CRASH_SIGNALS[i], &take, &g_crash_before[i]);
@@ -1040,7 +1114,8 @@ static void unwatch_crashes_locked(void) {
 
 // MARK: Recording
 
-// Where a debug bundle records when nobody said. Its folder is the engine's too.
+// Where a debug bundle records when nobody said. Its folder is the engine's too. Nobody asked for this file and every
+// start adds to it, so it is the one file of dumps that has a limit.
 static NSString *debug_trace_file(void) {
     if (![NSBundle.mainBundle.infoDictionary[@"RavineDebugDefaultTrace"] isEqual:@YES]) return nil;
     NSString *folder = [home() stringByAppendingPathComponent:@"Library/Logs/Ravine"];
@@ -1056,7 +1131,10 @@ static void trace_load_locked(void) {
     if (!asked) {
         NSString *own = debug_trace_file();
         if (own) mask = TRACE_ALL;
-        if (own && !file) file = strdup(own.fileSystemRepresentation);
+        if (own && !file) {
+            file = strdup(own.fileSystemRepresentation);
+            (void)asprintf(&g_trace.old_dump_path, "%s.1", own.fileSystemRepresentation);
+        }
     }
     if (mask != 0) {
         uint64_t ring = trace_number("RAVINE_TRACE_RING", TRACE_RING);
@@ -1097,6 +1175,7 @@ void rv_trace_reset_for_test(void) {
     free(g_trace.dump_path);
     free(g_trace.event_path);
     free(g_trace.old_event_path);
+    free(g_trace.old_dump_path);
     free(g_trace.looks);
     memset(&g_trace, 0, sizeof g_trace);
     g_last_signal_dump_ns = 0;
@@ -1150,15 +1229,28 @@ static bool trace_record(uint32_t kind, const uint8_t *event, size_t len, bool g
 // Whether a line can be written on its own, at any time.
 static bool trace_write_dump(NSDictionary *first);
 
-// Dumps on behalf of an event of the kind numbered `kind`.
-static void trace_dump_by_itself(uint32_t kind) {
+// Where it is kept when the last dump by itself was: one time for a kind, and one for each invariant, so that one which
+// breaks hides no other. An invariant with no place yet has that of the one dumped for longest ago.
+static uint64_t *trace_last_auto_locked(uint32_t kind, uint64_t name) {
+    if (1u << kind != RAVINE_MAC_TRACE_INVARIANTS) return &g_trace.auto_at[kind];
+    TraceNamed *place = g_trace.named;
+    for (TraceNamed *one = g_trace.named; one < g_trace.named + TRACE_NAMED; one++) {
+        if (one->at != 0 && one->name == name) return &one->at;
+        if (one->at < place->at) place = one;
+    }
+    *place = (TraceNamed){ .name = name };
+    return &place->at;
+}
+
+// Dumps on behalf of an event of the kind numbered `kind`, which trace_name calls `name`.
+static void trace_dump_by_itself(uint32_t kind, uint64_t name) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_trace_lock);
-    uint64_t last = g_trace.auto_at[kind];
-    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (last == 0 || now - last >= TRACE_AUTO_INTERVAL_NS);
+    uint64_t *last = trace_last_auto_locked(kind, name);
+    bool due = g_trace.auto_dumps < TRACE_AUTO_DUMPS && (*last == 0 || now - *last >= TRACE_AUTO_INTERVAL_NS);
     if (due) {
         g_trace.auto_dumps++;
-        g_trace.auto_at[kind] = now;
+        *last = now;
     }
     os_unfair_lock_unlock(&g_trace_lock);
     if (!due) return;
@@ -1185,7 +1277,7 @@ void ravine_mac_trace_event(uint32_t kind, const uint8_t *event, size_t event_le
         } else if (guarded) {
             return;
         }
-        if (dumps) trace_dump_by_itself((uint32_t)__builtin_ctz(of));
+        if (dumps) trace_dump_by_itself((uint32_t)__builtin_ctz(of), trace_name(event, event_len));
     }
 }
 
@@ -1218,16 +1310,18 @@ void ravine_mac_trace_state(const uint8_t *state, size_t state_len, uint32_t nat
         // The view comes and goes just after Blood says so: once is not enough.
         bool apart = secret != wants_secret || pane != wants_pane, was = g_trace.apart >= 2;
         g_trace.apart = !apart ? 0 : was ? g_trace.apart : g_trace.apart + 1;
-        bool orphaned = !was && g_trace.apart >= 2;
+        bool orphaned = g_trace.apart >= 2;
         trace_ready_for_crash_locked();
         os_unfair_lock_unlock(&g_trace_lock);
-        if (!orphaned) return;
+        // Said when it breaks, with a dump, and when it holds again: never twice the same.
+        if (orphaned == was || (ravine_mac_trace_mask() & RAVINE_MAC_TRACE_INVARIANTS) == 0) return;
         char said[256];
         int size = snprintf(said, sizeof said,
-            "{\"event\":\"invariant.broken\",\"name\":\"native_orphan\",\"ok\":false,\"secret_expected\":%s,\"secret_mounted\":%s,"
+            "{\"event\":\"invariant.%s\",\"name\":\"native_orphan\",\"ok\":%s,\"broken\":%s,\"secret_expected\":%s,\"secret_mounted\":%s,"
             "\"pane_expected\":%s,\"pane_mounted\":%s}",
+            orphaned ? "broken" : "clear", orphaned ? "false" : "true", orphaned ? "true" : "false",
             wants_secret ? "true" : "false", secret ? "true" : "false", wants_pane ? "true" : "false", pane ? "true" : "false");
-        ravine_mac_trace_event(RAVINE_MAC_TRACE_INVARIANTS, (const uint8_t *)said, (size_t)size);
+        ravine_mac_trace_event(RAVINE_MAC_TRACE_INVARIANTS | (orphaned ? RAVINE_MAC_TRACE_DUMP : 0), (const uint8_t *)said, (size_t)size);
     }
 }
 
@@ -1253,8 +1347,8 @@ static NSDictionary *natives(void) {
         @"secret_mounted": @(rv_secret_field_is_mounted()), @"pane_mounted": @(rv_text_pane_is_mounted()) };
 }
 
-// Keeps what a dump says of the windows, with nothing in it that a person typed or that a computer answered, unless it
-// was looked at less than `interval_ns` ago.
+// Keeps what a dump or a crash says of the windows, unless it was looked at less than `interval_ns` ago. The names of
+// the computers in the Go menu are in it. A secret or a text that was typed never is, nor what a computer answered.
 static void trace_look(uint64_t interval_ns) {
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     os_unfair_lock_lock(&g_trace_lock);
@@ -1288,7 +1382,14 @@ static void trace_look(uint64_t interval_ns) {
     free(g_trace.looks);
     g_trace.looks = members;
     g_trace.looks_len = said.length - 2;
+    trace_ready_for_crash_locked();
     os_unfair_lock_unlock(&g_trace_lock);
+}
+
+// Looks again once the app has changed what a dump says, so that a crash says it too, even before any event. Main
+// thread only.
+static void trace_changed(void) {
+    if (ravine_mac_trace_mask() != 0) trace_look(0);
 }
 
 // MARK: Dumps
@@ -1311,7 +1412,7 @@ static bool trace_write_dump(NSDictionary *first) {
         line[head.length - 1] = ',';
         size_t len = head.length + trace_rest_locked(line + head.length, size - head.length);
         struct stat is;
-        int fd = g_trace.dump_path ? trace_open(g_trace.dump_path, &is) : -1;
+        int fd = g_trace.dump_path ? trace_open_dumps(g_trace.dump_path, g_trace.old_dump_path, len, &is) : -1;
         if (fd >= 0) written = trace_add(fd, &is, line, len);
         else if (!g_trace.dump_path) written = trace_say(line, len);
         free(line);
@@ -1486,7 +1587,7 @@ uint32_t ravine_mac_install_menus(int32_t wake_fd) {
 
         answer_signal();
         // Read now, so that a crash before the first event leaves its line too.
-        if (ravine_mac_trace_mask() != 0) trace_look(0);
+        trace_changed();
         [NSApp addObserver:shim() forKeyPath:@"effectiveAppearance" options:0 context:&kAppearanceKVO];
         NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
         [workspace addObserver:shim() selector:@selector(displayOptionsChanged:)
@@ -1537,10 +1638,12 @@ void ravine_mac_set_menus(const uint64_t *ids, size_t count, const uint8_t *name
             NSString *key = i < 7 ? [NSString stringWithFormat:@"%lu", i + (i < 3 ? 2 : 3)] : @"";
             add(g_go, (NSInteger)i + 2, RAVINE_MAC_COMPUTER, lines[i], key).representedObject = @(ids[i]);
         }
-        if (shown == 0) return;
-        NSMenuItem *line = NSMenuItem.separatorItem;
-        line.tag = RAVINE_MAC_COMPUTER;
-        [g_go insertItem:line atIndex:(NSInteger)shown + 2];
+        if (shown > 0) {
+            NSMenuItem *line = NSMenuItem.separatorItem;
+            line.tag = RAVINE_MAC_COMPUTER;
+            [g_go insertItem:line atIndex:(NSInteger)shown + 2];
+        }
+        trace_changed();
     }
 }
 
@@ -1563,7 +1666,9 @@ uint32_t ravine_mac_configure_main_window(uint64_t host) {
             [NSNotificationCenter.defaultCenter removeObserver:shim() name:name object:window];
             [NSNotificationCenter.defaultCenter addObserver:shim() selector:@selector(fullScreenChanged:) name:name object:window];
         }
-        return [window setFrameAutosaveName:@"ravine.main"];
+        bool kept = [window setFrameAutosaveName:@"ravine.main"];
+        trace_changed();
+        return kept;
     }
 }
 
@@ -1595,6 +1700,7 @@ void ravine_mac_set_status_item(uint32_t waiting_count, bool connected) {
         button.title = waiting_count > 0 ? [NSString stringWithFormat:@"%u", waiting_count] : @"";
         button.appearsDisabled = !connected;
         button.accessibilityLabel = waiting_count > 0 ? [NSString stringWithFormat:@"Ravine, %u waiting", waiting_count] : @"Ravine";
+        trace_changed();
     }
 }
 
@@ -1736,6 +1842,7 @@ uint32_t ravine_mac_configure_deck(uint64_t host) {
         }
         [window invalidateShadow];
         follow_deck(window);
+        trace_changed();
         return 1;
     }
 }
