@@ -79,7 +79,7 @@ ui-blood/Scripts/dev-ctl.sh restart engine   # Restart app, host, or engine clea
 ui-blood/Scripts/dev-ctl.sh bundle           # Save a self-contained diagnostic bundle & summary.md
 ```
 
-Fatal signals such as SIGABRT, SIGSEGV, SIGBUS and SIGILL write a `ravine_mac.crash` line to the trace. A Blood panic raises no signal: it exits with status 101 (`_exit(101)`) and leaves no such line, so look for its message in `logs app` and for `code: 101` in `crash-<n>.json`.
+Fatal signals (`SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`, and `SIGFPE`) write a `ravine_mac.crash` line to the trace and re-raise on the default disposition so macOS generates a `.ips` crash report. A Blood panic raises no signal: it exits with status 101 (`_exit(101)`) and leaves no such line, so look for its message in `logs app` and for `code: 101` in `crash-<n>.json`.
 
 For live GUI clicks and screenshots via LCU, approve `ui-blood/dist/RavineBloodDev.app` once with Touch ID (`~/.local/share/lcu/current/bin/lcu apps allow ui-blood/dist/RavineBloodDev.app`), check `dev-ctl.sh status` confirms `session.app.pid` is alive, and target `ravine.*` accessibility identifiers.
 
@@ -153,7 +153,7 @@ secrets and hidden windows.
 secret bytes (dropping them, using them twice, printing them, or reading them outside
 `src/secret.blood`) and around what the window records of itself (`src/trace.blood`), whose events
 hold no text. It then scans the sources for what the compiler accepts, such as `std.hot`, bytes given
-to the recorder outside `src/trace.blood`, or a byte array in one of its events.
+to the recorder outside `src/trace.blood`, or a fixed array or text/byte field in `src/trace.blood`.
 
 `mac/shim_tests.m` tests `mac/` on its own; its top comment gives the compile and run commands.
 `Scripts/test-blood-bundle.sh` verifies shell syntax, font layout, `bump.sh` lockstep, release

@@ -201,7 +201,8 @@ enum {
 };
 
 /* What trace_event records, and the bits of trace_mask. DUMP, beside a kind or alone, also asks for
- * a dump: at most every 10 seconds for a kind, and 64 times in all. */
+ * a dump: at most every 10 seconds per kind (or per invariant by name/kind/event, up to 16 slots,
+ * when INVARIANTS is set), and 64 times in all. */
 enum {
     RAVINE_HOST_TRACE_INPUT = 1,
     RAVINE_HOST_TRACE_FOCUS = 2,

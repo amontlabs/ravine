@@ -22,6 +22,7 @@ import {
   filterTraceEvents,
   findDataDirProcesses,
   findMatchingIpsCrash,
+  isFailureEvent,
   makeRunId,
   parseBloodDiagnostics,
   parseDurationMs,
@@ -1705,4 +1706,18 @@ test('24. launch-traced.sh names the events file after the trace file, and says 
   } finally {
     ws.cleanup();
   }
+});
+
+// MARK: 25. Invariant recovery events are not failures
+
+test('25. isFailureEvent counts broken invariants as failures and invariant.clear recoveries as non-failures', () => {
+  assert.equal(isFailureEvent({ cat: 'invariants', event: 'invariant.broken', kind: 'slow_turn', broken: true }), true);
+  assert.equal(isFailureEvent({ cat: 'invariants', event: 'invariant.broken', name: 'native_orphan', broken: true }), true);
+  assert.equal(isFailureEvent({ cat: 'invariants', event: 'invariant.clear', kind: 'slow_turn', broken: false }), false);
+  assert.equal(isFailureEvent({ cat: 'invariants', event: 'invariant.clear', name: 'native_orphan', broken: false }), false);
+  assert.equal(isFailureEvent({ cat: 'invariants', event: 'invariant.clear' }), false);
+  assert.equal(isFailureEvent({ cat: 'invariants', event: 'native_orphan', broken: false }), false);
+  assert.equal(isFailureEvent({ cat: 'invariants', event: 'focus_never_came' }), true);
+  assert.equal(isFailureEvent({ cat: 'store', event: 'action.ended', ok: false }), true);
+  assert.equal(isFailureEvent({ cat: 'hot', event: 'hot.frame_ready', ok: true }), false);
 });

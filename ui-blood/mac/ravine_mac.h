@@ -239,13 +239,15 @@ uint64_t ravine_mac_extension_refusal_about(
 // it. RAVINE_TRACE turns it on, for every kind (debug, full, all, 1, on, true, yes) or for a list with commas (input,
 // hittest, focus, panel, store, hot, invariants, all). Unset, 0, off, false, no, disabled or an unknown word leave
 // it off, except that a debug bundle, whose Info.plist has RavineDebugDefaultTrace, records all when RAVINE_TRACE is
-// unset, to ~/Library/Logs/Ravine/ravine-debug.jsonl. It is read once, on the first call.
+// unset, to ~/Library/Logs/Ravine/ravine-debug.jsonl (rotating to ravine-debug.jsonl.1 at 16 MiB). It is read once,
+// on the first call.
 //
-// RAVINE_TRACE_FILE holds the dumps alone, each a line. Each event is added at once to the file beside it, named
-// <name>.events.jsonl, which becomes <name>.events.jsonl.1 when it has RAVINE_TRACE_MAX_EVENTS events (100000) or
-// would pass RAVINE_TRACE_MAX_BYTES bytes (67108864); 0 or none is no limit. Both must be files of this user, with one
-// name and closed to everyone else, or nothing is written. With no RAVINE_TRACE_FILE all goes to standard error, and
-// the events stop there at those limits. A dump has the last RAVINE_TRACE_RING events, 64 unless told, 4096 at most.
+// RAVINE_TRACE_FILE holds the dumps alone, each a line, and never rotates when set explicitly. Each event is added at
+// once to the file beside it, named <name>.events.jsonl, which becomes <name>.events.jsonl.1 when it has
+// RAVINE_TRACE_MAX_EVENTS events (100000) or would pass RAVINE_TRACE_MAX_BYTES bytes (67108864); 0 or none is no limit.
+// Both must be files of this user, with one name and closed to everyone else, or nothing is written. With no
+// RAVINE_TRACE_FILE all goes to standard error, and the events stop there at those limits. A dump has the last
+// RAVINE_TRACE_RING events, 64 unless told, 4096 at most.
 enum {
     RAVINE_MAC_TRACE_INPUT = 1,
     RAVINE_MAC_TRACE_FOCUS = 2,
@@ -253,7 +255,7 @@ enum {
     RAVINE_MAC_TRACE_STORE = 8,
     RAVINE_MAC_TRACE_HOT = 16,
     RAVINE_MAC_TRACE_INVARIANTS = 32,
-    RAVINE_MAC_TRACE_DUMP = 64, // beside a kind or alone: also dump, at most every 10 seconds for a kind and 64 times in all
+    RAVINE_MAC_TRACE_DUMP = 64, // beside a kind or alone: also dump, at most every 10 seconds per kind (or per invariant by name/kind/event, up to 16 slots, when INVARIANTS is set) and 64 times in all
 };
 // The kinds that are recorded, 0 when tracing is off: make no event of any other.
 uint32_t ravine_mac_trace_mask(void);

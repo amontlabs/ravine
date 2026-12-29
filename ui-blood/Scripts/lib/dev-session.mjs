@@ -832,16 +832,19 @@ function eventTimestampMs(ev) {
 
 export function isFailureEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
-  if (ev.ok === false || ev.failed === true) return true;
+  if (ev.ok === false || ev.failed === true || ev.broken === true) return true;
   const level = String(ev.level ?? '').toLowerCase();
   if (level === 'error' || level === 'fatal') return true;
   if (ev.error != null && ev.error !== '' && ev.error !== false) return true;
   if (ev.err != null && ev.err !== '' && ev.err !== false) return true;
   const outcome = String(ev.outcome ?? '').toLowerCase();
   if (outcome === 'refused' || outcome === 'failed' || outcome === 'error' || outcome === 'timeout') return true;
+  const name = String(ev.event ?? ev.type ?? ev.kind ?? '');
+  const lowerName = name.toLowerCase();
+  // Recovery events (`invariant.clear` / `broken: false`) are not failures.
+  if (ev.broken === false || lowerName === 'invariant.clear' || lowerName.endsWith('.clear')) return false;
   const cat = String(ev.cat ?? ev.category ?? '').toLowerCase();
   if (cat === 'invariants' || cat === 'failure' || cat === 'error') return true;
-  const name = String(ev.event ?? ev.type ?? ev.kind ?? '');
   return /\b(?:fail|failed|error|crash|crashed|refused|wedged|timeout|invariant|trap|swap_failed|materials_failed)\b/i.test(name);
 }
 
