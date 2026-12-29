@@ -136,7 +136,7 @@ fi
 accepted 'after the fixtures' || true
 
 # What the compiler accepts, searched for in the sources. A rule is a name, what its text is, whether tests may hold it,
-# and the files that may. The mistakes after the rules are searched first: each must be found, by the rule it is for alone.
+# and the files that may. The mistakes after the rules are searched first: each must be found, by the rules it is for alone.
 perl - "$pkg" <<'EOF' || fail=1
 use strict;
 use warnings;
@@ -147,7 +147,7 @@ my $gap = qr{(?:\s|//[^\n]*(?:\n|\z))*};
 my $dot = qr{$gap\.$gap(?:r\#)?};
 my $secret_ns = qr{\b(?:r\#)?ravine${dot}secret\b};
 my $items = qr{\b(?:fn|layer|trait|service|struct|enum|bundle|const|type)\b};
-my ($app, $fakes, $jobs, $main, $presenter, $secret, $trace) = map { "src/$_.blood" } qw(app fakes jobs main presenter secret trace);
+my ($app, $app_trace, $fakes, $jobs, $main, $presenter, $secret, $trace) = map { "src/$_.blood" } qw(app app_trace fakes jobs main presenter secret trace);
 my @rules = (
     # It alone opens and makes a `SecretBytes`. A definition is of it by its own full name too, in any namespace.
     ['namespace ravine.secret', qr{\bnamespace\b$gap$secret_ns(?!\.)}, 0, $secret],
@@ -166,13 +166,18 @@ my @rules = (
     # The recorder takes any bytes. `ravine.trace` alone writes them, from events that hold no text.
     ['bytes to the recorder', qr{\btrace_(?:event|state)\b}, 1, $presenter, $fakes, $trace],
     # A fixed array copies, so the compiler takes one in an event, and numbers in a row hold a text as well as a `str`
-    # does. The two tables of what is broken are of its own closed kinds.
-    ['fixed array in a trace', qr{\[(?!\s*(?:InvariantTag|Judged)\b)[^\[\]]*;}, 0],
+    # does. The tables of what is broken and of what could not be read are of its own closed kinds.
+    ['fixed array in a trace', qr{\[(?!\s*(?:InvariantTag|Judged|ReadFailed)\b)[^\[\]]*;}, 0],
     # What is kept for a dump need not copy, so the compiler takes a text there. Only what is written out is one, `out`.
     ['text in a trace', qr{\bstr\b|\b(?!out\b)\w+\s*:[^,;(){}=\n]*\bBytes\b|\bVec\s*<\s*(?:[iuf][0-9]+|[iu]size|bool|char)\b}, 0],
+    # A type of another file may hold a text, or come to, and a row or a map of numbers holds one too. What is recorded and
+    # kept is of the types named in `%closed` and `$scalar` alone: `untyped` looks at each field.
+    ['open type in a trace', undef, 0],
+    # A read that the trace is not told of fails unsaid, or says at each letter that makes it that it failed.
+    ['read past the trace', qr{\b(?:r\#)?presenter${dot}(?:r\#)?read\b}, 1, $presenter, $app_trace],
 );
 # A rule that is about the code of one file alone: neither its comments nor its texts are searched.
-my %only = ('fixed array in a trace' => $trace, 'text in a trace' => $trace);
+my %only = map { $_ => $trace } 'fixed array in a trace', 'text in a trace', 'open type in a trace';
 my %no_secret = map { $_ => 1 } $app, $jobs;
 my $arguments = qr{(?<given>\((?:[^()]++|(?&given))*\))};
 my $binds_none = qr{\bfor\b$gap(?:mut\b$gap)?(?:\([^)]*?\b)?(?:r\#)?none\b};
@@ -185,9 +190,77 @@ sub bare {
     return $text;
 }
 
+# What a field of `Ev`, `Seen` or `SeenHost` may be: a number or a boolean, a type that is known to hold no text, an `Option`
+# of either, or a `Vec` of what `%listed` names. A row of anything that has a number in it can hold a text.
+my $scalar = qr{\A(?:[iu](?:8|16|32|64)|bool|f32|f64)\z};
+my %closed = map { $_ => 1 } (
+    (map { "ravine.presenter.$_" } qw(Lens RecordIs HostPhase HostReason NativeKey)),
+    (map { "ravine.state.$_" } qw(LineSelection Dock DockForm Overlay Popover QuitPhase)),
+    'ravine.toasts.Kind', qw(MsgKind MacTag ActionTag ReadTag HotTag InvariantTag SeenHost),
+);
+my %listed = map { $_ => 1 } qw(SeenHost ravine.toasts.Kind);
+my @kept = (['enum', 'Ev'], ['struct', 'Seen'], ['struct', 'SeenHost']);
+
+sub is_closed {
+    my ($type) = @_;
+    return 1 if $type =~ $scalar || $closed{$type};
+    return is_closed($1) if $type =~ /\AOption<(.*)>\z/s;
+    return $type =~ /\AVec<(.*)>\z/s && $listed{$1};
+}
+
+# `$text`, without comments or texts, cut at each of its commas and line ends that no bracket holds: each part with where
+# it starts. `->` and `=>` close nothing.
+sub parts {
+    my ($text) = @_;
+    my ($depth, $from, @parts) = (0, 0);
+    while ($text =~ /([-=]>)|([\[({<])|([\])}>])|([,\n])/g) {
+        if (defined $2) { $depth++ } elsif (defined $3) { $depth-- } elsif (defined $4 && $depth == 0) {
+            push @parts, [$from, substr($text, $from, $-[0] - $from)];
+            $from = $+[0];
+        }
+    }
+    push @parts, [$from, substr($text, $from)];
+    return grep { $_->[1] =~ /\S/ } @parts;
+}
+
+# Each field of what is recorded and kept, in the bare `$text`, that is of no type it may be: where it starts and ends.
+# What does not read as a field is one of these too, as a default with an angle bracket does not: it could hide the fields
+# after it. So is one of the three that is not in the whole file once.
+sub untyped {
+    my ($text, $is_whole) = @_;
+    my @open;
+    for my $kept (@kept) {
+        my ($what, $name) = @$kept;
+        my $found = 0;
+        while ($text =~ /\b$what\s+(?:r\#)?$name\b\s*(\{(?:[^{}]++|(?1))*\})/g) {
+            $found++;
+            my ($at, $body) = ($-[1] + 1, substr($1, 1, -1));
+            my @fields;
+            for my $part (parts($body)) {
+                my ($from, $words) = @$part;
+                if ($what eq 'struct') { push @fields, [$from, $words, 0]; next }
+                # A case of the enum: its name, alone or with what it holds, a list of types or of fields.
+                if ($words =~ /\A\s*\w+\s*\z/) { next }
+                if ($words =~ /\A(\s*\w+\s*[({])(.*)[)}]\s*\z/s) {
+                    my ($open, $held) = ($1, $2);
+                    push @fields, map { [$from + length($open) + $_->[0], $_->[1], $open =~ /\(/] } parts($held);
+                } else { push @fields, [$from, $words, 0] }
+            }
+            for my $field (@fields) {
+                my ($from, $words, $is_type) = @$field;
+                my ($type) = $is_type ? $words : $words =~ /\A\s*(?:pub\s+)?(?:r\#)?\w+\s*:(.*?)(?:=[^<>]*)?\z/s;
+                (my $bare = $type // '') =~ s/\s+//g;
+                push @open, [$at + $from, $at + $from + length($words)] unless is_closed($bare);
+            }
+        }
+        push @open, [0, 0] if $is_whole && $found != 1;
+    }
+    return @open;
+}
+
 # Each place of `$text`, the file `$path`, that breaks a rule: the rule, the line and the words.
 sub broken {
-    my ($path, $written) = @_;
+    my ($path, $written, $is_whole) = @_;
     (my $text = $written) =~ s/\\u\{([0-9a-fA-F]{1,6})\}/chr(hex($1))/ge;
     my @found;
     for my $rule (@rules) {
@@ -198,6 +271,15 @@ sub broken {
         next if ($tests_may && ($path =~ /_tests\.blood\z/ || $path =~ m{\Ae2e/})) || grep { $_ eq $path } @may;
         my $source = $only{$name} ? $written : $text;
         my $searched = $only{$name} ? bare($source) : $source;
+        if (!defined $what) {
+            for my $place (untyped($searched, $is_whole)) {
+                my ($from, $to) = @$place;
+                $from++ while $from < $to && substr($source, $from, 1) =~ /\s/;
+                my $words = $to ? substr($source, $from, $to - $from) =~ s/\s+/ /gr : 'Ev, Seen or SeenHost is not there once';
+                push @found, [$name, 1 + (substr($source, 0, $from) =~ tr/\n//), $words];
+            }
+            next;
+        }
         while ($searched =~ /$what/g) {
             my ($from, $to) = ($-[0], $+[0]);
             if ($name eq 'secret of an action' && $no_secret{$path} && $searched !~ $other_none) {
@@ -248,15 +330,29 @@ my @mistakes = (
     ['bytes to the recorder', 'src/app.blood', "ravine.presenter.MacShellApi.trace_event(1, draft.view_of())\n"],
     ['bytes to the recorder', 'src/hot.blood', "ravine.presenter.MacShellApi\n    .r#trace_state(typed, 0)\n"],
     ['bytes to the recorder', 'extra/a.blood', "(ravine.presenter.MacShellApi.trace_event)(1, typed)\n"],
-    ['fixed array in a trace', 'src/trace.blood', "pub enum Ev { Typed { text: [u8; 32], len: u8 } }\n"],
-    ['fixed array in a trace', 'src/trace.blood', "pub enum Ev { Msg(MsgKind), Typed([u32; 32]) }\n"],
-    ['fixed array in a trace', 'src/trace.blood', "pub struct Seen { pub search: [ // of\n  u8 ; 8] }\n"],
+    ['fixed array in a trace, open type in a trace', 'src/trace.blood', "pub enum Ev { Typed { text: [u8; 32], len: u8 } }\n"],
+    ['fixed array in a trace, open type in a trace', 'src/trace.blood', "pub enum Ev { Msg(MsgKind), Typed([u32; 32]) }\n"],
+    ['fixed array in a trace, open type in a trace', 'src/trace.blood', "pub struct Seen { pub search: [ // of\n  u8 ; 8] }\n"],
     ['fixed array in a trace', 'src/trace.blood', "type Typed = [(ravine.presenter.Lens, u64); LETTERS]\n"],
-    ['text in a trace', 'src/trace.blood', "pub struct Seen { pub host: u32 = 0, pub search: str = \"\" }\n"],
-    ['text in a trace', 'src/trace.blood', "pub struct SeenHost { pub host: u32, pub name: Option<r#str> }\n"],
-    ['text in a trace', 'src/trace.blood', "pub enum Ev { Msg(MsgKind), Typed { text: view str } }\n"],
-    ['text in a trace', 'src/trace.blood', "pub struct Seen { pub search: Option<std.bytes.Bytes> = .None }\n"],
-    ['text in a trace', 'src/trace.blood', "pub struct Seen { pub search: Vec<u32> = [] }\n"],
+    ['text in a trace, open type in a trace', 'src/trace.blood', "pub struct Seen { pub host: u32 = 0, pub search: str = \"\" }\n"],
+    ['text in a trace, open type in a trace', 'src/trace.blood', "pub struct SeenHost { pub host: u32, pub name: Option<r#str> }\n"],
+    ['text in a trace, open type in a trace', 'src/trace.blood', "pub enum Ev { Msg(MsgKind), Typed { text: view str } }\n"],
+    ['text in a trace, open type in a trace', 'src/trace.blood', "pub struct Seen { pub search: Option<std.bytes.Bytes> = .None }\n"],
+    ['text in a trace, open type in a trace', 'src/trace.blood', "pub struct Seen { pub search: Vec<u32> = [] }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen { pub filter: ravine.presenter.Filter = ravine.presenter.Filter {} }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen {\n    pub host: u32 = 0\n    pub confirm: Option<ravine.state.Confirm> = .None\n}\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen { pub search: Vec<(u8, u8)> = [], pub host: u32 = 0 }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen { pub host: u32 = 0, pub search: Map<u32, u32> = Map.new() }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen { pub search: Vec<Option<u32>> = [] }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen { pub search: Vec<ravine.state.LineSelection> = [] }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen { pub search: Option<(u64, u64)> = .None }\n"],
+    ['open type in a trace', 'src/trace.blood', "type Typed = ravine.presenter.Filter\npub struct Seen { pub search: Typed }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct Seen { pub a: bool = 1 < 2, pub filter: ravine.presenter.Filter, pub b: bool = 2 > 1 }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub struct SeenHost { pub host: u32, pub row: ravine.presenter.FleetHost }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub enum Ev { Msg(MsgKind), Typed(ravine.presenter.Filter) }\n"],
+    ['open type in a trace', 'src/trace.blood', "pub enum Ev {\n    Msg(MsgKind)\n    Typed { host: u32, asked: ravine.state.Confirm }\n}\n"],
+    ['read past the trace', 'src/reads.blood', "match try ravine.presenter.read<T>(query, mut scratch) {}\n"],
+    ['read past the trace', 'src/jobs.blood', "(ravine\n    .presenter.r#read)(query, mut scratch)\n"],
     # These are none.
     ['', 'src/app.blood', "let none: [u8; 0] = []\nravine.presenter.act(of(it), mut none)\noffer.act(s)\n"],
     ['', 'src/jobs.blood', "namespace ravine.app\ngot<ravine.presenter.JobResult>(.JobResult(of), mut scratch)\n"],
@@ -264,6 +360,11 @@ my @mistakes = (
     ['', 'src/trace.blood', "ravine.presenter.MacShellApi.trace_event(kind, out.view_of())\nlet judged: [Judged; 8] = [Judged {}; 8]\n"],
     ['', 'src/trace.blood', "/// A str, or [u8; 4].\nconst ALL: [InvariantTag; 8] = [.A]\npub hosts: Vec<SeenHost> = []\nout: std.bytes.Bytes = std.bytes.Bytes.new()\n"],
     ['', 'src/trace.blood', "priv fn push(mut out: std.bytes.Bytes) { out.push_str(\"[\"); out.push_str(\"a str; ]\") }\n"],
+    ['', 'src/trace.blood', "pub enum Ev {\n    Msg(MsgKind)\n    /// A str.\n    Key { kind: MacTag, key: ravine.presenter.NativeKey }\n    Rest\n}\n"],
+    ['', 'src/trace.blood', "pub struct Seen {\n    /// Of a Map<u8, str>.\n    pub at: Option<ravine.state.LineSelection> = .None\n    pub hosts: Vec<SeenHost> = [], pub toasts: Vec<ravine.toasts.Kind> = []\n}\n"],
+    ['', 'src/trace.blood', "priv struct Marks { filter: Map<u32, u32> }\nlet failed: [ReadFailed; 24] = [ReadFailed {}; 24]\n"],
+    ['', 'src/app_trace.blood', "match try ravine.presenter.read<T>(query, mut scratch) {}\n"],
+    ['', 'src/live_tests.blood', "(try ravine.presenter.read<T>(query, mut scratch)).ok()\n"],
     ['', 'src/app.blood', "app.trace.push_state(mut app.seen(), at_ns)\nlet key: [u8; 32] = [0; 32]\n"],
     ['', 'src/trace_tests.blood', "MacShellApi.trace_event(1, mut out)\nFakeControl.trace_states()\n"],
 );
@@ -287,7 +388,7 @@ find({ no_chdir => 1, wanted => sub {
     open my $file, '<', $_ or die "$path: $!\n";
     my $text = do { local $/; <$file> } // '';
     $files++;
-    push @{ $places{$_->[0]} }, "$path:$_->[1]: $_->[2]" for broken($path, $text);
+    push @{ $places{$_->[0]} }, "$path:$_->[1]: $_->[2]" for broken($path, $text, 1);
 } }, $root);
 if ($files == 0) { print "FAIL no source found\n"; $failed = 1 }
 for my $rule (@rules) {

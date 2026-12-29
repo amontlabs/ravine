@@ -465,11 +465,11 @@ test "the app says what it asked, how it ended and what it could not read" {
         tell(mut r, mut w, .Act(again))
         assert traced().any { line => line.starts_with("8 {\"event\":\"action.started\",\"host\":0,\"id\":") && line.contains("\"what\":\"stop\"") }
 
-        ravine.trace.read_failed(.Fleet, 15)
-        assert traced() == ["8 {\"event\":\"read.failed\",\"kind\":\"fleet\",\"code\":15}"]
-        ravine.presenter.MacShellApi.FakeControl.set_trace_mask(0)
-        ravine.trace.read_failed(.Fleet, 15)
-        assert traced().is_empty()
+        // The first of the reads and the last.
+        for kind in [ravine.trace.ReadTag.Fleet, .Job] {
+            w.app.trace.read_failed(kind, 15)
+            assert traced() == [unread_line(kind.name())]
+        }
     }
 }
 
@@ -707,6 +707,258 @@ test "the app says once that the presenter refuses what it reads at each turn" {
             RefusedReads.refuse("fleet")
             for _ in 0..2 { send_all(mut r, mut w, [.Woken]) }
             assert traced().filter({ line => line == fleet }).len() == 1
+        }
+    }
+}
+
+/// What the app says it could not read, an event a line, since the last time.
+priv fn unread() -> Vec<str> needs { ravine.presenter.MacShellApi.FakeControl } {
+    [line.clone() for line in traced() if line.contains("\"event\":\"read.failed\"")]
+}
+
+priv fn unread_line(kind: str) -> str { "8 {\"event\":\"read.failed\",\"kind\":\"$kind\",\"code\":15}" }
+
+/// A read that the presenter refuses, by what its query holds, what the trace calls it, and what has the window make it.
+priv struct Unread { parts: Vec<str>, kinds: Vec<str>, before: Vec<ravine.state.Msg> }
+
+test "each read that goes on being refused is said once, whatever else is refused or answered" {
+    let at = ravine.state.Place.Workspace { host: 0, computer: 7 }
+    for refused in [
+        Unread { parts: ["\"kind\":\"secrets\""], kinds: ["secrets"], before: [.Open(at), .ToggleSecrets] }
+        Unread { parts: ["\"kind\":\"extensions\""], kinds: ["extensions"], before: [.Open(at), .ToggleSecrets] }
+        Unread { parts: ["\"kind\":\"hosts\""], kinds: ["hosts"], before: [.Open(at), .ToggleBoundary] }
+        Unread { parts: ["\"kind\":\"ssh_info\""], kinds: ["ssh_info"], before: [.Open(at)] }
+        Unread { parts: ["\"kind\":\"fleet\"", "\"kind\":\"secrets\""], kinds: ["fleet", "secrets"], before: [.Open(at), .ToggleSecrets] }
+        Unread {
+            parts: ["\"kind\":\"hosts\"", "\"kind\":\"ssh_info\"", "\"kind\":\"extensions\""], kinds: ["extensions", "hosts", "ssh_info"]
+            before: [.Open(at), .ToggleBoundary]
+        }
+        // One computer's checkpoints are refused while another's are read.
+        Unread { parts: ["\"kind\":\"checkpoints\",\"data\":{\"computer\":8}"], kinds: ["checkpoints"], before: [] }
+    ] {
+        provide {
+            ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+        } {
+            provide { RefusingPresenter } {
+                let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+                defer r.close()
+                let w = ravine.Windows.new()
+                opened(mut r, mut w)?
+                for msg in refused.before { tell(mut r, mut w, msg.clone()) }
+                assert unread().is_empty()
+                for part in refused.parts { RefusedReads.refuse(part) }
+                for _ in 0..10 { send_all(mut r, mut w, [.Woken]) }
+                let said = unread()
+                said.sort()
+                assert said == [unread_line(kind) for kind in refused.kinds]
+                // Once they are answered, that they are refused again is news.
+                RefusedReads.allow()
+                for _ in 0..2 { send_all(mut r, mut w, [.Woken]) }
+                assert unread().is_empty()
+                for part in refused.parts { RefusedReads.refuse(part) }
+                for _ in 0..3 { send_all(mut r, mut w, [.Woken]) }
+                assert unread().len() == refused.kinds.len()
+            }
+        }
+    }
+}
+
+/// What a field one types in is of.
+@derive(Copy)
+priv enum Field { Filter, JumpTo, History }
+
+/// What the app is told when `field` holds `text`.
+priv fn Field.holds(field: Field, text: str) -> ravine.app.Msg {
+    match field {
+        .Filter => .State(.Filter(ravine.presenter.Filter { search: text.clone() }))
+        .JumpTo => .State(.Search(text.clone()))
+        .History => .Overview(.Search(text.clone()))
+    }
+}
+
+/// A field, what opens it, and the read that each letter in it brings about.
+priv struct Typing { field: Field, before: Vec<ravine.app.Msg>, part: str, kind: str }
+
+/// All that is traced while `letters` letters are typed in the field of `typing`, the read they bring about refused or not.
+priv fn typed(typing: Typing, letters: u64, is_refused: bool) -> Vec<str> needs {
+    ravine.Outside, ravine.presenter.MacShellApi.FakeControl, RefusedReads, ui.WindowHost
+} fails { ravine.presenter.Error } {
+    let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+    defer r.close()
+    let w = ravine.Windows.new()
+    RefusedReads.allow()
+    opened(mut r, mut w)?
+    send_all(mut r, mut w, [msg.clone() for msg in typing.before])
+    for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+    let _ = traced()
+    if is_refused { RefusedReads.refuse(typing.part) }
+    for n in 1..letters + 1 { send_all(mut r, mut w, [typing.field.holds("zebra-search"[0..n])]) }
+    for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+    // How long a turn takes is the machine's to say.
+    [line.clone() for line in traced() if !line.contains("\"name\":\"slow_turn\"")]
+}
+
+/// The same for three letters and for ten, each in an app of its own.
+priv fn typed_few_and_many(typing: Typing, is_refused: bool) -> (Vec<str>, Vec<str>) needs { ui.WindowHost } fails { ravine.presenter.Error } {
+    let said: Vec<Vec<str>> = []
+    for letters in [3u64, 10] {
+        provide { ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+            provide { RefusingPresenter } { said.push(typed(typing, letters, is_refused)?) }
+        }
+    }
+    (said[0].clone(), said[1].clone())
+}
+
+test "how much is typed in a field is not told by what is traced, whether what it reads is refused or not" {
+    provide { ui.WindowHost } {
+        let at = ravine.state.Place.Workspace { host: 0, computer: 7 }
+        for typing in [
+            Typing { field: .Filter, before: [.State(.Open(at))], part: "\"kind\":\"record_rows\"", kind: "record_rows" }
+            Typing { field: .Filter, before: [.State(.Open(at)), .State(.Lens(.Diff))], part: "\"kind\":\"record_rows\"", kind: "record_rows" }
+            Typing { field: .Filter, before: [.State(.Open(at)), .State(.Lens(.Diff))], part: "\"kind\":\"diff\"", kind: "diff" }
+            Typing { field: .JumpTo, before: [.State(.Toggle(.JumpTo))], part: "\"kind\":\"checkpoints\"", kind: "checkpoints" }
+            Typing { field: .History, before: [.Overview(.Show(.History))], part: "\"kind\":\"history_rows\"", kind: "history_rows" }
+        ] {
+            for is_refused in [false, true] {
+                let (few, many) = typed_few_and_many(typing, is_refused)?
+                assert few == many
+                assert few.filter({ line => line == "1 {\"event\":\"input.text_edit\"}" }).len() == 1
+                let failed = few.filter { line => line.contains("read.failed") }
+                assert failed == (if is_refused { [unread_line(typing.kind)] } else { [] })
+            }
+        }
+    }
+}
+
+test "a part of a computer that was not read is not waited for" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { RefusingPresenter } {
+            RefusedReads.refuse("\"kind\":\"projection\"")
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            let w = ravine.Windows.new()
+            opened(mut r, mut w)?
+            tell(mut r, mut w, .Open(.Workspace { host: 0, computer: 7 }))
+            assert w.app.workspace_data() is .None
+            let more = ravine.app.Msg.State(.Popover(.Some(.Menu(ravine.workspace.MENU_MORE))))
+            let parts: Vec<Vec<ravine.app.Msg>> = [
+                [.Workspace(.Shortcut(.Filter))], [.Workspace(.Shortcut(.Checkpoint))], [.Workspace(.Step(1))], [more, .Chrome(.MenuStep(1))]
+            ]
+            for asks in parts {
+                send_all(mut r, mut w, [ask.clone() for ask in asks])
+                for _ in 0..5 {
+                    assert ravine.turn(mut r, mut w)
+                    assert w.app.focus_due is .None && !w.app.trace.is_broken(.FocusNeverCame)
+                }
+                tell(mut r, mut w, .Popover(.None))
+            }
+            // Nor once it is read, on another lens, and under what opens and closes over it.
+            RefusedReads.allow()
+            send_all(mut r, mut w, [.Woken])
+            assert w.app.workspace_data() is .Some(_)
+            for msg in [ravine.state.Msg.Lens(.Diff), .Lens(.Record), .Toggle(.Switcher), .Toggle(.Switcher)] {
+                tell(mut r, mut w, msg.clone())
+                for _ in 0..4 {
+                    assert ravine.turn(mut r, mut w)
+                    assert w.app.trace.broken().is_empty()
+                }
+            }
+            // It takes the keyboard as soon as it is there.
+            send_all(mut r, mut w, [.Workspace(.Shortcut(.Filter))])
+            for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+            assert w.app.any_text_focused() && w.app.focus_due is .None && w.app.trace.broken().is_empty()
+        }
+    }
+}
+
+test "the name of a computer that is being made is not waited for when a quit is taken back" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = ravine.Windows.new()
+        opened(mut r, mut w)?
+        for is_busy in [false, true] {
+            tell(mut r, mut w, .Toggle(.NewComputer))
+            for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+            assert w.app.any_text_focused()
+            if is_busy {
+                send_all(mut r, mut w, [.NewComputerPanel(.Name("fresh")), .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 0) })])
+            }
+            assert w.app.new_comp.is_busy() == is_busy
+            tell(mut r, mut w, .Quit)
+            assert w.app.s.overlay == .Some(.QuitConfirm)
+            for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+            tell(mut r, mut w, .QuitChoice(.Cancel))
+            assert w.app.s.overlay == .Some(.NewComputer) && w.app.new_comp.is_busy() == is_busy
+            for _ in 0..5 {
+                assert ravine.turn(mut r, mut w)
+                assert w.app.trace.broken().is_empty()
+            }
+            assert w.app.any_text_focused() != is_busy && w.app.focus_due is .None
+            tell(mut r, mut w, .Toggle(.NewComputer))
+            for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        }
+    }
+}
+
+/// A part of a place, which something that opens over it covers.
+@derive(Copy)
+priv enum Covered { Filter, Line, Secret, Card, HistoryLine }
+
+/// What shows the place of `part`.
+priv fn Covered.before(part: Covered) -> Vec<ravine.app.Msg> {
+    let at = ravine.state.Place.Workspace { host: 0, computer: 7 }
+    match part {
+        .Filter | .Line => [.State(.Open(at))]
+        .Secret => [.State(.Open(at)), .State(.ToggleSecrets), .SecretsDock(.OpenAdd)]
+        .Card => []
+        .HistoryLine => [.Overview(.Show(.History))]
+    }
+}
+
+/// What has `part` ask for the keyboard.
+priv fn Covered.ask(part: Covered, app: ravine.app.App) -> ravine.app.Msg {
+    match part {
+        .Filter => .Workspace(.Shortcut(.Filter))
+        .Line => .Workspace(.Step(1))
+        .Secret => .SecretsDock(.NameDone)
+        .Card => .Overview(.Name(ravine.overview.Naming { host: 0, pin: ravine.state.Pin.of(app.s, 0), computer: 7, checkpoint: .None }))
+        .HistoryLine => {
+            let engine = app.engines[app.entries[0].host]
+            let row = engine.history.rows[app.entries[0].row]
+            .Overview(.SelectHistory(ravine.overview.RowId { host: engine.host, seq: row.seq, time_ns: row.time_ns }))
+        }
+    }
+}
+
+test "a part that something opens over before a frame had it is not waited for, and one that nothing covers gets the keyboard" {
+    let covers: Vec<Option<ravine.state.Msg>> = [
+        .None, .Some(.Quit), .Some(.Toggle(.Switcher)), .Some(.Toggle(.Servers)), .Some(.Toggle(.Extensions)), .Some(.Popover(.Some(.Menu(1))))
+    ]
+    for part in [Covered.Filter, .Line, .Secret, .Card, .HistoryLine] {
+        for cover in covers {
+            provide {
+                ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+            } {
+                let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+                defer r.close()
+                let w = ravine.Windows.new()
+                opened(mut r, mut w)?
+                send_all(mut r, mut w, part.before())
+                for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+                assert r.send(mut w, .Main, part.ask(w.app), { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+                let .Some((wanted, _)) = w.app.focus_due else { assert false; return }
+                if cover is .Some(msg) { tell(mut r, mut w, msg.clone()) }
+                for _ in 0..5 {
+                    assert ravine.turn(mut r, mut w)
+                    assert w.app.trace.broken().is_empty()
+                }
+                assert w.app.focus_due is .None && (w.app.scene_focused == wanted.id) == (cover is .None)
+            }
         }
     }
 }

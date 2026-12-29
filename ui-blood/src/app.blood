@@ -689,18 +689,31 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Outsi
     }
 }
 
-/// Whether the window shows what a part that asked for the keyboard is drawn in.
+/// Whether the window shows what a part that asked for the keyboard is drawn in, and the part can take it there: one that
+/// is not drawn, takes no letter or is covered by what opened over it gets it neither now nor late.
 priv fn App.is_open(app: App, within: Within) -> bool {
+    let is_bare = app.s.overlay is .None && app.s.popover is .None
     match within {
-        .Overlay(overlay) => app.s.overlay == .Some(overlay)
-        .Popover(popover) => app.s.popover == .Some(popover)
+        // The form of a computer that is being made stands as it was sent.
+        .Overlay(overlay) => app.s.overlay == .Some(overlay) && !(overlay == .NewComputer && app.new_comp.is_busy())
+        .Popover(popover) => app.s.popover == .Some(popover) && app.is_place_drawn()
         .ServerAddress => app.s.overlay == .Some(.Servers) && app.servers_draft.page == .Add && app.servers_draft.step == .Address
-        .NewSecret => app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form == .Some(.AddSecret)
-        .Card { host, computer } => app.s.place == .Overview && app.overview.naming is .Some(naming) && naming.host == host && naming.computer == computer
-        .HistoryLine(row) => app.s.place == .Overview && app.overview.mode == .History && app.overview.picked == .Some(row)
-        .LensBar => app.s.place != .Overview
-        .Line { place, lens, line } => app.s.place == place && app.s.lens == lens && app.s.selected() == .Some(line)
+        .NewSecret => is_bare && app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form == .Some(.AddSecret)
+        .Card { host, computer } => is_bare && app.s.place == .Overview && app.is_place_drawn() && app.overview.mode != .History
+            && app.overview.naming is .Some(naming) && naming.host == host && naming.computer == computer
+            && ravine.overview.naming_field(stage(), app.fleet, app.engines, naming) is .Some(_)
+        .HistoryLine(row) => is_bare && app.s.place == .Overview && app.is_place_drawn() && app.overview.mode == .History
+            && app.overview.picked == .Some(row) && ravine.overview.history_row_id(stage(), app.entries, app.engines, row) is .Some(_)
+        .LensBar => is_bare && app.workspace_data() is .Some(_)
+        .Line { place, lens, line } => is_bare && app.s.place == place && app.s.lens == lens && app.s.selected() == .Some(line)
+            && app.workspace_data() is .Some(data) && ravine.workspace.selected_row_id(stage(), app.s, data) is .Some(_)
     }
+}
+
+/// Whether the place shown is drawn, and with it the menus that hang from its parts: Overview has none of either before it
+/// has a computer, and a workspace none before its computer was read.
+priv fn App.is_place_drawn(app: App) -> bool {
+    if app.s.place == .Overview { !app.lanes.lanes.is_empty() } else { app.workspace_data() is .Some(_) }
 }
 
 /// What the parts of the window are drawn in: the screen under the bar, and what hangs or floats over all of it.
@@ -742,6 +755,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             focus_jump(mut app)
         }
         .Overview(event) => {
+            if event is .Search(_) { app.trace.record(.Msg(.TextEdit)) }
             let is_filter = event is .Search(_) | .Filter(_) | .FilterComputer(_) | .ClearFilters | .LoadMoreHistory
             let height_changed = event is .HistoryHeightChanged(_)
             let names = event is .Name(_)
@@ -1352,24 +1366,14 @@ priv fn add_secret_action(mut app: App, action: ravine.presenter.Action) needs {
 
 // What is read again
 
-/// The answer to `query`, as `got` has it. The trace says once that it is refused, and not again at each turn it still is.
+/// The answer to `query`, as `got` has it.
 priv fn App.read<T: std.Json>(mut app: App, query: ravine.presenter.Query) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    match try ravine.presenter.read<T>(query, mut app.scratch) {
-        .Ok(answer) => {
-            app.trace.read_answered(read_tag(query))
-            .Some(move answer)
-        }
-        .Err(error) => {
-            app.trace.read_failed(read_tag(query), error.code)
-            .None
-        }
-    }
+    got<T>(query, mut app.scratch, mut app.trace)
 }
 
 /// What an engine last answered to `query`, as `kept` has it.
 priv fn App.read_kept<T: std.Json>(mut app: App, query: ravine.presenter.Query) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    let .Some(answer) = app.read<ravine.presenter.Kept<T>>(query) else { return .None }
-    answer.value
+    kept<T>(query, mut app.scratch, mut app.trace)
 }
 
 /// Reads again what the topics of `dirty` hold, and nothing else.
@@ -1394,7 +1398,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         build_servers_cache(mut app)
     }
     let of_engines = ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_HISTORY | ravine.presenter.TOPIC_JOBS
-    if dirty & of_engines != 0 { read_engines(mut app.engines, app.fleet, app.overview, dirty, mut app.scratch) }
+    if dirty & of_engines != 0 { read_engines(mut app.engines, app.fleet, app.overview, dirty, mut app.scratch, mut app.trace) }
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION) != 0 {
         let hosts = hosts_seen(app.fleet, app.engines)
         tell(mut app, .Fleet(move hosts))
@@ -1410,7 +1414,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         open_new_computer(mut app)
     }
     if app.s.overlay == .Some(.JumpTo) && dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_AUX | ravine.presenter.TOPIC_ACTIONS) != 0 {
-        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, app.tz)
+        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, mut app.trace, app.tz)
     }
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 { app.entries = ravine.overview.latest_first(app.engines) }
     if dirty & ravine.presenter.TOPIC_ACTIONS != 0 {
@@ -1449,7 +1453,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
 }
 
 priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    app.lanes = read_lanes(app.fleet, app.engines, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch)
+    app.lanes = read_lanes(app.fleet, app.engines, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch, mut app.trace)
 }
 
 /// Says of each action that ended since the last time what the person has to know, once: why it was refused or failed, that
@@ -1591,7 +1595,7 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
     }
 
     let held_est = std.num.max(app.shown.meta.lines.to_u64(), app.shown.window.answer.held)
-    let next_opt = read_window(app.s, app.clock.utc_offset_s, app.shown.window.count, held_est, mut app.scratch, app.tz)
+    let next_opt = read_window(app.s, app.clock.utc_offset_s, app.shown.window.count, held_est, mut app.scratch, mut app.trace, app.tz)
     let delta: u64 = 0
     let replace_paused_delta = false
     let top_shifted = false
@@ -1615,7 +1619,7 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
                     delta = new_idx.saturating_sub(anc_idx)
                     replace_paused_delta = true
                 } else if has_new {
-                    delta = arrived_since(app.s, newest, mut app.scratch)
+                    delta = arrived_since(app.s, newest, mut app.scratch, mut app.trace)
                 }
             } else if has_new {
                 let next_first_seq: Option<u64> = if !next_window.answer.rows.is_empty() {
@@ -1624,7 +1628,7 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
                     .None
                 }
                 top_shifted = old_first_seq != next_first_seq
-                delta = arrived_since(app.s, newest, mut app.scratch)
+                delta = arrived_since(app.s, newest, mut app.scratch, mut app.trace)
             }
         }
         if move app.workspace.offer_window(move next_window) is .Some(accepted) {
@@ -1639,7 +1643,7 @@ priv fn tell_arrived_and_read_window(mut app: App) needs { Outside } {
             app.shown.window_meta_sig = .None
         }
     } else if scrolled_away && has_new {
-        delta = arrived_since(app.s, newest, mut app.scratch)
+        delta = arrived_since(app.s, newest, mut app.scratch, mut app.trace)
     }
 
     if app.s.span == .Live {
@@ -1681,7 +1685,7 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
         if ravine.presenter.engine_of(app.engines, host) is .Some(engine) {
             for h in app.fleet.hosts {
                 if h.index != host { continue }
-                for c in h.computers { if c.id == computer { app.shown.bench = read_bench(h, c, engine.projection, app.shown.meta, now, mut app.scratch) } }
+                for c in h.computers { if c.id == computer { app.shown.bench = read_bench(h, c, engine.projection, app.shown.meta, now, mut app.scratch, mut app.trace) } }
             }
         }
         app.shown.columns = read_columns(host, app.shown.bench)
@@ -1694,7 +1698,7 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
     if parts & READ_WINDOW != 0 {
         app.shown.window_filter = app.s.filter.clone()
         let held_est = std.num.max(app.shown.meta.lines.to_u64(), app.shown.window.answer.held)
-        if move read_window(app.s, offset, app.shown.window.count, held_est, mut app.scratch, app.tz) is .Some(window) {
+        if move read_window(app.s, offset, app.shown.window.count, held_est, mut app.scratch, mut app.trace, app.tz) is .Some(window) {
             if move app.workspace.offer_window(move window) is .Some(accepted) {
                 app.shown.window = move accepted
                 app.workspace.sync_window(app.shown.window)
@@ -1715,7 +1719,7 @@ priv fn read_shown(mut app: App, parts: u64) needs { ravine.presenter.PresenterA
     }
     if parts & READ_LINE != 0 {
         app.shown.inspected = if app.s.rows[0].selected is .Some(picked) {
-            ravine.lens_reads.read_inspected(host, computer, picked, offset, mut app.scratch, app.tz)
+            ravine.lens_reads.read_inspected(host, computer, picked, offset, mut app.scratch, mut app.trace, app.tz)
         } else {
             .None
         }
@@ -1742,7 +1746,7 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
         .Record => {}
         .Diff => {
             let span: Option<ravine.parts.Span> = if app.engine() is .Some(engine) { diff_span(app.s, engine.projection, app.shown, computer) } else { .None }
-            let got_diff = ravine.lens_reads.read_diff(app.s, host, computer, span, offset, mut app.scratch, app.clock.now_ns, app.tz)
+            let got_diff = ravine.lens_reads.read_diff(app.s, host, computer, span, offset, mut app.scratch, mut app.trace, app.clock.now_ns, app.tz)
             app.shown.diff = move got_diff.diff
             app.shown.diff_gaps = move got_diff.diff_gaps
             app.shown.diff_lines = move got_diff.diff_lines
@@ -1750,12 +1754,12 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
             app.shown.diff_has_gap = got_diff.has_gap
         }
         .Network => {
-            let got_net = ravine.lens_reads.read_network(app.s, host, computer, offset, mut app.scratch, app.tz)
+            let got_net = ravine.lens_reads.read_network(app.s, host, computer, offset, mut app.scratch, mut app.trace, app.tz)
             app.shown.totals = move got_net.totals
         }
         .Traffic => {
             let cname = app.s.computer_name(host, computer).to_owned()
-            let got_tr = ravine.lens_reads.read_traffic(app.s, host, computer, cname, offset, .Some(app.extensions), mut app.scratch, app.tz)
+            let got_tr = ravine.lens_reads.read_traffic(app.s, host, computer, cname, offset, .Some(app.extensions), mut app.scratch, mut app.trace, app.tz)
             app.shown.exchanges = move got_tr.exchanges
             app.shown.conversations = move got_tr.conversations
             app.shown.panel_refs = move got_tr.panel_refs
@@ -1792,7 +1796,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
             app.secrets = held.rows
             app.secrets_scope = move secrets_scope
         }
-        let dock_exts = ravine.boundary_reads.read_extension_list(host, mut app.scratch)
+        let dock_exts = ravine.boundary_reads.read_extension_list(host, mut app.scratch, mut app.trace)
         if dock_exts.value is .Some(list) {
             app.extensions = list.clone()
             app.extensions_host = .Some(host)
@@ -1808,7 +1812,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
             app.ext_inspect_kept = ravine.presenter.Kept<ravine.presenter.ExtensionInspect> { is_shown: false }
             app.ext_loaded_host = .Some(ext_host)
         }
-        app.ext_list_kept = ravine.boundary_reads.read_extension_list(ext_host, mut app.scratch)
+        app.ext_list_kept = ravine.boundary_reads.read_extension_list(ext_host, mut app.scratch, mut app.trace)
         if ext_host == host && app.ext_list_kept.value is .Some(list) {
             app.extensions = list.clone()
             app.extensions_host = .Some(host)
@@ -1819,7 +1823,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
             .Some(id.clone())
         } else { .None }
         if sel_id is .Some(id) && !id.is_empty() {
-            app.ext_inspect_kept = ravine.boundary_reads.read_extension_inspect(ext_host, id, ext_comp, mut app.scratch)
+            app.ext_inspect_kept = ravine.boundary_reads.read_extension_inspect(ext_host, id, ext_comp, mut app.scratch, mut app.trace)
         } else {
             app.ext_inspect_kept = ravine.presenter.Kept<ravine.presenter.ExtensionInspect> { is_shown: false }
         }
@@ -1851,7 +1855,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
             }
         }
         app.shown.seen = ravine.boundary_reads.read_seen(
-            host, id, app.shown.hosts_kept, listed_hosts, app.clock.now_ns, app.clock.utc_offset_s, mut app.scratch, app.tz,
+            host, id, app.shown.hosts_kept, listed_hosts, app.clock.now_ns, app.clock.utc_offset_s, mut app.scratch, mut app.trace, app.tz,
         )
     }
     if move app.read_kept<ravine.presenter.SshInfo>(aux(host, .SshInfo(of))) is .Some(ssh) {
@@ -2004,7 +2008,7 @@ priv fn settle(mut app: App) needs { Outside } {
         app.panel.cursor = 0
         app.panel.cursor_moved = false
         app.panel.jump_scroll = 0.0
-        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, app.tz)
+        app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, mut app.trace, app.tz)
         let picked = ravine.panels.jump_cursor(app.jump, app.s.search, app.panel)
         app.panel.scroll_jump_to(app.jump, picked)
     }

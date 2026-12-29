@@ -1551,3 +1551,49 @@ test "a window that is not open yet is not said to have nothing wrong" {
         }
     }
 }
+
+test "a window that was closed before a reload is not said to have nothing wrong until it is open again" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r1 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            r1.set_idle_wait_ms(0)
+            let sess1 = ravine.hot.start_session(mut r1)?
+            for _ in 0..4 { assert ravine.turn(mut r1, mut sess1.w) }
+            for verb in ["a11y", "lint"] { assert asked(mut r1, mut sess1, "open", verb).starts_with("{\"req\":\"open\",\"ok\":true") }
+            send_msg(mut r1, mut sess1.w, .State(.WindowClosed))
+            for verb in ["a11y", "lint"] {
+                assert asked(mut r1, mut sess1, "closed", verb).starts_with("{\"req\":\"closed\",\"ok\":false,\"verb\":\"$verb\",\"error\":\"main_window_not_open\"")
+            }
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r1, mut sess1) == .Some(ravine.presenter.HOT_EXIT_RELOAD)
+
+            let r2 = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r2.close()
+            r2.set_idle_wait_ms(0)
+            let sess2 = ravine.hot.start_session(mut r2)?
+            assert sess2.is_reload && !sess2.w.app.s.window_visible
+            for _ in 0..4 {
+                for verb in ["a11y", "lint"] {
+                    let hidden = asked(mut r2, mut sess2, "hidden", verb)
+                    assert hidden.starts_with("{\"req\":\"hidden\",\"ok\":false,\"verb\":\"$verb\",\"error\":\"main_window_not_open\"")
+                    assert !hidden.contains("count")
+                }
+                assert ravine.turn(mut r2, mut sess2.w)
+                ravine.hot.after_turn(mut r2, mut sess2)
+            }
+            // The code itself took over all the same, and what is not read from a window is answered.
+            assert sess2.has_said_ready
+            for verb in ["metrics", "dump"] { assert asked(mut r2, mut sess2, "hidden", verb).starts_with("{\"req\":\"hidden\",\"ok\":true") }
+
+            send_msg(mut r2, mut sess2.w, .State(.Mac(.Reopen)))
+            for _ in 0..4 { assert ravine.turn(mut r2, mut sess2.w) }
+            for verb in ["a11y", "lint"] {
+                let shown = asked(mut r2, mut sess2, "shown", verb)
+                assert shown.starts_with("{\"req\":\"shown\",\"ok\":true") && !shown.contains("\"windows\":[]")
+            }
+        }
+    }
+}

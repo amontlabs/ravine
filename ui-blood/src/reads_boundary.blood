@@ -509,13 +509,14 @@ pub fn read_seen(
     now_ns: i64,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
-) -> SeenState needs { ravine.presenter.PresenterApi } {
+) -> SeenState needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let query = ravine.presenter.Query.RecordRows(ravine.presenter.RowsQuery {
         host, computer, first: 0, count: 10_000
         filter: ravine.presenter.Filter { kinds: .Some(KIND_HOST_REACHED), shown: .Fact }
     })
-    let lines: Vec<ravine.presenter.RecordLine> = match try ravine.presenter.read<ravine.presenter.RecordRows>(query, mut scratch) {
+    let lines: Vec<ravine.presenter.RecordLine> = match try ravine.app.read_traced<ravine.presenter.RecordRows>(query, mut scratch, mut trace) {
         .Ok(page) => {
             let rev = page.rows
             rev.reverse()
@@ -657,9 +658,10 @@ pub fn extension_counts_text(rows: [ExtensionCatalogItem]) -> str {
 pub fn read_extension_list(
     host: u32,
     mut scratch: std.bytes.Bytes,
-) -> ravine.presenter.Kept<ravine.presenter.ExtensionList> needs { ravine.presenter.PresenterApi } {
+    mut trace: ravine.trace.Tracer,
+) -> ravine.presenter.Kept<ravine.presenter.ExtensionList> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let q = ravine.presenter.Query.Aux(ravine.presenter.AuxQuery { host, ask: .Extensions })
-    match try ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.ExtensionList>>(q, mut scratch) {
+    match try ravine.app.read_traced<ravine.presenter.Kept<ravine.presenter.ExtensionList>>(q, mut scratch, mut trace) {
         .Ok(kept) => kept
         .Err(err) => ravine.presenter.Kept<ravine.presenter.ExtensionList> { is_shown: false, code: err.code }
     }
@@ -671,10 +673,11 @@ pub fn read_extension_inspect(
     id: str,
     computer: Option<u64>,
     mut scratch: std.bytes.Bytes,
-) -> ravine.presenter.Kept<ravine.presenter.ExtensionInspect> needs { ravine.presenter.PresenterApi } {
+    mut trace: ravine.trace.Tracer,
+) -> ravine.presenter.Kept<ravine.presenter.ExtensionInspect> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let ask = ravine.presenter.Ask.Extension(ravine.presenter.ExtensionAsk { id: id.clone(), computer })
     let q = ravine.presenter.Query.Aux(ravine.presenter.AuxQuery { host, ask })
-    match try ravine.presenter.read<ravine.presenter.Kept<ravine.presenter.ExtensionInspect>>(q, mut scratch) {
+    match try ravine.app.read_traced<ravine.presenter.Kept<ravine.presenter.ExtensionInspect>>(q, mut scratch, mut trace) {
         .Ok(kept) => kept
         .Err(err) => ravine.presenter.Kept<ravine.presenter.ExtensionInspect> { is_shown: false, code: err.code }
     }

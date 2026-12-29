@@ -3,19 +3,13 @@
 namespace ravine.app
 
 /// The answer to `query`. None when it was refused: what was read before stands.
-priv fn got<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    match try ravine.presenter.read<T>(query, mut scratch) {
-        .Ok(answer) => .Some(move answer)
-        .Err(error) => {
-            ravine.trace.read_failed(read_tag(query), error.code)
-            .None
-        }
-    }
+priv fn got<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    (try read_traced<T>(query, mut scratch, mut trace)).ok()
 }
 
 /// What an engine last answered to a read the window shows. None until it did.
-priv fn kept<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    let .Some(answer) = got<ravine.presenter.Kept<T>>(query, mut scratch) else { return .None }
+priv fn kept<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    let .Some(answer) = got<ravine.presenter.Kept<T>>(query, mut scratch, mut trace) else { return .None }
     answer.value
 }
 
@@ -39,7 +33,7 @@ priv fn sync_ask_revisions(mut projection: ravine.presenter.Projection, fleet: r
 
 /// Reads again what `dirty` says moved on of each host followed, and all of one that was not read yet. A host whose
 /// engine shows no state keeps what was read of it.
-priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.presenter.Fleet, screen: ravine.overview.Screen, dirty: u64, mut scratch: std.bytes.Bytes) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.presenter.Fleet, screen: ravine.overview.Screen, dirty: u64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let followed: Vec<u32> = [host.index for host in fleet.hosts if host.is_followed]
     engines.retain { engine => followed.contains(engine.host) }
     for host in followed {
@@ -47,21 +41,21 @@ priv fn read_engines(mut engines: Vec<ravine.presenter.Engine>, fleet: ravine.pr
         let at = engines.find_index { engine => engine.host == host }
         if at is .Some(i) {
             if dirty & (ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_FLEET) != 0 {
-                if move got<ravine.presenter.Projection>(.Projection(of), mut scratch) is .Some(next) { engines[i].projection = move next }
+                if move got<ravine.presenter.Projection>(.Projection(of), mut scratch, mut trace) is .Some(next) { engines[i].projection = move next }
             }
             if dirty & (ravine.presenter.TOPIC_ACTIONS | ravine.presenter.TOPIC_JOBS) != 0 {
-                if move got<ravine.presenter.Actions>(.Actions(of), mut scratch) is .Some(next) { engines[i].actions = move next }
+                if move got<ravine.presenter.Actions>(.Actions(of), mut scratch, mut trace) is .Some(next) { engines[i].actions = move next }
             }
             if dirty & ravine.presenter.TOPIC_HISTORY != 0 {
-                if move got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch) is .Some(next) { engines[i].history = move next }
+                if move got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch, mut trace) is .Some(next) { engines[i].history = move next }
             }
             sync_ask_revisions(mut engines[i].projection, fleet, host)
             continue
         }
-        let .Some(projection) = got<ravine.presenter.Projection>(.Projection(of), mut scratch) else { continue }
+        let .Some(projection) = got<ravine.presenter.Projection>(.Projection(of), mut scratch, mut trace) else { continue }
         sync_ask_revisions(mut projection, fleet, host)
-        let .Some(actions) = got<ravine.presenter.Actions>(.Actions(of), mut scratch) else { continue }
-        let history = got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch) ?? ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
+        let .Some(actions) = got<ravine.presenter.Actions>(.Actions(of), mut scratch, mut trace) else { continue }
+        let history = got<ravine.presenter.HistoryRows>(screen.history_query(host), mut scratch, mut trace) ?? ravine.presenter.HistoryRows { rows: [], has_more: false, is_partial: false }
         engines.push(ravine.presenter.Engine { host, projection, actions, history })
     }
 }
@@ -125,8 +119,8 @@ priv fn axis_start(earliest: i64, now: i64) -> i64 {
 }
 
 /// The moment of the newest line held of a computer's record.
-priv fn last_line_ns(host: u32, computer: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    let newest = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { host, computer, count: 1 }), mut scratch)?
+priv fn last_line_ns(host: u32, computer: u64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Option<i64> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    let newest = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery { host, computer, count: 1 }), mut scratch, mut trace)?
     if newest.rows.is_empty() { return .None }
     .Some((newest.rows[0].row?).time_ns)
 }
@@ -134,7 +128,7 @@ priv fn last_line_ns(host: u32, computer: u64, mut scratch: std.bytes.Bytes) -> 
 /// Whether nothing more comes to the record of a computer in this state.
 priv fn is_still(state: ravine.presenter.ComputerState) -> bool { state is .Stopped | .Paused }
 
-priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, history: [ravine.presenter.HistoryRow], now: i64, mut scratch: std.bytes.Bytes) -> Life needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, history: [ravine.presenter.HistoryRow], now: i64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Life needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let id = computer.id
     let (from, to, forked): (Option<i64>, Option<i64>, Option<i64>) = (.None, .None, .None)
     for row in history {
@@ -148,18 +142,18 @@ priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection:
         from = .Some(std.num.min(from ?? meta.first_ns, meta.first_ns))
     }
     let start = std.num.min(std.num.max(from ?? now - 5 * MINUTE, forked ?? std.i64.MIN), now)
-    let end = if is_still(computer.state) { std.num.max(last_line_ns(host, id, mut scratch) ?? start, to ?? start) } else { now }
+    let end = if is_still(computer.state) { std.num.max(last_line_ns(host, id, mut scratch, mut trace) ?? start, to ?? start) } else { now }
     let (parent, fork_cp): (Option<u64>, Option<u64>) = if projection.computer(id) is .Some(row) { (row.parent_computer, row.parent_checkpoint) } else { (.None, .None) }
     Life { host, id, from_ns: start, to_ns: std.num.clamp(end, start, now), parent, fork_cp, forked_ns: forked }
 }
 
 /// The lanes at `now`. `is_filtered` says that the History read is not whole: the lanes then read their own.
-priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes) -> Lanes needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Lanes needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let lives: Vec<Life> = []
     for host in fleet.hosts {
         let engine = ravine.presenter.engine_of(engines, host.index)
         let whole: Option<ravine.presenter.HistoryRows> = if is_filtered {
-            got<ravine.presenter.HistoryRows>(ravine.overview.Screen {}.history_query(host.index), mut scratch)
+            got<ravine.presenter.HistoryRows>(ravine.overview.Screen {}.history_query(host.index), mut scratch, mut trace)
         } else { .None }
         let _ = ravine.overview.visit_host_computers(host, engine) { idx =>
             let computer = host.computers[idx]
@@ -168,7 +162,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
                 return true
             }
             let rows: [ravine.presenter.HistoryRow] = if whole is .Some(history) { history.rows } else { of.history.rows }
-            lives.push(life_of(host.index, computer, of.projection, rows, now, mut scratch))
+            lives.push(life_of(host.index, computer, of.projection, rows, now, mut scratch, mut trace))
             true
         }
     }
@@ -192,7 +186,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
             let above: Option<u64> = if parent is .Some(id) { lives.find_index({ other => other.host == life.host && other.id == id }) } else { .None }
             let checkpoints: Vec<ravine.parts.Checkpoint> = []
             let checkpoint_names: Vec<str> = []
-            if move kept<ravine.presenter.Checkpoints>(aux(life.host, .Checkpoints(ravine.presenter.OfComputer { computer: life.id })), mut scratch) is .Some(cps) {
+            if move kept<ravine.presenter.Checkpoints>(aux(life.host, .Checkpoints(ravine.presenter.OfComputer { computer: life.id })), mut scratch, mut trace) is .Some(cps) {
                 for row in cps.rows {
                     let cp_parent: Option<u64> = if row.parent is .Some(p) { .Some(p) } else { life.fork_cp }
                     checkpoints.push(ravine.parts.Checkpoint {
@@ -203,7 +197,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
                 }
             }
             let gap_ats: Vec<f32> = []
-            if move got<ravine.presenter.GrainGaps>(.GrainGaps(ravine.presenter.OfComputerHost { host: life.host, computer: life.id }), mut scratch) is .Some(gaps) {
+            if move got<ravine.presenter.GrainGaps>(.GrainGaps(ravine.presenter.OfComputerHost { host: life.host, computer: life.id }), mut scratch, mut trace) is .Some(gaps) {
                 for t in gaps.gap_times {
                     if t >= out.from_ns && t <= now { gap_ats.push(share(t, out.from_ns, now)) }
                 }
@@ -392,17 +386,17 @@ priv fn diff_span(s: ravine.state.State, projection: ravine.presenter.Projection
 
 /// The past of `computer` on the spine: its own record after those of the computers it was forked from, each up to
 /// the fork.
-priv fn read_bench(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, meta: ravine.presenter.FeedMeta, now: i64, mut scratch: std.bytes.Bytes) -> ravine.workspace.Bench needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+priv fn read_bench(host: ravine.presenter.FleetHost, computer: ravine.presenter.FleetComputer, projection: ravine.presenter.Projection, meta: ravine.presenter.FeedMeta, now: i64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> ravine.workspace.Bench needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let ids: Vec<u64> = [computer.id]
     ids.append_copy(above(projection, computer.id))
     let stretches: Vec<ravine.workspace.Stretch> = []
     // From the one shown to the one furthest above it: each ancestor ends at the child's fork checkpoint when loaded.
-    let to = if is_still(computer.state) { last_line_ns(host.index, computer.id, mut scratch) ?? now } else { now }
+    let to = if is_still(computer.state) { last_line_ns(host.index, computer.id, mut scratch, mut trace) ?? now } else { now }
     let fork_cp: Option<u64> = .None
     for i in 0..ids.len() {
         let id = ids[i]
         let .Some(row) = projection.computer(id) else { continue }
-        let taken = kept<ravine.presenter.Checkpoints>(aux(host.index, .Checkpoints(ravine.presenter.OfComputer { computer: id })), mut scratch)
+        let taken = kept<ravine.presenter.Checkpoints>(aux(host.index, .Checkpoints(ravine.presenter.OfComputer { computer: id })), mut scratch, mut trace)
         let checkpoints: Vec<ravine.presenter.CheckpointRow> = if move taken is .Some(rows) { rows.rows } else { [] }
         if i == 0 {
             for checkpoint in checkpoints { to = std.num.max(to, checkpoint.created_at_ns) }
@@ -418,7 +412,7 @@ priv fn read_bench(host: ravine.presenter.FleetHost, computer: ravine.presenter.
             if c.id != id { continue }
             let .Some(check) = c.check else { continue }
             let .Some(seq) = check.bad_seq else { continue }
-            damage = .Some(ravine.workspace.Damage { seq, at_ns: line_ns(host.index, id, seq, mut scratch) ?? from })
+            damage = .Some(ravine.workspace.Damage { seq, at_ns: line_ns(host.index, id, seq, mut scratch, mut trace) ?? from })
         }
         stretches.push(ravine.workspace.Stretch {
             computer: id, name: row.name.clone(), from_ns: std.num.min(from, to), to_ns: to
@@ -438,8 +432,8 @@ priv fn oldest(checkpoints: Vec<ravine.presenter.CheckpointRow>) -> i64 {
     at
 }
 
-priv fn line_ns(host: u32, computer: u64, seq: u64, mut scratch: std.bytes.Bytes) -> Option<i64> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    let line = got<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { host, computer, seq }), mut scratch)?
+priv fn line_ns(host: u32, computer: u64, seq: u64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Option<i64> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    let line = got<ravine.presenter.InspectedLine>(.RecordInspector(ravine.presenter.LineQuery { host, computer, seq }), mut scratch, mut trace)?
     .Some((line.row?).time_ns)
 }
 
@@ -509,6 +503,7 @@ priv fn read_window(
     count: u64,
     meta_held: u64,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> Option<ravine.workspace.Window> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     // The end of the list may not be known yet: it is asked for as if it went on past what is in view.
@@ -520,11 +515,11 @@ priv fn read_window(
     if s.rows[0].top < full_count.to_u64() {
         let answer = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
             host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: 0, count: full_count, filter: asked.filter.clone()
-        }), mut scratch)?
+        }), mut scratch, mut trace)?
         if answer.has_more && answer.held > full_count.to_u64() && answer.held <= FULL_WINDOW_CAP.to_u64() {
             if move got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
                 host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: 0, count: answer.held.to_u32(), filter: asked.filter.clone()
-            }), mut scratch) is .Some(full_answer) {
+            }), mut scratch, mut trace) is .Some(full_answer) {
                 answer = move full_answer
             }
         }
@@ -536,16 +531,16 @@ priv fn read_window(
     let first = top.saturating_sub(before)
     let answer = got<ravine.presenter.RecordRows>(.RecordRows(ravine.presenter.RowsQuery {
         host: asked.host, computer: asked.computer, from: asked.from, to: asked.to, first: first.to_u32(), count: LINES_READ, filter: asked.filter.clone()
-    }), mut scratch)?
+    }), mut scratch, mut trace)?
     let whole = count_of(s, first, answer)
     .Some(ravine.workspace.Window.of(first, whole, answer, offset, tz))
 }
 
 /// How many lines came to the list shown since `newest`, of those it lists.
-priv fn arrived_since(s: ravine.state.State, newest: u64, mut scratch: std.bytes.Bytes) -> u64 needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+priv fn arrived_since(s: ravine.state.State, newest: u64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> u64 needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let .Workspace { host, computer } = s.place else { return 0 }
     let query = ravine.presenter.RowsQuery { host, computer, count: LINES_READ, filter: s.filter.clone() }
-    let .Some(answer) = got<ravine.presenter.RecordRows>(.RecordRows(query), mut scratch) else { return 0 }
+    let .Some(answer) = got<ravine.presenter.RecordRows>(.RecordRows(query), mut scratch, mut trace) else { return 0 }
     let n: u64 = 0
     for line in answer.rows { if line.seq > newest { n += 1 } }
     n
@@ -1759,7 +1754,7 @@ pub fn jump_items_from(
 /// Reads checkpoints for all followed computers from the presenter and builds Jump to's palette.
 priv fn jump_items(
     s: ravine.state.State, fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine],
-    clock: ravine.presenter.Clock, mut scratch: std.bytes.Bytes,
+    clock: ravine.presenter.Clock, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> Vec<ravine.panels.JumpItem> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let checkpoints: Vec<JumpCheckpoint> = []
@@ -1768,7 +1763,7 @@ priv fn jump_items(
         if !host.is_followed { continue }
         for c in host.computers {
             let query = aux(host.index, .Checkpoints(ravine.presenter.OfComputer { computer: c.id }))
-            if move got<ravine.presenter.Kept<ravine.presenter.Checkpoints>>(query, mut scratch) is .Some(ans) {
+            if move got<ravine.presenter.Kept<ravine.presenter.Checkpoints>>(query, mut scratch, mut trace) is .Some(ans) {
                 if move ans.value is .Some(cps) {
                     for row in move cps.rows {
                         checkpoints.push(JumpCheckpoint { host: host.index, computer: c.id, computer_name: c.name.clone(), row })

@@ -129,8 +129,25 @@ priv fn action_tag(do: ravine.presenter.Do) -> ravine.trace.ActionTag {
     }
 }
 
+/// The answer to `query`, which `trace` is told of: that it came, or why it did not. The window reads the presenter by this
+/// alone (`refusals/check.sh`), so that no read fails unsaid, or is said again at each letter that makes it.
+pub fn read_traced<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> T needs {
+    ravine.presenter.PresenterApi, ravine.presenter.MacShellApi
+} fails { ravine.presenter.Error } {
+    match try ravine.presenter.read<T>(query, mut scratch) {
+        .Ok(answer) => {
+            trace.read_answered(read_tag(query))
+            answer
+        }
+        .Err(error) => {
+            trace.read_failed(read_tag(query), error.code)
+            fail error
+        }
+    }
+}
+
 /// What `query` reads.
-pub fn read_tag(query: ravine.presenter.Query) -> ravine.trace.ReadTag {
+priv fn read_tag(query: ravine.presenter.Query) -> ravine.trace.ReadTag {
     match query {
         .Fleet => .Fleet
         .Projection(_) => .Projection
@@ -143,7 +160,20 @@ pub fn read_tag(query: ravine.presenter.Query) -> ravine.trace.ReadTag {
         .Diff(_) => .Diff
         .Network(_) => .Network
         .Traffic(_) => .Traffic
-        .Aux(_) => .Aux
+        .Aux(of) => match of.ask {
+            .Checkpoints(_) => .Checkpoints
+            .Hosts(_) => .Hosts
+            .SshInfo(_) => .SshInfo
+            .RecordHead(_) => .RecordHead
+            .Receipts(_) => .Receipts
+            .Receipt(_) => .Receipt
+            .Diff(_) => .AskDiff
+            .Secrets => .Secrets
+            .Extensions => .Extensions
+            .Extension(_) => .Extension
+            .Panels => .Panels
+            .Panel(_) => .Panel
+        }
         // What is left is the answer of a job. Its name is only in the files that may read one (`refusals/check.sh`).
         _ => .Job
     }

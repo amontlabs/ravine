@@ -16,14 +16,8 @@ pub const KIND_CONTROL: u64 = 16
 pub const KIND_TRAFFIC: u64 = 1 | 2 | 8 | 16 | 32
 pub const KIND_GAP: u64 = 32
 
-priv fn read_opt<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    match try ravine.presenter.read<T>(query, mut scratch) {
-        .Ok(answer) => .Some(move answer)
-        .Err(error) => {
-            ravine.trace.read_failed(ravine.app.read_tag(query), error.code)
-            .None
-        }
-    }
+priv fn read_opt<T: std.Json>(query: ravine.presenter.Query, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    (try ravine.app.read_traced<T>(query, mut scratch, mut trace)).ok()
 }
 
 priv fn aux_query(host: u32, move ask: ravine.presenter.Ask) -> ravine.presenter.Query {
@@ -51,11 +45,12 @@ priv fn read_kind_rows(
     to: u64,
     kinds: u64,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
 ) -> ravine.presenter.RecordRows needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let filter = ravine.presenter.Filter { kinds: .Some(kinds) }
     read_opt<ravine.presenter.RecordRows>(
         .RecordRows(ravine.presenter.RowsQuery { host, computer, from, to, count: LENS_LINES, filter }),
-        mut scratch,
+        mut scratch, mut trace,
     ) ?? empty_rows()
 }
 
@@ -134,12 +129,13 @@ pub fn read_panel_cards(
     refs: [ravine.presenter.PanelRef],
     extensions: Option<view ravine.presenter.ExtensionList>,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
 ) -> (Vec<ravine.workspace.PanelCard>, Vec<ravine.workspace.Panel>) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let cards: Vec<ravine.workspace.PanelCard> = []
     let legacy: Vec<ravine.workspace.Panel> = []
     for of in refs {
         let ask = ravine.presenter.PanelAsk { computer, extension: of.extension.clone(), panel: of.panel.clone() }
-        let .Some(kept) = read_opt<ravine.presenter.Kept<ravine.presenter.PanelView>>(aux_query(host, .Panel(ask)), mut scratch) else {
+        let .Some(kept) = read_opt<ravine.presenter.Kept<ravine.presenter.PanelView>>(aux_query(host, .Panel(ask)), mut scratch, mut trace) else {
             continue
         }
         if move kept.value is .Some(view) {
@@ -220,10 +216,11 @@ pub fn read_traffic(
     utc_offset_s: i64,
     extensions: Option<view ravine.presenter.ExtensionList>,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> TrafficRead needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let (from, to) = span_ends(s.span)
-    let calls = read_kind_rows(host, computer, from, to, KIND_TRAFFIC, mut scratch)
+    let calls = read_kind_rows(host, computer, from, to, KIND_TRAFFIC, mut scratch, mut trace)
     let has_recorded_gap = calls.rows.any { l => l.kind() == .Some(.Gap) }
     let is_partial = calls.has_more || (!has_recorded_gap && calls.may_lack_lines)
         || calls.segments.any({ seg => seg.is_cut })
@@ -237,14 +234,14 @@ pub fn read_traffic(
     }
     let (exs, convs) = prepare_traffic(calls.rows, computer_name, utc_offset_s, calls.segments, lack, tz)
     let panel_refs: Vec<ravine.presenter.PanelRef> = []
-    if move read_opt<ravine.presenter.Kept<ravine.presenter.PanelList>>(.Traffic(ravine.presenter.OfHost { host }), mut scratch) is .Some(kept) {
+    if move read_opt<ravine.presenter.Kept<ravine.presenter.PanelList>>(.Traffic(ravine.presenter.OfHost { host }), mut scratch, mut trace) is .Some(kept) {
         if move kept.value is .Some(list) {
-            let proj = read_opt<ravine.presenter.Projection>(.Projection(ravine.presenter.OfHost { host }), mut scratch)
+            let proj = read_opt<ravine.presenter.Projection>(.Projection(ravine.presenter.OfHost { host }), mut scratch, mut trace)
             let proj_view: Option<view ravine.presenter.Projection> = if proj is .Some(p) { .Some(p) } else { .None }
             panel_refs = enabled_traffic_panel_refs(list, computer, proj_view, extensions)
         }
     }
-    let (panel_cards, panels) = read_panel_cards(host, computer, panel_refs, extensions, mut scratch)
+    let (panel_cards, panels) = read_panel_cards(host, computer, panel_refs, extensions, mut scratch, mut trace)
     TrafficRead {
         exchanges: exs, conversations: convs, panel_refs, panel_cards, panels
         is_read: calls.is_read, code: calls.code, has_more: calls.has_more, has_gap
@@ -272,10 +269,11 @@ pub fn read_network(
     computer: u64,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> NetworkRead needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let (from, to) = span_ends(s.span)
-    let rows = read_kind_rows(host, computer, from, to, KIND_HOST_REACHED, mut scratch)
+    let rows = read_kind_rows(host, computer, from, to, KIND_HOST_REACHED, mut scratch, mut trace)
     let has_gap = rows.may_lack_lines || rows.has_more || rows.segments.any({ seg => seg.is_cut })
     NetworkRead {
         totals: prepare_network(rows.rows, utc_offset_s, has_gap, tz)
@@ -301,12 +299,13 @@ pub fn read_diff(
     diff_span: Option<ravine.parts.Span>,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
     now_ns: i64 = 0,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> DiffRead needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let other_counts: Vec<u64> = []
     let since: Option<ravine.workspace.Since> = .None
-    if move read_opt<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { host, computer }), mut scratch) is .Some(sc) {
+    if move read_opt<ravine.presenter.SinceCheckpoint>(.SinceCheckpoint(ravine.presenter.OfComputerHost { host, computer }), mut scratch, mut trace) is .Some(sc) {
         other_counts = sc.other_counts.clone()
         if s.span == .Live { since = ravine.workspace.Since.of(sc, utc_offset_s, now_ns, tz) }
     }
@@ -316,17 +315,17 @@ pub fn read_diff(
     }
     let gap_has_more = false
     let diff_gaps: Vec<ravine.workspace.DiffGap> = if s.span is .Receipt { .. } || diff_span is .Some(_) {
-        let gap_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_GAP, mut scratch)
+        let gap_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_GAP, mut scratch, mut trace)
         gap_has_more = gap_rows.has_more
         ravine.workspace.diff_gaps_of(gap_rows.rows, computer, other_counts, utc_offset_s, tz)
     } else { [] }
-    let file_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_FILE_CHANGE, mut scratch)
+    let file_rows = read_kind_rows(host, computer, gap_from, gap_to, KIND_FILE_CHANGE, mut scratch, mut trace)
     let diff_lines = prepare_diff_lines(file_rows.rows, utc_offset_s, tz)
     // When `diff_span is .None` (fewer than two checkpoints to compare), mark `is_shown: false` so DiffLens
     // shows `"no two checkpoints"` instead of `"No changes on disk"` (`lens5`), while keeping `value: .Some(empty)`
     // for compatibility with callers inspecting `.value`.
     let diff = if diff_span is .Some(sp) {
-        read_opt<ravine.presenter.Kept<ravine.presenter.Diff>>(.Diff(ravine.presenter.DiffQuery { host, computer, from: sp.from, to: sp.to }), mut scratch)
+        read_opt<ravine.presenter.Kept<ravine.presenter.Diff>>(.Diff(ravine.presenter.DiffQuery { host, computer, from: sp.from, to: sp.to }), mut scratch, mut trace)
             ?? ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true }
     } else {
         ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: false, value: .Some(ravine.presenter.Diff { rows: [] }) }
@@ -346,11 +345,12 @@ pub fn read_inspected(
     selected: ravine.state.LineSelection,
     utc_offset_s: i64,
     mut scratch: std.bytes.Bytes,
+    mut trace: ravine.trace.Tracer,
     tz: ravine.presenter.TzMap = ravine.presenter.TzMap {},
 ) -> Option<ravine.workspace.Inspected> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let line = read_opt<ravine.presenter.InspectedLine>(
         .RecordInspector(ravine.presenter.LineQuery { host, computer, seq: selected.seq, sub: selected.sub }),
-        mut scratch,
+        mut scratch, mut trace,
     )?
     .Some(ravine.workspace.Inspected.of(move line, utc_offset_s, tz))
 }

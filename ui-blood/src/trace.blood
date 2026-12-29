@@ -41,11 +41,14 @@ pub enum ActionTag {
     ReadOlder, ReadAgain, Reconnect, DismissImport, VerifyRecord
 }
 
-/// What was read of the presenter.
+/// What was read of the presenter: its own reads, then each `ravine.presenter.Ask` of an engine by itself, then the
+/// answer of a job. `Tracer.failed` has a place for each and `Tracer.typed_reads` a bit, so there are 32 at most.
 @derive(Copy, Eq, Show, std.Name, std.EnumTag)
 pub enum ReadTag {
     Fleet, Projection, Actions, RecordRows, RecordInspector, SinceCheckpoint, GrainGaps, HistoryRows, Diff, Network
-    Traffic, Aux, Job
+    Traffic
+    Checkpoints, Hosts, SshInfo, RecordHead, Receipts, Receipt, AskDiff, Secrets, Extensions, Extension, Panels, Panel
+    Job
 }
 
 /// What a reload of the code did.
@@ -163,6 +166,19 @@ priv struct Refused { code: u32, what: ActionTag }
 @derive(Copy)
 priv struct Judged { is_broken: bool = false, detail_a: u64 = 0, detail_b: u64 = 0 }
 
+/// How the reads of one `ReadTag` went.
+@derive(Copy)
+priv struct ReadFailed {
+    /// One failed and none was answered since, and why.
+    is_failed: bool = false
+    code: u32 = 0
+    /// One failed, for the same reason, in the last turn before this one that made any.
+    was_failed: bool = false
+    /// What came of those of this turn.
+    has_failed_now: bool = false
+    is_answered_now: bool = false
+}
+
 /// A break, with what it was seen with.
 @derive(Copy, Eq)
 priv struct Broke { kind: InvariantTag, detail_a: u64, detail_b: u64 }
@@ -187,8 +203,7 @@ pub struct Tracer {
     typed_topics: u32 = 0
     typed_reads: u32 = 0
     last: Option<Ev> = .None
-    /// The read that failed last and was not answered since, and why.
-    failed: Option<(ReadTag, u32)> = .None
+    failed: [ReadFailed; 24] = [ReadFailed {}; 24]
     phases: Vec<SeenHost> = []
     asked: Vec<Asked> = []
     dumped: Vec<Dumped> = []
@@ -316,26 +331,35 @@ priv fn Tracer.say(mut t: Tracer, ev: Ev, kinds: u32) needs { ravine.presenter.M
     ravine.presenter.MacShellApi.trace_event(kinds, t.out.view_of())
 }
 
-/// Says that `kind` could not be read, unless the read that failed last was of it too, for the same reason: what is read
-/// again at each turn says once that it fails.
+/// Says that `kind` could not be read, unless it is known: what is read again at each turn says once that it fails, however
+/// many other reads fail or are answered beside it.
 pub fn Tracer.read_failed(mut t: Tracer, kind: ReadTag, code: i32) needs { ravine.presenter.MacShellApi } {
-    if t.mask == 0u32 || t.failed == .Some((kind, number(code))) { return }
-    t.failed = .Some((kind, number(code)))
-    t.record(.ReadFailed { kind, code: number(code) })
+    if t.mask == 0u32 { return }
+    let why = number(code)
+    let was = t.failed[kind.tag()]
+    let is_same = was.code == why
+    t.failed[kind.tag()] = ReadFailed {
+        is_failed: true, code: why, was_failed: was.was_failed && is_same, has_failed_now: true, is_answered_now: was.is_answered_now
+    }
+    if is_same && (was.is_failed || was.was_failed) { return }
+    t.record(.ReadFailed { kind, code: why })
 }
 
-/// Notes that `kind` was read: when it fails again, that is news.
+/// Notes that `kind` was read: when it fails again, that is news. It is none in a turn that reads `kind` of more than one
+/// computer, when the last turn had one that failed too.
 pub fn Tracer.read_answered(mut t: Tracer, kind: ReadTag) {
-    if t.failed is .Some((failed, _)) && failed == kind { t.failed = .None }
+    if t.mask == 0u32 { return }
+    t.failed[kind.tag()].is_failed = false
+    t.failed[kind.tag()].is_answered_now = true
 }
 
-/// Says that `kind` could not be read, for what reads with no `Tracer` at hand. Nothing here knows of the failure before,
-/// so each is said. The Mac's side is asked whether to say it, and only once a read failed.
-pub fn read_failed(kind: ReadTag, code: i32) needs { ravine.presenter.MacShellApi } {
-    if (ravine.presenter.MacShellApi.trace_mask() & ravine.presenter.TRACE_STORE) == 0u32 { return }
-    let out = std.bytes.Bytes.with_capacity(96)
-    push_event(mut out, .ReadFailed { kind, code: number(code) }, .Other)
-    ravine.presenter.MacShellApi.trace_event(ravine.presenter.TRACE_STORE, out.view_of())
+/// Has the reads of the next turn told from those of this one.
+priv fn Tracer.end_reads(mut t: Tracer) {
+    for read in mut t.failed {
+        if read.has_failed_now || read.is_answered_now { read.was_failed = read.has_failed_now }
+        read.has_failed_now = false
+        read.is_answered_now = false
+    }
 }
 
 priv fn number(code: i32) -> u32 { if code < 0 { 0 } else { code.to_u32() } }
@@ -506,6 +530,7 @@ pub fn Tracer.note_focus(mut t: Tracer, focus: ui.Id, is_text: bool) {
 /// Judges what `turn` left.
 pub fn Tracer.judge_turn(mut t: Tracer, turn: Turn) needs { ravine.presenter.MacShellApi } {
     if t.mask == 0u32 { return }
+    t.end_reads()
     if turn.focus != t.focus {
         t.record(.FocusChanged { from_bits: t.focus.bits, to_bits: turn.focus.bits, is_text: turn.is_text })
         t.orphan_turns = 0

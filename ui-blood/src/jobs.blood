@@ -749,7 +749,7 @@ priv fn follow_up(mut app: App, action: ravine.presenter.Action, id: u64) needs 
 
 /// Takes the answers of the jobs that ended, and feeds live progress of active jobs into the Servers wizard.
 priv fn finish_jobs(mut app: App) needs { Outside } {
-    let .Some(actions) = got<ravine.presenter.Actions>(.Actions(ravine.presenter.OfHost {}), mut app.scratch) else { return }
+    let .Some(actions) = got<ravine.presenter.Actions>(.Actions(ravine.presenter.OfHost {}), mut app.scratch, mut app.trace) else { return }
     for job in actions.jobs { app.servers_draft.update_job_progress(job) }
     let ended: Vec<u64> = [job.id for job in actions.jobs if job.state == .Ended]
     for engine in app.engines {
@@ -770,7 +770,7 @@ priv fn finish_jobs(mut app: App) needs { Outside } {
         match move job.what {
             .PreviewKey { of } => open_preview(mut app, move of, id)
             what => {
-                let .Some(answer) = got<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id }), mut app.scratch) else {
+                let .Some(answer) = got<ravine.presenter.JobResult>(.JobResult(ravine.presenter.JobQuery { id }), mut app.scratch, mut app.trace) else {
                     finish(mut app, id, move what, ravine.presenter.PROTOCOL_VIOLATION, "")
                     continue
                 }

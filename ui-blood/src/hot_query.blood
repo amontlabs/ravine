@@ -25,8 +25,8 @@ priv fn answer_query(
     let looks = verb == "lint" || verb == "a11y"
     let refusal: view str = if !looks && verb != "metrics" && verb != "dump" {
         "unknown_verb"
-    } else if looks && !has_painted(mut r, sess) {
-        // Nothing found in a window that is not there yet would read as nothing wrong with it.
+    } else if looks && !(sess.w.app.s.window_visible && has_painted(mut r, sess)) {
+        // Nothing found in a window that is closed, or not there yet, would read as nothing wrong with it.
         "main_window_not_open"
     } else { "" }
     let is_answered = refusal.is_empty()

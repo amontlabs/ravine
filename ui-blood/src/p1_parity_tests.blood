@@ -342,20 +342,20 @@ test "SubscriptionSignIn, HostPresetDraft, secret_presets, and env_var_hint matc
 // ---------------------------------------------------------------------------------------------
 
 test "read_extension_list and read_extension_inspect decode PresenterApi.Fake answers" {
-    provide { ravine.presenter.PresenterApi.Fake } {
+    provide { ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake } {
         assert (try ravine.presenter.PresenterApi.open("{\"hosts\":[]}")).is_ok()
         let list_json = "{\"v\":10,\"is_shown\":true,\"code\":0,\"value\":${std.json.encode(sample_extension_list())}}"
         let insp_json = "{\"v\":10,\"is_shown\":true,\"code\":0,\"value\":${std.json.encode(sample_inspect())}}"
         ravine.presenter.PresenterApi.FakeControl.set_extensions_result(.Some(list_json))
         ravine.presenter.PresenterApi.FakeControl.set_extension_inspect_result(.Some(insp_json))
 
-        let scratch = std.bytes.Bytes.new()
-        let kept_list = ravine.boundary_reads.read_extension_list(0, mut scratch)
+        let (scratch, trace) = (std.bytes.Bytes.new(), ravine.trace.Tracer {})
+        let kept_list = ravine.boundary_reads.read_extension_list(0, mut scratch, mut trace)
         assert kept_list.is_shown && kept_list.code == 0
         let .Some(decoded_list) = kept_list.value else { assert false; return }
         assert decoded_list.extensions.len() == 2
 
-        let kept_insp = ravine.boundary_reads.read_extension_inspect(0, "com.ravine.ollama", .Some(7), mut scratch)
+        let kept_insp = ravine.boundary_reads.read_extension_inspect(0, "com.ravine.ollama", .Some(7), mut scratch, mut trace)
         assert kept_insp.is_shown && kept_insp.code == 0
         let .Some(decoded_insp) = kept_insp.value else { assert false; return }
         assert decoded_insp.files.len() == 2
@@ -603,7 +603,7 @@ test "pre-import manifest check enforces bounded 65536B read and formats RAVINE_
 // ---------------------------------------------------------------------------------------------
 
 test "BoundarySeen combines HostLists + RecordRows(host_reached, fact), deduplicates TLS ended/closed, caps at 10, formats freshness & left_out" {
-    provide { ravine.presenter.PresenterApi.Fake } {
+    provide { ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake } {
         assert (try ravine.presenter.PresenterApi.open("{\"hosts\":[]}")).is_ok()
         let lists = ravine.presenter.HostLists {
             allowed: ["api.github.com"]
@@ -614,8 +614,8 @@ test "BoundarySeen combines HostLists + RecordRows(host_reached, fact), deduplic
             denied_left_out: 1
         }
         let kept = ravine.presenter.Kept<ravine.presenter.HostLists> { is_shown: true, code: 0, value: .Some(lists) }
-        let scratch = std.bytes.Bytes.new()
-        let read_state = ravine.boundary_reads.read_seen(0, 7, kept, ["api.github.com"], 10_000_000_000, 0, mut scratch)
+        let (scratch, trace) = (std.bytes.Bytes.new(), ravine.trace.Tracer {})
+        let read_state = ravine.boundary_reads.read_seen(0, 7, kept, ["api.github.com"], 10_000_000_000, 0, mut scratch, mut trace)
         // Fake host 0 has registry.npmjs.org refused + fresh.example.com + z-extra.example.com
         assert !read_state.hosts.is_empty()
         assert !read_state.hosts.any { h => h.host == "api.github.com" }
