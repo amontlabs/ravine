@@ -20,7 +20,7 @@ the fork lists each change and where it stands upstream.
 | `src/app.blood`, `src/reads.blood`, `src/jobs.blood` | Window state, engine queries, and actions on this Mac and its servers | Yes |
 | `src/trace.blood`, `src/app_trace.blood`, `src/hot_query.blood` | Always-on secret-safe flight recorder, runtime invariant sentinels, and live `lint`/`a11y`/`metrics` queries | Yes |
 | `mac/` | macOS-specific AppKit, CoreText and Metal code (`ravine_mac.h` documents each function) | Yes |
-| `Scripts/dev-hot.sh`, `Scripts/dev-ctl.sh` | Native hot-reload dev session (real VMs by default) and agent control CLI (`status`, `dump`, `lint`, `a11y`, `reload`, `trace`, `logs`, `bundle`) | Yes |
+| `Scripts/dev-hot.sh`, `Scripts/dev-ctl.sh` | Native hot-reload dev session (real VMs by default) and agent control CLI (`status`, `dump`, `lint`, `a11y`, `metrics`, `reload`, `restart`, `trace`, `logs`, `bundle`) | Yes |
 | `Scripts/build-blood-app.sh` | Builds debug or release `RavineBlood.app` / `Ravine.app` bundles | Yes |
 | `Scripts/release-dmg.sh` | Builds, signs, notarizes, staples and verifies a release DMG | Yes |
 | `Scripts/test-blood-bundle.sh` | Self-tests packaging guards, font relocation, `bump.sh`, and DMG checks | Yes |
@@ -59,7 +59,7 @@ With no arguments, `dev-hot.sh`:
 - stores persistent dev VMs and an isolated encrypted secret vault (`--keychain-file`, never touching your macOS Keychain) under `~/.ravine-dev/<8-hex>`,
 - enables `RAVINE_TRACE=full` from second 0 and keeps the last 10 runs under `ui-blood/.blood-dev/runs/` (`trace.jsonl` dumps, rotating `trace.events.jsonl` event stream, `app.log`, `engine.log`, `build.log`, `dev.log`, `build-last.json`, and `crash-<n>.json`),
 - publishes `ui-blood/.blood-dev/session.json` (kept with `phase: "ended"` after quit for post-mortem inspection), and
-- cleanly stops dev VMs on quit (pass `--keep-vms` to leave them running, `--keychain-in-memory` for ephemeral secrets, `--engine mock` for pre-seeded mock computers, `--engine none` to attach to an existing engine, `--live-data` to point at your real Ravine data, or `--clean` to discard cached dev builds while keeping `runs/` and `session.json`).
+- cleanly stops dev VMs on quit (pass `--keep-vms` to leave them running, `--keychain-in-memory` for ephemeral secrets, `--engine mock` for pre-seeded mock computers, `--engine none` to attach to an existing engine, `--live-data` to point at your real Ravine data, or `--clean` to discard cached dev builds while keeping `runs/`, `session.json` and `session-traced.json`).
 
 Interactive hotkeys in the `dev-hot.sh` terminal: `r` reloads UI, `R` rebuilds and restarts the host, `s` writes a fresh dump, `q` quits cleanly.
 
@@ -79,7 +79,9 @@ ui-blood/Scripts/dev-ctl.sh restart engine   # Restart app, host, or engine clea
 ui-blood/Scripts/dev-ctl.sh bundle           # Save a self-contained diagnostic bundle & summary.md
 ```
 
-For live GUI clicks and screenshots via LCU, approve `ui-blood/dist/RavineBloodDev.app` once with Touch ID (`~/.local/share/lcu/current/bin/lcu apps allow ui-blood/dist/RavineBloodDev.app`), check `dev-ctl.sh status` confirms `app.pid` is alive, and target `ravine.*` accessibility identifiers.
+Fatal signals such as SIGABRT, SIGSEGV, SIGBUS and SIGILL write a `ravine_mac.crash` line to the trace. A Blood panic raises no signal: it exits with status 101 (`_exit(101)`) and leaves no such line, so look for its message in `logs app` and for `code: 101` in `crash-<n>.json`.
+
+For live GUI clicks and screenshots via LCU, approve `ui-blood/dist/RavineBloodDev.app` once with Touch ID (`~/.local/share/lcu/current/bin/lcu apps allow ui-blood/dist/RavineBloodDev.app`), check `dev-ctl.sh status` confirms `session.app.pid` is alive, and target `ravine.*` accessibility identifiers.
 
 For a signed debug bundle with a trace, run `ui-blood/Scripts/launch-traced.sh --engine mock --build` (or `--engine local` for real VMs via `--driver helper`). It publishes `ui-blood/.blood-dev/session-traced.json` so `dev-ctl.sh --traced status|dump|trace|logs|bundle` works against it too. Standalone debug builds (`RavineBlood.app` debug) opened from Finder auto-trace to `~/Library/Logs/Ravine/ravine-debug.jsonl` when `RAVINE_TRACE` is unset (`RAVINE_TRACE=off` disables it; release builds never auto-trace).
 

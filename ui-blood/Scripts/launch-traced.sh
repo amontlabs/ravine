@@ -464,7 +464,8 @@ if [[ -z "$data_dir" ]]; then
 fi
 
 if [[ -z "$trace_file" ]]; then trace_file="$run_dir/trace.jsonl"; fi
-events_file="$(dirname -- "$trace_file")/trace.events.jsonl"
+# Where the app records its events: beside the dumps, as `trace_load_locked` in mac/shell_shim.m names it.
+events_file="${trace_file%.jsonl}.events.jsonl"
 
 session_id="$(basename -- "$run_dir")"
 started_at="$(date -u +"%Y-%m-%dT%H:%M:%S.000Z")"
@@ -472,7 +473,10 @@ node_bin="$(resolve_node || true)"
 
 write_traced_session() {
   local phase="$1" exit_code="${2:-}"
-  [[ -n "$node_bin" ]] || return 0
+  if [[ -z "$node_bin" ]]; then
+    echo "launch-traced.sh: warning: Node.js not found" >&2
+    return 1
+  fi
   "$node_bin" - "$here/lib/dev-session.mjs" "$session_traced_file" "$phase" "$session_id" \
     "$repo" "$script_self" "$$" "$started_at" \
     "${app_pid:-}" "$bundle_id" "$bundle" \
@@ -526,6 +530,12 @@ const rec = mod.createSessionRecord({
 });
 mod.writeSessionAtomic(sessionPath, rec);
 EOF
+}
+
+# The app and the engine run whether or not `dev-ctl.sh --traced` can find them.
+publish_traced_session() {
+  write_traced_session "$@" ||
+    echo "launch-traced.sh: warning: could not write $session_traced_file: dev-ctl.sh --traced cannot see this session" >&2
 }
 
 app_pid=""
@@ -628,8 +638,6 @@ if ! kill -0 "$app_pid" 2>/dev/null; then
 fi
 launched=1
 
-write_traced_session ready ""
-
 stop_cmd="kill $app_pid"
 if [[ -n "$engine_pid" ]]; then stop_cmd="$stop_cmd $engine_pid"; fi
 
@@ -650,12 +658,14 @@ if [[ $tracing -eq 1 ]]; then echo "dump_cmd=kill -USR1 $app_pid"; fi
 echo "stop_cmd=$stop_cmd"
 printf 'cleanup_cmd=rm -rf %q\n' "$run_dir"
 
+publish_traced_session ready ""
+
 if [[ $wait_app -eq 1 ]]; then
   app_status=0
   wait "$app_pid" || app_status=$?
   app_pid=""
   stop_started
   engine_pid=""
-  write_traced_session ended "$app_status"
+  publish_traced_session ended "$app_status"
   exit "$app_status"
 fi

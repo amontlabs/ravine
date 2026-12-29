@@ -6,6 +6,9 @@
 //   - `ctl.sock` JSON-line server/client (64 KiB cap, session-ID verified liveness)
 //   - Hot-reload control plane (`hot.sock` + `ctl.sock` coordination, `frame_ready`, `dump` +
 //     SIGUSR1 wedged-loop detection, `query` for lint/a11y/metrics, source-hash `reload`)
+//   - Reload pipeline (materials, native host, UI dylib, app launch) that counts a source as loaded
+//     only once the app has shown it
+//   - Engine supervisor, confirmed VM stop, and recovery of an engine left on a dev data folder
 //   - Diagnostic bundle generator (`runs/<id>/bundle-<n>/`)
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -25,6 +28,11 @@ export const HELPER_DATA_DIR_MAX_BYTES = 79;
 export const DEFAULT_DEV_BUNDLE_ID = 'com.amontlabs.ravine.blood.dev';
 export const DEFAULT_TRACED_BUNDLE_ID = 'com.amontlabs.ravine.blood';
 export const MAX_RETAINED_RUNS = 10;
+// The engine gives a computer 30 s to shut down, then cuts its power and waits up to 10 s more.
+export const VM_STOP_TIMEOUT_MS = 45_000;
+export const VM_STOP_POLL_MS = 250;
+export const DUMP_TIMEOUT_MS = 5000;
+const SAMPLE_BUDGET_MS = 2500;
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]/g;
@@ -260,6 +268,7 @@ export function createSessionRecord(fields) {
     build_log: fields.build_log ?? null,
     dev_log: fields.dev_log ?? null,
     ctl_sock: fields.ctl_sock ?? null,
+    last_reload_started_at_ms: fields.last_reload_started_at_ms ?? null,
   };
 }
 
@@ -454,16 +463,78 @@ export function computeMaterialsDigest(uiBloodDir) {
   return { digest: hash.digest('hex'), present };
 }
 
-export function computeWatchedSourceDigest(uiBloodDir) {
+const LARGE_FILE_BYTES = 512 * 1024;
+const largeFileDigests = new Map(); // path -> { sig, digest }
+
+/** The hash of a file's bytes, or null when there is none. A large file is read again only when its stat changes. */
+export function fileContentDigest(filePath) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile()) return null;
+    const isLarge = st.size > LARGE_FILE_BYTES;
+    const sig = `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+    const known = isLarge ? largeFileDigests.get(filePath) : null;
+    if (known?.sig === sig) return known.digest;
+    const digest = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+    if (isLarge) largeFileDigests.set(filePath, { sig, digest });
+    return digest;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+/**
+ * What the native host is compiled from: `mac/*.{m,h}` without the tests, and the engine client header,
+ * both the staged copy the host includes and the one in `engine/` it is staged from. `hostInputs` names
+ * what else goes in the host or its bundle.
+ */
+export function computeHostDigest(uiBloodDir, { hostInputs = [] } = {}) {
+  const repo = path.dirname(path.resolve(uiBloodDir));
+  const macDir = path.join(repo, path.basename(uiBloodDir), 'mac');
+  let names = [];
+  try {
+    names = fs.readdirSync(macDir);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  const files = names
+    .filter((n) => !n.startsWith('.') && (n.endsWith('.h') || (n.endsWith('.m') && !n.endsWith('_tests.m'))))
+    .map((n) => path.join(macDir, n));
+  files.push(
+    path.join(path.dirname(macDir), 'lib', 'ravine_client.h'),
+    path.join(repo, 'engine', 'include', 'ravine_client.h'),
+    ...hostInputs.map((f) => path.resolve(f)),
+  );
+
+  const hash = crypto.createHash('sha256');
+  let fileCount = 0;
+  for (const file of [...new Set(files)].sort()) {
+    const digest = fileContentDigest(file);
+    if (digest === null) continue;
+    hash.update(`${path.relative(repo, file)}\0${digest}\0`);
+    fileCount += 1;
+  }
+  return { digest: hash.digest('hex'), fileCount };
+}
+
+/** The one digest of the three parts, or null while a part is not known. */
+export function combineSourceDigests({ bloodDigest, materialsDigest, hostDigest }) {
+  if (!bloodDigest || !materialsDigest || !hostDigest) return null;
+  return crypto.createHash('sha256')
+    .update(`blood:${bloodDigest}\nmaterials:${materialsDigest}\nhost:${hostDigest}\n`)
+    .digest('hex');
+}
+
+export function computeWatchedSourceDigest(uiBloodDir, { hostInputs = [] } = {}) {
   const blood = computeBloodSourceDigest(uiBloodDir);
   const materials = computeMaterialsDigest(uiBloodDir);
-  const hash = crypto.createHash('sha256');
-  hash.update(`blood:${blood.digest}\nmaterials:${materials.digest}\n`);
+  const host = computeHostDigest(uiBloodDir, { hostInputs });
+  const parts = { bloodDigest: blood.digest, materialsDigest: materials.digest, hostDigest: host.digest };
   return {
-    digest: hash.digest('hex'),
-    bloodDigest: blood.digest,
-    materialsDigest: materials.digest,
-    fileCount: blood.fileCount + (materials.present ? 1 : 0),
+    digest: combineSourceDigests(parts),
+    ...parts,
+    fileCount: blood.fileCount + (materials.present ? 1 : 0) + host.fileCount,
   };
 }
 
@@ -859,12 +930,43 @@ export function tailTextLines(filePath, limit = 200) {
     if (err?.code === 'ENOENT') return { exists: false, lines: [] };
     throw err;
   }
+  return { exists: true, ...lastLines(text, limit) };
+}
+
+function lastLines(text, limit) {
   const all = text.split(/\r?\n/);
   if (all.length > 0 && all[all.length - 1] === '') all.pop();
   const lines = Number.isInteger(limit) && limit >= 0 && all.length > limit
     ? (limit === 0 ? [] : all.slice(-limit))
     : all;
-  return { exists: true, totalLines: all.length, lines };
+  return { totalLines: all.length, lines };
+}
+
+/**
+ * The last lines of a log that a session file names. The path is that file's word, so only a regular file
+ * inside the session's run folder is read, and a symbolic link is refused wherever it points.
+ */
+export function tailRunLog(logPath, runDir, limit = 200) {
+  if (!logPath) return { ok: true, exists: false, totalLines: 0, lines: [] };
+  const refuse = (error) => ({ ok: false, code: 'unsafe_path', error, exists: false, totalLines: 0, lines: [] });
+  if (typeof logPath !== 'string' || !path.isAbsolute(logPath)) return refuse('log path must be an absolute path');
+  if (!runDir || !isPathStrictlyWithin(logPath, runDir)) {
+    return refuse(`log file ${logPath} is outside run_dir ${runDir}`);
+  }
+  let fd = -1;
+  try {
+    fd = fs.openSync(logPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return { ok: true, exists: false, totalLines: 0, lines: [] };
+    if (err?.code === 'ELOOP') return refuse(`refusing symlink log file: ${logPath}`);
+    return { ...refuse(`failed to open ${logPath}: ${err.message}`), code: 'open_failed' };
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) return refuse(`log file is not a regular file: ${logPath}`);
+    return { ok: true, exists: true, ...lastLines(fs.readFileSync(fd, 'utf8'), limit) };
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+  }
 }
 
 // MARK: macOS .ips crash matcher & crash-<n>.json writer
@@ -1005,8 +1107,11 @@ export async function startCtlServer({ sockPath, sessionId, onCommand }) {
     if (err?.code !== 'ENOENT') throw err;
   }
 
+  const connections = new Set();
   const server = net.createServer((socket) => {
+    connections.add(socket);
     socket.on('error', () => {});
+    socket.on('close', () => connections.delete(socket));
     const chunks = [];
     let totalBytes = 0;
     let handled = false;
@@ -1083,8 +1188,11 @@ export async function startCtlServer({ sockPath, sessionId, onCommand }) {
   return {
     server,
     sockPath,
+    // `server.close` waits for every open connection, and a client that says nothing never ends its own.
     close: async () => {
-      await new Promise((resolve) => server.close(() => resolve()));
+      const closed = new Promise((resolve) => server.close(() => resolve()));
+      for (const socket of connections) socket.destroy();
+      await closed;
       try { fs.rmSync(sockPath, { force: true }); } catch {}
     },
   };
@@ -1184,6 +1292,10 @@ export async function checkSessionAlive(session, { timeoutMs = 1000 } = {}) {
     if (reply && reply.ok === true && reply.id === session.id) {
       return { alive: true, reason: 'ctl_sock_ok', orchestrator_pid: reply.pid ?? session.orchestrator?.pid ?? null };
     }
+    // `ctl.sock` opens only after the first builds: until then the orchestrator is the only sign of life.
+    if (session.phase === 'starting' && pidAlive(session.orchestrator?.pid)) {
+      return { alive: false, starting: true, reason: 'starting', error: 'session is still starting (ctl.sock not open yet)' };
+    }
     return {
       alive: false,
       reason: reply?.code || 'ctl_sock_unreachable',
@@ -1201,17 +1313,34 @@ export async function checkSessionAlive(session, { timeoutMs = 1000 } = {}) {
   return { alive: true, reason: 'app_pid_alive' };
 }
 
-export async function discoverWorktreeSessions(repoRoot, { excludeCheckout = repoRoot, timeoutMs = 500 } = {}) {
+function listWorktrees(repoRoot) {
   const res = spawnSync('git', ['-C', repoRoot, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
   if (res.status !== 0) return [];
-  const excluded = realpathNearest(excludeCheckout);
-  const worktrees = [];
-  for (const line of res.stdout.split(/\r?\n/)) {
-    if (line.startsWith('worktree ')) {
-      const wt = line.slice('worktree '.length).trim();
-      if (wt && realpathNearest(wt) !== excluded) worktrees.push(wt);
+  return res.stdout.split(/\r?\n/)
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => line.slice('worktree '.length).trim())
+    .filter(Boolean);
+}
+
+/** The live sessions, of any worktree and either kind, whose data folder is `dataDir`. */
+export async function findLiveSessionsOnDataDir(repoRoot, dataDir, { excludeId = '', timeoutMs = 500 } = {}) {
+  const wanted = realpathNearest(dataDir);
+  const live = [];
+  for (const wt of new Set([repoRoot, ...listWorktrees(repoRoot)])) {
+    for (const name of ['session.json', 'session-traced.json']) {
+      const read = readSessionHardened(path.join(wt, 'ui-blood', '.blood-dev', name), { expectedCheckout: wt });
+      if (!read.ok || read.session.id === excludeId || !read.session.data_dir) continue;
+      if (realpathNearest(read.session.data_dir) !== wanted) continue;
+      const check = await checkSessionAlive(read.session, { timeoutMs });
+      if (check.alive || check.starting) live.push({ checkout: wt, id: read.session.id, kind: read.session.kind });
     }
   }
+  return live;
+}
+
+export async function discoverWorktreeSessions(repoRoot, { excludeCheckout = repoRoot, timeoutMs = 500 } = {}) {
+  const excluded = realpathNearest(excludeCheckout);
+  const worktrees = listWorktrees(repoRoot).filter((wt) => realpathNearest(wt) !== excluded);
 
   const live = [];
   for (const wt of worktrees) {
@@ -1264,7 +1393,7 @@ function parseQueryReplyPayload(rest, { allowedDirs = [] } = {}) {
   return { ok: true, data: { raw: trimmed } };
 }
 
-function defaultCaptureSample(pid, outPath, timeoutMs = 2500) {
+function defaultCaptureSample(pid, outPath, timeoutMs = SAMPLE_BUDGET_MS) {
   return new Promise((resolve) => {
     const child = spawn('/usr/bin/sample', [String(pid), '1', '-file', outPath], { stdio: 'ignore' });
     let done = false;
@@ -1284,11 +1413,44 @@ function defaultCaptureSample(pid, outPath, timeoutMs = 2500) {
   });
 }
 
+/** Runs its tasks one at a time, in the order they came. A task that fails leaves the lane free. */
+export function createSerialLane() {
+  let tail = Promise.resolve();
+  let pending = 0;
+  return {
+    get busy() { return pending > 0; },
+    run(task) {
+      pending += 1;
+      const done = tail.then(async () => {
+        try { return await task(); } finally { pending -= 1; }
+      });
+      tail = done.then(() => {}, () => {});
+      return done;
+    },
+    idle: () => tail,
+  };
+}
+
+const DEADLINE_PASSED = Symbol('deadline passed');
+
+function withDeadline(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(DEADLINE_PASSED), Math.max(0, ms));
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (err) => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
+
 /**
  * Coordinates the dedicated `hot.sock` channel (for the app alone), the separate `ctl.sock`
  * channel (for agents / `dev-ctl`), request-ID matched `dump` & `query` (`lint`/`a11y`/`metrics`),
  * SIGUSR1 wedged-loop detection (`loop: "blocked"` vs `"wedged"`), and source-hash-verified
  * `reload` awaiting `[ravine-hot] frame_ready gen=N`.
+ *
+ * What the app shows is not kept here: `getLoaded` answers with its generation and the digest of the
+ * sources it was built from (`createReloadPipeline`), null while no frame of it has been seen.
  */
 export function createHotControlPlane(opts) {
   const {
@@ -1300,12 +1462,16 @@ export function createHotControlPlane(opts) {
     eventsFile = path.join(runDir, 'trace.events.jsonl'),
     getSourceDigest,
     getAppState,
+    getLoaded,
+    isPipelineBusy = () => false,
     buildAndReload,
     onRestart = async () => ({ ok: false, error: 'restart not implemented' }),
     onGetStatus = () => ({}),
+    onReloadStarted = () => {},
     onSwapConfirmed = () => {},
     onSwapFailed = () => {},
     onFrameReady = () => {},
+    onAppClosed = () => {},
     onMaterialsConfirmed = () => {},
     onMaterialsFailed = () => {},
     sendSigusr1 = (pid) => process.kill(pid, 'SIGUSR1'),
@@ -1319,19 +1485,20 @@ export function createHotControlPlane(opts) {
 
   let hotServer = null;
   let hotClient = null;
+  const hotConnections = new Set();
   let ctlHandle = null;
   let queuedHotLines = [];
 
-  let activeGen = 1;
-  let frameReadyGen = 0;
-  let loadedDigest = null;
+  let frameReadyGen = 0; // 0 while no generation of the running app has drawn a frame
   let lastReloadAtMs = null;
+  let lastReloadStartedAtMs = null;
   let sampleCounter = 0;
 
-  let inFlightReload = null; // { promise }
+  let inFlightReload = null; // { promise, force }
   const dumpWaiters = new Map(); // reqId -> { resolve, timer }
   const queryWaiters = new Map(); // reqId -> { resolve, timer }
   const frameWaiters = []; // { minGen, resolve, timer }
+  const materialsWaiters = new Set(); // (result) => void
   let pendingSwapMeta = null; // { gen, sentAt }
   let pendingMaterialsMeta = null; // { gen, sentAt }
 
@@ -1351,13 +1518,49 @@ export function createHotControlPlane(opts) {
     return false;
   }
 
-  function setLoadedState({ gen, digest, frameReady = false }) {
-    if (Number.isInteger(gen) && gen > 0) activeGen = gen;
-    if (digest) loadedDigest = digest;
-    if (frameReady && Number.isInteger(gen)) {
-      frameReadyGen = Math.max(frameReadyGen, gen);
-      lastReloadAtMs = Date.now();
-    }
+  // Taken before the new code runs, so that what it records from its first line on is after this time.
+  function markReloadStarted() {
+    lastReloadStartedAtMs = Date.now();
+    onReloadStarted({ atMs: lastReloadStartedAtMs });
+  }
+
+  function sendSwap({ gen, path: dylibPath }) {
+    markReloadStarted();
+    pendingSwapMeta = { gen, sentAt: performance.now() };
+    return sendHotOrQueue(`reload ${dylibPath}`);
+  }
+
+  function sendMaterials({ path: metallibPath }) {
+    markReloadStarted();
+    pendingMaterialsMeta = { sentAt: performance.now() };
+    return sendHotOrQueue(`materials ${metallibPath}`);
+  }
+
+  function beginLaunch() {
+    markReloadStarted();
+    queuedHotLines = [];
+    pendingSwapMeta = null;
+    pendingMaterialsMeta = null;
+    frameReadyGen = 0;
+  }
+
+  function waitForMaterials(timeoutMs) {
+    return new Promise((resolve) => {
+      const settle = (result) => {
+        clearTimeout(timer);
+        materialsWaiters.delete(settle);
+        resolve(result);
+      };
+      const timer = setTimeout(() => {
+        settle({ ok: false, timeout: true, error: 'timed out waiting for materials_confirmed' });
+      }, Math.max(100, timeoutMs));
+      timer.unref();
+      materialsWaiters.add(settle);
+    });
+  }
+
+  function resolveMaterialsWaiters(result) {
+    for (const settle of [...materialsWaiters]) settle(result);
   }
 
   function waitForFrameReady(targetGen, timeoutMs = frameReadyTimeoutMs) {
@@ -1392,7 +1595,9 @@ export function createHotControlPlane(opts) {
     }
   }
 
-  function notifyAppClosed({ code, signal, crashFile = null, generation = activeGen }) {
+  function notifyAppClosed({ code, signal, crashFile = null, generation = getLoaded().gen }) {
+    frameReadyGen = 0;
+    onAppClosed({ code, signal });
     for (const [reqId, w] of dumpWaiters.entries()) {
       dumpWaiters.delete(reqId);
       clearTimeout(w.timer);
@@ -1411,6 +1616,7 @@ export function createHotControlPlane(opts) {
       exit: { code, signal },
       crash_file: crashFile,
     });
+    resolveMaterialsWaiters({ ok: false, error: 'app_exited', app: 'crashed', exit: { code, signal }, crash_file: crashFile });
     pendingSwapMeta = null;
     pendingMaterialsMeta = null;
   }
@@ -1422,7 +1628,6 @@ export function createHotControlPlane(opts) {
     if (frameMatch) {
       const g = Number.parseInt(frameMatch[1], 10);
       frameReadyGen = Math.max(frameReadyGen, g);
-      activeGen = Math.max(activeGen, g);
       lastReloadAtMs = Date.now();
       const elapsedMs = pendingSwapMeta && pendingSwapMeta.gen === g
         ? Math.round(performance.now() - pendingSwapMeta.sentAt)
@@ -1456,13 +1661,16 @@ export function createHotControlPlane(opts) {
         ? Math.round(performance.now() - pendingMaterialsMeta.sentAt)
         : null;
       pendingMaterialsMeta = null;
-      onMaterialsConfirmed({ elapsedMs, line });
+      onMaterialsConfirmed({ elapsedMs, line, path: line.match(/\bpath=(.+)$/)?.[1].trim() ?? null });
+      resolveMaterialsWaiters({ ok: true, elapsed_ms: elapsedMs });
       return true;
     }
 
     if (line.startsWith('[ravine-hot] materials_failed')) {
       pendingMaterialsMeta = null;
-      onMaterialsFailed({ detail: line.slice('[ravine-hot] '.length), line });
+      const detail = line.slice('[ravine-hot] '.length);
+      onMaterialsFailed({ detail, line });
+      resolveMaterialsWaiters({ ok: false, error: 'materials_failed', detail });
       return true;
     }
 
@@ -1522,15 +1730,8 @@ export function createHotControlPlane(opts) {
     return false;
   }
 
-  function markSwapSent(gen) {
-    pendingSwapMeta = { gen, sentAt: performance.now() };
-  }
-
-  function markMaterialsSent(gen) {
-    pendingMaterialsMeta = { gen, sentAt: performance.now() };
-  }
-
-  async function requestDump({ timeoutMs = 3000 } = {}) {
+  // The default leaves `sample` its own budget once `hot.sock` and SIGUSR1 have both had theirs.
+  async function requestDump({ timeoutMs = DUMP_TIMEOUT_MS } = {}) {
     const startedAt = Date.now();
     const app = getAppState();
     if (!app?.alive || !app?.pid) {
@@ -1653,7 +1854,7 @@ export function createHotControlPlane(opts) {
     if (sampleBudget >= 100 && getAppState()?.alive) {
       sampleCounter += 1;
       const outPath = path.join(runDir, `sample-${sampleCounter}.txt`);
-      const sampleRes = await captureSample(appNow.pid, outPath, Math.min(2000, sampleBudget));
+      const sampleRes = await captureSample(appNow.pid, outPath, Math.min(SAMPLE_BUDGET_MS, sampleBudget));
       if (sampleRes?.ok && sampleRes.path) sampleFile = sampleRes.path;
     }
 
@@ -1717,77 +1918,73 @@ export function createHotControlPlane(opts) {
     return waitReply;
   }
 
-  async function runSingleBuildPass({ force = false, timeoutMs = 60_000 } = {}) {
+  // A pass that says it is done is held to what the app has shown: its generation on screen, and the
+  // sources it built from loaded.
+  async function runSingleBuildPass({ force }) {
     const startDigest = getSourceDigest();
-    const res = await buildAndReload({
-      force,
-      targetDigest: startDigest,
-      timeoutMs,
-      waitForFrameReady,
-      markSwapSent,
-      markMaterialsSent,
-      sendHot,
-      sendHotOrQueue,
-    });
-    if (res && res.ok) {
-      loadedDigest = res.digest ?? startDigest;
-      if (Number.isInteger(res.gen)) activeGen = Math.max(activeGen, res.gen);
+    let res;
+    try {
+      res = await buildAndReload({ force });
+    } catch (err) {
+      res = { ok: false, error: 'reload_error', detail: err?.message || String(err) };
     }
-    return { ...res, builtDigest: res?.digest ?? startDigest };
+    const builtDigest = res?.digest ?? startDigest;
+    if (res?.ok) {
+      const loaded = getLoaded();
+      if (loaded.digest !== builtDigest || frameReadyGen === 0 || frameReadyGen < (res.gen ?? loaded.gen)) {
+        return { ...res, ok: false, error: 'frame_not_ready', frame_ready_gen: frameReadyGen, builtDigest };
+      }
+    }
+    return { ok: false, error: 'reload_failed', ...res, builtDigest };
   }
 
+  function isConverged() {
+    const loaded = getLoaded();
+    return Boolean(getAppState()?.alive && loaded.digest && loaded.digest === getSourceDigest()
+      && frameReadyGen > 0 && frameReadyGen >= loaded.gen);
+  }
+
+  /**
+   * Answers once the app shows what is on disk, or says why it does not. A pass belongs to the session and
+   * not to the caller: one that arrives meanwhile joins it, and a caller whose time is up leaves it running.
+   */
   async function requestReload({ force = false, timeoutMs = 60_000 } = {}) {
     const deadline = Date.now() + Math.max(500, timeoutMs);
-    const app = getAppState();
-    const initialDigest = getSourceDigest();
-
-    if (!force && !inFlightReload && app?.alive && loadedDigest && initialDigest === loadedDigest && frameReadyGen >= activeGen) {
-      return { ok: true, already: true, gen: activeGen, digest: loadedDigest };
+    if (!force && !inFlightReload && !isPipelineBusy() && isConverged()) {
+      const { gen, digest } = getLoaded();
+      return { ok: true, already: true, gen, digest };
     }
 
-    let forcedThisCycle = force;
-    let lastResult = null;
+    let mustForce = force;
     for (let pass = 0; pass < 8; pass += 1) {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
+      let res = DEADLINE_PASSED;
+      if (remaining > 0) {
+        if (!inFlightReload) {
+          const flight = { force: mustForce, promise: null };
+          inFlightReload = flight;
+          flight.promise = runSingleBuildPass({ force: mustForce }).finally(() => {
+            if (inFlightReload === flight) inFlightReload = null;
+          });
+        }
+        if (inFlightReload.force) mustForce = false;
+        res = await withDeadline(inFlightReload.promise, remaining);
+      }
+      if (res === DEADLINE_PASSED) {
         return { ok: false, timeout: true, code: 'timeout', error: 'reload timed out waiting for source convergence' };
       }
+      if (mustForce) continue;
 
-      if (inFlightReload) {
-        lastResult = await inFlightReload.promise;
-      } else {
-        const currentDigest = getSourceDigest();
-        const curApp = getAppState();
-        if (!forcedThisCycle && curApp?.alive && loadedDigest && currentDigest === loadedDigest && frameReadyGen >= activeGen) {
-          return lastResult
-            ? { ...lastResult, ok: true, digest: loadedDigest }
-            : { ok: true, already: true, gen: activeGen, digest: loadedDigest };
-        }
-        const passForce = forcedThisCycle;
-        forcedThisCycle = false;
-        const p = runSingleBuildPass({ force: passForce, timeoutMs: remaining });
-        inFlightReload = { promise: p };
-        try {
-          lastResult = await p;
-        } finally {
-          if (inFlightReload?.promise === p) inFlightReload = null;
-        }
+      // An edit that landed during the build is in the next pass, whether this one succeeded or not.
+      const isCurrent = getSourceDigest() === res.builtDigest;
+      if (!res.ok) {
+        if (!isCurrent) continue;
+        return res;
       }
-
-      if (!lastResult || !lastResult.ok) {
-        const postDigest = getSourceDigest();
-        if (lastResult?.builtDigest && postDigest && postDigest !== lastResult.builtDigest) {
-          continue;
-        }
-        return lastResult ?? { ok: false, error: 'reload_failed' };
-      }
-
-      // Check if an edit landed during the build!
-      const postDigest = getSourceDigest();
-      if (postDigest === loadedDigest && postDigest === lastResult.builtDigest) {
-        return { ...lastResult, ok: true, already: false, digest: loadedDigest };
-      }
-      // Sources changed while build was in flight -> loop and wait for build 2!
+      if (!isCurrent) continue;
+      if (isConverged()) return { ...res, already: Boolean(res.already) };
+      const app = getAppState();
+      return { ...res, ok: false, app: 'crashed', error: 'app_exited', crash_file: app?.lastCrashFile ?? null, exit: app?.lastExit ?? null };
     }
 
     return { ok: false, error: 'reload_exceeded_convergence_passes' };
@@ -1795,22 +1992,27 @@ export function createHotControlPlane(opts) {
 
   async function handleCtlCommand(req) {
     const args = req.args && typeof req.args === 'object' ? req.args : {};
-    const timeoutMs = Number.isInteger(req.timeout_ms) && req.timeout_ms > 0 ? req.timeout_ms : 3000;
+    const defaultMs = req.cmd === 'dump' ? DUMP_TIMEOUT_MS : 3000;
+    const timeoutMs = Number.isInteger(req.timeout_ms) && req.timeout_ms > 0 ? req.timeout_ms : defaultMs;
 
     switch (req.cmd) {
       case 'status': {
         const curDigest = getSourceDigest();
+        const loaded = getLoaded();
+        const iso = (ms) => (ms ? new Date(ms).toISOString() : null);
         return {
           ok: true,
-          gen: activeGen,
+          gen: loaded.gen,
           frame_ready_gen: frameReadyGen,
-          loaded_digest: loadedDigest,
+          loaded_digest: loaded.digest,
           current_digest: curDigest,
-          dirty: Boolean(loadedDigest && curDigest !== loadedDigest),
-          last_reload_at: lastReloadAtMs ? new Date(lastReloadAtMs).toISOString() : null,
+          dirty: curDigest !== loaded.digest,
+          last_reload_at: iso(lastReloadAtMs),
           last_reload_at_ms: lastReloadAtMs,
+          last_reload_started_at: iso(lastReloadStartedAtMs),
+          last_reload_started_at_ms: lastReloadStartedAtMs,
           hot_connected: Boolean(hotClient && !hotClient.destroyed),
-          build_in_flight: Boolean(inFlightReload),
+          build_in_flight: Boolean(inFlightReload) || isPipelineBusy(),
           ...onGetStatus(),
         };
       }
@@ -1829,10 +2031,11 @@ export function createHotControlPlane(opts) {
       case 'reload':
         return requestReload({ force: Boolean(args.force), timeoutMs: Math.max(timeoutMs, 1000) });
       case 'restart':
-        return onRestart({ target: args.target, timeoutMs, waitForFrameReady });
+        return onRestart({ target: args.target, timeoutMs });
       case 'bundle': {
         const statusData = await handleCtlCommand({ cmd: 'status', args: {}, timeout_ms: 1500 });
-        const dumpData = await requestDump({ timeoutMs: Math.min(2500, timeoutMs) });
+        const dumpMs = Math.max(1000, Math.min(DUMP_TIMEOUT_MS, timeoutMs - 2500));
+        const dumpData = await requestDump({ timeoutMs: dumpMs });
         const lintData = await requestQuery('lint', { timeoutMs: Math.min(2000, timeoutMs) });
         return createDiagnosticBundle({
           runDir,
@@ -1856,10 +2059,12 @@ export function createHotControlPlane(opts) {
     try { fs.rmSync(hotSockPath, { force: true }); } catch {}
 
     hotServer = net.createServer((socket) => {
+      hotConnections.add(socket);
       if (hotClient && !hotClient.destroyed) hotClient.destroy();
       hotClient = socket;
       socket.on('error', () => {});
       socket.on('close', () => {
+        hotConnections.delete(socket);
         if (hotClient === socket) hotClient = null;
       });
       if (queuedHotLines.length > 0) {
@@ -1884,12 +2089,13 @@ export function createHotControlPlane(opts) {
 
   async function close() {
     notifyAppClosed({ code: null, signal: 'SHUTDOWN' });
-    if (hotClient && !hotClient.destroyed) hotClient.destroy();
-    hotClient = null;
     if (hotServer) {
-      await new Promise((resolve) => hotServer.close(() => resolve()));
+      const closed = new Promise((resolve) => hotServer.close(() => resolve()));
+      for (const socket of hotConnections) socket.destroy();
+      await closed;
       hotServer = null;
     }
+    hotClient = null;
     try { fs.rmSync(hotSockPath, { force: true }); } catch {}
     if (ctlHandle) {
       await ctlHandle.close();
@@ -1901,32 +2107,494 @@ export function createHotControlPlane(opts) {
     start,
     close,
     sendHot,
-    sendHotOrQueue,
+    sendSwap,
+    sendMaterials,
+    beginLaunch,
     handleAppStderrLine,
     notifyAppClosed,
-    setLoadedState,
-    markSwapSent,
-    markMaterialsSent,
     waitForFrameReady,
+    waitForMaterials,
     requestDump,
     requestQuery,
     requestReload,
     getState: () => ({
-      activeGen,
       frameReadyGen,
-      loadedDigest,
       lastReloadAtMs,
+      lastReloadStartedAtMs,
       hotConnected: Boolean(hotClient && !hotClient.destroyed),
-      buildInFlight: Boolean(inFlightReload),
+      buildInFlight: Boolean(inFlightReload) || isPipelineBusy(),
     }),
-    clearQueuedHotLines: () => { queuedHotLines = []; },
-    resetForAppLaunch: () => {
-      queuedHotLines = [];
-      pendingSwapMeta = null;
-      pendingMaterialsMeta = null;
-      frameReadyGen = 0;
+  };
+}
+
+// MARK: Reload pipeline (materials -> native host -> UI dylib -> swap or launch)
+
+/**
+ * Brings the running app to the sources on disk, one step at a time in one lane: reloads and restarts of
+ * the app and of the host never overlap.
+ *
+ * It keeps two things apart. `dylib`, `materials` and `hostDigest` are what the last good builds left on
+ * disk. `loaded` is what the app runs: the host and the shaders it was launched with, and the UI only from
+ * its `frame_ready` on. Between a launch or a swap and that frame no UI counts as loaded, so a build that
+ * compiled and was never shown is built again by the next reload.
+ *
+ * `hot` is the control plane. The effects do the work: `readSources`, `isAppRunning`, `stopApp`,
+ * `launchApp`, `beforeLaunch`, `buildHost`, `buildDylib` and `compileMaterials`. A build effect may answer
+ * with the digest of the very sources it read (`bloodDigest`, `hostDigest`), when it reads them later
+ * than the pass did.
+ */
+export function createReloadPipeline({
+  hot,
+  initial,
+  readSources,
+  isAppRunning,
+  stopApp,
+  launchApp,
+  beforeLaunch = async () => {},
+  buildHost,
+  buildDylib,
+  compileMaterials,
+  isStopping = () => false,
+  frameReadyTimeoutMs = 15_000,
+  materialsTimeoutMs = 5000,
+}) {
+  const NOTHING = { gen: null, bloodDigest: null, materialsDigest: null, hostDigest: null };
+  const lane = createSerialLane();
+
+  let buildCount = initial.gen; // numbers every build, good or not
+  let dylib = { gen: initial.gen, path: initial.path, bloodDigest: initial.bloodDigest };
+  let materials = { path: initial.materialsPath, digest: initial.materialsDigest };
+  let hostDigest = initial.hostDigest;
+  let hostBuildFailed = false;
+
+  let loaded = NOTHING;
+  let awaited = null; // { gen, bloodDigest } of the generation whose first frame is to come
+  let fallback = null; // what the app returns to when the swap under way fails: { loaded, dylib }
+
+  const stopping = () => ({ ok: false, error: 'session_stopping' });
+
+  function noteFrameReady(gen) {
+    if (awaited?.gen !== gen) return;
+    loaded = { ...loaded, bloodDigest: awaited.bloodDigest };
+    awaited = null;
+    fallback = null;
+  }
+
+  // The app runs the generation from before the swap again, and its dylib is the last one known to load.
+  function noteSwapFailed() {
+    if (!fallback) return;
+    ({ loaded, dylib } = fallback);
+    awaited = null;
+    fallback = null;
+  }
+
+  function noteMaterialsConfirmed(metallibPath) {
+    if (metallibPath && path.basename(metallibPath) !== path.basename(materials.path)) return;
+    if (loaded.gen !== null) loaded = { ...loaded, materialsDigest: materials.digest };
+  }
+
+  function noteAppClosed() {
+    loaded = NOTHING;
+    awaited = null;
+    fallback = null;
+  }
+
+  /** Shows the last good dylib in a new process of the last good host. */
+  async function launchBuilt() {
+    await beforeLaunch();
+    if (isStopping()) return stopping();
+    hot.beginLaunch();
+    const { gen, path: dylibPath, bloodDigest } = dylib;
+    loaded = { gen, bloodDigest: null, materialsDigest: materials.digest, hostDigest };
+    awaited = { gen, bloodDigest };
+    fallback = null;
+    if (!launchApp({ gen, path: dylibPath })) {
+      noteAppClosed();
+      return { ok: false, error: 'app_launch_failed', gen };
+    }
+    return { ...await hot.waitForFrameReady(gen, frameReadyTimeoutMs), gen };
+  }
+
+  /** Shows the dylib just built in the running app. */
+  async function swapTo(next) {
+    fallback = { loaded, dylib };
+    awaited = { gen: next.gen, bloodDigest: next.bloodDigest };
+    loaded = { ...loaded, gen: next.gen, bloodDigest: null };
+    dylib = next;
+    hot.sendSwap(next);
+    return { ...await hot.waitForFrameReady(next.gen, frameReadyTimeoutMs), gen: next.gen };
+  }
+
+  async function rebuildHost() {
+    const source = readSources().hostDigest;
+    await stopApp({ checkpoint: true });
+    if (isStopping()) return stopping();
+    let res;
+    try {
+      res = await buildHost({ materialsPath: materials.path });
+    } catch (err) {
+      res = { ok: false, detail: err?.message || String(err), diagnostics: [] };
+    }
+    hostBuildFailed = !res.ok;
+    if (!res.ok) return { ...res, error: 'host_build_failed' };
+    hostDigest = res.hostDigest ?? source;
+    return res;
+  }
+
+  async function converge({ force, hasWaited }) {
+    const want = readSources();
+    const wanted = () => combineSourceDigests(want);
+    const needHost = hostBuildFailed || want.hostDigest !== hostDigest;
+    let hostMs = null;
+
+    if (want.materialsDigest !== materials.digest) {
+      const res = await compileMaterials({ skipBundle: needHost });
+      if (!res.ok) return { ...res, error: 'materials_compile_failed', digest: wanted() };
+      materials = { path: res.path, digest: want.materialsDigest };
+    }
+    if (isStopping()) return stopping();
+
+    if (needHost) {
+      const res = await rebuildHost();
+      if (!res.ok) return { ...res, digest: wanted() };
+      want.hostDigest = hostDigest;
+      hostMs = res.ms ?? null;
+    }
+
+    const isRunning = isAppRunning();
+    let materialsRes = { ok: true };
+    let sentMaterials = false;
+    if (isRunning && want.materialsDigest !== loaded.materialsDigest) {
+      sentMaterials = true;
+      hot.sendMaterials(materials);
+      materialsRes = await hot.waitForMaterials(materialsTimeoutMs);
+    }
+
+    // The app is compared with what it shows, not with what is built: the host refuses a path that failed
+    // to load before, so a dylib that was built and never shown is built again under a new number.
+    const shownBlood = isRunning ? loaded.bloodDigest : dylib.bloodDigest;
+    let built = null;
+    if (force || want.bloodDigest !== shownBlood || !fs.existsSync(dylib.path)) {
+      if (isStopping()) return stopping();
+      buildCount += 1;
+      const gen = buildCount;
+      built = await buildDylib({ gen });
+      if (!built.ok) return { error: 'compile_failed', ...built, gen, digest: wanted() };
+      want.bloodDigest = built.bloodDigest ?? want.bloodDigest;
+    }
+    if (isStopping()) return stopping();
+
+    const next = built && { gen: buildCount, path: built.path, bloodDigest: want.bloodDigest };
+    const timings = { build_ms: built?.ms ?? null, host_ms: hostMs };
+    let isUnchanged = false;
+    let shown;
+    if (!isAppRunning()) {
+      if (next) dylib = next;
+      shown = await launchBuilt();
+    } else if (next) {
+      shown = await swapTo(next);
+    } else {
+      isUnchanged = true;
+      shown = { ok: true, gen: loaded.gen };
+    }
+    if (!shown.ok) return { ...shown, ...timings, digest: wanted() };
+    if (!materialsRes.ok && loaded.materialsDigest !== want.materialsDigest) {
+      return { ...materialsRes, gen: shown.gen, ...timings, digest: wanted() };
+    }
+    return {
+      ok: true,
+      gen: shown.gen,
+      digest: wanted(),
+      ...timings,
+      elapsed_ms: shown.elapsed_ms ?? materialsRes.elapsed_ms ?? null,
+      materials_reloaded: sentMaterials,
+      host_rebuilt: needHost,
+      // A pass that found its work done by the one it waited for did not find it done already.
+      already: isUnchanged && !sentMaterials && !hasWaited,
+    };
+  }
+
+  function reload({ force = false } = {}) {
+    const hasWaited = lane.busy;
+    return lane.run(() => (isStopping() ? stopping() : converge({ force, hasWaited })));
+  }
+
+  /**
+   * Restarts the app, or rebuilds the host and then restarts the app, on the last dylib that was built:
+   * sources that do not compile keep nobody from a restart. A restart whose caller has given up by the
+   * time its turn comes is not done.
+   */
+  function restart({ target, timeoutMs = 30_000 }) {
+    const deadline = Date.now() + timeoutMs;
+    const late = { ok: false, target, timeout: true, code: 'timeout', error: `restart ${target} timed out` };
+    const task = lane.run(async () => {
+      if (isStopping()) return { ...stopping(), target };
+      if (Date.now() >= deadline) return late;
+      let host = null;
+      if (target === 'host') {
+        host = await rebuildHost();
+        if (!host.ok) return { ...host, target };
+      } else {
+        await stopApp({ checkpoint: true });
+      }
+      const shown = await launchBuilt();
+      return { ...shown, target, ...(host ? { ms: host.ms ?? null } : {}) };
+    });
+    return withDeadline(task, timeoutMs).then((res) => (res === DEADLINE_PASSED ? late : res));
+  }
+
+  return {
+    reload,
+    restart,
+    noteFrameReady,
+    noteSwapFailed,
+    noteMaterialsConfirmed,
+    noteAppClosed,
+    isBusy: () => lane.busy,
+    getLoaded: () => ({ gen: loaded.gen, digest: combineSourceDigests(loaded) }),
+    getState: () => ({
+      buildCount,
+      latestDylibGen: dylib.gen,
+      latestDylib: dylib.path,
+      hostBuildFailed,
+      loaded: { ...loaded },
+    }),
+  };
+}
+
+// MARK: Engine supervisor, VM shutdown, & stale engine recovery
+
+/**
+ * Holds the session's one engine. Starts and restarts take turns, and an engine is `current` only once
+ * `start` says it is ready: until then, and after it exits, there is none. `start` is given `isCancelled`
+ * and must leave no process behind when it throws.
+ */
+export function createEngineSupervisor({ start, stop }) {
+  const lane = createSerialLane();
+  let current = null;
+  let isStarting = false;
+  let hasRun = false;
+  let isClosing = false;
+  let lastExit = null;
+
+  async function boot() {
+    if (isClosing) throw new Error('session is stopping');
+    isStarting = true;
+    try {
+      const engine = await start({ isCancelled: () => isClosing });
+      current = engine;
+      hasRun = true;
+      return engine;
+    } finally {
+      isStarting = false;
+    }
+  }
+
+  return {
+    get current() { return current; },
+    get lastExit() { return lastExit; },
+    /** Whether an engine was ready once: VMs may be running even with no engine now. */
+    get hasRun() { return hasRun; },
+    state: () => {
+      if (current) return 'running';
+      if (isStarting) return 'starting';
+      return hasRun ? 'dead' : 'stopped';
+    },
+    start: () => lane.run(boot),
+    restart: ({ prepare = async () => {} } = {}) => lane.run(async () => {
+      if (isClosing) throw new Error('session is stopping');
+      await prepare();
+      const old = current;
+      if (old) {
+        await stop(old);
+        if (current === old) current = null;
+      }
+      return boot();
+    }),
+    /** Records that `engine` ended by itself. Answers whether it was the current one. */
+    noteExit(engine, exit) {
+      if (current !== engine) return false;
+      current = null;
+      lastExit = exit;
+      return true;
+    },
+    /** Lets no engine start any more, waits for a start or restart under way, and hands over what runs. */
+    close: async () => {
+      isClosing = true;
+      await lane.idle();
+      const engine = current;
+      current = null;
+      return engine;
     },
   };
+}
+
+/** The name of the error a failed `ravine --json` command printed, or ''. */
+export function cliErrorCode(res) {
+  for (const line of `${res?.stdout ?? ''}\n${res?.stderr ?? ''}`.split('\n')) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const code = JSON.parse(line).error;
+      if (typeof code === 'string') return code;
+    } catch {}
+  }
+  return '';
+}
+
+function cliFailure(res) {
+  return cliErrorCode(res) || (res?.stderr || res?.stdout || res?.error || `exit ${res?.status ?? 'unknown'}`).trim();
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Stops every computer of this Mac that runs, or may, and waits until the engine says each is `stopped`:
+ * `computers stop` answers when the stop starts, and a computer has 30 s to shut down.
+ *
+ * `runCli(args, timeoutMs)` runs `ravine` on the data folder and answers `{ ok, stdout, stderr }`.
+ * Answers `{ ok, stopped, failed }`, where `failed` holds `{ name, reason }` for each computer that may
+ * still run, and `ok` is false when there is one or when the computers could not be listed.
+ */
+export async function stopComputersAndConfirm({
+  runCli,
+  log = () => {},
+  warn = () => {},
+  isEngineAlive = () => true,
+  timeoutMs = VM_STOP_TIMEOUT_MS,
+  pollMs = VM_STOP_POLL_MS,
+}) {
+  const list = async () => {
+    const res = await runCli(['--json', 'computers', 'list'], 5000);
+    if (!res.ok) return { ok: false, reason: cliFailure(res) };
+    const rows = [];
+    for (const line of res.stdout.split(/\r?\n/)) {
+      try {
+        const row = JSON.parse(line);
+        if (row && (!row.host || row.host === 'local')) rows.push(row);
+      } catch {}
+    }
+    return { ok: true, rows };
+  };
+  const stateOf = (row) => String(row.state ?? '').toLowerCase();
+
+  let listed = await list();
+  if (!listed.ok) {
+    warn(`could not list the dev computers (${listed.reason}): VMs may still be running under ravine-helper`);
+    return { ok: false, listed: false, stopped: [], failed: [] };
+  }
+
+  // These states have no helper, so no VM.
+  const waiting = new Map(listed.rows
+    .filter((row) => !['stopped', 'setting_up', 'dropping'].includes(stateOf(row)))
+    .map((row) => [row.id, { id: row.id, name: row.name ?? String(row.id), asked: false, state: stateOf(row), reason: '' }]));
+  const stopped = [];
+  const failed = [];
+  if (waiting.size === 0) return { ok: true, listed: true, stopped, failed };
+
+  log(`stopping ${waiting.size} running dev computer(s), up to ${Math.round(timeoutMs / 1000)}s...`);
+  const giveUp = (vm, reason) => {
+    waiting.delete(vm.id);
+    failed.push({ name: vm.name, reason });
+    warn(`computer ${vm.name} was not stopped: ${reason}`);
+  };
+
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    for (const vm of listed.ok ? [...waiting.values()] : []) {
+      const row = listed.rows.find((r) => r.id === vm.id);
+      if (row) vm.state = stateOf(row);
+      if (!row || vm.state === 'stopped') {
+        waiting.delete(vm.id);
+        stopped.push(vm.name);
+        log(`stopped computer ${vm.name}`);
+      } else if (vm.state === 'stopping') {
+        vm.asked = true;
+      } else if (vm.asked && row.op == null) {
+        giveUp(vm, `the engine shows it ${vm.state} again after the stop`);
+      } else if (!vm.asked) {
+        const res = await runCli(['--json', 'computers', 'stop', String(vm.id)], 15_000);
+        vm.asked = res.ok;
+        vm.reason = res.ok ? '' : cliFailure(res);
+      }
+    }
+    if (waiting.size === 0) break;
+    const isAlive = isEngineAlive();
+    if (!isAlive || Date.now() >= deadline) {
+      const why = isAlive ? `after ${Math.round(timeoutMs / 1000)}s` : 'when ravine-engine exited';
+      for (const vm of [...waiting.values()]) {
+        giveUp(vm, `still ${vm.state} ${why}${vm.reason ? ` (last refusal: ${vm.reason})` : ''}`);
+      }
+      break;
+    }
+    await sleep(pollMs);
+    listed = await list();
+  }
+  return { ok: failed.length === 0, listed: true, stopped, failed };
+}
+
+/** The pids of the processes of `program` that work on `dataDir`, or null when `ps` does not answer. */
+export function findDataDirProcesses(program, dataDir, psOutput = null) {
+  let text = psOutput;
+  if (text === null) {
+    const res = spawnSync('ps', ['-axww', '-o', 'pid=,command='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+    if (res.status !== 0) return null;
+    text = res.stdout;
+  }
+  const dirs = [...new Set([path.resolve(dataDir), realpathNearest(dataDir)])];
+  const executable = new RegExp(`^(?:/.*/)?${program} `);
+  const pids = [];
+  for (const line of text.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const command = `${m[2]} `;
+    // A shell or an editor may name the program and the folder too: only the program's own process counts.
+    if (!executable.test(command.split(' -')[0].concat(' '))) continue;
+    if (dirs.some((dir) => command.includes(` --data ${dir} `) || command.includes(` ${dir}/`))) pids.push(Number(m[1]));
+  }
+  return pids;
+}
+
+function socketAnswers(sockPath, timeoutMs = 500) {
+  return new Promise((resolve) => {
+    const socket = net.createConnection(sockPath);
+    const finish = (answers) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(answers);
+    };
+    const timer = setTimeout(() => finish(true), timeoutMs);
+    socket.on('connect', () => finish(true));
+    socket.on('error', () => finish(false));
+  });
+}
+
+/**
+ * Stops the engine that a killed session left on a dev data folder, and waits until it let go of it. An
+ * engine whose computers run refuses a plain stop, so it is then told to leave them to their helpers,
+ * where the next engine takes them over.
+ */
+export async function stopStaleEngine({
+  runCli,
+  dataDir,
+  timeoutMs = 5000,
+  pollMs = 100,
+  findEngines = () => findDataDirProcesses('ravine-engine', dataDir),
+}) {
+  const deadline = Date.now() + timeoutMs;
+  let forced = false;
+  let res = await runCli(['--json', 'engine', 'stop'], timeoutMs);
+  if (!res.ok && ['computer_running', 'operation_under_way'].includes(cliErrorCode(res))) {
+    forced = true;
+    res = await runCli(['--json', 'engine', 'stop', '--force'], timeoutMs);
+  }
+  if (!res.ok) return { ok: false, forced, error: `it did not take the stop: ${cliFailure(res)}` };
+  for (;;) {
+    // The socket closes before the process ends and lets go of the folder's lock.
+    const isListening = await socketAnswers(path.join(dataDir, 'run', 'engine.sock'));
+    if (!isListening && !findEngines()?.length) return { ok: true, forced };
+    if (Date.now() >= deadline) return { ok: false, forced, error: `it still holds the folder after ${timeoutMs}ms` };
+    await sleep(pollMs);
+  }
 }
 
 // MARK: Diagnostic Bundle Writer
@@ -1983,12 +2651,12 @@ export function createDiagnosticBundle({
   fs.writeFileSync(traceTailPath, traceTail.map((e) => JSON.stringify(e)).join('\n') + (traceTail.length ? '\n' : ''), { mode: 0o600 });
   files.trace_tail = traceTailPath;
 
-  const appTail = tailTextLines(effAppLog, 200);
+  const appTail = tailRunLog(effAppLog, runDir, 200);
   const appTailPath = path.join(bundleDir, 'app-tail.log');
   fs.writeFileSync(appTailPath, appTail.lines.join('\n') + (appTail.lines.length ? '\n' : ''), { mode: 0o600 });
   files.app_tail = appTailPath;
 
-  const engineTail = tailTextLines(effEngineLog, 200);
+  const engineTail = tailRunLog(effEngineLog, runDir, 200);
   const engineTailPath = path.join(bundleDir, 'engine-tail.log');
   fs.writeFileSync(engineTailPath, engineTail.lines.join('\n') + (engineTail.lines.length ? '\n' : ''), { mode: 0o600 });
   files.engine_tail = engineTailPath;
@@ -2037,8 +2705,8 @@ export function createDiagnosticBundle({
     `- \`dump.json\``,
     `- \`lint.json\``,
     `- \`trace-tail.jsonl\` (${traceTail.length} events)`,
-    `- \`app-tail.log\` (${appTail.lines.length} lines)`,
-    `- \`engine-tail.log\` (${engineTail.lines.length} lines)`,
+    `- \`app-tail.log\` (${appTail.error ?? `${appTail.lines.length} lines`})`,
+    `- \`engine-tail.log\` (${engineTail.error ?? `${engineTail.lines.length} lines`})`,
     ...(files.build_last ? ['- `build-last.json`'] : []),
     ...crashFiles.map((c) => `- \`${path.basename(c)}\``),
     '',

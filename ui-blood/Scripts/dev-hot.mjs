@@ -7,13 +7,13 @@
 //   - `--keychain-file` (secrets persist in `<data>/secrets.vault`, never touching macOS Keychain;
 //     pass `--keychain-in-memory` for ephemeral secrets; neither is ever passed with `--live-data`)
 //   - `RAVINE_TRACE=full`
-//   - Clean VM stop on quit unless `--keep-vms` (or `--live-data`) is set
+//   - VMs stopped on quit, and confirmed stopped, unless `--keep-vms` (or `--live-data`) is set
 //
 // Publishes hardened `ui-blood/.blood-dev/session.json` (`0600`, kept with `phase:"ended"` on exit),
 // persists last 10 runs under `ui-blood/.blood-dev/runs/<id>/`, keeps `hot.sock` private to
 // `RavineBloodDev.app`, and serves `dev-ctl` commands on a separate `ctl.sock`.
 
-import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,13 +23,16 @@ import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_DEV_BUNDLE_ID,
   MAX_RETAINED_RUNS,
-  computeBloodSourceDigest,
-  computeMaterialsDigest,
   computeWatchedSourceDigest,
+  createEngineSupervisor,
   createHotControlPlane,
+  createReloadPipeline,
   createSessionRecord,
   devDataDirForCheckout,
   ensurePrivateDir,
+  fileContentDigest,
+  findDataDirProcesses,
+  findLiveSessionsOnDataDir,
   gitCommonParent,
   gitHeadSha,
   isSymlink,
@@ -40,6 +43,8 @@ import {
   realpathNearest,
   rewriteDiagnosticOutput,
   scriptSha256,
+  stopComputersAndConfirm,
+  stopStaleEngine,
   stripAnsi,
   validateDataDirLength,
   writeCrashReport,
@@ -188,12 +193,12 @@ Options:
   --trace <mode>             RAVINE_TRACE mode (default: full; e.g. debug, off, hot, input,focus)
   --keep-logs                (compat no-op: runs persist under ui-blood/.blood-dev/runs/ automatically)
   --no-daemon                Disable BLOOD_DAEMON=1 for incremental dylib builds
-  --clean                    Remove build caches and RavineBloodDev.app before starting (preserves runs/ & session.json)
+  --clean                    Remove build caches and RavineBloodDev.app before starting (preserves runs/ & session*.json)
   -h, --help                 Show this help
 
 Interactive hotkeys (when attached to a TTY):
   r       Force UI dylib rebuild & hot reload (or relaunch after crash)
-  R       Checkpoint state, rebuild --export-rt host, and relaunch
+  R       Checkpoint state, rebuild --export-rt host, and relaunch the last UI that compiled
   s       Request-ID matched state dump via hot.sock (with SIGUSR1 fallback probe)
   q       Clean shutdown (also Ctrl-C)
 `);
@@ -991,6 +996,12 @@ const bundleInputs = [
   path.join(ENGINE_DIR, 'entitlements', 'ravine-helper.plist'),
 ];
 
+const ENGINE_CLIENT_HEADER = path.join(ENGINE_DIR, 'include', 'ravine_client.h');
+
+// What a change of rebuilds the host, besides the native sources: what it links and what its bundle holds.
+const hostInputs = [...bundleInputs, path.join(UI_BLOOD, 'lib', 'libravine_client.a')];
+const readSources = () => computeWatchedSourceDigest(UI_BLOOD, { hostInputs });
+
 function computeHostFingerprint(manifest, vmAssets) {
   const hash = crypto.createHash('sha256');
   const addFile = (p, hashBody = true) => {
@@ -1373,22 +1384,20 @@ function runRavineCli(cliBin, dataDir, args, stdinText = null, timeoutMs = 15_00
   return res.stdout || '';
 }
 
-function tryRavineCli(cliBin, dataDir, args, timeoutMs = 15_000) {
+/** Runs `ravine` on `dataDir` without holding up the session, and answers how it went. */
+function ravineCli(cliBin, dataDir) {
   const env = { ...process.env };
   delete env.RAVINE_DATA;
-  const res = spawnSync(cliBin, ['--data', dataDir, ...args], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env,
-    timeout: timeoutMs,
+  return (args, timeoutMs = 15_000) => new Promise((resolve) => {
+    execFile(cliBin, ['--data', dataDir, ...args], {
+      env,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+    }, (err, stdout, stderr) => {
+      resolve({ ok: !err, status: err ? (err.code ?? null) : 0, stdout, stderr, error: err?.message ?? '' });
+    });
   });
-  return {
-    ok: !res.error && res.status === 0,
-    status: res.status,
-    stdout: res.stdout || '',
-    stderr: res.stderr || '',
-    error: res.error?.message || '',
-  };
 }
 
 async function seedMockEngine(engineObj, dataDir) {
@@ -1471,58 +1480,49 @@ async function seedMockEngine(engineObj, dataDir) {
   log('seed', 'seeded mock engine: api (running + waiting ask/link), web (running), api-fork (stopped fork), 2 secrets', ANSI.green);
 }
 
-async function stopRunningDevVms(dataDir, cliBin) {
-  if (!cliBin || !isExecutable(cliBin)) return;
-  const listed = tryRavineCli(cliBin, dataDir, ['--json', 'computers', 'list'], 5000);
-  if (!listed.ok) return;
-  const rows = listed.stdout
-    .trim()
-    .split(/\r?\n/)
-    .filter(Boolean)
-    .map((line) => {
-      try { return JSON.parse(line); } catch { return null; }
-    })
-    .filter(Boolean);
-
-  const active = rows.filter((c) => (!c.host || c.host === 'local')
-    && ['running', 'paused', 'starting', 'resuming'].includes(String(c.state || '').toLowerCase()));
-
-  if (active.length > 0) {
-    log('engine', `stopping ${active.length} running dev computer(s) cleanly before quit...`);
-    for (const c of active) {
-      const target = String(c.id ?? c.name);
-      const res = tryRavineCli(cliBin, dataDir, ['computers', 'stop', target], 15_000);
-      if (res.ok) {
-        log('engine', `stopped computer ${c.name || target}`);
-      } else {
-        logErr('engine', `failed stopping computer ${c.name || target}: ${(res.stderr || res.error).trim()}`);
-      }
-    }
-  }
-  // Ask the engine itself to stop cleanly now that computers are stopped.
-  tryRavineCli(cliBin, dataDir, ['engine', 'stop'], 5000);
+function isEngineAlive(engine) {
+  const { child } = engine;
+  return Boolean(child.pid && child.exitCode === null && child.signalCode === null);
 }
 
-async function stopEngine(engine, { stopVms = false, forceEngineStop = false } = {}) {
-  if (!engine) return;
-  const { child, isMock, logStream, dataDir, cliBin } = engine;
-  const alive = () => Boolean(child.pid && child.exitCode === null && child.signalCode === null);
+/** Stops the dev VMs and answers whether every one is known to be stopped. */
+async function stopDevVms(engine) {
+  const { dataDir, cliBin } = engine;
+  if (!cliBin || !isExecutable(cliBin)) {
+    logErr('engine', `the ravine CLI was not found: VMs of ${dataDir} may still be running under ravine-helper`);
+    return false;
+  }
+  const res = await stopComputersAndConfirm({
+    runCli: ravineCli(cliBin, dataDir),
+    log: (msg) => log('engine', msg),
+    warn: (msg) => logErr('engine', msg),
+    isEngineAlive: () => isEngineAlive(engine),
+  });
+  if (!res.ok) {
+    logErr('engine', `VMs may still be running under ravine-helper for ${dataDir}: start dev-hot.sh again on this folder and quit it to stop them`);
+  }
+  return res.ok;
+}
 
-  if (!isMock && alive()) {
-    if (stopVms) {
-      await stopRunningDevVms(dataDir, cliBin);
-    } else if (forceEngineStop && cliBin && isExecutable(cliBin)) {
-      tryRavineCli(cliBin, dataDir, ['engine', 'stop', '--force'], 5000);
+async function stopEngine(engine, { stopVms = false } = {}) {
+  const { child, isMock, logStream, dataDir, cliBin } = engine;
+  engine.isStopping = true;
+
+  if (!isMock && isEngineAlive(engine)) {
+    const isIdle = stopVms && await stopDevVms(engine);
+    if (cliBin && isExecutable(cliBin)) {
+      // An engine whose computers run stops only when told to leave them to their helpers.
+      await ravineCli(cliBin, dataDir)(['engine', 'stop', ...(isIdle ? [] : ['--force'])], 5000);
     }
     const cleanDeadline = Date.now() + 3000;
-    while (alive() && Date.now() < cleanDeadline) {
+    while (isEngineAlive(engine) && Date.now() < cleanDeadline) {
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
   }
 
   child.stdin?.end();
   const signal = (sig) => {
-    if (!child.pid || (!isMock && (child.exitCode !== null || child.signalCode !== null))) return false;
+    if (!child.pid || (!isMock && !isEngineAlive(engine))) return false;
     try {
       process.kill(isMock ? -child.pid : child.pid, sig);
       return true;
@@ -1539,24 +1539,53 @@ async function stopEngine(engine, { stopVms = false, forceEngineStop = false } =
   await new Promise((resolve) => logStream.end(resolve));
 }
 
-async function startEngine({
+class EngineAlreadyRunningError extends FatalError {}
+
+/**
+ * Starts the engine and answers it once it is ready. An engine that a killed session left on a dev data
+ * folder is stopped first, and the start tried once more. On the owner's data, and on a folder another
+ * live session works on, that engine is somebody's: the start fails instead.
+ */
+async function startEngine(config) {
+  try {
+    return await spawnEngine(config);
+  } catch (err) {
+    if (!(err instanceof EngineAlreadyRunningError)) throw err;
+    const { dataDir, liveData, localBins, sessionId } = config;
+    if (liveData) fail(`an engine already runs on ${dataDir}: quit it first, or pass --engine none to use it`);
+    const others = await findLiveSessionsOnDataDir(REPO, dataDir, { excludeId: sessionId });
+    if (others.length > 0) {
+      fail(`the ${others[0].kind} session ${others[0].id} in ${others[0].checkout} already uses ${dataDir}: quit it, or pass another --data`);
+    }
+    const cliBin = localBins?.cliBin || findEngineProgram('ravine');
+    if (!cliBin) fail(`an engine already runs on ${dataDir}, and the ravine CLI to stop it was not found`);
+    log('engine', `an earlier session left ravine-engine running on ${dataDir}; stopping it...`, ANSI.yellow);
+    const res = await stopStaleEngine({ runCli: ravineCli(cliBin, dataDir), dataDir });
+    if (!res.ok) {
+      const pids = findDataDirProcesses('ravine-engine', dataDir) ?? [];
+      fail(`could not stop the ravine-engine left on ${dataDir}${pids.length ? ` (pid ${pids.join(', ')})` : ''}: ${res.error}`);
+    }
+    log('engine', `stopped it${res.forced ? '; the computers it ran go on and the new engine takes them over' : ''}`);
+    return spawnEngine(config);
+  }
+}
+
+async function spawnEngine({
   kind,
   dataDir,
   liveData,
   keychainInMemory,
   runDir,
-  state,
   shouldSeed,
   localBins,
   vmAssets,
   onUnexpectedExit,
+  isCancelled = () => false,
 }) {
-  if (kind === 'none') return null;
-
   let exe = '';
   let readyMarker = '';
   const args = ['--data', dataDir];
-  let cliBin = localBins?.cliBin || findEngineProgram('ravine');
+  const cliBin = localBins?.cliBin || findEngineProgram('ravine');
 
   if (kind === 'mock') {
     exe = findEngineProgram('ravine-e2e-engine');
@@ -1598,7 +1627,9 @@ async function startEngine({
   delete env.RAVINE_DATA;
 
   const isMock = kind === 'mock';
-  const child = spawn(exe, args, { detached: isMock, stdio: [isMock ? 'pipe' : 'ignore', 'pipe', 'pipe'], env });
+  // A group of its own keeps the terminal's Ctrl-C and hang-up from the engine: it has to outlive them
+  // for the VMs to be stopped through it.
+  const child = spawn(exe, args, { detached: true, stdio: [isMock ? 'pipe' : 'ignore', 'pipe', 'pipe'], env });
   let spawnErr = null;
   child.on('error', (err) => { spawnErr = err; });
   if (child.stdin) child.stdin.on('error', () => {});
@@ -1620,6 +1651,7 @@ async function startEngine({
     child,
     kind: isMock ? 'mock' : 'vm',
     isMock,
+    isStopping: false,
     logStream,
     logPath,
     dataDir,
@@ -1628,13 +1660,7 @@ async function startEngine({
   };
 
   child.once('close', (code, signal) => {
-    if (!state.shuttingDown && !state.engineIntentionalStop && ready) {
-      state.engineDead = true;
-      state.engineLastExit = { code, signal, at: new Date().toISOString() };
-      if (state.engine === engineObj) state.engine = null;
-      logErr('engine', `${path.basename(exe)} exited unexpectedly (${signal ?? `status ${code}`}), see ${logPath} — session kept alive (run dev-ctl restart engine)`);
-      onUnexpectedExit({ code, signal });
-    }
+    if (ready && !engineObj.isStopping) onUnexpectedExit(engineObj, { code, signal });
     while (replyWaiters.length > 0) {
       const waiter = replyWaiters.shift();
       waiter.reject(new Error('ravine-e2e-engine exited before answering command'));
@@ -1664,10 +1690,6 @@ async function startEngine({
     }
   };
 
-  state.engine = engineObj;
-  state.engineDead = false;
-  state.engineIntentionalStop = false;
-
   let buf = '';
   const onStderrData = (d) => {
     logStream.write(d);
@@ -1694,26 +1716,37 @@ async function startEngine({
   child.stdout.on('data', onStdoutData);
   child.stderr.on('data', onStderrData);
 
-  const deadline = Date.now() + 10_000;
-  while (Date.now() < deadline) {
-    if (spawnErr) {
-      fail(`${path.basename(exe)} failed to spawn: ${spawnErr.message}`);
-    }
-    if (buf.includes(readyMarker)) {
-      ready = true;
-      buf = '';
-      log('engine', `${path.basename(exe)} ready (${isMock ? 'mock' : 'vm helper'}, pid ${child.pid})`, ANSI.green);
-      if (isMock && shouldSeed) {
-        await seedMockEngine(engineObj, dataDir);
+  try {
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      if (isCancelled()) fail('session is stopping');
+      if (spawnErr) {
+        fail(`${path.basename(exe)} failed to spawn: ${spawnErr.message}`);
       }
-      return engineObj;
+      if (buf.includes(readyMarker)) {
+        ready = true;
+        buf = '';
+        log('engine', `${path.basename(exe)} ready (${isMock ? 'mock' : 'vm helper'}, pid ${child.pid})`, ANSI.green);
+        if (isMock && shouldSeed) {
+          await seedMockEngine(engineObj, dataDir);
+        }
+        return engineObj;
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        // What it printed last may still be in the pipe.
+        await new Promise((r) => setTimeout(r, 80));
+        if (/\bengine_already_running\b/.test(buf)) {
+          throw new EngineAlreadyRunningError(`an engine already runs on ${dataDir}`);
+        }
+        fail(`${path.basename(exe)} exited (${child.exitCode ?? child.signalCode}) before ready; see ${logPath}\n${buf.slice(-1000)}`);
+      }
+      await new Promise((r) => setTimeout(r, 80));
     }
-    if (child.exitCode !== null || child.signalCode !== null) {
-      fail(`${path.basename(exe)} exited (${child.exitCode ?? child.signalCode}) before ready; see ${logPath}\n${buf.slice(-1000)}`);
-    }
-    await new Promise((r) => setTimeout(r, 80));
+    fail(`${path.basename(exe)} did not become ready within 10s; see ${logPath}`);
+  } catch (err) {
+    await stopEngine(engineObj);
+    throw err;
   }
-  fail(`${path.basename(exe)} did not become ready within 10s; see ${logPath}`);
 }
 
 async function stopBloodDaemon(bloodBin, dbDir, env, timeoutMs = 3000) {
@@ -1788,11 +1821,9 @@ async function main() {
     bloodBin: '',
     daemonEnv: null,
     appProc: null,
+    appClosed: Promise.resolve(), // settles once the last app's output is all read
     appLogStream: null,
-    engine: null,
-    engineDead: false,
-    engineLastExit: null,
-    engineIntentionalStop: false,
+    stopDevEngine: async () => {},
     intentionalStop: false,
     opts: null,
     lastBuild: null,
@@ -1835,50 +1866,26 @@ async function main() {
     if (clean && state.controlPlane) state.controlPlane.sendHot(`toast ${clean}`);
   }
 
-  async function stopAppGracefully(checkpointFirst = false) {
+  function isAppRunning() {
     const child = state.appProc;
-    if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    return Boolean(child?.pid && child.exitCode === null && child.signalCode === null);
+  }
+
+  async function stopAppGracefully(checkpointFirst = false) {
+    if (!isAppRunning()) return;
+    const child = state.appProc;
+    const { appClosed } = state;
     state.intentionalStop = true;
-
-    const closed = new Promise((resolve) => {
-      let settled = false;
-      const onDone = (info) => {
-        if (settled) return;
-        settled = true;
-        child.off('close', onClose);
-        child.off('error', onError);
-        resolve(info);
-      };
-      const onClose = (code, signal) => onDone({ code, signal });
-      const onError = (err) => onDone({ code: -1, signal: null, err });
-      child.once('close', onClose);
-      child.once('error', onError);
-    });
-
-    let waitCheckpoint = false;
-    if (checkpointFirst && state.controlPlane) {
-      waitCheckpoint = state.controlPlane.sendHot('checkpoint');
-    }
-
-    if (waitCheckpoint) {
-      const winner = await Promise.race([
-        closed,
-        new Promise((resolve) => setTimeout(() => resolve('timeout'), 4000)),
-      ]);
-      if (winner !== 'timeout' || child.exitCode !== null || child.signalCode !== null) return;
-    }
-
-    if (child.exitCode === null && child.signalCode === null) {
-      try { child.kill('SIGTERM'); } catch {}
-    }
-    const w2 = await Promise.race([
-      closed,
-      new Promise((resolve) => setTimeout(() => resolve('timeout'), 2000)),
+    const isClosedWithin = (ms) => Promise.race([
+      appClosed.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), ms)),
     ]);
-    if (w2 === 'timeout' && child.exitCode === null && child.signalCode === null) {
-      try { child.kill('SIGKILL'); } catch {}
-      await closed;
-    }
+
+    if (checkpointFirst && state.controlPlane?.sendHot('checkpoint') && await isClosedWithin(4000)) return;
+    try { child.kill('SIGTERM'); } catch {}
+    if (await isClosedWithin(2000)) return;
+    try { child.kill('SIGKILL'); } catch {}
+    await appClosed;
   }
 
   async function shutdown(code, cleanStateFile = false, signalName = null) {
@@ -1920,13 +1927,7 @@ async function main() {
       fs.rmSync(STATE_FILE, { force: true });
     }
 
-    if (state.engine) {
-      state.engineIntentionalStop = true;
-      const stopVms = state.engine.kind === 'vm' && !state.opts?.keepVms && !state.opts?.liveData;
-      const forceEngineStop = state.engine.kind === 'vm' && !stopVms;
-      await stopEngine(state.engine, { stopVms, forceEngineStop });
-      state.engine = null;
-    }
+    await state.stopDevEngine();
 
     // NEVER delete session.json on exit — mark ended with exit info for post-mortem inspection!
     if (state.sessionRecord) {
@@ -1969,11 +1970,10 @@ async function main() {
     state.lockAcquired = true;
 
     if (opts.clean) {
-      log('clean', 'clearing build caches and removing RavineBloodDev.app (preserving runs/ & session.json)...');
+      log('clean', 'clearing build caches and removing RavineBloodDev.app (preserving runs/ & session*.json)...');
+      const kept = new Set(['session.lock', 'runs', 'session.json', 'session-traced.json']);
       for (const name of fs.readdirSync(DEV_ROOT)) {
-        if (name === 'session.lock' || name.startsWith('session.lock.') || name === 'runs' || name === 'session.json') {
-          continue;
-        }
+        if (kept.has(name) || name.startsWith('session.lock.')) continue;
         fs.rmSync(path.join(DEV_ROOT, name), { recursive: true, force: true });
       }
       fs.rmSync(DEV_BUNDLE, { recursive: true, force: true });
@@ -2069,26 +2069,25 @@ async function main() {
     });
     writeSessionAtomic(SESSION_FILE, state.sessionRecord);
 
-    // Attach watchers BEFORE initial build/launch so edits made during bootstrap are queued.
+    // Attach watchers BEFORE initial build/launch. What changes before the first launch needs no queue: that
+    // launch compares what was built with what is on disk.
     let starting = true;
-    let pendingHost = false;
-    let pendingMaterials = false;
-    let pendingBlood = false;
-    let hostBuildFailed = false;
-    let inFlight = false;
 
-    function scheduleWork(kind) {
-      if (state.shuttingDown) return;
-      if (kind === 'host') pendingHost = true;
-      else if (kind === 'materials') pendingMaterials = true;
-      else if (kind === 'blood') pendingBlood = true;
-      if (starting) return;
-
+    function scheduleReload() {
+      if (state.shuttingDown || starting) return;
       if (state.debounceTimer) clearTimeout(state.debounceTimer);
       state.debounceTimer = setTimeout(() => {
         state.debounceTimer = null;
-        void drainQueue();
+        void reloadAndReport();
       }, DEBOUNCE_MS);
+    }
+
+    async function reloadAndReport({ force = false } = {}) {
+      const res = await state.controlPlane?.requestReload({ force });
+      // A build that fails says so where it fails.
+      if (res && !res.ok && !state.shuttingDown && !res.diagnostics) {
+        logErr('reload', `the app does not show what is on disk: ${[res.error, res.detail].filter(Boolean).join(': ')}`);
+      }
     }
 
     function addWatch(dir, handler) {
@@ -2104,20 +2103,19 @@ async function main() {
     }
 
     addWatch(path.join(UI_BLOOD, 'src'), (_rel, base) => {
-      if (base.endsWith('.blood') && !base.endsWith('_tests.blood')) {
-        scheduleWork('blood');
-      }
+      if (base.endsWith('.blood') && !base.endsWith('_tests.blood')) scheduleReload();
     });
     addWatch(path.join(UI_BLOOD, 'mac'), (_rel, base) => {
-      if (base === 'materials.metal') {
-        scheduleWork('materials');
-      } else if ((base.endsWith('.m') && !base.endsWith('_tests.m')) || base.endsWith('.h')) {
-        scheduleWork('host');
+      if (base === 'materials.metal' || (base.endsWith('.m') && !base.endsWith('_tests.m')) || base.endsWith('.h')) {
+        scheduleReload();
       }
+    });
+    addWatch(path.dirname(ENGINE_CLIENT_HEADER), (_rel, base) => {
+      if (base === path.basename(ENGINE_CLIENT_HEADER)) scheduleReload();
     });
     for (const dir of new Set(bundleInputs.map((file) => path.dirname(file)))) {
       addWatch(dir, (rel) => {
-        if (bundleInputs.includes(path.join(dir, rel))) scheduleWork('host');
+        if (bundleInputs.includes(path.join(dir, rel))) scheduleReload();
       });
     }
 
@@ -2127,27 +2125,23 @@ async function main() {
 
     // Stage client lib AFTER ensureLocalEngineFresh() so libravine_client.a is already built.
     stageClientLibIfNeeded();
-    const libDir = path.join(UI_BLOOD, 'lib');
-    const libSig = (name) => {
-      try {
-        const st = fs.statSync(path.join(libDir, name));
-        return `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
-      } catch {
-        return '';
-      }
-    };
-    const seenLibSig = new Map([
-      ['libravine_client.a', libSig('libravine_client.a')],
-      ['ravine_client.h', libSig('ravine_client.h')],
-    ]);
-    addWatch(libDir, (_rel, base) => {
-      if (base === 'libravine_client.a' || base === 'ravine_client.h') {
-        const next = libSig(base);
-        if (next && next === seenLibSig.get(base)) return;
-        seenLibSig.set(base, next);
-        scheduleWork('host');
-      }
+    let stagedEngineHeader = fileContentDigest(ENGINE_CLIENT_HEADER);
+    addWatch(path.join(UI_BLOOD, 'lib'), (_rel, base) => {
+      if (base === 'libravine_client.a' || base === 'ravine_client.h') scheduleReload();
     });
+
+    /** Builds and stages the client library again when the header it goes with has changed in `engine/`. */
+    async function restageClientLibIfStale() {
+      const header = fileContentDigest(ENGINE_CLIENT_HEADER);
+      if (header === stagedEngineHeader) return { ok: true, ms: 0 };
+      log('stage', 'engine/include/ravine_client.h changed; rebuilding and staging libravine_client.a...');
+      const res = await runAsync(path.join(SCRIPT_DIR, 'build-blood-app.sh'), ['--engine', '--stage-only'], {
+        cwd: REPO,
+        env: { ...process.env, ZIG: resolveZig() },
+      });
+      if (res.code === 0) stagedEngineHeader = header;
+      return { ok: res.code === 0, ms: res.ms, output: `${res.stdout}\n${res.stderr}`.trim() };
+    }
 
     state.sealing = ensureStdStore(bloodBin, pin, forkSrc);
     const stdStorePath = await state.sealing;
@@ -2183,7 +2177,21 @@ async function main() {
       if (/^ui_gen\d+\.dylib$/.test(name)) fs.rmSync(path.join(GEN_DIR, name), { force: true });
     }
 
+    function hostBuildFailure(output, ms) {
+      const remapped = rewriteDiagnosticOutput(output, UI_BLOOD);
+      const diagnostics = parseBloodDiagnostics(output, { uiBloodDir: UI_BLOOD });
+      const summary = firstErrorSummary(remapped, 'host build failed');
+      logErr('host', `host build failed (${ms} ms):`);
+      if (remapped) say(process.stderr, `${remapped}\n`);
+      recordBuildResult({ kind: 'host', ok: false, gen: null, digest: null, ms, diagnostics, summary });
+      return { ok: false, reused: false, ms, diagnostics, summary };
+    }
+
     async function buildHostIfNeeded(metallibPath, force = false) {
+      const staged = await restageClientLibIfStale();
+      if (staged.output) appendBuildLog('client library', staged.output);
+      if (!staged.ok) return hostBuildFailure(staged.output, staged.ms);
+      const { hostDigest } = readSources();
       const manifest = parseUiBloodManifest();
       const fp = computeHostFingerprint(manifest, vmAssets);
       const cachedFp = fs.existsSync(HOST_FP_FILE) ? fs.readFileSync(HOST_FP_FILE, 'utf8').trim() : '';
@@ -2194,7 +2202,7 @@ async function main() {
           assembleDevBundle(metallibPath, vmAssets);
         }
         log('host', 'reusing up-to-date RavineBloodDev.app');
-        return { ok: true, reused: true, ms: 0, diagnostics: [] };
+        return { ok: true, reused: true, ms: 0, diagnostics: [], hostDigest };
       }
 
       log('host', 'building --dev --export-rt host (RavineBloodDev.app)...');
@@ -2206,23 +2214,7 @@ async function main() {
 
       const combined = `${res.stdout}\n${res.stderr}`.trim();
       if (combined) appendBuildLog('host build', combined);
-      const diagnostics = parseBloodDiagnostics(combined, { uiBloodDir: UI_BLOOD });
-
-      if (res.code !== 0) {
-        const remapped = rewriteDiagnosticOutput(combined, UI_BLOOD);
-        logErr('host', `host build failed (${res.ms} ms):`);
-        if (remapped) say(process.stderr, `${remapped}\n`);
-        recordBuildResult({
-          kind: 'host',
-          ok: false,
-          gen: null,
-          digest: null,
-          ms: res.ms,
-          diagnostics,
-          summary: firstErrorSummary(remapped, 'host build failed'),
-        });
-        return { ok: false, reused: false, ms: res.ms, diagnostics };
-      }
+      if (res.code !== 0) return hostBuildFailure(combined, res.ms);
 
       assembleDevBundle(metallibPath, vmAssets);
       fs.writeFileSync(HOST_FP_FILE, `${fp}\n`);
@@ -2236,19 +2228,18 @@ async function main() {
         summary: `host ready in ${res.ms} ms`,
       });
       log('host', `ready in ${res.ms} ms (${DEV_BUNDLE})`, ANSI.green);
-      return { ok: true, reused: false, ms: res.ms, diagnostics: [] };
+      return { ok: true, reused: false, ms: res.ms, diagnostics: [], hostDigest };
     }
 
     // Initial Metal materials compile.
     let matGen = 1;
-    let lastMaterialsDigest = computeMaterialsDigest(UI_BLOOD).digest;
+    const { materialsDigest } = readSources();
     const initialMetallib = path.join(MAT_DIR, `ravine_materials_${matGen}.metallib`);
     const matInit = await compileMaterialsAsync(initialMetallib);
     if (!matInit.ok) {
       appendBuildLog('initial materials.metal', matInit.stderr);
       fail(`initial mac/materials.metal compile failed:\n${rewriteDiagnosticOutput(matInit.stderr, UI_BLOOD)}`);
     }
-    let lastMetallib = initialMetallib;
     log('metal', `compiled initial materials.metallib (${matInit.ms} ms)`);
 
     // Build --export-rt host ONCE (or reuse cached build).
@@ -2256,14 +2247,13 @@ async function main() {
     if (!hostInit.ok) fail('initial host build failed');
 
     // Build Gen 1 UI dylib from `.blood-dev/dylib/`.
-    const initialSources = computeWatchedSourceDigest(UI_BLOOD);
-    let lastBloodDigest = initialSources.bloodDigest;
+    const initialSources = readSources();
     syncDylibSources();
-    let gen = 1;
-    let latestDylib = path.join(GEN_DIR, `ui_gen${gen}.dylib`);
+    const gen = 1;
+    const initialDylib = path.join(GEN_DIR, `ui_gen${gen}.dylib`);
     log('build', `building gen ${gen} (${useDaemon ? 'BLOOD_DAEMON=1' : 'in-process'})...`);
     const gen1 = await runAsync(bloodBin, [
-      '--db', DB_DIR, 'build', 'ravine.hot_run', '--dev', '--emit', 'dylib', '-o', latestDylib,
+      '--db', DB_DIR, 'build', 'ravine.hot_run', '--dev', '--emit', 'dylib', '-o', initialDylib,
     ], { cwd: DYLIB_PKG_DIR, env: daemonEnv });
     const gen1Combined = `${gen1.stdout}\n${gen1.stderr}`.trim();
     if (gen1Combined) appendBuildLog(`dylib gen ${gen}`, gen1Combined);
@@ -2293,39 +2283,66 @@ async function main() {
     log('build', `gen ${gen} built in ${gen1.ms} ms`, ANSI.green);
 
     // Start optional engine (default: local real VMs with --driver helper).
-    const onEngineUnexpectedExit = () => {
-      publishSession({ engine: { ...state.sessionRecord.engine, pid: null } });
-      sendToast('Engine exited unexpectedly; run dev-ctl restart engine');
-    };
-    await startEngine({
+    const engineConfig = {
       kind: opts.engine,
+      sessionId: runId,
       dataDir,
       liveData: opts.liveData,
       keychainInMemory: opts.keychainInMemory,
       runDir: state.runDir,
-      state,
       shouldSeed: opts.shouldSeed,
-      localBins,
       vmAssets,
-      onUnexpectedExit: onEngineUnexpectedExit,
-    });
-    if (state.shuttingDown) return;
-
-    publishSession({
-      engine: {
-        ...state.sessionRecord.engine,
-        pid: state.engine?.child?.pid ?? null,
+      onUnexpectedExit: (engine, exit) => {
+        if (!engines.noteExit(engine, { ...exit, at: new Date().toISOString() })) return;
+        logErr('engine', `${engine.isMock ? 'ravine-e2e-engine' : 'ravine-engine'} exited unexpectedly (${exit.signal ?? `status ${exit.code}`}), see ${engine.logPath} — session kept alive (run dev-ctl restart engine)`);
+        publishEngine();
+        sendToast('Engine exited unexpectedly; run dev-ctl restart engine');
       },
+    };
+    const engines = createEngineSupervisor({
+      start: ({ isCancelled }) => startEngine({ ...engineConfig, localBins, isCancelled }),
+      // A restart leaves running VMs to their helpers, and the engine that comes takes them over.
+      stop: (engine) => stopEngine(engine),
     });
+    const publishEngine = () => publishSession({
+      engine: { ...state.sessionRecord.engine, pid: engines.current?.child.pid ?? null, key: engineKey },
+    });
+
+    state.stopDevEngine = async () => {
+      const engine = await engines.close();
+      const stopVms = opts.engine === 'local' && !opts.keepVms && !opts.liveData;
+      if (engine) {
+        await stopEngine(engine, { stopVms });
+        return;
+      }
+      if (!stopVms || !engines.hasRun) return;
+
+      // The engine ended before this quit, and VMs outlive their engine: only another one stops them.
+      const helpers = findDataDirProcesses('ravine-helper', dataDir);
+      if (helpers?.length === 0) {
+        log('engine', `ravine-engine had already exited, and no ravine-helper runs for ${dataDir}`);
+        return;
+      }
+      const who = helpers ? `ravine-helper pid ${helpers.join(', ')}` : 'under ravine-helper';
+      logErr('engine', `ravine-engine had already exited and VMs may still be running (${who}); starting it again to stop them...`);
+      try {
+        await stopEngine(await startEngine({ ...engineConfig, localBins }), { stopVms });
+      } catch (err) {
+        logErr('engine', `could not start ravine-engine again (${err?.message || err}): VMs may still be running for ${dataDir} (${who}); start dev-hot.sh again on this folder and quit it to stop them`);
+      }
+    };
+
+    if (opts.engine !== 'none') await engines.start();
+    if (state.shuttingDown) return;
+    publishEngine();
 
     let awaitingRecovery = false;
     let lastLaunchAt = 0;
     let launchedWithStateFile = false;
 
-    async function rebuildMaterialsInternal() {
-      const matDigest = computeMaterialsDigest(UI_BLOOD).digest;
+    async function compileMaterials({ skipBundle }) {
+      const { materialsDigest: matDigest } = readSources();
       matGen += 1;
-      const prevMat = lastMetallib;
       const nextMat = path.join(MAT_DIR, `ravine_materials_${matGen}.metallib`);
       const res = await compileMaterialsAsync(nextMat);
       if (!res.ok) {
@@ -2345,9 +2362,7 @@ async function main() {
         sendToast(`Shader error: ${firstErrorSummary(remapped, 'materials.metal failed')}`);
         return { ok: false, error: 'materials_compile_failed', ms: res.ms, diagnostics };
       }
-      assembleDevBundle(nextMat, vmAssets);
-      lastMetallib = nextMat;
-      lastMaterialsDigest = matDigest;
+      if (!skipBundle) assembleDevBundle(nextMat, vmAssets);
       recordBuildResult({
         kind: 'materials',
         ok: true,
@@ -2357,26 +2372,16 @@ async function main() {
         diagnostics: [],
         summary: `materials gen ${matGen} compiled in ${res.ms} ms`,
       });
-      if (state.controlPlane?.sendHot(`materials ${nextMat}`)) {
-        state.controlPlane.markMaterialsSent(matGen);
-        log('metal', `materials sent (gen ${matGen}, compiled in ${res.ms} ms)`, ANSI.cyan);
-      } else if (state.appProc) {
-        state.controlPlane?.sendHotOrQueue(`materials ${nextMat}`);
-        log('metal', `compiled materials shader in ${res.ms} ms (queued until app connects)`);
-      } else {
-        log('metal', `compiled materials shader in ${res.ms} ms (app stopped)`);
-      }
-      if (prevMat && prevMat !== nextMat) {
-        setTimeout(() => fs.rmSync(prevMat, { force: true }), 1000).unref();
-      }
-      return { ok: true, gen: matGen, ms: res.ms, digest: matDigest };
+      log('metal', `compiled materials gen ${matGen} in ${res.ms} ms`, ANSI.cyan);
+      // The running app may still be reading the one before.
+      const older = path.join(MAT_DIR, `ravine_materials_${matGen - 2}.metallib`);
+      fs.rmSync(older, { force: true });
+      return { ok: true, path: nextMat, ms: res.ms };
     }
 
-    async function rebuildUiDylibInternal() {
-      const srcDigest = computeWatchedSourceDigest(UI_BLOOD);
+    async function buildDylib({ gen: builtGen }) {
+      const srcDigest = readSources();
       syncDylibPackage(bloodBin, pin, forkSrc);
-      gen += 1;
-      const builtGen = gen;
       const outPath = path.join(GEN_DIR, `ui_gen${builtGen}.dylib`);
       const res = await runAsync(bloodBin, [
         '--db', DB_DIR, 'build', 'ravine.hot_run', '--dev', '--emit', 'dylib', '-o', outPath,
@@ -2402,11 +2407,9 @@ async function main() {
           summary,
         });
         sendToast(`Compile error: ${summary}`);
-        return { ok: false, error: 'compile_failed', gen: builtGen, digest: srcDigest.digest, ms: res.ms, diagnostics, summary };
+        return { ok: false, error: 'compile_failed', ms: res.ms, diagnostics, summary };
       }
 
-      latestDylib = outPath;
-      lastBloodDigest = srcDigest.bloodDigest;
       recordBuildResult({
         kind: 'dylib',
         ok: true,
@@ -2417,16 +2420,22 @@ async function main() {
         summary: `gen ${builtGen} built in ${res.ms} ms`,
       });
       log('build', `gen ${builtGen} built in ${res.ms} ms`, ANSI.green);
-      return { ok: true, gen: builtGen, path: outPath, digest: srcDigest.digest, ms: res.ms };
+      return { ok: true, path: outPath, bloodDigest: srcDigest.bloodDigest, ms: res.ms };
     }
 
-    function launchApp(initialDylib, launchGen = gen) {
-      if (state.shuttingDown || state.appProc) return null;
+    /** Lets the last app's output end, and a moment pass after a crash. */
+    async function beforeLaunch() {
+      await state.appClosed;
+      const wait = awaitingRecovery ? CRASH_COOLDOWN_MS - (Date.now() - lastLaunchAt) : 0;
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
+
+    function launchApp({ gen: launchGen, path: launchDylib }) {
+      if (state.shuttingDown || isAppRunning()) return null;
       lastLaunchAt = Date.now();
       launchedWithStateFile = fs.existsSync(STATE_FILE);
       awaitingRecovery = false;
       state.intentionalStop = false;
-      state.controlPlane?.resetForAppLaunch();
 
       const appEnv = {
         ...process.env,
@@ -2437,7 +2446,7 @@ async function main() {
         RAVINE_HOT_CTL_SOCK: state.hotSock,
         RAVINE_HOT_GEN_DIR: GEN_DIR,
         RAVINE_HOT_STATE_FILE: STATE_FILE,
-        RAVINE_HOT_INITIAL_DYLIB: initialDylib,
+        RAVINE_HOT_INITIAL_DYLIB: launchDylib,
       };
       delete appEnv.RAVINE_HOT_CTL_FD;
 
@@ -2446,6 +2455,10 @@ async function main() {
       }
       const child = spawn(DEV_APP_EXE, [], { stdio: ['ignore', 'pipe', 'pipe'], env: appEnv });
       state.appProc = child;
+      state.appClosed = new Promise((resolve) => {
+        child.once('close', resolve);
+        child.once('error', resolve);
+      });
       publishSession({
         phase: 'ready',
         app: { ...state.sessionRecord.app, pid: child.pid },
@@ -2487,6 +2500,7 @@ async function main() {
         if (state.appProc === child) state.appProc = null;
         publishSession({ app: { ...state.sessionRecord.app, pid: null } });
         state.lastAppExit = { code, signal, at: new Date().toISOString(), pid: child.pid };
+        const gen = pipeline.getLoaded().gen;
 
         if (state.shuttingDown || state.intentionalStop) {
           state.controlPlane?.notifyAppClosed({ code, signal, generation: gen });
@@ -2544,6 +2558,29 @@ async function main() {
       return child;
     }
 
+    async function restartEngine() {
+      if (opts.engine === 'none') {
+        return { ok: false, target: 'engine', error: 'session started with --engine none' };
+      }
+      try {
+        const engine = await engines.restart({
+          // Built while the engine still runs: a build that fails costs nobody their engine.
+          prepare: async () => {
+            if (opts.engine !== 'local') return;
+            localBins = ensureLocalEngineFresh();
+            engineKey = localBins.engineKey || engineKey;
+          },
+        });
+        return { ok: true, target: 'engine', kind: engine.kind, pid: engine.child.pid };
+      } catch (err) {
+        const detail = err?.message || String(err);
+        logErr('engine', `restart failed: ${detail}`);
+        return { ok: false, target: 'engine', error: 'engine_restart_failed', detail, engine_state: engines.state() };
+      } finally {
+        publishEngine();
+      }
+    }
+
     // Set up separate hot.sock + ctl.sock control plane!
     state.controlPlane = createHotControlPlane({
       sessionId: runId,
@@ -2553,24 +2590,31 @@ async function main() {
       traceFile,
       eventsFile,
       allowedReplyDirs: [state.runDir, DEV_ROOT],
-      getSourceDigest: () => computeWatchedSourceDigest(UI_BLOOD).digest,
+      getSourceDigest: () => readSources().digest,
+      getLoaded: () => pipeline.getLoaded(),
+      isPipelineBusy: () => pipeline.isBusy(),
       getAppState: () => ({
-        alive: Boolean(state.appProc && state.appProc.exitCode === null && state.appProc.signalCode === null),
+        alive: isAppRunning(),
         pid: state.appProc?.pid ?? null,
         crashed: awaitingRecovery && !state.appProc,
         lastCrashFile: state.lastCrashFile,
         lastExit: state.lastAppExit,
       }),
+      onReloadStarted: ({ atMs }) => publishSession({ last_reload_started_at_ms: atMs }),
+      onAppClosed: () => pipeline.noteAppClosed(),
       onSwapConfirmed: ({ gen: g, elapsedMs }) => {
         log('reload', `swap confirmed (gen ${g}${elapsedMs != null ? `, ${elapsedMs}ms` : ''})`, ANSI.cyan);
       },
       onFrameReady: ({ gen: g, elapsedMs }) => {
+        pipeline.noteFrameReady(g);
         log('reload', `frame_ready (gen ${g}${elapsedMs != null ? `, ${elapsedMs}ms` : ''})`, ANSI.green);
       },
       onSwapFailed: ({ detail }) => {
+        pipeline.noteSwapFailed();
         logErr('reload', `live swap failed (${detail})`);
       },
-      onMaterialsConfirmed: ({ elapsedMs }) => {
+      onMaterialsConfirmed: ({ elapsedMs, path: confirmedPath }) => {
+        pipeline.noteMaterialsConfirmed(confirmedPath);
         log('metal', `materials reload confirmed${elapsedMs != null ? ` (${elapsedMs}ms)` : ''}`, ANSI.green);
       },
       onMaterialsFailed: ({ detail }) => {
@@ -2579,217 +2623,68 @@ async function main() {
       onGetStatus: () => ({
         session: state.sessionRecord,
         app_state: state.appProc ? 'running' : (awaitingRecovery ? 'crashed' : 'stopped'),
-        engine_state: opts.engine === 'none' ? 'none' : (state.engine ? 'running' : (state.engineDead ? 'dead' : 'stopped')),
-        engine_exit: state.engineLastExit,
+        engine_state: opts.engine === 'none' ? 'none' : engines.state(),
+        engine_exit: engines.lastExit,
+        latest_dylib_gen: pipeline.getState().latestDylibGen,
+        host_build_failed: pipeline.getState().hostBuildFailed,
         last_build: state.lastBuild,
         crashes: state.crashes,
         uptime_ms: Date.now() - startedAtMs,
       }),
-      buildAndReload: async ({ force, timeoutMs, waitForFrameReady, markSwapSent, sendHot, sendHotOrQueue }) => {
-        const curMatDigest = computeMaterialsDigest(UI_BLOOD).digest;
-        const curBloodDigest = computeBloodSourceDigest(UI_BLOOD).digest;
-        const matChanged = curMatDigest !== lastMaterialsDigest;
-        const bloodChanged = curBloodDigest !== lastBloodDigest;
-
-        if (matChanged) {
-          const matRes = await rebuildMaterialsInternal();
-          if (!matRes.ok) return { ...matRes, digest: computeWatchedSourceDigest(UI_BLOOD).digest };
+      buildAndReload: (req) => pipeline.reload(req),
+      onRestart: async ({ target, timeoutMs }) => {
+        if (target === 'engine') return restartEngine();
+        if (target !== 'app' && target !== 'host') {
+          return { ok: false, error: `restart target must be app, host, or engine (got ${String(target)})` };
         }
-
-        const needBlood = force || bloodChanged || !state.appProc || !fs.existsSync(latestDylib);
-        if (!needBlood) {
-          return { ok: true, gen, materials_reloaded: matChanged, digest: computeWatchedSourceDigest(UI_BLOOD).digest };
-        }
-
-        const built = await rebuildUiDylibInternal();
-        if (!built.ok) {
-          if (!state.appProc) awaitingRecovery = true;
-          return built;
-        }
-
-        const frameWait = waitForFrameReady(built.gen, Math.min(timeoutMs, 15_000));
-        if (state.appProc) {
-          if (sendHot(`reload ${built.path}`)) {
-            markSwapSent(built.gen);
-            log('reload', `swap sent (gen ${built.gen})`, ANSI.cyan);
-          } else {
-            sendHotOrQueue(`reload ${built.path}`);
-            log('reload', `gen ${built.gen} queued (waiting for app hot.sock connection)`);
-          }
-        } else if (!hostBuildFailed) {
-          const since = Date.now() - lastLaunchAt;
-          if (awaitingRecovery && since < CRASH_COOLDOWN_MS) {
-            await new Promise((r) => setTimeout(r, CRASH_COOLDOWN_MS - since));
-          }
-          log('recover', `launching gen ${built.gen}...`, ANSI.green);
-          launchApp(built.path, built.gen);
-        } else {
-          return { ok: false, error: 'host_build_failed', gen: built.gen, digest: built.digest };
-        }
-
-        const ready = await frameWait;
-        if (!ready.ok) {
-          return { ...ready, gen: built.gen, digest: built.digest, build_ms: built.ms };
-        }
-        return {
-          ok: true,
-          gen: built.gen,
-          digest: built.digest,
-          build_ms: built.ms,
-          elapsed_ms: ready.elapsed_ms ?? null,
-          materials_reloaded: matChanged,
-        };
-      },
-      onRestart: async ({ target, timeoutMs, waitForFrameReady }) => {
-        if (target === 'app') {
-          if (inFlight) return { ok: false, target: 'app', error: 'build_in_flight' };
-          inFlight = true;
-          try {
-            await stopAppGracefully(true);
-            launchApp(latestDylib, gen);
-            const ready = await waitForFrameReady(gen, Math.min(timeoutMs, 15_000));
-            return ready.ok
-              ? { ok: true, target: 'app', pid: state.appProc?.pid ?? null, gen }
-              : { ...ready, target: 'app', gen };
-          } finally {
-            inFlight = false;
-          }
-        }
-        if (target === 'host') {
-          if (inFlight) return { ok: false, target: 'host', error: 'build_in_flight' };
-          inFlight = true;
-          try {
-            await stopAppGracefully(true);
-            const hostRes = await buildHostIfNeeded(lastMetallib, true);
-            if (!hostRes.ok) {
-              hostBuildFailed = true;
-              awaitingRecovery = true;
-              return { ok: false, target: 'host', error: 'host_build_failed', diagnostics: hostRes.diagnostics };
-            }
-            hostBuildFailed = false;
-            launchApp(latestDylib, gen);
-            const ready = await waitForFrameReady(gen, Math.min(timeoutMs, 15_000));
-            return ready.ok
-              ? { ok: true, target: 'host', pid: state.appProc?.pid ?? null, gen, ms: hostRes.ms }
-              : { ...ready, target: 'host', gen };
-          } finally {
-            inFlight = false;
-          }
-        }
-        if (target === 'engine') {
-          if (opts.engine === 'none') {
-            return { ok: false, target: 'engine', error: 'session started with --engine none' };
-          }
-          if (state.engine) {
-            state.engineIntentionalStop = true;
-            // On explicit engine restart, leave running VMs alive so the restarted engine adopts them.
-            await stopEngine(state.engine, { stopVms: false, forceEngineStop: state.engine.kind === 'vm' });
-            state.engine = null;
-          }
-          if (opts.engine === 'local') {
-            localBins = ensureLocalEngineFresh();
-            engineKey = localBins.engineKey || engineKey;
-          }
-          await startEngine({
-            kind: opts.engine,
-            dataDir,
-            liveData: opts.liveData,
-            keychainInMemory: opts.keychainInMemory,
-            runDir: state.runDir,
-            state,
-            shouldSeed: opts.shouldSeed,
-            localBins,
-            vmAssets,
-            onUnexpectedExit: onEngineUnexpectedExit,
-          });
-          publishSession({
-            engine: {
-              ...state.sessionRecord.engine,
-              pid: state.engine?.child?.pid ?? null,
-              key: engineKey,
-            },
-          });
-          return {
-            ok: true,
-            target: 'engine',
-            kind: state.sessionRecord.engine.kind,
-            pid: state.engine?.child?.pid ?? null,
-          };
-        }
-        return { ok: false, error: `restart target must be app, host, or engine (got ${String(target)})` };
+        const res = await pipeline.restart({ target, timeoutMs });
+        return { ...res, pid: state.appProc?.pid ?? null };
       },
     });
 
+    const pipeline = createReloadPipeline({
+      hot: state.controlPlane,
+      initial: {
+        gen,
+        path: initialDylib,
+        bloodDigest: initialSources.bloodDigest,
+        materialsPath: initialMetallib,
+        materialsDigest,
+        hostDigest: hostInit.hostDigest,
+      },
+      readSources,
+      isAppRunning,
+      stopApp: ({ checkpoint }) => stopAppGracefully(checkpoint),
+      beforeLaunch,
+      launchApp,
+      buildHost: ({ materialsPath }) => {
+        log('host', 'rebuilding the native host...');
+        return buildHostIfNeeded(materialsPath, true);
+      },
+      buildDylib,
+      compileMaterials,
+      isStopping: () => state.shuttingDown,
+    });
+
     await state.controlPlane.start();
-    state.controlPlane.setLoadedState({ gen, digest: initialSources.digest, frameReady: false });
 
-    async function drainQueue() {
-      if (inFlight || state.shuttingDown) return;
-      inFlight = true;
-      try {
-        while (!state.shuttingDown && (pendingHost || hostBuildFailed || pendingMaterials || pendingBlood)) {
-          if (pendingHost || hostBuildFailed) {
-            pendingHost = false;
-            hostBuildFailed = true;
-            awaitingRecovery = true;
-            log('host', 'native change detected -> checkpointing & rebuilding host...');
-            let ok = false;
-            try {
-              await stopAppGracefully(true);
-              const hostRes = await buildHostIfNeeded(lastMetallib, true);
-              ok = hostRes.ok;
-            } catch (err) {
-              logErr('host', `host rebuild error: ${err?.message || err}`);
-              ok = false;
-            }
-            if (!ok) {
-              hostBuildFailed = true;
-              awaitingRecovery = true;
-              logErr('host', 'host rebuild failed; fix native code and save again.');
-              if (pendingHost) continue;
-              break;
-            }
-            hostBuildFailed = false;
-            const needDylib = pendingBlood || !fs.existsSync(latestDylib);
-            if (needDylib) {
-              pendingBlood = false;
-              const built = await rebuildUiDylibInternal();
-              if (!built.ok) {
-                awaitingRecovery = true;
-                continue;
-              }
-            }
-            launchApp(latestDylib, gen);
-          } else if (pendingMaterials || pendingBlood) {
-            pendingMaterials = false;
-            pendingBlood = false;
-            await state.controlPlane.requestReload({ force: false, timeoutMs: 60_000 });
-          }
-        }
-      } catch (err) {
-        logErr('watch', `rebuild queue error (keeping session alive): ${err?.message || err}`);
-      } finally {
-        inFlight = false;
-      }
-    }
-
-    // Launch initial generation, then flush any saves that arrived during startup.
-    launchApp(latestDylib, gen);
+    // The first launch is a reload of an app that does not run: it builds again what changed meanwhile.
     starting = false;
-    if (pendingHost || pendingMaterials || pendingBlood) {
-      scheduleWork(pendingHost ? 'host' : pendingMaterials ? 'materials' : 'blood');
-    }
+    await reloadAndReport();
+    // What changed meanwhile may not build. Generation 1 did, and the session opens with it.
+    if (!isAppRunning() && !state.lastAppExit) await pipeline.restart({ target: 'app' });
+    if (state.shuttingDown) return;
 
     const engineSummary = opts.engine === 'local'
-      ? `vm (pid ${state.engine?.child?.pid ?? 'none'}, ${opts.liveData ? 'live-keychain' : (opts.keychainInMemory ? 'in-memory' : 'keychain-file')}${opts.keepVms ? ', keep-vms' : ''})`
+      ? `vm (pid ${engines.current?.child.pid ?? 'none'}, ${opts.liveData ? 'live-keychain' : (opts.keychainInMemory ? 'in-memory' : 'keychain-file')}${opts.keepVms ? ', keep-vms' : ''})`
       : opts.engine === 'mock'
-        ? `mock (pid ${state.engine?.child?.pid ?? 'none'}${opts.shouldSeed ? ', seeded' : ', empty'})`
+        ? `mock (pid ${engines.current?.child.pid ?? 'none'}${opts.shouldSeed ? ', seeded' : ', empty'})`
         : 'none';
 
     say(process.stdout, [
       '',
       `${ANSI.bold}Ravine Blood Dev Session Ready${ANSI.reset}`,
-      `  gen:     ${gen} (app pid ${state.appProc?.pid ?? 'starting'})`,
+      `  gen:     ${pipeline.getState().latestDylibGen} (app pid ${state.appProc?.pid ?? 'not running'})`,
       `  engine:  ${engineSummary}`,
       `  data:    ${dataDir}${opts.liveData ? ' (LIVE)' : ''}`,
       `  run:     ${state.runDir}`,
@@ -2797,7 +2692,7 @@ async function main() {
       `  keys:    [r] reload  [R] rebuild host  [s] dump  [q] quit`,
       '',
     ].join('\n'));
-    writeDevLog(`session ready: id=${runId} gen=${gen} engine=${engineSummary} data=${dataDir} run=${state.runDir}`);
+    writeDevLog(`session ready: id=${runId} gen=${pipeline.getState().latestDylibGen} engine=${engineSummary} data=${dataDir} run=${state.runDir}`);
 
     if (process.stdin.isTTY) {
       try {
@@ -2810,36 +2705,24 @@ async function main() {
           if (key === '\x03' || key === 'q') {
             void shutdown(0, true, key === '\x03' ? 'SIGINT' : null);
           } else if (key === 'r') {
-            if (inFlight || state.controlPlane?.getState().buildInFlight) {
+            if (state.controlPlane?.getState().buildInFlight) {
               log('key', 'build already in flight; ignoring manual relaunch', ANSI.yellow);
               return;
             }
-            if (!state.appProc && awaitingRecovery && !hostBuildFailed) {
-              const since = Date.now() - lastLaunchAt;
-              if (since < CRASH_COOLDOWN_MS) {
-                log('recover', 'cooling down briefly before relaunch...', ANSI.yellow);
-                return;
-              }
-              if (fs.existsSync(latestDylib)) {
-                log('recover', `manual relaunch with ${path.basename(latestDylib)}...`);
-                launchApp(latestDylib, gen);
-              } else {
-                void state.controlPlane?.requestReload({ force: true, timeoutMs: 60_000 });
-              }
-            } else {
-              log('key', 'manual UI reload requested');
-              void state.controlPlane?.requestReload({ force: true, timeoutMs: 60_000 });
-            }
+            log('key', isAppRunning() ? 'manual UI reload requested' : 'manual relaunch requested');
+            void reloadAndReport({ force: isAppRunning() });
           } else if (key === 'R') {
             log('key', 'manual host rebuild requested');
-            scheduleWork('host');
+            void pipeline.restart({ target: 'host', timeoutMs: 90_000 }).then((res) => {
+              if (!res.ok && !res.diagnostics) logErr('host', `restart failed: ${[res.error, res.detail].filter(Boolean).join(': ')}`);
+            });
           } else if (key === 's') {
             if (!state.appProc) {
               log('dump', 'app is not running', ANSI.yellow);
               return;
             }
             log('dump', 'requesting state dump via hot.sock...');
-            void state.controlPlane?.requestDump({ timeoutMs: 3000 }).then((res) => {
+            void state.controlPlane?.requestDump().then((res) => {
               if (res.ok) {
                 say(process.stdout, `${ANSI.dim}${JSON.stringify(res.dump)}${ANSI.reset}\n`);
               } else {

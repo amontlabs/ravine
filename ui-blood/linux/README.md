@@ -1,6 +1,6 @@
 # Ravine Linux Desktop Host Shim (`ui-blood/linux/`)
 
-C11 + WGSL Linux desktop host backend for `RavineBlood`. It has the 45 FFI entry points and the 13 event tags of [`ui-blood/mac/ravine_mac.h`](../mac/ravine_mac.h), with the same signatures and return codes, on top of Blood's Linux Wayland/X11 + wgpu Vulkan + HarfBuzz/FreeType host (`pkg/ui/linux/`).
+C11 + WGSL Linux desktop host backend for `RavineBlood`. It has the 48 FFI entry points and the 13 event tags of [`ui-blood/mac/ravine_mac.h`](../mac/ravine_mac.h), with the same signatures and return codes, on top of Blood's Linux Wayland/X11 + wgpu Vulkan + HarfBuzz/FreeType host (`pkg/ui/linux/`).
 
 ## Files
 
@@ -67,6 +67,9 @@ Every entry point of `ravine_mac.h` exists here under two names with the same C 
 | 43 | `version_info` | Writes the client library's version JSON. |
 | 44 | `extension_files_check` | Checks the files an extension manifest names. |
 | 45 | `extension_refusal_about` | Writes the sentence that explains one refusal of a manifest. |
+| 46 | `trace_mask` | Returns the event kinds that `RAVINE_TRACE` records, or 0 when tracing is off. |
+| 47 | `trace_event` | Records one JSON event of a recorded kind, and writes a dump when asked to. |
+| 48 | `trace_state` | Keeps the app's state for the next dumps, and checks that the native views on screen are the ones the app means to show. |
 
 `text_check` and `extension_files_check` return 0 when nothing is refused. When they refuse, they return the byte length of the reason and write it to `out` if it fits in `cap`, so a buffer that is too small never reads as "valid". They return `UINT64_MAX` on invalid arguments or an internal error. The three other wrappers return the byte length they wrote, or 0.
 
@@ -119,7 +122,7 @@ The windowing host reports focus with `ravine_linux_note_app_active(bool)`. `BEC
 
 `ui-blood/package.blood` has a `linux: Link` block that compiles the five shim sources with `-DRAVINE_LINUX_WITH_CLIENT=1` and links `libravine_client` from `ui-blood/lib/`. Blood uses it only for Linux targets.
 
-A Linux build does not link yet. `MacSys` in `ui-blood/src/presenter.blood` binds each entry point to `ravine_mac_<name>`, and an `extern service` function takes one symbol name, the same for every OS. The Linux shim exports `ravine_linux_<name>` and `ravine_host_<name>`, so those 48 symbols stay undefined on Linux. The presenter and both shims have to agree on one name per entry point first. `ravine_host_<name>` exists for that: the presenter would bind it, `ffi.symbols` would list `"ravine_host_*"`, and the Mac shim would export it too.
+A Linux build does not link yet. `MacSys` in `ui-blood/src/presenter.blood` binds 47 of the 48 entry points, each to `ravine_mac_<name>`. It leaves out `install_menus`, which `open_events` calls itself. An `extern service` function takes one symbol name, the same for every OS. The Linux shim exports all 48 entry points as `ravine_linux_<name>` and `ravine_host_<name>`, so the 47 symbols that `MacSys` binds stay undefined on Linux. The presenter and both shims have to agree on one name per entry point first. `ravine_host_<name>` exists for that: the presenter would bind it, `ffi.symbols` would list `"ravine_host_*"`, and the Mac shim would export it too.
 
 ## Build and Verify
 

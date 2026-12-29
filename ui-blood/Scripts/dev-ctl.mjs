@@ -7,7 +7,7 @@
 //   1  operation failed (compile error, swap failure, crash, unsafe session file)
 //   2  usage error
 //   3  no session in current checkout (lists live sessions in other worktrees, never auto-attaches)
-//   4  session ended/dead (for live commands; file-based status/trace/logs/bundle still return 0)
+//   4  session ended/dead or still starting (for live commands; file-based status/trace/logs/bundle still return 0)
 //   5  timeout
 
 import fs from 'node:fs';
@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  DUMP_TIMEOUT_MS,
   checkSessionAlive,
   createDiagnosticBundle,
   discoverWorktreeSessions,
@@ -24,7 +25,7 @@ import {
   readRotatedTraceEvents,
   readSessionHardened,
   sendCtlRequest,
-  tailTextLines,
+  tailRunLog,
 } from './lib/dev-session.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -60,13 +61,27 @@ Global flags:
   -h, --help                                      Show this help
 
 Exit codes:
-  0 ok | 1 op failed | 2 usage | 3 no session | 4 session ended/dead | 5 timeout
+  0 ok | 1 op failed | 2 usage | 3 no session | 4 session ended/dead or still starting | 5 timeout
 `);
 }
 
+/** Thrown by `emitJson` to end the command: nothing after a reply runs. */
+class Reply {
+  constructor(obj, exitCode) {
+    this.text = `${JSON.stringify(obj, null, 2)}\n`;
+    this.exitCode = exitCode;
+  }
+}
+
 function emitJson(obj, exitCode) {
-  process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`);
-  process.exit(exitCode);
+  throw new Reply(obj, exitCode);
+}
+
+/** Exits once stdout has taken the whole text: a pipe holds 64 KiB, and an exit before it drains cuts the rest. */
+function writeAndExit({ text, exitCode }) {
+  // A reader that closed the pipe has all it wants.
+  process.stdout.on('error', () => process.exit(exitCode));
+  process.stdout.write(text, () => process.exit(exitCode));
 }
 
 function failUsage(msg) {
@@ -338,6 +353,8 @@ async function main() {
   const session = read.session;
   const aliveCheck = await checkSessionAlive(session, { timeoutMs: 1000 });
   const alive = aliveCheck.alive;
+  const starting = Boolean(aliveCheck.starting);
+  const postMortem = !alive && !starting;
 
   // File-based commands work both live AND post-mortem (ended/dead)!
   if (opts.cmd === 'status') {
@@ -357,7 +374,8 @@ async function main() {
       ok: true,
       alive,
       alive_reason: aliveCheck.reason,
-      post_mortem: !alive,
+      starting,
+      post_mortem: postMortem,
       session_file: sessionPath,
       session,
       last_build: readBuildLast(session.run_dir),
@@ -368,6 +386,7 @@ async function main() {
   if (opts.cmd === 'trace') {
     const eventsFile = session.events_file;
     const rotated = readRotatedTraceEvents(eventsFile);
+    let events = rotated.events;
     let sinceReload = null;
     if (sub.sinceReload) {
       if (alive && session.ctl_sock) {
@@ -379,56 +398,47 @@ async function main() {
         });
         if (st.ok) {
           sinceReload = {
-            sinceTsMs: st.last_reload_at_ms ?? null,
-            sinceGen: st.frame_ready_gen || st.gen || null,
+            sinceTsMs: st.last_reload_started_at_ms ?? null,
+            sinceGen: st.gen ?? null,
           };
         }
       }
+      if (!sinceReload && Number.isFinite(session.last_reload_started_at_ms)) {
+        sinceReload = { sinceTsMs: session.last_reload_started_at_ms };
+      }
       if (!sinceReload) {
-        // Post-mortem fallback: locate last reload/frame_ready event or build-last.json timestamp.
-        let foundTs = null;
-        let foundSeq = null;
-        let foundGen = null;
-        for (let i = rotated.events.length - 1; i >= 0; i -= 1) {
-          const ev = rotated.events[i];
-          const evName = String(ev.event ?? ev.kind ?? '');
-          if (/frame_ready|swap_confirmed|reload/i.test(evName)) {
-            if (typeof ev.seq === 'number') foundSeq = ev.seq;
-            if (typeof ev.gen === 'number') foundGen = ev.gen;
-            if (typeof ev.ts_ms === 'number') foundTs = ev.ts_ms;
-            else if (typeof ev.at === 'string') {
-              const p = Date.parse(ev.at);
-              if (Number.isFinite(p)) foundTs = p;
-            }
-            break;
-          }
-        }
-        if (foundSeq == null && foundTs == null && foundGen == null) {
+        // Without a recorded time, the last generation begins at its `hot.start`. Events are cut by place:
+        // each process counts `seq` from 1 again, and all of them write to one file.
+        const isStart = (ev) => /^hot\.start$|frame_ready|swap_confirmed|reload/i.test(String(ev.event ?? ev.kind ?? ''));
+        const startIndex = events.findLastIndex(isStart);
+        if (startIndex >= 0) {
+          events = events.slice(startIndex);
+        } else {
           const lastBuild = readBuildLast(session.run_dir);
-          if (lastBuild?.at) {
-            const p = Date.parse(lastBuild.at);
-            if (Number.isFinite(p)) foundTs = p;
-          }
-          if (Number.isInteger(lastBuild?.gen)) foundGen = lastBuild.gen;
+          const builtAt = Date.parse(lastBuild?.at ?? '');
+          sinceReload = {
+            sinceTsMs: Number.isFinite(builtAt) ? builtAt : null,
+            sinceGen: Number.isInteger(lastBuild?.gen) ? lastBuild.gen : null,
+          };
         }
-        sinceReload = { sinceSeq: foundSeq, sinceTsMs: foundTs, sinceGen: foundGen };
       }
     }
-    const filtered = filterTraceEvents(rotated.events, {
+    const matched = filterTraceEvents(events, {
       cat: sub.cat,
       failures: sub.failures,
       lastMs: sub.lastMs,
       sinceReload,
-      limit: sub.limit,
     });
+    const filtered = filterTraceEvents(matched, { limit: sub.limit });
     emitJson({
       ok: true,
       alive,
-      post_mortem: !alive,
+      post_mortem: postMortem,
       events_file: eventsFile,
       files_read: rotated.filesRead,
       dropped_partial: rotated.droppedPartial,
       total_scanned: rotated.events.length,
+      matched: matched.length,
       count: filtered.length,
       events: filtered,
     }, EXIT_OK);
@@ -442,15 +452,19 @@ async function main() {
       dev: session.dev_log,
     };
     const logPath = pathMap[sub.target] ?? null;
-    const tail = tailTextLines(logPath, sub.limit);
+    const tail = tailRunLog(logPath, session.run_dir, sub.limit);
+    if (!tail.ok) {
+      process.stderr.write(`dev-ctl: refused ${sub.target} log: ${tail.error}\n`);
+      emitJson({ ok: false, code: tail.code, error: tail.error, target: sub.target, path: logPath }, EXIT_FAIL);
+    }
     emitJson({
       ok: true,
       alive,
-      post_mortem: !alive,
+      post_mortem: postMortem,
       target: sub.target,
       path: logPath,
       exists: tail.exists,
-      total_lines: tail.totalLines ?? 0,
+      total_lines: tail.totalLines,
       line_count: tail.lines.length,
       lines: tail.lines,
     }, EXIT_OK);
@@ -480,7 +494,7 @@ async function main() {
         ok: true,
         alive,
         alive_reason: aliveCheck.reason,
-        post_mortem: !alive,
+        post_mortem: postMortem,
         session,
         last_build: readBuildLast(session.run_dir),
         crashes: listCrashReports(session.run_dir),
@@ -492,10 +506,21 @@ async function main() {
       appLog: session.app_log,
       engineLog: session.engine_log,
     });
-    emitJson({ ...bundleRes, alive, post_mortem: !alive }, bundleRes.ok ? EXIT_OK : EXIT_FAIL);
+    emitJson({ ...bundleRes, alive, post_mortem: postMortem }, bundleRes.ok ? EXIT_OK : EXIT_FAIL);
   }
 
   // Live-only commands require an alive session!
+  if (starting) {
+    process.stderr.write(`dev-ctl: session ${session.id} is still starting; try again once its status is alive\n`);
+    emitJson({
+      ok: false,
+      code: 'session_starting',
+      alive: false,
+      starting: true,
+      error: aliveCheck.error,
+      session,
+    }, EXIT_DEAD);
+  }
   if (!alive) {
     process.stderr.write(`dev-ctl: session ${session.id} is not alive (${aliveCheck.reason}); file commands (status, trace, logs, bundle) still work\n`);
     emitJson({
@@ -528,7 +553,7 @@ async function main() {
   }
 
   const defaultTimeouts = {
-    dump: 3500,
+    dump: DUMP_TIMEOUT_MS,
     lint: 2500,
     a11y: 2500,
     metrics: 2500,
@@ -554,4 +579,9 @@ async function main() {
   emitJson({ ...reply, alive: true }, exitCodeForCtlReply(reply));
 }
 
-void main();
+try {
+  await main();
+} catch (err) {
+  if (!(err instanceof Reply)) throw err;
+  writeAndExit(err);
+}
