@@ -679,6 +679,11 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 if app.look.menu.step(app.scene_focused, delta) is .Some(next) { app.focus = .Some(next) }
                 return
             }
+            if event is .RailPressed { owner, x, y, at_ns, clicks } {
+                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
+            } else if event is .OpenRailComputer { owner, x, y, at_ns, .. } {
+                app.look.clicks.record_release(at_ns, owner, x, y)
+            }
             if event is .Bar(did) { app.look.bars.apply(did) }
             if event is .CloseToast(id) { app.toasts.close(id) }
             if event is .HoldToast(id) { app.toasts.hold(id, app.host_ns) }
@@ -701,6 +706,11 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             }
             let old_limit = app.overview.history_limit
             if event is .Bar(did) { app.look.bars.apply(did) }
+            if event is .CardPressed { owner, x, y, at_ns, clicks } {
+                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
+            } else if event is .OpenCard { owner, x, y, at_ns, .. } {
+                app.look.clicks.record_release(at_ns, owner, x, y)
+            }
             app.overview.now_ns = app.host_ns
             let msgs = app.overview.apply(app.s, app.fleet, app.engines, move event)
             let moved = !msgs.is_empty()
@@ -720,6 +730,11 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
         }
         .Workspace(event) => {
             if event is .InspectorScroll(did) { app.look.bars.drag(ravine.workspace.inspector_facts_id(stage()), did) }
+            if event is .LensPressed { target, at_ns, x, y, clicks } {
+                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, ravine.workspace.target_click_owner(target), x, y, true)
+            } else if event is .GuardedPick { clicked_ns: .Some(_), .. } {
+                app.look.clicks.clear_accepted()
+            }
             tell_workspace(mut app, move event)
         }
         .Spine(event) => tell_spine(mut app, move event)
@@ -796,9 +811,23 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if submits && is_unsent { fail_new_computer(mut app, refusal(1011)) }
         }
         .Panels(event) => {
+            match event {
+                .RowPressed { owner, x, y, at_ns, clicks } => {
+                    let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
+                }
+                .OpenComputer { owner, x, y, at_ns, .. } | .GoPointer { owner, x, y, at_ns, .. } => {
+                    app.look.clicks.record_release(at_ns, owner, x, y)
+                }
+                _ => {}
+            }
             let cursor_to: Option<u64> = if event is .Cursor(at) { .Some(at) } else { .None }
             let hover_to: Option<u64> = if event is .HoverCursor(at) { .Some(at) } else { .None }
-            let server_action: Option<ravine.panels.JumpServerAction> = if event is .Go(at) && at < app.jump.len() && !app.jump[at].is_disabled {
+            let go_idx: Option<u64> = match event {
+                .Go(at) => .Some(at)
+                .GoPointer { at, .. } => .Some(at)
+                _ => .None
+            }
+            let server_action: Option<ravine.panels.JumpServerAction> = if go_idx is .Some(at) && at < app.jump.len() && !app.jump[at].is_disabled {
                 if app.jump[at].go is .ServerAction(sa) { .Some(sa) } else { .None }
             } else { .None }
             let asks = event.asks(app.s, app.panels_data())

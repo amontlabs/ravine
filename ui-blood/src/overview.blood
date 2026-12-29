@@ -243,6 +243,11 @@ pub struct HistoryComputer {
 pub enum Event {
     /// For `ravine.state.reduce`, as it is.
     App(ravine.state.Msg)
+    /// Pointer press on an Overview computer card, syncing `look.clicks` before `.Up` (`own-DC`).
+    CardPressed { owner: u64, x: f32, y: f32, at_ns: u64, clicks: u32 }
+    /// Pointer click on an Overview computer card, carrying `(owner, x, y, at_ns)` so `App` records it
+    /// into `look.clicks` and prevents click 2 of a double-click from selecting a newly-mounted Workspace row (`own-DC`).
+    OpenCard { host: u32, computer: u64, owner: u64, x: f32, y: f32, at_ns: u64 }
     Do(ravine.state.Offer)
     /// Asked for, once the window's own question is answered.
     Confirm(ravine.state.Offer)
@@ -657,6 +662,8 @@ priv fn maybe_step_history_page(mut screen: Screen, hosts: [ravine.presenter.Eng
 pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.presenter.Fleet, hosts: [ravine.presenter.Engine], move event: Event) -> Vec<ravine.state.Msg> {
     match move event {
         .App(msg) => return [msg]
+        .CardPressed { .. } => return []
+        .OpenCard { host, computer, .. } => return [.Open(.Workspace { host, computer })]
         .Do(offer) => {
             let .Some(act) = offer.act(s) else { return [] }
             return [.Popover(.None), act]
@@ -1482,8 +1489,27 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
             let full = s.full_name(host.index, computer.id)
             let voice_name: view str = if !full.is_empty() { full } else { computer.name }
             if !is_named {
-                ravine.parts.pick_area(mut v, voice_name, spoken_state(host, computer), held, send(.App(.Open(.Workspace { host: host.index, computer: computer.id }))), look)
+                let card_owner = ((0x6f766364u64 ^ host.index.to_u64()) << 32) | (computer.id & 0xffffffffu64)
+                let (chost, cid) = (host.index, computer.id)
+                ravine.parts.pick_area(mut v, voice_name, spoken_state(host, computer), held, send(.App(.Open(.Workspace { host: chost, computer: cid }))), look)
                 v.first_click(.Acts)
+                v.on_input { move e =>
+                    match e.kind {
+                        .Down { button: .Left, clicks } => {
+                            if !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, card_owner, e.rect.x + e.x, e.rect.y + e.y) {
+                                return .Take
+                            }
+                            .Send(send(.CardPressed { owner: card_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns, clicks }))
+                        }
+                        .Up { button: .Left } => {
+                            if !look.clicks.accepted_for(card_owner) { return .Take }
+                            if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                                .Send(send(.OpenCard { host: chost, computer: cid, owner: card_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns }))
+                            } else { .Take }
+                        }
+                        _ => .Pass
+                    }
+                }
             }
             v.row("card", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: if is_named { 10.0 } else { 12.0 }, right: 4.0 } }) { mut v =>
                 if is_named {
@@ -1491,6 +1517,7 @@ priv fn draw_card<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvie
                     draw_naming(mut v, data, rail - 54.0 - 8.0, look, send)
                     return
                 }
+                v.decorative()
                 v.col("words", ui.Box { gap: 3.0 }) { mut v =>
                     v.decorative()
                     if has_multiple_hosts(data.fleet) && host.name is .Some(server) {

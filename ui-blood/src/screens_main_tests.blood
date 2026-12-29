@@ -366,7 +366,14 @@ priv fn draw(app: App, mut v: ui.View<Msg>) {
 /// the state left to the workspace goes back to it.
 priv fn App.take(mut app: App, move msg: Msg) {
     let left: Vec<ravine.state.Msg> = match move msg {
-        .Overview(event) => app.overview.apply(app.state, app.fleet, app.hosts, move event)
+        .Overview(event) => {
+            if event is .CardPressed { owner, x, y, at_ns, clicks } {
+                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
+            } else if event is .OpenCard { owner, x, y, at_ns, .. } {
+                app.look.clicks.record_release(at_ns, owner, x, y)
+            }
+            app.overview.apply(app.state, app.fleet, app.hosts, move event)
+        }
         .Spine(event) => {
             let hi: u64 = if app.state.place is .Workspace { host, .. } && host.to_u64() < app.fleet.hosts.len() { host.to_u64() } else { 0 }
             let hist: Option<str> = if app.state.histories.get_view(hi.to_u32()) is .Some(h) { .Some(h.to_owned()) } else { .None }
@@ -381,6 +388,11 @@ priv fn App.take(mut app: App, move msg: Msg) {
             applied.msgs
         }
         .Workspace(event) => {
+            if event is .LensPressed { target, at_ns, x, y, clicks } {
+                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, ravine.workspace.target_click_owner(target), x, y, true)
+            } else if event is .GuardedPick { clicked_ns: .Some(_), .. } {
+                app.look.clicks.clear_accepted()
+            }
             // What the workspace reads of atlas to take an event.
             let last = ravine.workspace.last_receipt(app.hosts[0].projection.computers[0], app.bench)
             let reads = ravine.workspace.Reads {
@@ -395,7 +407,14 @@ priv fn App.take(mut app: App, move msg: Msg) {
             }
             app.workspace.apply(app.state, reads, move event)
         }
-        .Chrome(event) => event.msgs(app.state, app.chrome())
+        .Chrome(event) => {
+            if event is .RailPressed { owner, x, y, at_ns, clicks } {
+                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
+            } else if event is .OpenRailComputer { owner, x, y, at_ns, .. } {
+                app.look.clicks.record_release(at_ns, owner, x, y)
+            }
+            event.msgs(app.state, app.chrome())
+        }
     }
     for told in move left { app.told(move told) }
 }
@@ -3403,4 +3422,119 @@ test "Wave B1 lens5/lens6/lens17/ext3/shor1/dism16/spin1/spin2/spin23/ext12: Dif
         event: r#"{"computer":1,"op":2,"spec":{"source":"proj","dest":"proj"},"outcome":{"kind":"done"},"summary":{"files":10,"bytes":4096,"ssh_remotes":2,"remotes_rewritten":1,"attempts":1}}"#
     }
     assert ravine.spine.parse_import_row(warn_imp).has_warnings
+}
+
+test "own-DC production carry-over: double-clicking an Overview computer card does not select the Workspace row mounted underneath" {
+    let app = App.new(.Dark)
+    // Clear waiting links/asks so the Workspace Record list mounts directly beneath the Overview computer cards.
+    app.fleet.hosts[0].computers[0].waiting_links = 0
+    app.hosts[0].projection.links = []
+    let w = open(app)
+    assert app.state.place == .Overview
+    // Find BOTH (a) a Hosts sidebar computer row (`h <= 32`) AND (b) a real Overview computer card (`h >= 40`)
+    // whose vertical bands overlap the Workspace Record list, and verify `own-DC` production carry-over on BOTH!
+    let rail_r: Option<ui.Rect> = .None
+    let card_r: Option<ui.Rect> = .None
+    for ix in topmost(w)..w.slab.v.decl.len() {
+        let label = spoken(w, ix)
+        if label != "atlas-fork" && label != "cygnus" && label != "borealis" && label != "atlas-fork on This Mac" && label != "cygnus on This Mac" && label != "borealis on This Mac" {
+            continue
+        }
+        let .Some(r) = w.rect_of(w.slab.v.decl.id[ix]) else { continue }
+        if r.w <= 0.0 || r.y < 250.0 { continue }
+        if rail_r is .None && r.h <= 32.0 { rail_r = .Some(r) }
+        if card_r is .None && r.h >= 40.0 { card_r = .Some(r) }
+    }
+    let .Some(rr) = rail_r else {
+        assert false
+        return
+    }
+    let .Some(cr) = card_r else {
+        assert false
+        return
+    }
+    // (a) Hosts sidebar computer row -> opens Workspace -> carried-over click 2 at exact same spot is suppressed!
+    let (rx, ry) = (rr.x + rr.w * 0.5, rr.y + rr.h * 0.5)
+    for step in [
+        ui.Input.Tick { now_ns: 1_000_000_000u64 }
+        ui.Input.Move { x: rx, y: ry }
+        ui.Input.Down { x: rx, y: ry, click_count: 1u8 }
+        ui.Input.Up { x: rx, y: ry }
+    ] {
+        w.input_with(mut app, step, draw, on)
+        show(mut w, app)
+    }
+    assert app.state.place is .Workspace { .. } && app.state.rows[0].selected is .None
+    let rail_list_r = w.rect_of(ravine.workspace.list_id(stage(), .Record)) ?? ui.Rect.zero()
+    assert rail_list_r.contains(rx, ry)
+    for step in [
+        ui.Input.Tick { now_ns: 1_120_000_000u64 }
+        ui.Input.Down { x: rx, y: ry, click_count: 1u8 }
+        ui.Input.Up { x: rx, y: ry }
+    ] {
+        w.input_with(mut app, step, draw, on)
+        show(mut w, app)
+    }
+    assert app.state.rows[0].selected is .None
+
+    // Return to Overview, wait past CLICK_SERIES_NS, and test (b) the real Overview computer card (`h >= 40`)!
+    app.told(.Open(.Overview))
+    show(mut w, app)
+    assert app.state.place == .Overview
+    let cx = cr.x + cr.w * 0.5
+    let cy = cr.y + cr.h * 0.5
+    // Click 1 on the real Overview computer card at t = 2s -> records card owner into `app.look.clicks` and opens Workspace!
+    for step in [
+        ui.Input.Tick { now_ns: 2_000_000_000u64 }
+        ui.Input.Move { x: cx, y: cy }
+        ui.Input.Down { x: cx, y: cy, click_count: 1u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ] {
+        w.input_with(mut app, step, draw, on)
+        show(mut w, app)
+    }
+    assert app.state.place is .Workspace { .. } && app.state.rows[0].selected is .None
+    // Confirm `(cx, cy)` genuinely lands on a mounted Workspace Record list row!
+    let list_r = w.rect_of(ravine.workspace.list_id(stage(), .Record)) ?? ui.Rect.zero()
+    assert list_r.contains(cx, cy)
+    // Click 2 lands 120 ms later at the exact same `(cx, cy)` (normalized to `click_count: 1` as InputClickTracker does across views) -> SUPPRESSED!
+    for step in [
+        ui.Input.Tick { now_ns: 2_120_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 1u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ] {
+        w.input_with(mut app, step, draw, on)
+        show(mut w, app)
+    }
+    assert app.state.rows[0].selected is .None
+    // Click 2 with OS `click_count: 2` 200 ms after click 1 is ALSO suppressed!
+    for step in [
+        ui.Input.Tick { now_ns: 2_200_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 2u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ] {
+        w.input_with(mut app, step, draw, on)
+        show(mut w, app)
+    }
+    assert app.state.rows[0].selected is .None
+    // A clean single click 800 ms later at `(cx, cy)` DOES select the row underneath!
+    for step in [
+        ui.Input.Tick { now_ns: 2_900_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 1u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ] {
+        w.input_with(mut app, step, draw, on)
+        show(mut w, app)
+    }
+    assert app.state.rows[0].selected is .Some(_) && !app.state.shows_inspector()
+    // Double-clicking that SAME selected Workspace row 150 ms later DOES open the Inspector (`lens12`)!
+    for step in [
+        ui.Input.Tick { now_ns: 3_050_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 2u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ] {
+        w.input_with(mut app, step, draw, on)
+        show(mut w, app)
+    }
+    assert app.state.rows[0].selected is .Some(_) && app.state.shows_inspector()
 }

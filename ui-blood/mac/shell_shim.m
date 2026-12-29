@@ -1571,7 +1571,7 @@ static RecipeEnd run_bounded(const char *exe, char *const argv[], int limit_ms, 
             stage = ASKED_TO_END;
             kill_at = now + (uint64_t)stop_ms;
             deadline = kill_at;
-            (void)kill(-pid, SIGTERM);
+            if (!child_lost) (void)kill(-pid, SIGTERM);
             continue;
         }
         if (now >= deadline) {

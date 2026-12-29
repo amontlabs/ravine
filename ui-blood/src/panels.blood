@@ -147,6 +147,12 @@ pub enum Event {
     SwitcherCursor(SwitcherCursor)
     /// Go where the row of Jump to at this place goes, or ask first when it ends something.
     Go(u64)
+    /// Pointer press on a Switcher or Jump to row, syncing `look.clicks` before `.Up` (`own-DC`).
+    RowPressed { owner: u64, x: f32, y: f32, at_ns: u64, clicks: u32 }
+    /// Pointer click on a Jump to row carrying `(owner, x, y, at_ns)` for cross-screen `ClickSeries` (`own-DC`).
+    GoPointer { at: u64, owner: u64, x: f32, y: f32, at_ns: u64 }
+    /// Pointer click on a Switcher computer row carrying `(owner, x, y, at_ns)` for cross-screen `ClickSeries` (`own-DC`).
+    OpenComputer { host: u32, computer: u64, owner: u64, x: f32, y: f32, at_ns: u64 }
     /// The yes to what Jump to asks, and the way back from it.
     Confirmed
     Unasked
@@ -164,7 +170,8 @@ pub enum Event {
 pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravine.state.Msg> {
     match e {
         .State(msg) => [msg.clone()]
-        .Go(at) => if at >= data.jump.len() || data.jump[at].is_disabled { [] } else {
+        .OpenComputer { host, computer, .. } => [.Open(.Workspace { host, computer })]
+        .Go(at) | .GoPointer { at, .. } => if at >= data.jump.len() || data.jump[at].is_disabled { [] } else {
             let item = data.jump[at]
             let closed: Vec<ravine.state.Msg> = if s.overlay == .Some(.JumpTo) { [.Toggle(.JumpTo)] } else { [] }
             match item.go {
@@ -228,14 +235,18 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: PanelsData) -> Vec<ravi
             // Keep Import open until the engine confirms or refuses (`ext10`).
             [.Act(action)]
         }
-        .Dest(_) | .Tick(_) | .Cursor(_) | .HoverCursor(_) | .JumpScroll { .. } | .JumpBar(_) | .Bar(_) | .SwitcherCursor(_) | .Unasked | .ChooseSource | .ClearSource => []
+        .Dest(_) | .Tick(_) | .Cursor(_) | .HoverCursor(_) | .JumpScroll { .. } | .JumpBar(_) | .Bar(_) | .SwitcherCursor(_) | .RowPressed { .. } | .Unasked | .ChooseSource | .ClearSource => []
     }
 }
 
 /// What `e` has to ask before it does anything: a row of Jump to that ends something. Read it from the same `data` as
 /// `Event.msgs`, which then gives nothing.
 pub fn Event.asks(e: Event, s: ravine.state.State, data: PanelsData) -> Option<ravine.state.Confirm> {
-    let .Go(at) = e else { return .None }
+    let at: u64 = match e {
+        .Go(i) => i
+        .GoPointer { at: i, .. } => i
+        _ => return .None
+    }
     if at >= data.jump.len() || data.jump[at].is_disabled { return .None }
     let .Power { host, computer, to } = data.jump[at].go else { return .None }
     let action = power_action(s, host, computer, to)?
@@ -314,13 +325,13 @@ pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool, move asks: Option<ravin
         // What is typed in Jump to lists other things: Return opens the best match of them.
         .State(.Search(_)) => d.restart_jump()
         // The list is as it was once a question is taken back.
-        .Go(_) => if asks is .Some(_) { d.confirming = move asks } else { d.restart_jump() }
+        .Go(_) | .GoPointer { .. } => if asks is .Some(_) { d.confirming = move asks } else { d.restart_jump() }
         .Confirmed => if sent { d.restart_jump() } else { d.confirming = .None }
         .Unasked => d.confirming = .None
         .ClearSource => { forget_source(mut d); d.import_problem = "" }
         .Import { .. } => { d.import_problem = "" }
         .ChooseSource => { d.import_problem = "" }
-        .State(_) | .Bar(_) => {}
+        .State(_) | .Bar(_) | .RowPressed { .. } | .OpenComputer { .. } => {}
     }
 }
 
@@ -466,10 +477,41 @@ priv fn items_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Items {
 /// A row of a list: `label` names it, `detail` describes its state to VoiceOver, and a press anywhere on it
 /// sends `msg`. `words` draws what it shows.
 @inline
-priv fn item<Msg>(mut v: ui.View<Msg>, name: str, ix: u64, label: str, detail: str, is_picked: bool, items: Items, move msg: Msg, words: |mut ui.View<Msg>| -> ()) {
+priv fn item<Msg>(
+    mut v: ui.View<Msg>,
+    name: str,
+    ix: u64,
+    label: str,
+    detail: str,
+    is_picked: bool,
+    items: Items,
+    look: ravine.parts.Look,
+    move msg: Msg,
+    on_press: |u64, f32, f32, u64, u32| -> Msg,
+    on_pointer: |u64, f32, f32, u64| -> Msg,
+    words: |mut ui.View<Msg>| -> (),
+) {
+    let row_owner = (0x73776368u64 << 32) ^ ix
     v.stack_at(name, ix, ui.Box { h: .Fixed(ROW) }) { mut v =>
         v.button_box("pick", label, .Fill, .Fill, if is_picked { items.picked } else { items.plain }, move msg)
         v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, detail)
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button: .Left, clicks } => {
+                    if !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, row_owner, e.rect.x + e.x, e.rect.y + e.y) {
+                        return .Take
+                    }
+                    .Send(on_press(row_owner, e.rect.x + e.x, e.rect.y + e.y, e.time_ns, clicks))
+                }
+                .Up { button: .Left } => {
+                    if !look.clicks.accepted_for(row_owner) { return .Take }
+                    if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                        .Send(on_pointer(row_owner, e.rect.x + e.x, e.rect.y + e.y, e.time_ns))
+                    } else { .Take }
+                }
+                _ => .Pass
+            }
+        }
         v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
             v.decorative()
             words(mut v)
@@ -681,15 +723,28 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
                 let detail_slot: f32 = if detail_w > 0.0 { detail_w + 10.0 } else { 0.0 }
                 let title_room = ui.nonneg_f32(row_inner - left_w - dmg_w - detail_slot - key_w - 8.0)
                 let title_w = std.num.min<f32>(std.f32.ceil(v.measure_text(it.title, name_font)) + 2.0, title_room)
+                let jump_owner = (0x6a756d70u64 << 32) | i
+                let hover_moves = !it.is_disabled && !is_picked
+                let row_disabled = it.is_disabled
                 v.stack_at("item", i, ui.Box { h: .Fixed(ROW) }) { mut v =>
                     v.button_box("pick", it.title, .Fill, .Fill, btn_style, send(.Go(i)))
                     v.describe(flags, spoken)
-                    if !it.is_disabled && !is_picked {
-                        v.on_input { move e => match e.kind {
-                            .Move { .. } => .Send(send(.HoverCursor(i)))
-                            _ => .Pass
-                        } }
-                    }
+                    v.on_input { move e => match e.kind {
+                        .Down { button: .Left, clicks } => {
+                            if row_disabled || !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, jump_owner, e.rect.x + e.x, e.rect.y + e.y) {
+                                return .Take
+                            }
+                            .Send(send(.RowPressed { owner: jump_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns, clicks }))
+                        }
+                        .Up { button: .Left } => {
+                            if !look.clicks.accepted_for(jump_owner) { return .Take }
+                            if !row_disabled && ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                                .Send(send(.GoPointer { at: i, owner: jump_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns }))
+                            } else { .Take }
+                        }
+                        .Move { .. } => if hover_moves { .Send(send(.HoverCursor(i))) } else { .Pass }
+                        _ => .Pass
+                    } }
                     v.row("words", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                         v.decorative()
                         if it.computer is .Some(comp) {
@@ -896,7 +951,12 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, drafts: Drafts, host: rav
     let kept: Option<u64> = drafts.peers.find_index { peer => peer.host == host.index && peer.computer == c.id }
     let made = if kept is .Some(_) { "" } else { joined_state(host, c) }
     let full: view str = if kept is .Some(i) { drafts.peers[i].words } else { made }
-    item(mut v, "computer", at, c.name, full, is_on, items, send(.State(.Open(go)))) { mut v =>
+    let (phost, pid) = (host.index, c.id)
+    item(
+        mut v, "computer", at, c.name, full, is_on, items, look, send(.State(.Open(go))),
+        { owner, x, y, at_ns, clicks => send(.RowPressed { owner, x, y, at_ns, clicks }) },
+        { owner, x, y, at_ns => send(.OpenComputer { host: phost, computer: pid, owner, x, y, at_ns }) },
+    ) { mut v =>
         let name = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, if is_shown { look.label_face } else { look.text_face })
         let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
         let marks: f32 = 0.0

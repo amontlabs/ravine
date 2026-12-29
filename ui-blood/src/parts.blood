@@ -63,25 +63,72 @@ pub struct ClickSeries {
     last_y: std.cell.Cell<f32> = std.cell.Cell.new(0.0)
     has_last: std.cell.Cell<bool> = std.cell.Cell.new(false)
     last_shift: std.cell.Cell<bool> = std.cell.Cell.new(false)
-    last_accepted: std.cell.Cell<bool> = std.cell.Cell.new(true)
+    accepted_owner: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
 }
 
-/// Consumes whether the most recent `takes_at` call accepted the pointer-down, resetting to `true`
-/// so a rejected `.Down` suppresses only its paired `.Up` and never future standalone clicks.
-pub fn ClickSeries.take_accepted(cs: ClickSeries) -> bool {
-    let ok = cs.last_accepted.get()
-    cs.last_accepted.set(true)
-    ok
+priv fn click_owner_tag(owner: u64) -> u64 {
+    if owner == 0 { 1u64 } else { owner }
+}
+
+/// Returns true when the latest accepted pointer-down belonged to `owner`, ensuring a rejected `.Down`
+/// (or a drag-out cancelled press on another control) can never trigger an `.Up` even across frame redraws.
+pub fn ClickSeries.accepted_for(cs: ClickSeries, owner: u64) -> bool {
+    cs.accepted_owner.get() == click_owner_tag(owner)
+}
+
+/// Records a completed pointer release on a control that navigated or closed a screen (Overview card,
+/// Switcher row, Jump to row) so any carried-over second click landing on a newly-mounted Workspace row
+/// underneath is suppressed even across an intervening frame redraw.
+pub fn ClickSeries.record_release(cs: ClickSeries, at_ns: u64, owner: u64, wx: f32, wy: f32) {
+    cs.last_count.set(1u32)
+    cs.last_at_ns.set(at_ns)
+    cs.last_owner.set(owner)
+    cs.last_x.set(wx)
+    cs.last_y.set(wy)
+    cs.has_last.set(true)
+    cs.accepted_owner.set(0u64)
+}
+
+/// Clears `accepted_owner` after a pointer `.Up` finishes while keeping the owner/position history intact
+/// for same-owner double-clicks and rapid same-spot list-shift suppression.
+pub fn ClickSeries.clear_accepted(cs: ClickSeries) {
+    cs.accepted_owner.set(0u64)
+}
+
+/// Copies the current click-series state by value (zero heap allocations).
+pub fn ClickSeries.snapshot(cs: ClickSeries) -> ClickSeries {
+    ClickSeries {
+        last_count: std.cell.Cell.new(cs.last_count.get())
+        last_at_ns: std.cell.Cell.new(cs.last_at_ns.get())
+        last_owner: std.cell.Cell.new(cs.last_owner.get())
+        last_x: std.cell.Cell.new(cs.last_x.get())
+        last_y: std.cell.Cell.new(cs.last_y.get())
+        has_last: std.cell.Cell.new(cs.has_last.get())
+        last_shift: std.cell.Cell.new(cs.last_shift.get())
+        accepted_owner: std.cell.Cell.new(cs.accepted_owner.get())
+    }
 }
 
 /// Pointer decision combining `ClickSeries.swift` with same-spot list-shift protection: rejects both
-/// `count > 1` (click 2+ of any double-click) and rapid same-spot clicks (`<= 4 pt`, `<= interval_ns`)
-/// landing on a different logical control `owner` even if `count` reset to 1.
-pub fn ClickSeries.takes_at(cs: ClickSeries, count: u32, at_ns: u64, interval_ns: u64, owner: u64, wx: f32, wy: f32) -> bool {
+/// `count > 1` (click 2+ of any double-click on a different or unowned control) and rapid same-spot clicks
+/// (`<= 4 pt`, `<= interval_ns`) landing on a different logical control `owner` even if `count` reset to 1.
+/// Pass `allow_same_owner_multi: true` for controls that intentionally act on double-clicks on themselves
+/// (such as Workspace rows opening the Inspector while still blocking cross-control double-click carry-over).
+pub fn ClickSeries.takes_at(
+    cs: ClickSeries,
+    count: u32,
+    at_ns: u64,
+    interval_ns: u64,
+    owner: u64,
+    wx: f32,
+    wy: f32,
+    allow_same_owner_multi: bool = false,
+) -> bool {
     if count == 0 {
-        cs.last_accepted.set(true)
+        cs.accepted_owner.set(click_owner_tag(owner))
         return true
     }
+    let same_owner = cs.has_last.get() && cs.last_owner.get() == owner
     if cs.has_last.get() {
         let prev_count = cs.last_count.get()
         let prev_at = cs.last_at_ns.get()
@@ -90,21 +137,21 @@ pub fn ClickSeries.takes_at(cs: ClickSeries, count: u32, at_ns: u64, interval_ns
         if count > prev_count && in_window && prev_owner != owner {
             cs.last_count.set(count)
             cs.last_at_ns.set(at_ns)
-            cs.last_accepted.set(false)
+            cs.accepted_owner.set(0u64)
             return false
         }
         let same_spot = (wx - cs.last_x.get()).abs() <= CLICK_SERIES_SLOP && (wy - cs.last_y.get()).abs() <= CLICK_SERIES_SLOP
         if prev_owner != owner && at_ns > 0 && prev_at > 0 && in_window && same_spot {
             cs.last_count.set(std.num.max(count, prev_count + 1))
             cs.last_at_ns.set(at_ns)
-            cs.last_accepted.set(false)
+            cs.accepted_owner.set(0u64)
             return false
         }
     }
-    if count > 1 {
+    if count > 1 && !(allow_same_owner_multi && same_owner) {
         cs.last_count.set(count)
         cs.last_at_ns.set(at_ns)
-        cs.last_accepted.set(false)
+        cs.accepted_owner.set(0u64)
         return false
     }
     cs.last_count.set(count)
@@ -113,7 +160,7 @@ pub fn ClickSeries.takes_at(cs: ClickSeries, count: u32, at_ns: u64, interval_ns
     cs.last_x.set(wx)
     cs.last_y.set(wy)
     cs.has_last.set(true)
-    cs.last_accepted.set(true)
+    cs.accepted_owner.set(click_owner_tag(owner))
     true
 }
 

@@ -491,7 +491,7 @@ static RecipeEnd run_bounded(
             stage = ASKED_TO_END;
             kill_at = now + (uint64_t)stop_ms;
             deadline = kill_at;
-            if (!reaped) (void)kill(-pid, SIGTERM);
+            if (!reaped && !child_lost) (void)kill(-pid, SIGTERM);
             continue;
         }
         if (now >= deadline) {

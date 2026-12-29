@@ -245,8 +245,8 @@ pub enum Event {
     LoadOlder
     /// Records that live streaming shifted rows at `at_ns`, arming `RowStanding` (700 ms).
     RowsShifted(u64)
-    /// Pointer pressed down on a guarded lens row or notice action button at `at_ns`.
-    LensPressed { target: GuardedTarget, at_ns: u64 }
+    /// Pointer pressed down on a guarded lens row or notice action button at `at_ns` and window coords `(x, y)`.
+    LensPressed { target: GuardedTarget, at_ns: u64, x: f32 = 0.0, y: f32 = 0.0, clicks: u32 = 1u32 }
     /// Streaming action trigger gated by `LensStanding` (`clicked_ns: .None` for keyboard bypasses standing;
     /// `cmd: true` deselects an already-selected row, `lens12`).
     GuardedPick { target: GuardedTarget, clicked_ns: Option<u64>, cmd: bool = false }
@@ -1642,7 +1642,7 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, reads: Reads, mov
             screen.row_standing.note_shift(at_ns)
             .None
         }
-        .LensPressed { target, at_ns } => {
+        .LensPressed { target, at_ns, .. } => {
             if at_ns > screen.now_ns { screen.now_ns = at_ns }
             screen.row_standing.note_press(target, at_ns)
             .None
@@ -2569,7 +2569,7 @@ priv fn guarded_flat_button<Msg>(
         if flags != 0 { v.describe(flags, "") }
         v.on_input { move e =>
             match e.kind {
-                .Down { button: .Left, .. } => .Send(send(.LensPressed { target, at_ns: e.time_ns }))
+                .Down { button: .Left, clicks } => .Send(send(.LensPressed { target, at_ns: e.time_ns, x: e.rect.x + e.x, y: e.rect.y + e.y, clicks }))
                 .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
                     .Send(send(.GuardedPick { target, clicked_ns: .Some(e.time_ns) }))
                 } else { .Take }
@@ -3196,6 +3196,7 @@ priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
     let overscroll = data.screen.list_overscroll[slot]
     let at = ui.ListAt { top: raw_at.top - overscroll, ..raw_at }
 
+    let list_w = ui.nonneg_f32(data.frame.w - if s.shows_inspector() { ravine.theme.LAYOUT_INSPECTOR_WIDTH } else { 0.0 })
     match s.lens {
         .Record => {
             v.stack(LENSES[slot], ui.Box { h: .Fill }) { mut v =>
@@ -3205,7 +3206,7 @@ priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
                     return
                 }
                 v.list("rows", ui.Box.fill(), at) { mut v =>
-                    draw_record_entries(mut v, data, rows, at, inks, look, send)
+                    draw_record_entries(mut v, data, rows, at, list_w, inks, look, send)
                 }
                 v.identify(LIST_IDS[slot])
                 draw_lens_scroller(mut v, s, data, rows, count, look, send)
@@ -3259,7 +3260,7 @@ priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
                     v.list("rows", ui.Box.fill(), at) { mut v =>
                         match s.lens {
                             .Network => draw_hosts(mut v, data, rows, at, s.filter.search, inks, look, send)
-                            .Traffic => draw_exchanges(mut v, data, rows, at, s.filter.search, inks, look, send)
+                            .Traffic => draw_exchanges(mut v, data, rows, at, list_w, s.filter.search, inks, look, send)
                             _ => {}
                         }
                     }
@@ -3304,6 +3305,7 @@ priv fn draw_record_entries<Msg>(
     data: WorkspaceData,
     rows: ravine.state.Rows,
     at: ui.ListAt,
+    list_w: f32,
     inks: Inks,
     look: ravine.parts.Look,
     send: |move Event| -> Msg,
@@ -3345,7 +3347,7 @@ priv fn draw_record_entries<Msg>(
             }
             .Folded(run) => draw_folded_entry(mut v, data, rows, run, key, i, inks, look, send)
             .Line { row_idx, bracket, anchor, fold_badge, .. } => {
-                draw_line(mut v, data, rows, row_idx, key, i, bracket, anchor, fold_badge, inks, look, send)
+                draw_line(mut v, data, rows, row_idx, key, i, list_w, bracket, anchor, fold_badge, inks, look, send)
             }
         }
     }
@@ -3405,6 +3407,7 @@ priv fn draw_line<Msg>(
     row_idx: u64,
     key: u64,
     i: u64,
+    list_w: f32,
     bracket: Option<FoldBracket>,
     anchor: Option<FoldAnchor>,
     fold_badge: str,
@@ -3421,6 +3424,15 @@ priv fn draw_line<Msg>(
     let summary_color = match rail { .Fact => look.palette.ink, .Report | .Gap | .Unreadable => look.palette.ink2 }
     let held = picked(rows, id)
     let target = GuardedTarget.RecordLine { seq: line.seq, sub: line.sub }
+    // Compute the exact room left for `summary_runs` so short summaries/hosts hug inline beside
+    // `"refused"` and `words.tail` (reading as one phrase), while long ones truncate cleanly at `max_w`.
+    let fixed_w: f32 = RAIL + 12.0 + 56.0 + 64.0 + 48.0 + 40.0
+    if bracket is .Some(_) { fixed_w += 22.0 }
+    if tag_of(rail) is .Some(_) { fixed_w += 130.0 }
+    if is_break { fixed_w += 114.0 }
+    if !fold_badge.is_empty() { fixed_w += 86.0 }
+    if !words.metric.is_empty() { fixed_w += 180.0 }
+    let summary_room = ui.nonneg_f32(list_w - fixed_w)
     v.stack_ix(key, ui.Box { h: .Fixed(ROW) }) { mut v =>
         guarded_pick_area(mut v, words.summary, said, held, target, look, send)
         draw_row_cells(mut v, i, rail, whole, look) { mut v =>
@@ -3435,21 +3447,24 @@ priv fn draw_line<Msg>(
             if is_break { ravine.parts.optical_badge(mut v, "failed", ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED, .Damaged, look) }
             let primary: view str = if !words.row_text.is_empty() { words.row_text } else { words.summary }
             if words.is_refused_host {
+                let tail_min: f32 = if words.tail.is_empty() { 0.0 } else { 48.0 }
+                let host_cap = std.num.max<f32>(48.0, ui.nonneg_f32(summary_room - 56.0 - tail_min))
                 v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                    ravine.parts.text_line(mut v, "host", primary, summary_font, summary_color, .End)
+                    v.row("host_wrap", ui.Box { w: .Hug, max_w: host_cap, align: .Center }) { mut v =>
+                        ravine.parts.text_line(mut v, "host", primary, summary_font, summary_color, .End)
+                    }
                     v.text("refused", "refused", inks.bad_label)
                     if !words.tail.is_empty() {
-                        v.row("tail_box", ui.Box { w: .Fill, max_w: 140.0, align: .Center }) { mut v =>
-                            ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
-                        }
+                        ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
                     }
                 }
             } else if !words.tail.is_empty() {
+                let sum_cap = std.num.max<f32>(48.0, ui.nonneg_f32(summary_room - 64.0))
                 v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: 0.0 }) { mut v =>
-                    ravine.parts.text_line(mut v, "summary", primary, summary_font, summary_color, .End)
-                    v.row("tail_box", ui.Box { w: .Fill, max_w: 160.0, align: .Center }) { mut v =>
-                        ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
+                    v.row("sum_wrap", ui.Box { w: .Hug, max_w: sum_cap, align: .Center }) { mut v =>
+                        ravine.parts.text_line(mut v, "summary", primary, summary_font, summary_color, .End)
                     }
+                    ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
                 }
             } else {
                 ravine.parts.text_line(mut v, "summary", primary, summary_font, summary_color, .End)
@@ -3470,7 +3485,7 @@ priv fn mix_owner(tag: u64, a: u64, b: u64) -> u64 {
 }
 
 /// Stable zero-allocation logical owner identity for `ClickSeries` double-click suppression (`own-DC`).
-priv fn target_click_owner(target: GuardedTarget) -> u64 {
+pub fn target_click_owner(target: GuardedTarget) -> u64 {
     match target {
         .RecordLine { seq, sub } => mix_owner(0x72656331u64, seq, sub)
         .FoldedRun { anchor, newest_seq } => mix_owner(0x666c6432u64, anchor.seq, newest_seq)
@@ -3501,13 +3516,13 @@ priv fn guarded_pick_area<Msg>(
     v.on_input { move e =>
         match e.kind {
             .Down { button: .Left, clicks } => {
-                if !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, owner, e.rect.x + e.x, e.rect.y + e.y) {
+                if !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, owner, e.rect.x + e.x, e.rect.y + e.y, true) {
                     return .Take
                 }
-                .Send(send(.LensPressed { target, at_ns: e.time_ns }))
+                .Send(send(.LensPressed { target, at_ns: e.time_ns, x: e.rect.x + e.x, y: e.rect.y + e.y, clicks }))
             }
             .Up { button: .Left } => {
-                if !look.clicks.take_accepted() { return .Take }
+                if !look.clicks.accepted_for(owner) { return .Take }
                 if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
                     .Send(send(.GuardedPick { target, clicked_ns: .Some(e.time_ns), cmd: e.mods.cmd }))
                 } else { .Take }
@@ -3824,7 +3839,7 @@ priv fn draw_host<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, total: HostTota
 }
 
 /// Each call that a search for `search` finds (either grouped by `TrafficConversation` or flat `exchanges`).
-priv fn draw_exchanges<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.state.Rows, at: ui.ListAt, search: str, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_exchanges<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.state.Rows, at: ui.ListAt, list_w: f32, search: str, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     if data.conversations is .Some(convs) && !convs.is_empty() {
         let i: u64 = 0
         let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
@@ -3845,7 +3860,7 @@ priv fn draw_exchanges<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravi
             for ex in conv.exchanges {
                 if has_search(search) && !exchange_matches(ex, search) { continue }
                 if i >= at.first && i < at.end {
-                    draw_exchange(mut v, data, ex, traffic_ex_key(ex.row_key), rows, i, inks, look, send)
+                    draw_exchange(mut v, data, ex, traffic_ex_key(ex.row_key), rows, i, list_w, inks, look, send)
                 }
                 i += 1
             }
@@ -3855,12 +3870,12 @@ priv fn draw_exchanges<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravi
     let i: u64 = 0
     for n in 0..data.exchanges.len() {
         if !exchange_matches(data.exchanges[n], search) { continue }
-        if i >= at.first && i < at.end { draw_exchange(mut v, data, data.exchanges[n], data.exchanges.len() - 1 - n, rows, i, inks, look, send) }
+        if i >= at.first && i < at.end { draw_exchange(mut v, data, data.exchanges[n], data.exchanges.len() - 1 - n, rows, i, list_w, inks, look, send) }
         i += 1
     }
 }
 
-priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: Exchange, key: u64, rows: ravine.state.Rows, i: u64, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: Exchange, key: u64, rows: ravine.state.Rows, i: u64, list_w: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let is_picked = if rows.selected is .Some(sel) { exchange_is_selected(data.screen, sel, exchange) } else { false }
     let held: ravine.parts.Held = if is_picked { .On } else { .Off }
     let whole: Holds = if data.bench.is_damaged(exchange.computer, exchange.seq) { .Damaged } else { .Whole }
@@ -3878,6 +3893,11 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
     } else {
         "${ravine.parts.grouped(exchange.tools)} tool calls"
     }
+    let is_narrow = list_w < 760.0
+    let metric_w: f32 = if is_narrow { 104.0 } else { 184.0 }
+    let model_min: f32 = if is_narrow { 44.0 } else { 56.0 }
+    let model_max: f32 = if is_narrow { if !exchange.unread.is_empty() { 48.0 } else { 96.0 } } else { 160.0 }
+    let status_max: f32 = if is_narrow { 70.0 } else { 112.0 }
     v.stack_ix(key, ui.Box { h: .Fixed(ROW) }) { mut v =>
         guarded_pick_area(mut v, exchange.call, said_of(whole), held, .ExchangeRow { computer: exchange.computer, seq: exchange.seq }, look, send)
         draw_row_cells(mut v, i, .Fact, whole, look) { mut v =>
@@ -3885,24 +3905,26 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
             if !exchange.request_label.is_empty() {
                 v.text_box("req", exchange.request_label, .Fixed(110.0), .Fixed(LINE), inks.muted_sans)
             }
-            v.row("model_box", ui.Box { w: .Fill, min_w: 56.0, max_w: 160.0, align: .Center }) { mut v =>
+            v.row("model_box", ui.Box { w: .Fill, min_w: model_min, max_w: model_max, align: .Center }) { mut v =>
                 ravine.parts.text_line(mut v, "model", if exchange.model.is_empty() { "—" } else { exchange.model }, mono_font, look.palette.ink, .End)
             }
-            v.row("status_box", ui.Box { w: .Fill, min_w: 56.0, max_w: 112.0, align: .Center }) { mut v =>
+            v.row("status_box", ui.Box { w: .Fill, min_w: 68.0, max_w: status_max, align: .Center }) { mut v =>
                 ravine.parts.text_line(mut v, "status", exchange.reply_text, mono_font, look.palette.ink2, .End)
             }
-            v.row("detail_box", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.row("detail_box", ui.Box { w: .Fill, align: .Center, gap: if is_narrow { 4.0 } else { 6.0 } }) { mut v =>
                 if !exchange.unread.is_empty() {
-                    ravine.parts.text_line(mut v, "unread", exchange.unread, sans_font, look.palette.bad, .End)
+                    v.row("unread_box", ui.Box { w: .Fill, min_w: if is_narrow { 88.0 } else { 0.0 }, align: .Center }) { mut v =>
+                        ravine.parts.text_line(mut v, "unread", exchange.unread, sans_font, look.palette.bad, .End)
+                    }
                     v.text("sep", "·", inks.quiet)
-                    v.row("tools_box", ui.Box { w: .Fill, max_w: 96.0, align: .Center }) { mut v =>
+                    v.row("tools_box", ui.Box { w: .Fill, max_w: if is_narrow { 48.0 } else { 96.0 }, align: .Center }) { mut v =>
                         ravine.parts.text_line(mut v, "tools", tools_text, sans_font, look.palette.ink3, .End)
                     }
                 } else {
                     ravine.parts.text_line(mut v, "tools", tools_text, sans_font, look.palette.ink3, .End)
                 }
             }
-            v.text_box("metric", exchange.metric, .Fixed(184.0), .Fixed(LINE), inks.right_cut)
+            v.text_box("metric", exchange.metric, .Fixed(metric_w), .Fixed(LINE), inks.right_cut)
         }
         row_meaning(mut v, .Fact, whole, false, "", look)
     }

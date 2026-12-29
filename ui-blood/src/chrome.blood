@@ -127,6 +127,10 @@ pub enum Event {
     CopyToast(u64)
     /// The pointer came on the notice of this id, or left the one it was on.
     HoldToast(Option<u64>)
+    /// Pointer press on a Hosts sidebar computer row, syncing `look.clicks` before `.Up` (`own-DC`).
+    RailPressed { owner: u64, x: f32, y: f32, at_ns: u64, clicks: u32 }
+    /// Pointer click on a Hosts sidebar computer row, carrying `(owner, x, y, at_ns)` for cross-screen `ClickSeries` (`own-DC`).
+    OpenRailComputer { host: u32, computer: u64, owner: u64, x: f32, y: f32, at_ns: u64 }
     /// Steps keyboard focus inside an open popover menu (+1 = Down, -1 = Up).
     MenuStep(i32)
 }
@@ -483,7 +487,8 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
             if s.overlay != .Some(.NewComputer) { msgs.push(.Toggle(.NewComputer)) }
             msgs
         }
-        .Bar(_) | .MenuStep(_) => []
+        .OpenRailComputer { host, computer, .. } => [.Open(.Workspace { host, computer })]
+        .Bar(_) | .MenuStep(_) | .RailPressed { .. } => []
     }
 }
 
@@ -1630,12 +1635,31 @@ priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chrome
             }
             for c in host.computers {
                 let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
+                let (rhost, rcid) = (host.index, c.id)
+                let rail_owner = ((0x7261696cu64 ^ host.index.to_u64()) << 32) | (c.id & 0xffffffffu64)
                 v.stack_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(STRIP_HEIGHT) }) { mut v =>
                     v.button_box("open", c.name, .Fill, .Fill, lane, send(.State(.Open(place))))
                     v.first_click(.Acts)
                     let status: str = if is_live { ravine.parts.state_word(c) } else { ravine.copy.STATE_WORDS_NOT_OBSERVED }
                     let waits = c.waiting_asks + c.waiting_links
                     v.describe(0u8, if waits > 0 { "$status, $waits waiting" } else { status })
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { button: .Left, clicks } => {
+                                if !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, rail_owner, e.rect.x + e.x, e.rect.y + e.y) {
+                                    return .Take
+                                }
+                                .Send(send(.RailPressed { owner: rail_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns, clicks }))
+                            }
+                            .Up { button: .Left } => {
+                                if !look.clicks.accepted_for(rail_owner) { return .Take }
+                                if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
+                                    .Send(send(.OpenRailComputer { host: rhost, computer: rcid, owner: rail_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns }))
+                                } else { .Take }
+                            }
+                            _ => .Pass
+                        }
+                    }
                     v.row("shown", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                         v.decorative()
                         ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)

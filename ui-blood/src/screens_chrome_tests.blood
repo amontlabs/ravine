@@ -346,6 +346,11 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     provide { ravine.presenter.MacShellApi.Fake } {
         match move msg {
             .Chrome(e) => {
+                if e is .RailPressed { owner, x, y, at_ns, clicks } {
+                    let _ = page.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
+                } else if e is .OpenRailComputer { owner, x, y, at_ns, .. } {
+                    page.look.clicks.record_release(at_ns, owner, x, y)
+                }
                 if e is .HoldToast(id) { page.held_toasts.push(id) }
                 let msgs = e.msgs(page.s, page.chrome())
                 take(mut page, move msgs)
@@ -370,6 +375,15 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
                 }
             }
             .Panels(e) => {
+                match e {
+                    .RowPressed { owner, x, y, at_ns, clicks } => {
+                        let _ = page.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
+                    }
+                    .OpenComputer { owner, x, y, at_ns, .. } | .GoPointer { owner, x, y, at_ns, .. } => {
+                        page.look.clicks.record_release(at_ns, owner, x, y)
+                    }
+                    _ => {}
+                }
                 let cursor_to: Option<u64> = if e is .Cursor(at) { .Some(at) } else { .None }
                 if e is .ChooseSource { page.chosen += 1 }
                 let msgs = e.msgs(page.s, page.panels())

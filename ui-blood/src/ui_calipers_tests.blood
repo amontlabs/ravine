@@ -284,6 +284,7 @@ priv fn CaliperApp.overview_data(app: CaliperApp) -> ravine.overview.OverviewDat
     ravine.overview.OverviewData {
         frame: app.frame().stage, fleet: app.fleet, hosts: app.engines, lanes: app.lanes, counts: app.counts
         from_ns: T0, to_ns: T0 + 30 * MINUTE, history: app.history, screen: app.overview, preview_chamber: .Some(app.chamber)
+        tz: app.tz.clone()
     }
 }
 

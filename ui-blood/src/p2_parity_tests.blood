@@ -160,6 +160,11 @@ priv fn P2Harness.apply_event(mut h: P2Harness, move ev: ravine.workspace.Event)
         panel_cards: .Some(h.panel_cards)
         reduce_motion: h.look.reduce_motion
     }
+    if ev is .LensPressed { target, at_ns, x, y, clicks } {
+        let _ = h.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, ravine.workspace.target_click_owner(target), x, y, true)
+    } else if ev is .GuardedPick { clicked_ns: .Some(_), .. } {
+        h.look.clicks.clear_accepted()
+    }
     let msgs = h.screen.apply(h.s, reads, move ev)
     let out: Vec<ravine.state.Msg> = []
     for i in 0..msgs.len() {
@@ -2061,7 +2066,7 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     if !th.s.shows_inspector() { let _ = ravine.state.reduce(mut th.s, .ToggleInspector) }
     let _ = ravine.state.reduce(mut th.s, .Select(.Some(ravine.state.LineSelection.at(146))))
     th.screen.selected_traffic = .Some((.Some(1), 146))
-    th.exchanges = [ex_no_dur, ex_with_dur]
+    th.exchanges = [ex_no_dur.clone(), ex_with_dur.clone()]
     th.screen.settle(th.s)
     let (tw, _) = step_scene(th)
     assert scene_lint_findings(tw, th.look) == ""
@@ -2098,7 +2103,47 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     let _ = th.apply_event(.CopyField { target: .TrafficDuration })
     assert th.copied.len() == 1 && th.copied[0] == "420 ms"
 
-    // 5. Blocker 5: Long refused hostname in Record lens at 960×620 with Inspector open -> 0 strict lint findings!
+    // 4b. Judge 1 Finding 2: Traffic at narrow 960×620 with Inspector open keeps `req` (110 pt),
+    //     `status` (>= 68 pt for `reply 200`), and `unread` (>= 84 pt for `not read in full`) readable,
+    //     with flush-right aligned metrics and 0 strict layout/contrast lint findings!
+    let th_narrow = P2Harness.base(.Dark, empty_win)
+    th_narrow.size = ui.Size { w: 960.0, h: 620.0 }
+    let _ = ravine.state.reduce(mut th_narrow.s, .Resized(ui.WindowInfo { w: 960.0, h: 620.0, scale: 2.0, focused: true }))
+    let _ = ravine.state.reduce(mut th_narrow.s, .Lens(.Traffic))
+    if !th_narrow.s.shows_inspector() { let _ = ravine.state.reduce(mut th_narrow.s, .ToggleInspector) }
+    let _ = ravine.state.reduce(mut th_narrow.s, .Select(.Some(ravine.state.LineSelection.at(146))))
+    th_narrow.screen.selected_traffic = .Some((.Some(1), 146))
+    th_narrow.exchanges = [ex_no_dur, ex_with_dur]
+    th_narrow.screen.settle(th_narrow.s)
+    let (twn, _) = step_scene(th_narrow)
+    assert scene_lint_findings(twn, th_narrow.look) == ""
+    let tn_row0 = tlist.index(1u64).child("cells")
+    let tn_row1 = tlist.index(0u64).child("cells")
+    assert twn.rect_of(tn_row0.child("req")) is .Some(nr) && (nr.w - 110.0).abs() < 0.01
+    assert twn.rect_of(tn_row0.child("status_box")) is .Some(ns) && ns.w >= 68.0
+    assert twn.rect_of(tn_row0.child("detail_box").child("unread_box")) is .Some(nu) && nu.w >= 84.0
+    assert twn.rect_of(tn_row0.child("detail_box").child("tools_box")) is .Some(nt) && nt.w >= 36.0
+    assert twn.rect_of(tn_row0.child("metric")) is .Some(nm0) && twn.rect_of(tn_row1.child("metric")) is .Some(nm1)
+        && (nm0.right() - nm1.right()).abs() < 0.01
+
+    // 5. Blocker 5 & Judge 1 Finding 1:
+    //    (a) Short refused host (`telemetry.example.com refused · unlisted`) and reached host (`api.github.com reached`)
+    //        at 1280×800 read inline as one phrase (<= 8 pt gap, NEVER 270–370 pt apart!).
+    //    (b) Long 66-char refused hostname at 960×620 with Inspector open truncates cleanly with 0 lint findings!
+    let short_ref = ravine.presenter.RecordLine {
+        seq: 52, sub: 0, computer: .Some(1)
+        row: .Some(ravine.presenter.RecordRow {
+            seq: 52, time_ns: T_DAY1 + 52_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Refused)
+        })
+        raw: r#"{"kind":"host_reached","is":"fact","host":"telemetry.example.com","outcome":"refused","rule":"unlisted","denied":true}"#
+    }
+    let short_ok = ravine.presenter.RecordLine {
+        seq: 51, sub: 0, computer: .Some(1)
+        row: .Some(ravine.presenter.RecordRow {
+            seq: 51, time_ns: T_DAY1 + 51_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Reached)
+        })
+        raw: r#"{"kind":"host_reached","is":"fact","host":"api.github.com","way":"closed","bytes_out":1240,"bytes_in":9820}"#
+    }
     let long_ref = ravine.presenter.RecordLine {
         seq: 50, sub: 0, computer: .Some(1)
         row: .Some(ravine.presenter.RecordRow {
@@ -2106,6 +2151,25 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
         })
         raw: r#"{"kind":"host_reached","is":"fact","host":"very-long-subdomain-of-telemetry.collector.us-east-1.example.com","outcome":"refused","rule":"unlisted-hosts-deny-all","denied":true}"#
     }
+    let inline_win = ravine.workspace.Window.of(0, 2, make_rows([short_ref, short_ok]), 0)
+    let ih = P2Harness.base(.Dark, inline_win)
+    ih.size = ui.Size { w: 1280.0, h: 800.0 }
+    let _ = ravine.state.reduce(mut ih.s, .Resized(ui.WindowInfo { w: 1280.0, h: 800.0, scale: 2.0, focused: true }))
+    let (iscene, _) = step_scene(ih)
+    assert scene_lint_findings(iscene, ih.look) == ""
+    let rlist = ravine.workspace.list_id(ui.Id.root(), .Record)
+    let ref_runs = rlist.index(1u64).child("cells").child("summary_runs")
+    let ref_host_r = iscene.rect_of(ref_runs.child("host_wrap").child("host"))
+    let ref_word_r = iscene.rect_of(ref_runs.child("refused"))
+    let ref_tail_r = iscene.rect_of(ref_runs.child("tail"))
+    assert ref_host_r is .Some(hr) && ref_word_r is .Some(wr) && ref_tail_r is .Some(tr)
+        && wr.x - hr.right() >= 5.0 && wr.x - hr.right() <= 8.0
+        && tr.x - wr.right() >= 5.0 && tr.x - wr.right() <= 8.0
+    let ok_runs = rlist.index(0u64).child("cells").child("summary_runs")
+    let ok_sum_r = iscene.rect_of(ok_runs.child("sum_wrap").child("summary"))
+    let ok_tail_r = iscene.rect_of(ok_runs.child("tail"))
+    assert ok_sum_r is .Some(sr) && ok_tail_r is .Some(otr) && (otr.x - sr.right()).abs() <= 2.0
+
     let rw = ravine.workspace.Window.of(0, 1, make_rows([long_ref.clone()]), 0)
     let rh = P2Harness.base(.Dark, rw)
     rh.size = ui.Size { w: 960.0, h: 620.0 }
@@ -2115,10 +2179,13 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     let (rscene, _) = step_scene(rh)
     assert scene_lint_findings(rscene, rh.look) == ""
 
-    // 6. Bonus (`own-DC`): click 2 of a double-click carried over from Overview/switcher at the same
-    //    window spot (within 500 ms) must NOT select a Workspace row via `guarded_pick_area`!
+    // 6. Bonus (`own-DC`) + Judge 4 HIGH regression guard:
+    //    (a) Click 2 (or same-spot click 1) carried over from a DIFFERENT control within 500 ms is suppressed.
+    //    (b) Clean click 1 later selects row 60 (Inspector stays closed).
+    //    (c) Double-clicking the SAME row 60 (click 2 within DOUBLE_CLICK_NS) STILL opens the Inspector (`lens12`)!
     let dc_line = make_line(60, T_DAY1 + 60_000_000, .Fact, .FileChange, raw_fc("src/main.blood"))
     let dch = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([dc_line]), 0))
+    assert !dch.s.shows_inspector()
     let (dcw, dcshell) = step_scene(dch)
     let row_pick_id = ravine.workspace.list_id(ui.Id.root(), .Record).index(0u64).child("pick")
     let .Some(row_rect) = dcw.rect_of(row_pick_id) else {
@@ -2127,14 +2194,16 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     }
     let cx = row_rect.x + 40.0
     let cy = row_rect.y + row_rect.h * 0.5
-    // Simulate click 1 on an Overview card (different owner) at `(cx, cy)` at t = 1s.
-    assert dch.look.clicks.takes_at(1u32, 1_000_000_000u64, ravine.parts.CLICK_SERIES_NS, 0x01020304u64, cx, cy)
-    // Click 2 lands 120 ms later on the newly-mounted Workspace row at `(cx, cy)` -> suppressed!
-    play_p2(mut dcw, mut dch, mut dcshell, [
-        ui.Input.Tick { now_ns: 1_120_000_000u64 }
-        ui.Input.Down { x: cx, y: cy, click_count: 2u8 }
-        ui.Input.Up { x: cx, y: cy }
-    ])
+    // Simulate click 1 release on an Overview card (different owner) at `(cx, cy)` at t = 1s.
+    dch.look.clicks.record_release(1_000_000_000u64, 0x01020304u64, cx, cy)
+    // Click 2 lands 120 ms later on the newly-mounted Workspace row at `(cx, cy)` — even with an
+    // intervening redraw between `.Down` and `.Up` -> still suppressed!
+    redraw(mut dcw, dch, mut dcshell)
+    dcw.input_with(mut dch, ui.Input.Tick { now_ns: 1_120_000_000u64 }, draw_p2, on_p2)
+    dcw.input_with(mut dch, ui.Input.Down { x: cx, y: cy, click_count: 2u8 }, draw_p2, on_p2)
+    redraw(mut dcw, dch, mut dcshell)
+    dcw.input_with(mut dch, ui.Input.Up { x: cx, y: cy }, draw_p2, on_p2)
+    redraw(mut dcw, dch, mut dcshell)
     assert dch.s.rows[0].selected is .None
     // Same-spot click_count=1 carry-over 180 ms after click 1 is ALSO suppressed!
     play_p2(mut dcw, mut dch, mut dcshell, [
@@ -2143,11 +2212,20 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
         ui.Input.Up { x: cx, y: cy }
     ])
     assert dch.s.rows[0].selected is .None
-    // A subsequent clean single click 800 ms later DOES select the row!
+    // A subsequent clean single click 800 ms later DOES select row 60 (Inspector still closed)!
     play_p2(mut dcw, mut dch, mut dcshell, [
         ui.Input.Tick { now_ns: 1_900_000_000u64 }
         ui.Input.Down { x: cx, y: cy, click_count: 1u8 }
         ui.Input.Up { x: cx, y: cy }
     ])
     assert dch.s.rows[0].selected == .Some(ravine.state.LineSelection.at(60))
+    assert !dch.s.shows_inspector()
+    // Double-clicking the SAME row 60 (150 ms later, click_count=2, across a frame redraw) opens the Inspector!
+    play_p2(mut dcw, mut dch, mut dcshell, [
+        ui.Input.Tick { now_ns: 2_050_000_000u64 }
+        ui.Input.Down { x: cx, y: cy, click_count: 2u8 }
+        ui.Input.Up { x: cx, y: cy }
+    ])
+    assert dch.s.rows[0].selected == .Some(ravine.state.LineSelection.at(60))
+    assert dch.s.shows_inspector()
 }
