@@ -1703,8 +1703,8 @@ static void test_trace_stream(void) {
     CHECK(first && strncmp(first, "{\"seq\":1,\"ts_ms\":", 17) == 0);
     long long at = first && strlen(first) > 17 ? strtoll(first + 17, NULL, 10) : 0;
     CHECK(at >= (long long)began * 1000 && at < ((long long)time(NULL) + 1) * 1000);
-    CHECK(says(second, "cat", "\"store\"") && says(second, "event", "\"store.set\"") && says(second, "list.0.seq", "1") && says(second, "list.1", "null"));
-    CHECK(second && strstr(second, "99") == NULL && strstr(second, "\"ts_ms\":0") == NULL);
+    CHECK(says(second, "seq", "2") && says(second, "cat", "\"store\"") && says(second, "event", "\"store.set\"") && says(second, "list.0.seq", "1") && says(second, "list.1", "null"));
+    CHECK(second && strstr(second, "\"seq\":99") == NULL && strstr(second, "\"cat\":\"input\"") == NULL && strstr(second, "\"ts_ms\":0") == NULL);
     CHECK(third && strstr(third, "\"cat\":\"store\"}") != NULL);
     free(first);
     free(second);
@@ -1723,7 +1723,7 @@ static void test_trace_stream(void) {
         snprintf(json, sizeof json, "{%s,\"event\":\"e\",%s}", taken[i], taken[i]);
         say(RAVINE_LINUX_TRACE_STORE, json);
         char *line = line_of(stream, -1);
-        CHECK(line && strstr(line, ",\"cat\":\"store\",\"event\":\"e\"}") != NULL && strstr(line, "\\u") == NULL && strstr(line, "999999") == NULL);
+        CHECK(line && strstr(line, ",\"cat\":\"store\",\"event\":\"e\"}") != NULL && strstr(line, "\\u") == NULL && strstr(line, ":999999") == NULL);
         free(line);
     }
     CHECK(runs(stream, 1, takens));

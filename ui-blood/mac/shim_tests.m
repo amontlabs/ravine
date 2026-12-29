@@ -2954,7 +2954,7 @@ static void test_trace_stream(void) {
     CHECK(events.count == takens);
     for (NSUInteger i = 0; i < events.count; i++) {
         CHECK(events[i].count == 4 && [events[i][@"seq"] isEqual:@(i + 1)] && [events[i][@"cat"] isEqual:@"store"] && [events[i][@"ts_ms"] longLongValue] >= began);
-        CHECK(![lines_of(stream)[i] containsString:@"\\u"] && ![lines_of(stream)[i] containsString:@"999999"]);
+        CHECK(![lines_of(stream)[i] containsString:@"\\u"] && ![lines_of(stream)[i] containsString:@":999999"]);
     }
     say(RAVINE_MAC_TRACE_STORE, "{\"se\\u0171\":1,\"seq\\u0000\":2,\"\\u0053eq\":3,\"c\\\\u0061t\":4,\"ca\\t\":5,\"se\":6,\"seqs\":7,\"in\":{\"s\\u0065q\":8}}");
     CHECK(told_in(stream).lastObject.count == 3 + 8 && [told_in(stream).lastObject[@"in"] isEqual:@{@"seq": @8}]);
