@@ -334,9 +334,11 @@ priv fn read_extents(scene: ui.Scene<ravine.app.Msg>, bars: ravine.parts.Bars, m
     }
 }
 
-/// Gives the keyboard to the part that asked for it before a frame had it, once one has.
+/// Gives the keyboard to the part that asked for it before a frame had it, once one has. One that did not come in time
+/// is given it no more, so that nothing the person does is taken from them.
 priv fn follow_focus(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) needs { Outside } {
-    let .Some((id, frames)) = w.app.focus_due else { return }
+    let .Some((wanted, frames)) = w.app.focus_due else { return }
+    let id = wanted.id
     let (is_there, has_it) = (false, false)
     let .Some(ix) = r.find_slot(.Main) else { return }
     let leased = r.take_slot(ix)
@@ -345,9 +347,12 @@ priv fn follow_focus(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows) 
         is_there = lw.session.scene.control(id) is .Some(_)
         has_it = lw.session.scene.focused() == id
     }
-    w.app.focus_due = if is_there || frames <= 1 { .None } else { .Some((id, frames - 1)) }
-    if w.app.focus_due is .None { w.app.trace.focus_answered(id, is_there) }
-    if is_there && !has_it {
+    let has_come = if frames == 0 { has_it } else { is_there }
+    // A window that is closed may draw nothing: it is waited for as long as it was when it closed.
+    if !has_come && (frames == 0 || !w.app.s.window_visible) { return }
+    w.app.focus_due = if has_come { .None } else { .Some((wanted, frames - 1)) }
+    if has_come || frames == 1 { w.app.trace.focus_answered(id, has_come) }
+    if has_come && !has_it {
         let _ = r.send(mut w, .Main, .Due, { mut _w, move _msg, mut cmds => cmds.focus(id) })
         r.invalidate(.Main)
     }
@@ -442,7 +447,7 @@ priv fn turn_left(mut r: ui.app.Runner<Win, ravine.app.Msg>, app: ravine.app.App
 }
 
 /// Has the trace judge the turn that woke at `woke_ns`, and keep what it left.
-priv fn trace_turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows, woke_ns: u64) needs { Outside } {
+pub fn trace_turn(mut r: ui.app.Runner<Win, ravine.app.Msg>, mut w: Windows, woke_ns: u64) needs { Outside } {
     if w.app.trace.mask == 0u32 { return }
     let at_ns = ui.WindowHost.now_ns()
     let turn = turn_left(mut r, w.app, at_ns)

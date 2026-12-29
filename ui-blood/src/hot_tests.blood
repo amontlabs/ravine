@@ -1496,21 +1496,58 @@ test "code that does not take over breaks an invariant, and the next that does m
             for _ in 0..2 { assert ravine.turn(mut r, mut sess.w) }
             assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.kind == 96 && t.json.starts_with("${broken}1") })
 
-            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
-            assert ravine.hot.poll_hot(mut r, mut sess) is .None && !sess.w.app.trace.is_broken(.HotSwapFailed)
+            // Materials that load say nothing of the state that was lost.
             ravine.presenter.MacShellApi.FakeControl.clear_traced()
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None && sess.w.app.trace.is_broken(.HotSwapFailed)
+            assert !ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json.contains("invariant.") }
             ravine.presenter.HotHostApi.FakeControl.set_reload_materials_ok(false)
             ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
             assert ravine.hot.poll_hot(mut r, mut sess) is .None && sess.w.app.trace.is_broken(.HotSwapFailed)
-            assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json.starts_with("${broken}2") })
+            assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.kind == 96 && t.json.starts_with("${broken}2") })
+            // The materials are made good alone.
             ravine.presenter.HotHostApi.FakeControl.set_reload_materials_ok(true)
             ravine.presenter.HotHostApi.FakeControl.push_cmd(.Materials)
-            assert ravine.hot.poll_hot(mut r, mut sess) is .None && !sess.w.app.trace.is_broken(.HotSwapFailed)
+            assert ravine.hot.poll_hot(mut r, mut sess) is .None && sess.w.app.trace.is_broken(.HotSwapFailed)
+            let clear = "{\"event\":\"invariant.clear\",\"name\":\"hot_swap_failed\",\"ok\":true,\"detail_a\":"
+            assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json.starts_with("${clear}2") })
 
             FaultHotControl.set_fail_put_handoff(true)
             ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
             assert ravine.hot.poll_hot(mut r, mut sess) is .None && sess.w.app.trace.is_broken(.HotSwapFailed)
             assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json == "{\"event\":\"hot.handoff_fail\",\"gen\":1,\"ok\":false}" })
+            assert !ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json.starts_with("${clear}1") }
+
+            // A state that is saved is there for the next code, and the last thing this one keeps says so.
+            FaultHotControl.set_fail_put_handoff(false)
+            ravine.presenter.HotHostApi.FakeControl.push_cmd(.Reload)
+            assert ravine.hot.poll_hot(mut r, mut sess) == .Some(ravine.presenter.HOT_EXIT_RELOAD) && !sess.w.app.trace.is_broken(.HotSwapFailed)
+            assert (ravine.presenter.MacShellApi.FakeControl.traced().any { t => t.json.starts_with("${clear}1") })
+            let states = ravine.presenter.MacShellApi.FakeControl.trace_states()
+            assert states[states.len() - 1].json.contains("\"broken\":[]")
+        }
+    }
+}
+
+test "a window that is not open yet is not said to have nothing wrong" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            for verb in ["a11y", "lint"] {
+                let early = asked(mut r, mut sess, "early", verb)
+                assert early.starts_with("{\"req\":\"early\",\"ok\":false,\"verb\":\"$verb\",\"error\":\"main_window_not_open\"")
+                assert !early.contains("count")
+            }
+            // What is not read from a window is answered all the same.
+            for verb in ["metrics", "dump"] { assert asked(mut r, mut sess, "early", verb).starts_with("{\"req\":\"early\",\"ok\":true") }
+            for _ in 0..4 { assert ravine.turn(mut r, mut sess.w) }
+            for verb in ["a11y", "lint"] { assert asked(mut r, mut sess, "late", verb).starts_with("{\"req\":\"late\",\"ok\":true") }
         }
     }
 }

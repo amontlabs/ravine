@@ -1164,6 +1164,8 @@ priv fn handoff_and_detach(
         show_notice(mut r, mut sess, "Hot reload aborted: failed to save session state")
         return false
     }
+    // The next code has a state to take over again. Materials that load say nothing of that.
+    ravine.app.judge_swap(mut sess.w.app, false, ravine.trace.SWAP_STATE, ui.WindowHost.now_ns())
     if is_checkpoint {
         close_open_previews_for_checkpoint(mut sess.w.app)
     }

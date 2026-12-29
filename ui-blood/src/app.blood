@@ -139,10 +139,10 @@ pub struct App {
     /// The answer to the quits the Mac waits on, given once the presenter is closed.
     priv answer: Option<bool> = .None
     /// What takes the keyboard after the next frame.
-    priv focus: Option<ui.Id> = .None
+    priv focus: Option<Wanted> = .None
     /// The part asked for last while no frame has it yet, such as the field of a dialog that opens or a row that scrolls
-    /// into view, and how many more frames may bring it.
-    pub focus_due: Option<(ui.Id, u8)> = .None
+    /// into view, and how many more frames may bring it: 0 once it did not come in time.
+    pub focus_due: Option<(Wanted, u8)> = .None
     priv view: ravine.presenter.View = ravine.presenter.View {}
     priv clock: ravine.presenter.Clock = ravine.presenter.Clock { now_ns: 0, utc_offset_s: 0 }
     /// Cached DST transition map for live host clocks (empty in deterministic fake tests).
@@ -176,6 +176,29 @@ pub struct App {
     /// What the window's own trace keeps. It records nothing until `start` read what is asked of it.
     pub trace: ravine.trace.Tracer = ravine.trace.Tracer {}
 }
+
+/// What a part that asked for the keyboard is drawn in. Once that is gone the part never comes, and nobody waits for it.
+@derive(Copy, Eq, Show)
+pub enum Within {
+    Overlay(ravine.state.Overlay)
+    Popover(ravine.state.Popover)
+    /// The step of Servers where an address is typed.
+    ServerAddress
+    /// The form of the dock that adds a secret.
+    NewSecret
+    /// The card of a computer on Overview, while its fork is named.
+    Card { host: u32, computer: u64 }
+    /// The line picked in the History of Overview.
+    HistoryLine(ravine.overview.RowId)
+    /// The bar over the lens of a computer.
+    LensBar
+    /// The line picked in a lens of a computer.
+    Line { place: ravine.state.Place, lens: ravine.presenter.Lens, line: ravine.state.LineSelection }
+}
+
+/// A part that asked for the keyboard.
+@derive(Copy, Eq, Show)
+pub struct Wanted { pub id: ui.Id, pub within: Within }
 
 /// How large the main window opens the first time.
 pub const MAIN_SIZE: ui.Size = ui.Size { w: 1280.0, h: 800.0 }
@@ -655,9 +678,28 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Outsi
     take(mut app, move msg)
     settle(mut app)
     app.has_moved = true
-    if std.mem.take(mut app.focus) is .Some(id) {
-        cmds.focus(id)
-        app.focus_due = .Some((id, FOCUS_FRAMES))
+    let asked = std.mem.take(mut app.focus)
+    if asked is .Some(wanted) && app.is_open(wanted.within) {
+        if !(app.focus_due is .Some((due, _)) && due.id == wanted.id) { app.trace.focus_dropped() }
+        cmds.focus(wanted.id)
+        app.focus_due = .Some((wanted, FOCUS_FRAMES))
+    } else if app.focus_due is .Some((due, _)) && !app.is_open(due.within) {
+        app.focus_due = .None
+        app.trace.focus_dropped()
+    }
+}
+
+/// Whether the window shows what a part that asked for the keyboard is drawn in.
+priv fn App.is_open(app: App, within: Within) -> bool {
+    match within {
+        .Overlay(overlay) => app.s.overlay == .Some(overlay)
+        .Popover(popover) => app.s.popover == .Some(popover)
+        .ServerAddress => app.s.overlay == .Some(.Servers) && app.servers_draft.page == .Add && app.servers_draft.step == .Address
+        .NewSecret => app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form == .Some(.AddSecret)
+        .Card { host, computer } => app.s.place == .Overview && app.overview.naming is .Some(naming) && naming.host == host && naming.computer == computer
+        .HistoryLine(row) => app.s.place == .Overview && app.overview.mode == .History && app.overview.picked == .Some(row)
+        .LensBar => app.s.place != .Overview
+        .Line { place, lens, line } => app.s.place == place && app.s.lens == lens && app.s.selected() == .Some(line)
     }
 }
 
@@ -679,7 +721,9 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
         }
         .Chrome(event) => {
             if event is .MenuStep(delta) {
-                if app.look.menu.step(app.scene_focused, delta) is .Some(next) { app.focus = .Some(next) }
+                if app.look.menu.step(app.scene_focused, delta) is .Some(id) && app.s.popover is .Some(popover) {
+                    app.focus = .Some(Wanted { id, within: .Popover(popover) })
+                }
                 return
             }
             if event is .RailPressed { owner, x, y, at_ns, clicks } {
@@ -726,9 +770,12 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if moved && jump_seq is .Some(seq) { app.scroll_to_line = .Some(ravine.state.LineSelection.at(seq)) }
             else if selected_from_open is .Some(sel) { app.scroll_to_line = .Some(sel) }
             if is_filter || app.overview.history_limit != old_limit { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
-            if names && app.overview.naming is .Some(naming) { app.focus = ravine.overview.naming_field(stage(), app.fleet, app.engines, naming) }
+            if names && app.overview.naming is .Some(naming) {
+                let within = Within.Card { host: naming.host, computer: naming.computer }
+                app.focus = wanted(ravine.overview.naming_field(stage(), app.fleet, app.engines, naming), within)
+            }
             if stepped_history is .Some(row) && app.overview.picked == .Some(row) {
-                app.focus = ravine.overview.history_row_id(stage(), app.entries, app.engines, row)
+                app.focus = wanted(ravine.overview.history_row_id(stage(), app.entries, app.engines, row), .HistoryLine(row))
             }
         }
         .Workspace(event) => {
@@ -766,7 +813,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             let rules: [ravine.presenter.RuleRow] = if engine is .Some(e) { e.projection.rules } else { app.no_rules }
             if event is .Bar(did) { app.look.bars.apply(did) }
             let applied = app.secrets_draft.apply(app.s, host, app.secrets_model, comps, atts, rules, move event)
-            if applied.focuses_hosts { app.focus = .Some(ravine.secrets_dock.hosts_field(dock())) }
+            if applied.focuses_hosts { app.focus = .Some(Wanted { id: ravine.secrets_dock.hosts_field(dock()), within: .NewSecret }) }
             for told in move applied.msgs { tell(mut app, move told) }
             if applied.add_secret is .Some(action) { add_secret_action(mut app, action) }
         }
@@ -787,7 +834,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             let applied = app.servers_draft.apply(app.servers_model, move event)
             for told in move applied.msgs { tell(mut app, move told) }
             if applied.command is .Some(cmd) { ask_servers_command(mut app, move cmd) }
-            if types_address { app.focus = .Some(ravine.servers_panel.target_field(floats())) }
+            if types_address { focus_address(mut app) }
         }
         .NewComputerPanel(event) => {
             if event is .Bar(did) { app.look.bars.apply(did) }
@@ -841,7 +888,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                 match sa {
                     .AddServer => {
                         let _ = app.servers_draft.apply(app.servers_model, .OpenAdd)
-                        app.focus = .Some(ravine.servers_panel.target_field(floats()))
+                        focus_address(mut app)
                     }
                     .ThisMac => app.servers_draft.page = .List
                     .EnableSsh => set_ssh_link(mut app, true)
@@ -973,7 +1020,17 @@ priv fn focus_jump(mut app: App) {
     if app.s.overlay == .Some(.JumpTo) && app.searched is .None { app.focus = .Some(jump_field()) }
 }
 
-priv fn jump_field() -> ui.Id { floats().child("jump").child("middle").child("card").child("search").child("field") }
+/// The field an address is typed in has the keyboard as its step of Servers opens.
+priv fn focus_address(mut app: App) { app.focus = .Some(Wanted { id: ravine.servers_panel.target_field(floats()), within: .ServerAddress }) }
+
+priv fn jump_field() -> Wanted {
+    Wanted { id: floats().child("jump").child("middle").child("card").child("search").child("field"), within: .Overlay(.JumpTo) }
+}
+
+/// The field a new computer is named in.
+priv fn name_field() -> Wanted { Wanted { id: ravine.new_computer_panel.name_field(floats()), within: .Overlay(.NewComputer) } }
+
+priv fn wanted(id: Option<ui.Id>, within: Within) -> Option<Wanted> { .Some(Wanted { id: id?, within }) }
 
 priv fn tell_spine(mut app: App, move event: ravine.spine.Event) needs { Outside } {
     let .Workspace { host, computer } = app.s.place else { return }
@@ -1025,18 +1082,23 @@ priv fn tell_workspace(mut app: App, move event: ravine.workspace.Event) needs {
         app.shown.window_meta_sig = .None
         app.shown.window.set_receipt_notice(app.s.span, app.shown.bench)
     }
-    if filters { app.focus = .Some(ravine.workspace.filter_field(stage())) }
-    if names && app.s.popover == .Some(.Menu(ravine.workspace.MENU_NAMING)) { app.focus = .Some(ravine.workspace.naming_field(floats())) }
+    if filters { app.focus = .Some(Wanted { id: ravine.workspace.filter_field(stage()), within: .LensBar }) }
+    let menu = ravine.state.Popover.Menu(ravine.workspace.MENU_NAMING)
+    if names && app.s.popover == .Some(menu) { app.focus = .Some(Wanted { id: ravine.workspace.naming_field(floats()), within: .Popover(menu) }) }
     if stepped {
         let reveal: Option<ravine.state.Msg> = if app.workspace_data() is .Some(data) { ravine.workspace.reveal_selected(app.s, data, is_up) } else { .None }
         if move reveal is .Some(told) { tell(mut app, move told) }
-        if app.workspace_data() is .Some(data) { app.focus = ravine.workspace.selected_row_id(stage(), app.s, data) }
+        if app.workspace_data() is .Some(data) {
+            app.focus = if app.s.selected() is .Some(line) {
+                wanted(ravine.workspace.selected_row_id(stage(), app.s, data), .Line { place: app.s.place, lens: app.s.lens, line })
+            } else { .None }
+        }
     }
 }
 
 /// What the Mac told: the keys of its own views first, then all of it to the state.
 priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside } {
-    if app.trace.mask != 0u32 { app.trace.record(mac_ev(event)) }
+    record_mac(mut app, event)
     if event is .PaneKey(.Escape) | .SecretKey(.Escape) {
         handle_escape(mut app)
         return
@@ -1110,7 +1172,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
 
 /// Has the state take `msg`, and does what it leaves to do, in order.
 priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
-    if app.trace.mask != 0u32 { app.trace.record(.Msg(msg_kind(app, msg))) }
+    record_msg(mut app, msg)
     let was_asking = app.s.overlay == .Some(.QuitConfirm)
     let was_new = app.s.overlay == .Some(.NewComputer)
     let prev_confirm = app.s.confirm.clone()
@@ -1126,7 +1188,7 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
             ask_recipes(mut app)
             app.new_comp.server = app.s.host()
         }
-        app.focus = .Some(ravine.new_computer_panel.name_field(floats()))
+        app.focus = .Some(name_field())
     }
     if was_new && !is_new && app.s.overlay != .Some(.QuitConfirm) {
         app.new_comp.leave()
@@ -1251,7 +1313,7 @@ priv fn fail_new_computer(mut app: App, why: str) {
     app.new_comp.fail(why)
     app.pending_announcements.push(why.clone())
     // The form took no keys while it waited.
-    if app.s.overlay == .Some(.NewComputer) { app.focus = .Some(ravine.new_computer_panel.name_field(floats())) }
+    if app.s.overlay == .Some(.NewComputer) { app.focus = .Some(name_field()) }
 }
 
 /// Opens the computer the dialog waits on once it is ready, which closes the dialog.
@@ -1290,12 +1352,32 @@ priv fn add_secret_action(mut app: App, action: ravine.presenter.Action) needs {
 
 // What is read again
 
+/// The answer to `query`, as `got` has it. The trace says once that it is refused, and not again at each turn it still is.
+priv fn App.read<T: std.Json>(mut app: App, query: ravine.presenter.Query) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    match try ravine.presenter.read<T>(query, mut app.scratch) {
+        .Ok(answer) => {
+            app.trace.read_answered(read_tag(query))
+            .Some(move answer)
+        }
+        .Err(error) => {
+            app.trace.read_failed(read_tag(query), error.code)
+            .None
+        }
+    }
+}
+
+/// What an engine last answered to `query`, as `kept` has it.
+priv fn App.read_kept<T: std.Json>(mut app: App, query: ravine.presenter.Query) -> Option<T> needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+    let .Some(answer) = app.read<ravine.presenter.Kept<T>>(query) else { return .None }
+    answer.value
+}
+
 /// Reads again what the topics of `dirty` hold, and nothing else.
 priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if dirty == 0 { return }
     app.trace.record(.Refresh { topics: (dirty & std.u32.MAX.to_u64()).to_u32() })
     if dirty & ravine.presenter.TOPIC_FLEET != 0 {
-        if move got<ravine.presenter.Fleet>(.Fleet, mut app.scratch) is .Some(fleet) { app.fleet = move fleet }
+        if move app.read<ravine.presenter.Fleet>(.Fleet) is .Some(fleet) { app.fleet = move fleet }
         app.trace.hosts(app.fleet.hosts)
         app.image = image_of(app.fleet)
         let has_live_local = app.fleet.hosts.any { h => h.name is .None && h.phase == .Live }
@@ -1706,7 +1788,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
         app.secrets_scope = .None
     }
     if app.s.dock is .Some(_) {
-        if move kept<ravine.presenter.Secrets>(aux(host, .Secrets), mut app.scratch) is .Some(held) {
+        if move app.read_kept<ravine.presenter.Secrets>(aux(host, .Secrets)) is .Some(held) {
             app.secrets = held.rows
             app.secrets_scope = move secrets_scope
         }
@@ -1754,7 +1836,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
     }
     let of = ravine.presenter.OfComputer { computer: id }
     if app.s.dock == .Some(.Boundary) {
-        let lists_kept = got<ravine.presenter.Kept<ravine.presenter.HostLists>>(aux(host, .Hosts(of)), mut app.scratch)
+        let lists_kept = app.read<ravine.presenter.Kept<ravine.presenter.HostLists>>(aux(host, .Hosts(of)))
             ?? ravine.presenter.Kept<ravine.presenter.HostLists> { is_shown: false }
         app.shown.hosts = if lists_kept.value is .Some(v) { .Some(v.clone()) } else { .None }
         app.shown.hosts_kept = move lists_kept
@@ -1772,7 +1854,7 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
             host, id, app.shown.hosts_kept, listed_hosts, app.clock.now_ns, app.clock.utc_offset_s, mut app.scratch, app.tz,
         )
     }
-    if move kept<ravine.presenter.SshInfo>(aux(host, .SshInfo(of)), mut app.scratch) is .Some(ssh) {
+    if move app.read_kept<ravine.presenter.SshInfo>(aux(host, .SshInfo(of))) is .Some(ssh) {
         app.shown.ssh = .Some(move ssh)
         recompute_ssh_command(mut app)
     }

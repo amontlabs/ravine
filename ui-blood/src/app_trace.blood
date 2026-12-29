@@ -197,6 +197,18 @@ priv fn App.has_action(app: App, host: u32, id: u64) -> bool {
         || (actions.sequences.any { row => row.id == id }) || (actions.jobs.any { row => row.id == id })
 }
 
+/// Records that the state is about to take `msg`.
+pub fn record_msg(mut app: App, msg: ravine.state.Msg) needs { ravine.presenter.MacShellApi } {
+    if app.trace.mask == 0u32 { return }
+    app.trace.record(.Msg(msg_kind(app, msg)))
+}
+
+/// Records what the Mac told.
+pub fn record_mac(mut app: App, event: ravine.presenter.MacEvent) needs { ravine.presenter.MacShellApi } {
+    if app.trace.mask == 0u32 { return }
+    app.trace.record(mac_ev(event))
+}
+
 /// Keeps the state for the dumps to come, as `ravine.trace.Tracer.push_state` does.
 pub fn keep_state(mut app: App, at_ns: u64, is_due: bool) needs { ravine.presenter.MacShellApi } {
     if app.trace.mask == 0u32 { return }
@@ -207,6 +219,6 @@ pub fn keep_state(mut app: App, at_ns: u64, is_due: bool) needs { ravine.present
 /// Says that the code that took over did not, or that it did: `what` is a `ravine.trace.SWAP_*`.
 pub fn judge_swap(mut app: App, has_failed: bool, what: u64, at_ns: u64) needs { ravine.presenter.MacShellApi } {
     if app.trace.mask == 0u32 { return }
-    app.trace.judge(.HotSwapFailed, has_failed, what, 0)
+    app.trace.judge_swap(has_failed, what)
     keep_state(mut app, at_ns, has_failed)
 }

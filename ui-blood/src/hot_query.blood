@@ -22,13 +22,34 @@ priv fn answer_query(
     let out = std.bytes.Bytes.new()
     out.push_str("{\"req\":")
     std.json.push_str(mut out, req)
-    let is_known = verb == "lint" || verb == "a11y" || verb == "metrics" || verb == "dump"
+    let looks = verb == "lint" || verb == "a11y"
+    let refusal: view str = if !looks && verb != "metrics" && verb != "dump" {
+        "unknown_verb"
+    } else if looks && !has_painted(mut r, sess) {
+        // Nothing found in a window that is not there yet would read as nothing wrong with it.
+        "main_window_not_open"
+    } else { "" }
+    let is_answered = refusal.is_empty()
     out.push_str(",\"ok\":")
-    ravine.trace.push_bool(mut out, is_known)
+    ravine.trace.push_bool(mut out, is_answered)
     out.push_str(",\"verb\":")
     std.json.push_str(mut out, verb)
+    if !is_answered {
+        out.push_str(",\"error\":")
+        std.json.push_str(mut out, refusal)
+    }
     out.push_str(",\"gen\":")
     out.push_u64(ravine.presenter.HotHostApi.hot_generation().to_u64())
+    if is_answered { push_answer(mut out, mut r, mut sess, verb) }
+    out.push_str("}")
+    let has_gone = ravine.presenter.HotHostApi.hot_reply(std.text.from_utf8_slice(out.view_of()) ?? "")
+    note_hot(mut sess.w.app, .Query, is_answered && has_gone)
+}
+
+/// Writes what the app answers to `verb`, which it knows.
+priv fn push_answer(
+    mut out: std.bytes.Bytes, mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut sess: Session, verb: str,
+) needs { ravine.Outside } {
     match verb {
         "lint" => push_lint(mut out, mut r, sess.w.app)
         "a11y" => push_a11y(mut out, mut r)
@@ -40,11 +61,8 @@ priv fn answer_query(
             out.push_str(",\"app\":")
             ravine.trace.push_state_json(mut out, sess.w.app.trace, sess.w.app.seen(), at_ns)
         }
-        _ => out.push_str(",\"error\":\"unknown_verb\"")
+        _ => {}
     }
-    out.push_str("}")
-    let has_gone = ravine.presenter.HotHostApi.hot_reply(std.text.from_utf8_slice(out.view_of()) ?? "")
-    note_hot(mut sess.w.app, .Query, is_known && has_gone)
 }
 
 /// Writes `x` to a hundredth, and `null` when it is no number a layout has.

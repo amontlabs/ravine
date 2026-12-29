@@ -165,20 +165,30 @@ my @rules = (
     ['secret of an action', qr{(?:\b(?:presenter|PresenterApi|PresenterSys)$dot|(?<![\w.]))act$gap(?=(?:\)$gap)*\()}, 1, $presenter, $fakes, $secret],
     # The recorder takes any bytes. `ravine.trace` alone writes them, from events that hold no text.
     ['bytes to the recorder', qr{\btrace_(?:event|state)\b}, 1, $presenter, $fakes, $trace],
-    # A fixed array of bytes copies, so the compiler takes one in an event, and it holds a text as well as a `str` does.
-    ['byte array in a trace', qr{\[$gap(?:r\#)?u8$gap;}, 0],
+    # A fixed array copies, so the compiler takes one in an event, and numbers in a row hold a text as well as a `str`
+    # does. The two tables of what is broken are of its own closed kinds.
+    ['fixed array in a trace', qr{\[(?!\s*(?:InvariantTag|Judged)\b)[^\[\]]*;}, 0],
+    # What is kept for a dump need not copy, so the compiler takes a text there. Only what is written out is one, `out`.
+    ['text in a trace', qr{\bstr\b|\b(?!out\b)\w+\s*:[^,;(){}=\n]*\bBytes\b|\bVec\s*<\s*(?:[iuf][0-9]+|[iu]size|bool|char)\b}, 0],
 );
-# A rule that is about one file alone.
-my %only = ('byte array in a trace' => $trace);
+# A rule that is about the code of one file alone: neither its comments nor its texts are searched.
+my %only = ('fixed array in a trace' => $trace, 'text in a trace' => $trace);
 my %no_secret = map { $_ => 1 } $app, $jobs;
 my $arguments = qr{(?<given>\((?:[^()]++|(?&given))*\))};
 my $binds_none = qr{\bfor\b$gap(?:mut\b$gap)?(?:\([^)]*?\b)?(?:r\#)?none\b};
 my $other_none = qr{\bnone$gap(?::(?!\s*\[u8; 0\]\s*=\s*\[\])|=)|$binds_none};
 
+# `$text` with its texts and its comments blank, and everything else where it was.
+sub bare {
+    my ($text) = @_;
+    $text =~ s{"(?:[^"\\]|\\.)*"|//[^\n]*}{$& =~ s/[^\n]/ /gr}ges;
+    return $text;
+}
+
 # Each place of `$text`, the file `$path`, that breaks a rule: the rule, the line and the words.
 sub broken {
-    my ($path, $text) = @_;
-    $text =~ s/\\u\{([0-9a-fA-F]{1,6})\}/chr(hex($1))/ge;
+    my ($path, $written) = @_;
+    (my $text = $written) =~ s/\\u\{([0-9a-fA-F]{1,6})\}/chr(hex($1))/ge;
     my @found;
     for my $rule (@rules) {
         my ($name, $what, $tests_may, @may) = @$rule;
@@ -186,16 +196,18 @@ sub broken {
         $what = qr{\b(?:PresenterSys|MacSys|HotSys)$dot} if $path eq $main && $name eq 'C functions';
         next if $only{$name} && $path ne $only{$name};
         next if ($tests_may && ($path =~ /_tests\.blood\z/ || $path =~ m{\Ae2e/})) || grep { $_ eq $path } @may;
-        while ($text =~ /$what/g) {
+        my $source = $only{$name} ? $written : $text;
+        my $searched = $only{$name} ? bare($source) : $source;
+        while ($searched =~ /$what/g) {
             my ($from, $to) = ($-[0], $+[0]);
-            if ($name eq 'secret of an action' && $no_secret{$path} && $text !~ $other_none) {
-                pos($text) = $to;
-                my $gives_none = $text =~ /\G$arguments/gc && $+{given} =~ /,\s*mut none\s*\)\z/;
-                pos($text) = $to;
+            if ($name eq 'secret of an action' && $no_secret{$path} && $searched !~ $other_none) {
+                pos($searched) = $to;
+                my $gives_none = $searched =~ /\G$arguments/gc && $+{given} =~ /,\s*mut none\s*\)\z/;
+                pos($searched) = $to;
                 next if $gives_none;
             }
-            my $words = substr($text, $from, $to - $from) =~ s/\s+/ /gr;
-            push @found, [$name, 1 + (substr($text, 0, $from) =~ tr/\n//), $words];
+            my $words = substr($source, $from, $to - $from) =~ s/\s+/ /gr;
+            push @found, [$name, 1 + (substr($source, 0, $from) =~ tr/\n//), $words];
         }
     }
     return @found;
@@ -236,13 +248,22 @@ my @mistakes = (
     ['bytes to the recorder', 'src/app.blood', "ravine.presenter.MacShellApi.trace_event(1, draft.view_of())\n"],
     ['bytes to the recorder', 'src/hot.blood', "ravine.presenter.MacShellApi\n    .r#trace_state(typed, 0)\n"],
     ['bytes to the recorder', 'extra/a.blood', "(ravine.presenter.MacShellApi.trace_event)(1, typed)\n"],
-    ['byte array in a trace', 'src/trace.blood', "pub enum Ev { Typed { text: [u8; 32], len: u8 } }\n"],
-    ['byte array in a trace', 'src/trace.blood', "pub struct Seen { pub search: [ // of\n  u8 ; 8] }\n"],
+    ['fixed array in a trace', 'src/trace.blood', "pub enum Ev { Typed { text: [u8; 32], len: u8 } }\n"],
+    ['fixed array in a trace', 'src/trace.blood', "pub enum Ev { Msg(MsgKind), Typed([u32; 32]) }\n"],
+    ['fixed array in a trace', 'src/trace.blood', "pub struct Seen { pub search: [ // of\n  u8 ; 8] }\n"],
+    ['fixed array in a trace', 'src/trace.blood', "type Typed = [(ravine.presenter.Lens, u64); LETTERS]\n"],
+    ['text in a trace', 'src/trace.blood', "pub struct Seen { pub host: u32 = 0, pub search: str = \"\" }\n"],
+    ['text in a trace', 'src/trace.blood', "pub struct SeenHost { pub host: u32, pub name: Option<r#str> }\n"],
+    ['text in a trace', 'src/trace.blood', "pub enum Ev { Msg(MsgKind), Typed { text: view str } }\n"],
+    ['text in a trace', 'src/trace.blood', "pub struct Seen { pub search: Option<std.bytes.Bytes> = .None }\n"],
+    ['text in a trace', 'src/trace.blood', "pub struct Seen { pub search: Vec<u32> = [] }\n"],
     # These are none.
     ['', 'src/app.blood', "let none: [u8; 0] = []\nravine.presenter.act(of(it), mut none)\noffer.act(s)\n"],
     ['', 'src/jobs.blood', "namespace ravine.app\ngot<ravine.presenter.JobResult>(.JobResult(of), mut scratch)\n"],
     ['', 'src/secret_tests.blood', "namespace ravine.secret_tests\nPresenterApi.read_into(query, mut out)\n"],
-    ['', 'src/trace.blood', "ravine.presenter.MacShellApi.trace_event(kind, out.view_of())\nlet judged: [u64; 8] = [0; 8]\n"],
+    ['', 'src/trace.blood', "ravine.presenter.MacShellApi.trace_event(kind, out.view_of())\nlet judged: [Judged; 8] = [Judged {}; 8]\n"],
+    ['', 'src/trace.blood', "/// A str, or [u8; 4].\nconst ALL: [InvariantTag; 8] = [.A]\npub hosts: Vec<SeenHost> = []\nout: std.bytes.Bytes = std.bytes.Bytes.new()\n"],
+    ['', 'src/trace.blood', "priv fn push(mut out: std.bytes.Bytes) { out.push_str(\"[\"); out.push_str(\"a str; ]\") }\n"],
     ['', 'src/app.blood', "app.trace.push_state(mut app.seen(), at_ns)\nlet key: [u8; 32] = [0; 32]\n"],
     ['', 'src/trace_tests.blood', "MacShellApi.trace_event(1, mut out)\nFakeControl.trace_states()\n"],
 );

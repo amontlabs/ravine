@@ -65,6 +65,46 @@ test "a trace that is off says nothing, keeps nothing and allocates nothing" {
     }
 }
 
+/// What the app itself has its trace do at each message, each event of the Mac, each turn and each reload.
+@budget(max_heap_allocs: 0)
+priv fn app_hooks_while_off(
+    mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, msgs: [ravine.state.Msg], events: [ravine.presenter.MacEvent],
+) needs { ravine.Outside } {
+    for i in 1..65u64 {
+        for msg in msgs { ravine.app.record_msg(mut w.app, msg) }
+        for event in events { ravine.app.record_mac(mut w.app, event) }
+        w.app.trace.read_failed(.Fleet, 15)
+        w.app.trace.read_answered(.Fleet)
+        w.app.trace.focus_answered(ui.Id { bits: i }, false)
+        w.app.trace.focus_dropped()
+        ravine.app.judge_swap(mut w.app, i % 2 == 0, ravine.trace.SWAP_STATE, i)
+        ravine.app.keep_state(mut w.app, i, true)
+        ravine.app.after_frame(mut w.app, false, i)
+        ravine.trace_turn(mut r, mut w, i)
+    }
+}
+
+test "an app whose trace is off gives it nothing and allocates nothing for it" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let w = ravine.Windows.new()
+        ravine.open(mut r, mut w)?
+        for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+        assert w.app.trace.mask == 0 && !w.app.has_moved
+        let msgs: Vec<ravine.state.Msg> = [
+            .Search("a text that is longer than what a word holds"), .Filter(ravine.presenter.Filter { shown: .Fact, search: "another that is as long as that one" })
+            .Key(ravine.state.KEY_LENS_1), .Escape, .Toggle(.JumpTo), .Open(.Workspace { host: 0, computer: 7 }),
+        ]
+        app_hooks_while_off(mut r, mut w, msgs, [.JumpTo, .SecretKey(.Return), .SecretFocus(true), .Computer(1)])
+        assert w.app.trace.broken().is_empty() && !w.app.trace.has_news() && w.app.trace.last_turn_ns == 0
+        assert ravine.presenter.MacShellApi.FakeControl.traced().is_empty() && ravine.presenter.MacShellApi.FakeControl.trace_states().is_empty()
+    }
+}
+
 test "only the kinds that are asked for are recorded" {
     provide { ravine.presenter.MacShellApi.Fake } {
         ravine.presenter.MacShellApi.FakeControl.set_trace_mask(ravine.presenter.TRACE_HOT)
@@ -178,9 +218,9 @@ test "what is open and not drawn, and a keyboard on a part that is gone, break i
         end_turn(mut t, ravine.trace.Turn { at_ns: 7 * MS, focus: gone })
         assert traced() == [clear_line("focus_orphan", "\"node\":\"00000000000000ab\"")]
 
-        // Broken again within the minute, it is recorded and not dumped.
+        // Broken again right after, it asks for a dump again: how often one comes of it is for the Mac's side to say.
         for at in 8..10u64 { end_turn(mut t, ravine.trace.Turn { at_ns: at * MS, undrawn: 1, focus: gone }) }
-        assert traced() == [broken_line(32, "modal_not_drawn", "\"detail_a\":1,\"detail_b\":0")]
+        assert traced() == [broken_line(BROKEN_DUMPED, "modal_not_drawn", "\"detail_a\":1,\"detail_b\":0")]
         // Nothing of a window that is closed is drawn, and that says nothing.
         let closed = tracing()
         for at in 1..5u64 { end_turn(mut closed, ravine.trace.Turn { at_ns: at * MS, is_visible: false, undrawn: 1, focus: gone, is_focus_drawn: false }) }
@@ -262,6 +302,12 @@ test "a part that gets the keyboard late or never, and code that does not take o
     }
 }
 
+/// The last state that was kept.
+priv fn last_kept() -> str needs { ravine.presenter.MacShellApi.FakeControl } {
+    let states = ravine.presenter.MacShellApi.FakeControl.trace_states()
+    states[states.len() - 1].json.clone()
+}
+
 priv fn kept() -> u64 needs { ravine.presenter.MacShellApi.FakeControl } { ravine.presenter.MacShellApi.FakeControl.trace_states().len() }
 
 test "the state is kept when it changes, four times a second while it does not, and with what broke before it is said" {
@@ -284,6 +330,51 @@ test "the state is kept when it changes, four times a second while it does not, 
     }
 }
 
+/// Which reads the presenter refuses: those whose query holds one of `parts`.
+priv struct Refusing { parts: Vec<str> = [] }
+
+priv service RefusedReads {
+    fn refuse(part: str)
+    fn allow()
+}
+
+/// The presenter of the tests, which refuses the reads it is told to, and whose hosts have moved on each time it is asked.
+priv layer RefusingPresenter: ravine.presenter.PresenterApi, RefusedReads needs { ravine.presenter.PresenterApi } {
+    let state: Shared<Mutex<Refusing>> = Shared.new_mutex(Refusing {})
+
+    fn refuse(part: str) { state.with_mutex { s => s.parts.push(part.clone()) } }
+    fn allow() { state.with_mutex { s => s.parts.clear() } }
+
+    fn open(config: str) fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.open(config)? }
+    fn wake_fd() -> i32 { ravine.presenter.PresenterApi.wake_fd() }
+    fn poll_versions() -> ravine.presenter.Versions fails { ravine.presenter.Error } {
+        let versions = ravine.presenter.PresenterApi.poll_versions()?
+        versions.dirty_mask |= ravine.presenter.TOPIC_FLEET
+        versions
+    }
+    fn show(view: str) fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.show(view)? }
+    fn act(action: str, mut secret: [u8]) -> u64 fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.act(action, mut secret)? }
+    fn read_into(query: str, mut out: std.bytes.Bytes) fails { ravine.presenter.Error } {
+        if (state.with_mutex { s => s.parts.any { part => query.contains(part) } }) { fail ravine.presenter.Error { code: 15 } }
+        ravine.presenter.PresenterApi.read_into(query, mut out)?
+    }
+    fn grain_project(request: ravine.presenter.GrainRequest, mut columns: [ravine.presenter.GrainColumn]) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.grain_project(request, mut columns)?
+    }
+    fn stratum_counts(
+        host: u32, computer: u64, now_ns: i64, mut particles: [ravine.presenter.ApertureParticle],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.stratum_counts(host, computer, now_ns, mut particles)?
+    }
+    fn receipt_aperture(
+        host: u32, computer: u64, from_checkpoint: u64, to_checkpoint: u64, mut slots: [ravine.presenter.ReceiptSlot],
+    ) -> (ravine.presenter.StratumCounts, u64) fails { ravine.presenter.Error } {
+        ravine.presenter.PresenterApi.receipt_aperture(host, computer, from_checkpoint, to_checkpoint, mut slots)?
+    }
+    fn feed_meta(host: u32, computer: u64) -> ravine.presenter.FeedMeta fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.feed_meta(host, computer)? }
+    fn close(mode: ravine.presenter.QuitMode, timeout_ms: u32) fails { ravine.presenter.Error } { ravine.presenter.PresenterApi.close(mode, timeout_ms)? }
+}
+
 /// The app in a headless window, after its first turns, with every kind recorded.
 priv fn opened(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows) needs { ravine.Outside, ravine.presenter.MacShellApi.FakeControl } fails { ravine.presenter.Error } {
     ravine.presenter.MacShellApi.FakeControl.set_trace_mask(ALL)
@@ -294,6 +385,12 @@ priv fn opened(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.W
 
 priv fn tell(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, move msg: ravine.state.Msg) needs { ravine.Outside } {
     assert r.send(mut w, .Main, .State(move msg), { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+    assert ravine.turn(mut r, mut w)
+}
+
+/// Has the app take each of `msgs` before the one turn that follows.
+priv fn send_all(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, move msgs: Vec<ravine.app.Msg>) needs { ravine.Outside } {
+    for msg in move msgs { assert r.send(mut w, .Main, move msg, { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) }) }
     assert ravine.turn(mut r, mut w)
 }
 
@@ -402,5 +499,214 @@ test "the app breaks an invariant when what is open is not drawn, and mends it w
         for _ in 0..3 { assert ravine.turn(mut r, mut w) }
         assert w.app.trace.broken().is_empty()
         assert traced().contains(clear_line("modal_not_drawn", "\"detail_a\":2,\"detail_b\":0"))
+    }
+}
+
+test "each invariant that breaks asks for a dump, however soon after another" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let t = tracing()
+        let dumped: Vec<str> = []
+        for (kind, after_s) in [(ravine.trace.InvariantTag.SlowTurn, 0u64), (.FocusOrphan, 5), (.TurnSpin, 11), (.SlowTurn, 11)] {
+            if t.is_broken(kind) { t.judge(kind, false, 0, 0) }
+            t.judge(kind, true, 1, 0)
+            t.push_state(ravine.trace.Seen {}, SECOND + after_s * SECOND, false)
+            for event in ravine.presenter.MacShellApi.FakeControl.traced() { if event.kind == BROKEN_DUMPED { dumped.push(kind.name().clone()) } }
+            ravine.presenter.MacShellApi.FakeControl.clear_traced()
+        }
+        assert dumped == ["slow_turn", "focus_orphan", "turn_spin", "slow_turn"]
+    }
+}
+
+test "the state is kept at once when an invariant holds again or another part has the keyboard" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let t = tracing()
+        t.turned(1, 1 + 300 * MS)
+        end_turn(mut t, ravine.trace.Turn { at_ns: SECOND })
+        assert kept() == 1 && last_kept().contains("\"broken\":[\"slow_turn\"]")
+        // The turn after is the last one for a while.
+        t.turned(SECOND, SECOND + MS)
+        end_turn(mut t, ravine.trace.Turn { at_ns: SECOND + 10 * MS })
+        assert kept() == 2 && last_kept().contains("\"broken\":[]")
+        end_turn(mut t, ravine.trace.Turn { at_ns: SECOND + 20 * MS, focus: ui.Id { bits: 171 } })
+        assert kept() == 3 && last_kept().contains("\"focus\":\"00000000000000ab\",\"focus_is_text\":false")
+        end_turn(mut t, ravine.trace.Turn { at_ns: SECOND + 30 * MS, focus: ui.Id { bits: 171 }, is_text: true })
+        assert kept() == 4 && last_kept().contains("\"focus_is_text\":true")
+        end_turn(mut t, ravine.trace.Turn { at_ns: SECOND + 40 * MS, focus: ui.Id { bits: 171 }, is_text: true })
+        assert kept() == 4
+    }
+}
+
+test "typing is one event whatever kinds are recorded" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        ravine.presenter.MacShellApi.FakeControl.set_trace_mask(ravine.presenter.TRACE_STORE)
+        let t = ravine.trace.Tracer {}
+        t.load()
+        for _ in 0..10u64 {
+            t.record(.Msg(.TextEdit))
+            t.record(.Msg(.Arrived))
+            t.record(.Refresh { topics: 4 })
+        }
+        assert traced() == ["8 {\"event\":\"msg\",\"msg\":\"arrived\"}", "8 {\"event\":\"refresh\",\"topics\":4}"]
+        // Escape is not recorded either, and ends it all the same.
+        t.record(.Msg(.Escape))
+        t.record(.Msg(.Arrived))
+        assert traced() == ["8 {\"event\":\"msg\",\"msg\":\"arrived\"}"]
+    }
+}
+
+test "a field whose dialog opens and closes in one turn is not waited for" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = ravine.Windows.new()
+        opened(mut r, mut w)?
+        // Both are read at once: what the first opens, the second closes.
+        for _ in 0..2 { ravine.presenter.MacShellApi.FakeControl.tell(.JumpTo) }
+        send_all(mut r, mut w, [.Woken])
+        for _ in 0..6 {
+            assert w.app.s.overlay is .None && w.app.focus_due is .None && w.app.trace.broken().is_empty()
+            assert ravine.turn(mut r, mut w)
+        }
+        assert !traced().any { line => line.contains("invariant.") }
+    }
+}
+
+/// What opens a part, what has it ask for the keyboard, and what closes it.
+priv struct Asking { before: Vec<ravine.app.Msg>, ask: ravine.app.Msg, close: ravine.app.Msg }
+
+test "each field that asks for the keyboard gets it, and none is waited for once what it is in has closed" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = ravine.Windows.new()
+        opened(mut r, mut w)?
+        let at = ravine.state.Place.Workspace { host: 0, computer: 7 }
+        let _ = traced()
+        for asking in [
+            Asking { before: [], ask: .State(.Toggle(.JumpTo)), close: .State(.Toggle(.JumpTo)) }
+            Asking { before: [], ask: .State(.Toggle(.NewComputer)), close: .State(.Toggle(.NewComputer)) }
+            Asking { before: [], ask: .State(.Toggle(.NewComputer)), close: .State(.Toggle(.Servers)) }
+            Asking { before: [], ask: .State(.Toggle(.JumpTo)), close: .State(.WindowClosed) }
+            Asking { before: [.State(.Toggle(.Servers))], ask: .ServersPanel(.OpenAdd), close: .ServersPanel(.OpenList) }
+            Asking { before: [.State(.Open(at))], ask: .Workspace(.Shortcut(.Filter)), close: .State(.Open(.Overview)) }
+            Asking { before: [.State(.Open(at))], ask: .Workspace(.Shortcut(.Checkpoint)), close: .State(.Popover(.None)) }
+            Asking { before: [.State(.Open(at)), .State(.ToggleSecrets), .SecretsDock(.OpenAdd)], ask: .SecretsDock(.NameDone), close: .State(.Form(.None)) },
+        ] {
+            for closes_at_once in [false, true] {
+                send_all(mut r, mut w, [msg.clone() for msg in asking.before])
+                for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+                if closes_at_once { send_all(mut r, mut w, [asking.ask.clone(), asking.close.clone()]) } else {
+                    send_all(mut r, mut w, [asking.ask.clone()])
+                    for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+                    assert w.app.any_text_focused() && w.app.focus_due is .None
+                    send_all(mut r, mut w, [asking.close.clone()])
+                }
+                for _ in 0..5 {
+                    assert w.app.focus_due is .None && w.app.trace.broken().is_empty()
+                    assert ravine.turn(mut r, mut w)
+                }
+                // Back to where the next one starts.
+                send_all(mut r, mut w, [.State(.Mac(.Reopen))])
+                if w.app.s.overlay is .Some(overlay) { send_all(mut r, mut w, [.State(.Toggle(overlay))]) }
+                if w.app.s.dock is .Some(_) { send_all(mut r, mut w, [.State(.ToggleSecrets)]) }
+                send_all(mut r, mut w, [.State(.Open(.Overview))])
+            }
+        }
+        assert !traced().any { line => line.contains("invariant.") }
+    }
+}
+
+test "a part that never came is said to be missing until what it is in closes or another part is asked for" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = ravine.Windows.new()
+        opened(mut r, mut w)?
+        // Nothing in Jump to has this number.
+        let missing = ravine.app.Wanted { id: ui.Id { bits: 171 }, within: .Overlay(.JumpTo) }
+        let node = "\"node\":\"00000000000000ab\""
+        for asks_again in [true, false] {
+            tell(mut r, mut w, .Toggle(.JumpTo))
+            for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+            let _ = traced()
+            // Nobody waits for it while the window is closed.
+            w.app.focus_due = .Some((missing, 2))
+            tell(mut r, mut w, .WindowClosed)
+            for _ in 0..4 {
+                assert ravine.turn(mut r, mut w)
+                assert w.app.focus_due == .Some((missing, 2)) && w.app.trace.broken().is_empty()
+            }
+            tell(mut r, mut w, .Mac(.Reopen))
+            assert w.app.trace.broken().is_empty()
+            for _ in 0..4 {
+                assert ravine.turn(mut r, mut w)
+                assert w.app.trace.broken() == [.FocusNeverCame]
+            }
+            assert traced().filter({ line => line.contains("invariant.") }) == [broken_line(BROKEN_DUMPED, "focus_never_came", node)]
+            if asks_again { send_all(mut r, mut w, [.Panels(.Unasked)]) } else { tell(mut r, mut w, .Toggle(.JumpTo)) }
+            for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+            assert w.app.trace.broken().is_empty() && w.app.focus_due is .None
+            assert traced().filter({ line => line.contains("invariant.") }) == [clear_line("focus_never_came", node)]
+            if asks_again { tell(mut r, mut w, .Toggle(.JumpTo)) }
+        }
+    }
+}
+
+test "a read that goes on being refused is said once, and again once it was answered" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let t = tracing()
+        let fleet = "8 {\"event\":\"read.failed\",\"kind\":\"fleet\",\"code\":15}"
+        for topics in [127u32, 1, 1] {
+            t.record(.Refresh { topics })
+            t.read_failed(.Fleet, 15)
+            t.read_failed(.Fleet, 15)
+        }
+        assert traced() == ["8 {\"event\":\"refresh\",\"topics\":127}", fleet.clone(), "8 {\"event\":\"refresh\",\"topics\":1}"]
+        // Another reason, another read, and the same one after it was answered are news.
+        t.read_failed(.Fleet, 16)
+        t.read_failed(.Diff, 16)
+        t.read_answered(.Fleet)
+        t.read_failed(.Diff, 16)
+        t.read_answered(.Diff)
+        t.read_failed(.Fleet, 15)
+        assert traced() == [
+            "8 {\"event\":\"read.failed\",\"kind\":\"fleet\",\"code\":16}", "8 {\"event\":\"read.failed\",\"kind\":\"diff\",\"code\":16}", fleet,
+        ]
+        // Two reads that fail at each letter say nothing of how many were typed.
+        t.record(.Msg(.TextEdit))
+        for _ in 0..5u64 {
+            t.record(.Msg(.TextEdit))
+            t.read_failed(.RecordRows, 15)
+            t.read_failed(.Actions, 15)
+        }
+        assert traced().len() == 3
+    }
+}
+
+test "the app says once that the presenter refuses what it reads at each turn" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { RefusingPresenter } {
+            RefusedReads.refuse("fleet")
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            let w = ravine.Windows.new()
+            opened(mut r, mut w)?
+            for _ in 0..5 { send_all(mut r, mut w, [.Woken]) }
+            let fleet = "8 {\"event\":\"read.failed\",\"kind\":\"fleet\",\"code\":15}"
+            assert traced().filter({ line => line == fleet }).len() == 1
+            RefusedReads.allow()
+            send_all(mut r, mut w, [.Woken])
+            RefusedReads.refuse("fleet")
+            for _ in 0..2 { send_all(mut r, mut w, [.Woken]) }
+            assert traced().filter({ line => line == fleet }).len() == 1
+        }
     }
 }

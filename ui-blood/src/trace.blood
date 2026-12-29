@@ -42,7 +42,7 @@ pub enum ActionTag {
 }
 
 /// What was read of the presenter.
-@derive(Copy, Eq, Show, std.Name)
+@derive(Copy, Eq, Show, std.Name, std.EnumTag)
 pub enum ReadTag {
     Fleet, Projection, Actions, RecordRows, RecordInspector, SinceCheckpoint, GrainGaps, HistoryRows, Diff, Network
     Traffic, Aux, Job
@@ -161,7 +161,15 @@ priv struct Refused { code: u32, what: ActionTag }
 
 /// What is broken now, and what it was last seen with.
 @derive(Copy)
-priv struct Judged { is_broken: bool = false, detail_a: u64 = 0, detail_b: u64 = 0, dumped_ns: Option<u64> = .None }
+priv struct Judged { is_broken: bool = false, detail_a: u64 = 0, detail_b: u64 = 0 }
+
+/// A break, with what it was seen with.
+@derive(Copy, Eq)
+priv struct Broke { kind: InvariantTag, detail_a: u64, detail_b: u64 }
+
+/// What a kept state has of the trace itself, beside its `Seen`. `broken` has a bit for each invariant.
+@derive(Copy, Eq)
+priv struct Marks { broken: u64 = 0, focus: ui.Id = ui.Id.none(), is_text: bool = false }
 
 /// What the trace keeps between two events. With a `mask` of 0 no event and no turn reads or writes what is below.
 pub struct Tracer {
@@ -177,7 +185,10 @@ pub struct Tracer {
     last_was_text_edit: bool = false
     typed_msgs: u64 = 0
     typed_topics: u32 = 0
+    typed_reads: u32 = 0
     last: Option<Ev> = .None
+    /// The read that failed last and was not answered since, and why.
+    failed: Option<(ReadTag, u32)> = .None
     phases: Vec<SeenHost> = []
     asked: Vec<Asked> = []
     dumped: Vec<Dumped> = []
@@ -187,8 +198,10 @@ pub struct Tracer {
     focus: ui.Id = ui.Id.none()
     is_text: bool = false
     judged: [Judged; 8] = [Judged {}; 8]
-    /// The invariants that broke since the last state was kept.
-    broke: Vec<InvariantTag> = []
+    /// What broke since the last state was kept.
+    broke: Vec<Broke> = []
+    /// What of a `HotSwapFailed` failed and was not made good since: a bit for each `SWAP_*`.
+    swaps: u64 = 0
     undrawn_turns: u32 = 0
     orphan_turns: u32 = 0
     blank: Option<(u32, u64, u64)> = .None
@@ -197,13 +210,14 @@ pub struct Tracer {
     spin_turns: u64 = 0
     spin_seconds: u32 = 0
     seen: Option<Seen> = .None
+    marks: Marks = Marks {}
     pushed_ns: u64 = 0
     out: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// A state that did not change is kept again no sooner than this.
 priv const STATE_AGAIN_NS: u64 = 250_000_000
-/// The same refusal, and the same invariant, dump no sooner than this after they last did.
+/// The same refusal dumps no sooner than this after it last did.
 priv const DUMP_AGAIN_NS: u64 = 60_000_000_000
 /// How long a computer may be open before it is read, and how long a form may wait on an action nobody has.
 priv const BLANK_NS: u64 = 2_000_000_000
@@ -250,8 +264,8 @@ priv fn Ev.is_said_once(ev: Ev) -> bool {
     ev is .Refresh { .. } | .ReadFailed { .. } | .Msg(.Scrolled | .Arrived | .Fleet | .Resized)
 }
 
-/// Whether `ev` adds to what was recorded, and notes that it was.
-priv fn Tracer.is_new(mut t: Tracer, ev: Ev) -> bool {
+/// Whether `ev` says more than the typing it comes with, and notes where typing starts and ends.
+priv fn Tracer.passes_typing(mut t: Tracer, ev: Ev) -> bool {
     match ev {
         // It is told after every frame that moved, and is of where the rows are.
         .Msg(.Asks) => return false
@@ -260,6 +274,7 @@ priv fn Tracer.is_new(mut t: Tracer, ev: Ev) -> bool {
             t.last_was_text_edit = true
             t.typed_msgs = 0
             t.typed_topics = 0
+            t.typed_reads = 0
         }
         .Msg(kind) => if kind.follows_typing() {
             if t.last_was_text_edit {
@@ -272,18 +287,25 @@ priv fn Tracer.is_new(mut t: Tracer, ev: Ev) -> bool {
             if topics & (t.typed_topics ^ std.u32.MAX) == 0 { return false }
             t.typed_topics |= topics
         }
+        .ReadFailed { kind, .. } => if t.last_was_text_edit {
+            let bit = 1u32 << kind.tag().to_u32()
+            if t.typed_reads & bit != 0 { return false }
+            t.typed_reads |= bit
+        }
         .FocusChanged { .. } => t.last_was_text_edit = false
         _ => {}
     }
-    if ev.is_said_once() && t.last == .Some(ev) { return false }
-    t.last = .Some(ev)
     true
 }
 
 /// Records `ev`, unless its kind is not recorded or it adds nothing to the last ones.
 pub fn Tracer.record(mut t: Tracer, ev: Ev) needs { ravine.presenter.MacShellApi } {
-    if (t.mask & ev.category()) == 0u32 { return }
-    if t.is_new(ev) { t.say(ev, ev.category()) }
+    if t.mask == 0u32 { return }
+    // Typing is followed whatever is recorded: what it brings about may be, where the typing is not.
+    if !t.passes_typing(ev) || (t.mask & ev.category()) == 0u32 { return }
+    if ev.is_said_once() && t.last == .Some(ev) { return }
+    t.last = .Some(ev)
+    t.say(ev, ev.category())
 }
 
 /// Writes `ev` under `kinds`.
@@ -294,8 +316,21 @@ priv fn Tracer.say(mut t: Tracer, ev: Ev, kinds: u32) needs { ravine.presenter.M
     ravine.presenter.MacShellApi.trace_event(kinds, t.out.view_of())
 }
 
-/// Says that `kind` could not be read. What reads has no `Tracer`: the Mac's side is asked whether to say it, and only
-/// once a read failed.
+/// Says that `kind` could not be read, unless the read that failed last was of it too, for the same reason: what is read
+/// again at each turn says once that it fails.
+pub fn Tracer.read_failed(mut t: Tracer, kind: ReadTag, code: i32) needs { ravine.presenter.MacShellApi } {
+    if t.mask == 0u32 || t.failed == .Some((kind, number(code))) { return }
+    t.failed = .Some((kind, number(code)))
+    t.record(.ReadFailed { kind, code: number(code) })
+}
+
+/// Notes that `kind` was read: when it fails again, that is news.
+pub fn Tracer.read_answered(mut t: Tracer, kind: ReadTag) {
+    if t.failed is .Some((failed, _)) && failed == kind { t.failed = .None }
+}
+
+/// Says that `kind` could not be read, for what reads with no `Tracer` at hand. Nothing here knows of the failure before,
+/// so each is said. The Mac's side is asked whether to say it, and only once a read failed.
 pub fn read_failed(kind: ReadTag, code: i32) needs { ravine.presenter.MacShellApi } {
     if (ravine.presenter.MacShellApi.trace_mask() & ravine.presenter.TRACE_STORE) == 0u32 { return }
     let out = std.bytes.Bytes.with_capacity(96)
@@ -388,23 +423,47 @@ pub fn Tracer.judge(mut t: Tracer, kind: InvariantTag, is_broken: bool, detail_a
     let was = t.judged[at]
     if was.is_broken == is_broken { return }
     if is_broken {
-        t.judged[at] = Judged { is_broken: true, detail_a, detail_b, dumped_ns: was.dumped_ns }
-        t.broke.push(kind)
+        t.judged[at] = Judged { is_broken: true, detail_a, detail_b }
+        t.broke.push(Broke { kind, detail_a, detail_b })
         return
     }
     t.judged[at].is_broken = false
+    t.mend(Broke { kind, detail_a: was.detail_a, detail_b: was.detail_b })
+}
+
+/// Says that what `broke` tells holds again.
+priv fn Tracer.mend(mut t: Tracer, broke: Broke) needs { ravine.presenter.MacShellApi } {
+    let (kind, detail_a, detail_b) = (broke.kind, broke.detail_a, broke.detail_b)
     // Broken and whole again before anything was kept: the break is said first.
-    if t.broke.contains(kind) {
-        t.broke.retain { other => other != kind }
-        t.say(.Invariant { kind, broken: true, detail_a: was.detail_a, detail_b: was.detail_b }, ravine.presenter.TRACE_INVARIANTS)
+    if t.broke.contains(broke) {
+        t.broke.retain { other => other != broke }
+        t.say(.Invariant { kind, broken: true, detail_a, detail_b }, ravine.presenter.TRACE_INVARIANTS)
     }
-    t.record(.Invariant { kind, broken: false, detail_a: was.detail_a, detail_b: was.detail_b })
+    t.record(.Invariant { kind, broken: false, detail_a, detail_b })
+}
+
+/// Says whether the part `what` of new code, a `SWAP_*`, took over. Each is said by itself, and `HotSwapFailed` holds
+/// again once none is left that did not: materials that load do not bring back a state that was lost.
+pub fn Tracer.judge_swap(mut t: Tracer, has_failed: bool, what: u64) needs { ravine.presenter.MacShellApi } {
+    if (t.mask & ravine.presenter.TRACE_INVARIANTS) == 0u32 { return }
+    let bit = 1u64 << what
+    if (t.swaps & bit != 0) == has_failed { return }
+    t.swaps ^= bit
+    t.judged[InvariantTag.HotSwapFailed.tag()].is_broken = t.swaps != 0
+    let broke = Broke { kind: .HotSwapFailed, detail_a: what, detail_b: 0 }
+    if has_failed { t.broke.push(broke) } else { t.mend(broke) }
 }
 
 /// The part `id` asked for the keyboard, and has it or will not get it.
 pub fn Tracer.focus_answered(mut t: Tracer, id: ui.Id, has_come: bool) needs { ravine.presenter.MacShellApi } {
     if t.mask == 0u32 { return }
     t.judge(.FocusNeverCame, !has_come, id.bits, 0)
+}
+
+/// Nobody waits any more for the part that asked for the keyboard last, whether it was given up or not.
+pub fn Tracer.focus_dropped(mut t: Tracer) needs { ravine.presenter.MacShellApi } {
+    if t.mask == 0u32 { return }
+    t.judge(.FocusNeverCame, false, 0, 0)
 }
 
 /// Notes that a window took from `from_ns` to `to_ns` to draw.
@@ -492,11 +551,21 @@ pub fn Tracer.due_ns(t: Tracer) -> u64 {
 /// Whether an invariant broke or an action was refused since the last state was kept: the next is then kept at once.
 pub fn Tracer.has_news(t: Tracer) -> bool { !t.broke.is_empty() || t.refused is .Some(_) }
 
-/// Keeps `seen` for the dumps to come when it is another than the last, when the last is `STATE_AGAIN_NS` old, or when
-/// `is_due`. What broke or was refused since is then said and dumped, with that state.
+/// What the state that is kept now has of the trace.
+priv fn Tracer.marks_now(t: Tracer) -> Marks {
+    let broken: u64 = 0
+    for kind in ALL_INVARIANTS { if t.is_broken(kind) { broken |= 1u64 << kind.tag() } }
+    Marks { broken, focus: t.focus, is_text: t.is_text }
+}
+
+/// Keeps `seen` for the dumps to come when it is another than the last, when another invariant is broken or another part
+/// has the keyboard, when the last is `STATE_AGAIN_NS` old, or when `is_due`: the window may rest after this turn, and a
+/// dump then has what was kept last. What broke or was refused since is then said and dumped, with that state. How often
+/// one invariant dumps is for the Mac's side alone to hold back: held back here too, one could wait for both.
 pub fn Tracer.push_state(mut t: Tracer, move seen: Seen, at_ns: u64, is_due: bool) needs { ravine.presenter.MacShellApi } {
     if t.mask == 0u32 { return }
-    let has_moved = t.seen is .None || (t.seen is .Some(last) && last != seen)
+    let marks = t.marks_now()
+    let has_moved = t.seen is .None || (t.seen is .Some(last) && last != seen) || t.marks != marks
     if !is_due && !has_moved && !t.has_news() && at_ns.saturating_sub(t.pushed_ns) < STATE_AGAIN_NS { return }
     let out = std.mem.replace(mut t.out, std.bytes.Bytes.new())
     out.clear()
@@ -504,13 +573,11 @@ pub fn Tracer.push_state(mut t: Tracer, move seen: Seen, at_ns: u64, is_due: boo
     ravine.presenter.MacShellApi.trace_state(out.view_of(), seen.natives)
     t.out = move out
     t.seen = .Some(move seen)
+    t.marks = marks
     t.pushed_ns = at_ns
-    for kind in std.mem.take(mut t.broke) {
-        let judged = t.judged[kind.tag()]
-        let dumps = judged.dumped_ns is .None || (judged.dumped_ns is .Some(last) && at_ns.saturating_sub(last) >= DUMP_AGAIN_NS)
-        if dumps { t.judged[kind.tag()].dumped_ns = .Some(at_ns) }
-        let kinds = ravine.presenter.TRACE_INVARIANTS | (if dumps { ravine.presenter.TRACE_DUMP } else { 0u32 })
-        t.say(.Invariant { kind, broken: true, detail_a: judged.detail_a, detail_b: judged.detail_b }, kinds)
+    for broke in std.mem.take(mut t.broke) {
+        let ev = Ev.Invariant { kind: broke.kind, broken: true, detail_a: broke.detail_a, detail_b: broke.detail_b }
+        t.say(ev, ravine.presenter.TRACE_INVARIANTS | ravine.presenter.TRACE_DUMP)
     }
     if std.mem.take(mut t.refused) is .Some(refused) {
         t.out.clear()
