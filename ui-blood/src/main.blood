@@ -59,7 +59,10 @@ pub fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
     if s.settings_open {
         sh.window_with(.Settings, "Settings", ui.app.WindowSpec {
             theme, motion, first_click: .Activates
-            kind: .Standard { initial_size: ui.app.Size { w: ravine.chrome.SETTINGS_SIZE.w, h: ravine.chrome.SETTINGS_SIZE.h } }
+            kind: .Standard {
+                initial_size: ui.app.Size { w: ravine.chrome.SETTINGS_SIZE.w, h: ravine.chrome.SETTINGS_SIZE.h }
+                toolbar: .Unified {}
+            }
         })
         sh.on_close(.State(.Settings(false)))
     }

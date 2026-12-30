@@ -2411,7 +2411,7 @@ priv fn stop_is_asked(s: ravine.state.State, host: u32, computer: u64) -> bool {
 }
 
 /// How wide and tall the Settings window is.
-pub const SETTINGS_SIZE: ui.Size = ui.Size { w: 456.0, h: 240.0 }
+pub const SETTINGS_SIZE: ui.Size = ui.Size { w: 456.0, h: 278.0 }
 /// The column of the choices of what quitting does: what each of them does starts at one place after it.
 priv const SETTINGS_CHOICE: f32 = 124.0
 
@@ -2422,27 +2422,37 @@ priv const LOOK_IDS: [str; 3] = ["ravine.settings.appearance.dark", "ravine.sett
 /// The Settings window: how the app looks, and what quitting does while computers are active.
 pub fn draw_settings_window<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
-    v.col("settings", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
+    let bar_h = ravine.theme.LAYOUT_TITLEBAR_HEIGHT
+    v.col("settings", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
         v.landmark("ravine.settings", "Settings")
-        let why = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-        ravine.parts.section_label(mut v, "appearance", "APPEARANCE", look)
-        let no_keys: [str; 0] = []
-        let on: u64 = match s.look { .Dark => 0, .Light => 1, .System => 2 }
-        ravine.parts.optical_segments_keys(mut v, "looks", LOOK_NAMES, no_keys, LOOK_IDS, on, .None, look) { i => send(.State(.SetLook(LOOKS[i]))) }
-        v.spacer("sections", .Fixed(0.0), .Fixed(4.0))
-        ravine.parts.section_label(mut v, "quitting", "WHEN QUITTING", look)
-        for (policy, label, says, ax_id) in [
-            (ravine.state.QuitPolicy.Ask, "Ask every time", "Asks while computers are running or paused.", "ravine.settings.quitBehavior.ask"),
-            (.KeepRunning, "Keep running", "Closes Ravine and leaves active computers running.", "ravine.settings.quitBehavior.keep_running"),
-            (.StopComputers, "Stop computers", "Stops active computers and the engine, then quits.", "ravine.settings.quitBehavior.stop_computers"),
-        ] {
-            v.row(label, ui.Box { align: .Center }) { mut v =>
-                ravine.parts.optical_choice_id(mut v, "pick", label, s.quit_policy == policy, .Ready, ax_id, send(.State(.QuitPolicy(policy))), look)
-                v.spacer("room", .Fixed(ui.nonneg_f32(SETTINGS_CHOICE - ravine.parts.button_width(mut v, label, look))), .Fixed(0.0))
-                v.text_box("says", says, .Fill, .Hug, why)
-            }
+        v.row("titlebar", ui.Box {
+            h: .Fixed(bar_h), align: .Center, justify: .Center, pad: ui.Insets.xy(84.0, 0.0)
+            style: v.style(ui.Style { bg: .Some(p.e0), clip_children: true })
+        }) { mut v =>
+            ravine.parts.hairline(mut v, ui.Rect.new(0.0, bar_h - 1.0, ACROSS, 1.0), look)
+            v.text("title", "Settings", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
         }
-        v.text_box("idle", "With no computer active, quitting also stops the engine.", .Fill, .Hug, why)
+        v.col("body", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0) }) { mut v =>
+            let why = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
+            ravine.parts.section_label(mut v, "appearance", "APPEARANCE", look)
+            let no_keys: [str; 0] = []
+            let on: u64 = match s.look { .Dark => 0, .Light => 1, .System => 2 }
+            ravine.parts.optical_segments_keys(mut v, "looks", LOOK_NAMES, no_keys, LOOK_IDS, on, .None, look) { i => send(.State(.SetLook(LOOKS[i]))) }
+            v.spacer("sections", .Fixed(0.0), .Fixed(4.0))
+            ravine.parts.section_label(mut v, "quitting", "WHEN QUITTING", look)
+            for (policy, label, says, ax_id) in [
+                (ravine.state.QuitPolicy.Ask, "Ask every time", "Asks while computers are running or paused.", "ravine.settings.quitBehavior.ask"),
+                (.KeepRunning, "Keep running", "Closes Ravine and leaves active computers running.", "ravine.settings.quitBehavior.keep_running"),
+                (.StopComputers, "Stop computers", "Stops active computers and the engine, then quits.", "ravine.settings.quitBehavior.stop_computers"),
+            ] {
+                v.row(label, ui.Box { align: .Center }) { mut v =>
+                    ravine.parts.optical_choice_id(mut v, "pick", label, s.quit_policy == policy, .Ready, ax_id, send(.State(.QuitPolicy(policy))), look)
+                    v.spacer("room", .Fixed(ui.nonneg_f32(SETTINGS_CHOICE - ravine.parts.button_width(mut v, label, look))), .Fixed(0.0))
+                    v.text_box("says", says, .Fill, .Hug, why)
+                }
+            }
+            v.text_box("idle", "With no computer active, quitting also stops the engine.", .Fill, .Hug, why)
+        }
     }
 }
 

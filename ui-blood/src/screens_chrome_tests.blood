@@ -1022,7 +1022,7 @@ test "the deck starts, pauses and resumes a computer, asks before a stop in its 
 test "Settings picks the appearance and what quitting does" {
     let page = settings()
     let b = open(page)
-    let settings = ui.key("settings")
+    let settings = ui.key("settings").child("body")
     let looks = settings.child("looks").child("names")
     for (i, label) in [(0u64, "Dark"), (1, "Light"), (2, "System")] { assert spoken(b, looks.index(i).child("segment")) == label }
     b.play(mut page, click(rect(b, looks.index(1))))
@@ -2082,7 +2082,7 @@ test "VoiceOver hears which of a few is picked, whether a menu is open, and what
     assert open_switcher.role is .Dialog
     let look = Page { shown: .Settings, size: SETTINGS, ..fake() }
     let s = open(look)
-    let looks = ui.key("settings").child("looks").child("names")
+    let looks = ui.key("settings").child("body").child("looks").child("names")
     let .Some(system) = s.w.a11y.node(looks.index(2).child("segment")) else { assert false; return }
     let .Some(dark) = s.w.a11y.node(looks.index(0).child("segment")) else { assert false; return }
     assert (system.flags & ui.SELECTED) != 0 && (dark.flags & ui.SELECTED) == 0 && (dark.flags & ui.SELECTABLE) != 0
