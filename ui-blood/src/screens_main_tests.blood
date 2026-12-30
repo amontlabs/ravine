@@ -922,7 +922,7 @@ test "the spine starts, pauses and resumes the computer shown, as its state allo
         let app = App.in_state(state)
         let w = open(app)
         let place = w.rect_of(key) ?? ui.Rect.zero()
-        assert place.w > 0.0 && tip_over(mut w, mut app, place) == label
+        assert place.w > 0.0 && tip_over(mut w, mut app, place) == ""
         for other in ids { assert has_ax_id(packed_ax_ids(w), other) == (other == id) }
         // One that is stopped has no moment to take a checkpoint of.
         assert says(w, "Checkpoint") == (state != .Stopped) && says(w, "Boundary · Limited")

@@ -311,6 +311,8 @@ priv fn read_scene_metrics(mut r: ui.app.Runner<Win, ravine.app.Msg>, bars: ravi
         let scene = lw.session.scene
         out.focused = scene.focused()
         out.focused_is_text = scene_focus_is_text(scene)
+        out.focus_visible = scene.slab.shown.focus_visible
+        out.focused_at = scene.rect_of(out.focused) ?? ui.Rect.zero()
         for lens in [ravine.presenter.Lens.Record, .Diff, .Network, .Traffic] {
             if scene.rect_of(ravine.workspace.list_id(ravine.app.stage_id(), lens)) is .Some(at) { out.list = .Some((lens, at.h)) }
         }

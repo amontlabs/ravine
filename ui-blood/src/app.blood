@@ -389,6 +389,7 @@ pub fn App.workspace_data(app: App) -> Option<ravine.workspace.WorkspaceData> {
                 diff: app.shown.diff, diff_gaps: app.shown.diff_gaps
                 since: if app.shown.since is .Some(since) { .Some(since) } else { .None }
                 hosts: app.shown.totals, exchanges: app.shown.exchanges, panels: app.shown.panels
+                hosts_read: app.shown.totals_read, exchanges_read: app.shown.exchanges_read
                 ssh: app.shown.ssh_command, screen: app.workspace
                 diff_lines: .Some(app.shown.diff_lines), diff_has_gap: app.shown.diff_has_gap
                 conversations: .Some(app.shown.conversations), panel_cards: .Some(app.shown.panel_cards)
@@ -1097,11 +1098,11 @@ priv fn secrets_add_name_field() -> ui.Id {
 }
 
 priv fn secrets_add_button() -> ui.Id {
-    dock().child("secrets").child("head").child("add").child("action")
+    dock().child("secrets").child("head").child("rest").child("add").child("action")
 }
 
 priv fn extensions_filter_field() -> ui.Id {
-    extensions_panel_root().child("ext_body").child("left").child("filter")
+    ravine.extensions_panel.card_id(extensions_panel_root()).child("ext_body").child("left").child("filter").child("field")
 }
 
 priv fn quit_confirm_focus(app: App) -> Wanted {
@@ -1122,8 +1123,8 @@ priv fn boundary_initial_focus(app: App) -> Option<ui.Id> {
     if !app.host_is_live(app.host()) || mode_busy {
         return .Some(root.child("head").child("close").child("action"))
     }
-    let closed = root.child("body_wrap").child("body").child("hosts_sec").child("mode_row").child("Closed")
-    .Some(if c.network_mode == .Closed { closed } else { closed.child("action") })
+    let closed = root.child("body_wrap").child("body").child("hosts_sec").child("mode_row").child("Closed").child("segment")
+    .Some(closed)
 }
 
 priv fn overlay_initial_focus(app: App, overlay: ravine.state.Overlay) -> Option<Wanted> {
@@ -2015,11 +2016,13 @@ priv fn read_lens(mut app: App, host: u32, computer: u64) needs { ravine.present
         .Network => {
             let got_net = ravine.lens_reads.read_network(app.s, host, computer, offset, mut app.scratch, mut app.trace, app.tz)
             app.shown.totals = move got_net.totals
+            app.shown.totals_read = got_net.is_read
         }
         .Traffic => {
             let cname = app.s.computer_name(host, computer).to_owned()
             let got_tr = ravine.lens_reads.read_traffic(app.s, host, computer, cname, offset, .Some(app.extensions), mut app.scratch, mut app.trace, app.tz)
             app.shown.exchanges = move got_tr.exchanges
+            app.shown.exchanges_read = got_tr.is_read
             app.shown.conversations = move got_tr.conversations
             app.shown.panel_refs = move got_tr.panel_refs
             app.shown.panel_cards = move got_tr.panel_cards

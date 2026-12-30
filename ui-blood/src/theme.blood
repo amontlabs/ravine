@@ -331,7 +331,7 @@ pub const EPISTEMIC_RAIL_STEM_GAP: f32 = 2.5
 /// Interface text. `{name}` marks a value the caller fills in.
 namespace ravine.copy
 
-pub const CONSEQUENCES_STOP: str = "Programs running in it end, and work held only in memory is lost."
+pub const CONSEQUENCES_STOP: str = "Programs running inside end, and unsaved work in memory is lost."
 pub const CONSEQUENCES_RESTORE: str = "Programs running in it end, and its disk goes back to the checkpoint."
 pub const CONSEQUENCES_DROP: str = "This cannot be undone."
 pub const CONSEQUENCES_DELETE_SECRET: str = "This cannot be undone."

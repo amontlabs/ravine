@@ -304,7 +304,9 @@ pub struct Shown {
     pub diff_has_gap: bool = false
     pub since: Option<ravine.workspace.Since> = .None
     pub totals: Vec<ravine.workspace.HostTotal> = []
+    pub totals_read: bool = false
     pub exchanges: Vec<ravine.workspace.Exchange> = []
+    pub exchanges_read: bool = false
     pub conversations: Vec<ravine.workspace.TrafficConversation> = []
     pub panel_cards: Vec<ravine.workspace.PanelCard> = []
     pub panels: Vec<ravine.workspace.Panel> = []

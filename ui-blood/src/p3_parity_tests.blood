@@ -2171,7 +2171,7 @@ test "Wave 2D: focus restoration stack, initial focus on all 8 surfaces, keyboar
         app_tell(mut r, mut w, .State(.Toggle(.Extensions)))
         for _ in 0..3 { assert ravine.turn(mut r, mut w) }
         // Initial focus #3: Extensions overlay focuses filter field!
-        let ext_filter = ravine.app.extensions_panel_root().child("ext_body").child("left").child("filter")
+        let ext_filter = ravine.extensions_panel.card_id(ravine.app.extensions_panel_root()).child("ext_body").child("left").child("filter").child("field")
         assert main_focused(mut r) == ext_filter && w.app.any_text_focused() && w.app.focus_due is .None
         // When no computer is targeted (Overview with empty fleet? check heading without target):
         w.app.ext_draft.target_computer = .None
@@ -2271,7 +2271,7 @@ test "Wave 2D: focus restoration stack, initial focus on all 8 surfaces, keyboar
         app_tell(mut r, mut w, .State(.ToggleBoundary))
         for _ in 0..3 { assert ravine.turn(mut r, mut w) }
         let mode_row8 = ravine.app.boundary_dock_root().child("body_wrap").child("body").child("hosts_sec").child("mode_row")
-        assert main_focused(mut r) == mode_row8.child("Closed").child("action") && w.app.focus_due is .None
+        assert main_focused(mut r) == mode_row8.child("Closed").child("segment") && w.app.focus_due is .None
         app_tell(mut r, mut w, .State(.ToggleBoundary))
         app_tell(mut r, mut w, .State(.Open(ws)))
         for _ in 0..4 { assert ravine.turn(mut r, mut w) }

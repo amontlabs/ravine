@@ -2178,6 +2178,10 @@ priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
                 ravine.parts.text_line(mut v, "title", row.title, title_font, p.ink, .End)
             }
         }
+        if row.time_ns is .Some(ns) {
+            let dt = ravine.parts.local_datetime(ns, data.utc_offset_s, data.tz).date
+            ravine.parts.tip(mut v, "entry", "${std.time.month_short(dt.month)} ${dt.day.to_u64()} ${ravine.parts.clock(ns, data.utc_offset_s, data.tz)}", look)
+        }
         if !revert.is_empty() {
             let pin = ravine.state.Pin.of(s, state.host)
             let rw = ravine.parts.button_width(mut v, revert, look)

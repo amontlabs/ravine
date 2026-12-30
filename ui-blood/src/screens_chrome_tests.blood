@@ -557,7 +557,8 @@ test "a computer of a server is named with its server wherever computers of seve
     let b = open(page)
     assert spoken(b, peer(1, 3).child("words").child("says").child("server")) == "build-box"
     assert !is_drawn(b, peer(0, 7).child("words").child("says").child("server"))
-    assert tip_over(mut b, mut page, rect(b, peer(1, 3))) == "Stopped, open, on build-box"
+    assert tip_over(mut b, mut page, rect(b, peer(1, 3))) == ""
+    assert mark_value(b, peer(1, 3).child("pick")) == "Stopped, open, on build-box"
 
     let menu = deck()
     let d = open(menu)
@@ -1236,7 +1237,7 @@ test "the room for the Mac's secret field is held at the top of the dock, over t
     let page = secrets_dock()
     let b = open(page)
     assert ravine.secrets_dock.secret_slot(page.s, page.secrets_data()) is .None && !is_drawn(b, dock("secrets").child("form"))
-    b.play(mut page, click(rect(b, dock("secrets").child("head").child("add"))))
+    b.play(mut page, click(rect(b, dock("secrets").child("head").child("rest").child("add"))))
     let .Some(slot) = ravine.secrets_dock.secret_slot(page.s, page.secrets_data()) else { assert false; return }
     // The Mac's field stands inside the well Blood draws for it, as far in as the words of the other fields.
     assert slot.w == 316.0 && slot.h == 28.0
@@ -1258,7 +1259,7 @@ test "the room for the Mac's secret field is held at the top of the dock, over t
     let _ = ravine.state.reduce(mut page.s, .Quit)
     assert page.s.overlay == .Some(.QuitConfirm) && ravine.secrets_dock.secret_slot(page.s, page.secrets_data()) is .None
     let _ = ravine.state.reduce(mut page.s, .QuitChoice(.Cancel))
-    b.play(mut page, click(rect(b, dock("secrets").child("head").child("cancel"))))
+    b.play(mut page, click(rect(b, dock("secrets").child("form").child("keys").child("cancel"))))
     assert ravine.secrets_dock.secret_slot(page.s, page.secrets_data()) is .None
     let bpage = with_form(boundary(), .AddSecret)
     assert ravine.secrets_dock.secret_slot(bpage.s, bpage.secrets_data()) is .None
@@ -1425,7 +1426,7 @@ test "the switcher counts the computers, opens the one pressed, and shows the on
     page.engines[0].actions.under_way = [under_way(.NewComputer, 0, "blank"), forking(10, "try-two")]
     let b = open(page)
     let (head, list) = (card("switcher").child("head"), card("switcher").child("list").child("scroll"))
-    assert spoken(b, head.child("title")) == "Computers" && spoken(b, head.child("count")) == "3"
+    assert spoken(b, head.child("title")) == "Computers" && spoken(b, head.child("detail")) == "3"
     assert spoken(b, peer(0, 8).child("words").child("says").child("state")) == "Paused"
     assert spoken(b, peer(0, 8).child("words").child("says").child("mode")) == " · limited"
     let made = list.child("made")
@@ -1460,7 +1461,7 @@ test "the switcher puts the computers that need the person first, and marks why"
     let b = open(page)
     // Nothing needs the person: they stand as their hosts list them.
     assert rect(b, peer(0, 7)).y < rect(b, peer(0, 8)).y && rect(b, peer(0, 8)).y < rect(b, peer(1, 3)).y
-    for (what, mark, says) in [(0u8, "waiting", "2"), (1, "waiting", "1"), (2, "gap", "gap"), (3, "damaged", "!")] {
+    for (what, mark, says) in [(0u8, "waiting", "2"), (1, "waiting", "1"), (2, "gap", "gap"), (3, "damaged", "damaged")] {
         let odd = floating(in_computer(), .Switcher)
         odd.fleet.hosts[0].computers = [c.clone() for c in page.fleet.hosts[0].computers]
         match what {
@@ -1627,9 +1628,9 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     take(mut page, [ravine.state.Msg.Toggle(.Import)])
     let b = open(page)
     let import = card("import")
-    assert spoken(b, import.child("head").child("title")) == "Import from your Mac · api-refactor" && spoken(b, import.child("to").child("home")) == "~/"
+    assert spoken(b, import.child("head").child("title")) == "Import from your Mac · api-refactor" && spoken(b, import.child("to").child("dest").child("home")) == "~/"
     // Nothing is asked about files before some are chosen.
-    assert !is_drawn(b, import.child("problem")) && !is_drawn(b, import.child("env")) && !is_drawn(b, import.child("from").child("remove"))
+    assert !is_drawn(b, import.child("problem")) && !is_drawn(b, import.child("opts").child("env")) && !is_drawn(b, import.child("from").child("remove"))
     b.play(mut page, click(rect(b, import.child("from").child("choose"))))
     assert page.chosen == 1
     page.panel.source = "/Users/me/site"
@@ -1644,7 +1645,7 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     assert page.effects.is_empty() && spoken(b, import.child("problem")) == ravine.copy.IMPORTS_DEST_ABSOLUTE
     page.panel.dest = "work/site"
     b.show(page)
-    b.play(mut page, click(rect(b, import.child("env"))))
+    b.play(mut page, click(rect(b, import.child("opts").child("env").child("check").child("action"))))
     b.play(mut page, click(rect(b, import.child("keys").child("import"))))
     let spec = ravine.presenter.ImportSpec { source: "/Users/me/site", dest: "work/site", include_ignored: false, include_env: true, https_remotes: false }
     assert page.effects == [asked(.Call(.Computers(.Import(ravine.presenter.ImportFiles { computer: 7, spec }))))]
@@ -1658,8 +1659,8 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     take(mut page, [ravine.state.Msg.ToggleBoundary, .Toggle(.Import)])
     page.panel.source = "/Users/me/site"
     b.show(page)
-    b.play(mut page, click(rect(b, import.child("ignored"))))
-    b.play(mut page, click(rect(b, import.child("env"))))
+    b.play(mut page, click(rect(b, import.child("opts").child("ignored").child("check").child("action"))))
+    b.play(mut page, click(rect(b, import.child("opts").child("env").child("check").child("action"))))
     assert page.panel.include_ignored && page.panel.include_env
     b.play(mut page, [.Key { key: .Escape }])
     assert page.s.overlay is .None && page.s.dock == .Some(.Boundary)
@@ -1667,7 +1668,7 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     // A menu command that floats another panel closes Import as surely.
     take(mut page, [ravine.state.Msg.Toggle(.Import)])
     b.show(page)
-    b.play(mut page, click(rect(b, import.child("env"))))
+    b.play(mut page, click(rect(b, import.child("opts").child("env").child("check").child("action"))))
     take(mut page, [ravine.state.Msg.Mac(.JumpTo)])
     assert page.s.overlay == .Some(.JumpTo) && !page.panel.include_env
 
@@ -1675,7 +1676,7 @@ test "Import copies what was chosen to a place in the home that holds, and Escap
     take(mut page, [ravine.state.Msg.Toggle(.Import)])
     b.show(page)
     b.play(mut page, click(rect(b, import.child("from").child("remove"))))
-    assert page.panel.source == "" && page.panel.dest == "" && !is_drawn(b, import.child("env"))
+    assert page.panel.source == "" && page.panel.dest == "" && !is_drawn(b, import.child("opts").child("env"))
 }
 
 test "Return in Import's own field copies what is ready to go, and nothing else" {
@@ -2465,7 +2466,7 @@ test "HIGH #1 & #2 + MEDIUM chrome: Deck wraps OAuth sign-in URL with clickable 
     // MEDIUM: close buttons work on docks.
     let bd = boundary()
     let bdb = open(bd)
-    assert is_drawn(bdb, dock("boundary").child("head").child("title_col").child("title"))
+    assert is_drawn(bdb, dock("boundary").child("head").child("title"))
     bdb.play(mut bd, click(rect(bdb, dock("boundary").child("head").child("close"))))
     assert bd.s.dock is .None
 
@@ -2583,8 +2584,8 @@ test "Jump to parity: 4 sections, #12 and #12 #15 receipt span parsing, disabled
     full.s.search = "step"
     full.jump = ravine.app.jump_items_from(full.s, full.fleet, full.engines, many_cps, false, clk)
     let fb = open(full)
-    assert is_drawn(fb, card("jump").child("overflow").child("count"))
-    assert is_drawn(fb, card("jump").child("overflow").child("label"))
+    assert !is_drawn(fb, card("jump").child("overflow"))
+    assert is_drawn(fb, card("jump").child("place").child("items").child("item").index(0))
     let shell = ui.FakeShell {}
     for _ in 0..3u64 { fb.show(full) }
     warm_frames(mut fb, full, mut shell)
@@ -3722,14 +3723,14 @@ test "a dock slides in beside a screen that has its last width at once, and with
         let b = Bench { w: ui.Scene.open<Msg>(1024, WIDTH, HEIGHT) }
         b.w.prefer(motion)
         at_ms(mut b, mut page, 0)
-        assert !is_drawn(b, body.child("dock")) && !is_drawn(b, body.child("dock_leaving"))
+        assert !is_drawn(b, body.child("dock"))
         take(mut page, [ravine.state.Msg.ToggleSecrets])
         b.show(page)
         let at = ravine.chrome.frame(page.s, page.chrome(), page.size)
         assert rect(b, body.child("stage")) == at.stage && rect(b, body.child("dock")).w == 360.0
         if reduce_motion { assert rect(b, body.child("dock")) == at.dock } else {
             let last = rect(b, body.child("dock")).x
-            assert last == WIDTH
+            assert last == at.dock.x + 20.0
             for ms in [40u64, 80, 120] {
                 at_ms(mut b, mut page, ms)
                 let x = rect(b, body.child("dock")).x
@@ -3739,19 +3740,11 @@ test "a dock slides in beside a screen that has its last width at once, and with
             at_ms(mut b, mut page, 2_000)
             assert rect(b, body.child("dock")) == at.dock
         }
-        // Closed, it gives its room back at once: what still shows of it takes none, and no click.
+        // Closed, it gives its room back at once and leaves no blank overlay slab behind.
         take(mut page, [ravine.state.Msg.ToggleSecrets])
         b.show(page)
         let after = ravine.chrome.frame(page.s, page.chrome(), page.size)
         assert after.dock.w == 0.0 && rect(b, body.child("stage")) == after.stage && !is_drawn(b, body.child("dock"))
-        if !reduce_motion {
-            at_ms(mut b, mut page, 2_060)
-            assert rect(b, body.child("dock_leaving")).w == 0.0 && painted(b, body.child("dock_leaving")).len() == 2
-            b.play(mut page, [.Move { x: WIDTH - 60.0, y: 500.0 }])
-            assert b.w.hovered() != body.child("dock_leaving")
-            at_ms(mut b, mut page, 5_000)
-        }
-        assert painted(b, body.child("dock_leaving")).is_empty()
     }
 }
 
@@ -3892,7 +3885,7 @@ test "a press beside the extensions closes them, one on their card does not, and
         let .Some(ix) = r.find_slot(.Main) else { assert false; return }
         if r.take_slot(ix) is .Some(main) {
             at = main.session.scene.rect_of(card)
-            reads = main.session.scene.a11y.node(card.child("head").child("close").child("action")) is .Some(_)
+            reads = main.session.scene.a11y.node(ravine.extensions_panel.card_id(card).child("top").child("head").child("close").child("action")) is .Some(_)
             under = main.session.scene.a11y.node(bar("secrets").child("action")) is .Some(_)
             r.restore_slot(ix, move main)
         }

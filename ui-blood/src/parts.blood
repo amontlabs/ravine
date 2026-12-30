@@ -486,31 +486,6 @@ pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, set
     }
 }
 
-/// A row that turns a setting on or off, attaching an explicit macOS `AXIdentifier` (`ax_id`) when non-empty. All of it
-/// takes the press, and the switch at its right is the one `switch` draws.
-pub fn optical_toggle_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, progress: str, width: f32, setting: Setting, ax_id: str, move msg: Msg, look: Look) {
-    let p = look.palette
-    let height = ravine.theme.LAYOUT_ROW_HEIGHT
-    let track = ui.Rect.new(width - SWITCH_WIDTH, (height - SWITCH_HEIGHT) / 2.0, SWITCH_WIDTH, SWITCH_HEIGHT)
-    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
-        let is_free = !setting.in_flight()
-        let is_lit = v.is_hovered(v.scope_id().child("action")) && is_free
-        paint_switch(mut v, track, setting, true, look)
-        if is_lit { paint(mut v, ui.PaintRect { at: track, fill: switch_films(setting, look).0, radius: SWITCH_HEIGHT / 2.0 }) }
-        let bare = ui.Style { bg: .Some(ui.Color.clear()), radius: ravine.theme.RADIUS_CONTROL, pad: ui.Insets.zero(), font: unseen_font() }
-        v.button_box("action", label, .Fill, .Fill, v.style(if is_free { ui.Style { pressed_bg: .Some(film(p.e2, p.e3)), ..bare } } else { bare }), move msg)
-        if is_free { v.describe_switch(setting.done) } else {
-            v.describe(if setting.done { ui.DISABLED | ui.CHECKED } else { ui.DISABLED }, progress)
-        }
-        if !ax_id.is_empty() { v.identify(ax_id) }
-        v.row("label", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { right: SWITCH_WIDTH + 8.0 } }) { mut v =>
-            v.decorative()
-            text_line(mut v, "text", label, ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face), if is_lit { p.ink } else { p.ink2 }, .End)
-        }
-        if !is_free { switch_ghost(mut v, track, setting, look) }
-    }
-}
-
 @derive(Copy, Eq, Show)
 pub enum ButtonTone {
     Raised
@@ -692,31 +667,31 @@ pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, move msg: Ms
 
 /// Like `close_button`, attaching an explicit macOS `AXIdentifier` (`ax_id`) onto the button node.
 pub fn close_button_id<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
-    cross_button(mut v, key, label, ax_id, CLOSE_MARK, move msg, .None, .None, look)
+    cross_button(mut v, key, label, ax_id, CLOSE_MARK, ravine.theme.RADIUS_CONTROL, move msg, .None, .None, look)
 }
 
 /// Like `close_button_id`, for a card where Return does something else: while the keyboard is on the button, Return presses it.
 pub fn close_button_first<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
-    cross_button(mut v, key, label, ax_id, CLOSE_MARK, msg.clone(), .Some(move msg), .None, look)
+    cross_button(mut v, key, label, ax_id, CLOSE_MARK, ravine.theme.RADIUS_CONTROL, msg.clone(), .Some(move msg), .None, look)
 }
 
 /// Like `close_button_first`, where Space does something else too: while the keyboard is on the button, both press it.
 pub fn close_button_with_keys<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
-    cross_button(mut v, key, label, ax_id, CLOSE_MARK, msg.clone(), .Some(msg.clone()), .Some(move msg), look)
+    cross_button(mut v, key, label, ax_id, CLOSE_MARK, ravine.theme.RADIUS_CONTROL, msg.clone(), .Some(msg.clone()), .Some(move msg), look)
 }
 
 /// The button that takes one thing off a list, such as a filter: a smaller cross in the target of `close_button`, so that
-/// it is as easy to hit.
+/// it is as easy to hit, with a 3pt concentric corner radius inside 6pt pills.
 pub fn icon_dismiss_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: Look) {
-    cross_button(mut v, key, label, ax_id, DISMISS_MARK, move msg, .None, .None, look)
+    cross_button(mut v, key, label, ax_id, DISMISS_MARK, 3.0, move msg, .None, .None, look)
 }
 
-priv fn cross_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, mark: f32, move msg: Msg, move enter: Option<Msg>, move space: Option<Msg>, look: Look) {
+priv fn cross_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, mark: f32, radius: f32, move msg: Msg, move enter: Option<Msg>, move space: Option<Msg>, look: Look) {
     let p = look.palette
     v.stack(key, ui.Box { w: .Fixed(CLOSE_TARGET), h: .Fixed(CLOSE_TARGET) }) { mut v =>
         v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
             bg: .Some(ui.Color.clear()), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
-            pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, font: unseen_font()
+            pad: ui.Insets.zero(), radius, font: unseen_font()
         }), move msg)
         if !ax_id.is_empty() { v.identify(ax_id) }
         if move enter is .Some(first) { v.on_key(.Enter, ui.Mods {}, move first) }
@@ -3102,17 +3077,11 @@ priv fn typed_line<Msg>(mut v: ui.View<Msg>, key: str, label: str, value: str, w
 }
 
 priv const CAPTION_HEIGHT: f32 = 14.0
-/// How tall the field of `field_id` is, under its caption.
+/// How tall a recessed field is, under its caption.
 pub const FIELD_HEIGHT: f32 = 28.0
 
-/// A caption over a recessed field as wide as its column, which holds `value`, sends each change of it and is `ax_id` on
-/// the Mac.
-@inline
-pub fn field_id<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, look: Look, ax_id: str, send: |move str| -> Msg) {
-    field_with(mut v, key, caption, value, true, .None, look, ax_id) { move text => send(move text) }
-}
-
-/// Like `field_id`, for a field that Return leaves with `enter`, when there is one, and that takes no keys unless `is_enabled`.
+/// A caption over a recessed field as wide as its column, which holds `value`, sends each change of it, and leaves with
+/// `enter` when there is one. Takes no keys unless `is_enabled`.
 @inline
 pub fn field_with<Msg>(mut v: ui.View<Msg>, key: str, caption: str, value: str, is_enabled: bool, move enter: Option<Msg>, look: Look, ax_id: str, send: |move str| -> Msg) {
     let p = look.palette
@@ -3493,7 +3462,7 @@ pub fn modal_head_with<Msg: std.Clone>(mut v: ui.View<Msg>, title: str, detail: 
         }
         rest(mut v)
         close_button_first(mut v, "close", close_label, ax_id, move close, look)
-        tip(mut v, "close", "Close (esc)", look)
+        tip(mut v, "close", "Close (Esc)", look)
     }
 }
 

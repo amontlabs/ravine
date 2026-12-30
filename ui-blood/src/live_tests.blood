@@ -162,6 +162,18 @@ priv fn send(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Win
 /// What the notices shown say, in order.
 priv fn said(app: ravine.app.App) -> Vec<str> { [toast.words.clone() for toast in app.toasts.shown] }
 
+/// Gives the windows turns until `id` has slid cleanly inside the main window (`at.right() <= w + 0.5`).
+priv fn settle_in_window(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, id: ui.Id) -> bool needs {
+    ui.WindowHost, ravine.presenter.PresenterApi, ravine.presenter.MacShellApi, ui.desktop.Host, std.sys.Fs
+} {
+    let last = ui.WindowHost.now_ns() + PATIENCE_NS
+    loop {
+        if shown(mut r, id).at is .Some(at) && at.right() <= w.app.size.w + 0.5 { return true }
+        if ui.WindowHost.now_ns() >= last { return false }
+        assert ravine.turn(mut r, mut w)
+    }
+}
+
 /// Gives the windows turns until `is_so`, and says whether it came to be. Whatever wakes the windows ends a turn early,
 /// so the time that passes is bounded and not the turns.
 @inline
@@ -308,7 +320,7 @@ test "what is read is made ready once, by what is looked at, and the Mac is told
         send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(8)))))
         send(mut r, mut w, .State(.ToggleInspector))
         assert w.app.shown.inspected is .Some(line) && line.line.seq == 8
-        assert ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("text_pane_show json {\"v\":1,\"seq\":8") })
+        assert turns_until(mut r, mut w) { _ => ravine.presenter.MacShellApi.FakeControl.calls().any({ call => call.starts_with("text_pane_show json {\n") && call.contains("\"seq\": 8") }) }
         send(mut r, mut w, .State(.CopySelection))
         assert ravine.presenter.MacShellApi.FakeControl.clipboard().starts_with("{\"v\":1,\"seq\":8") && said(w.app) == ["Copied"]
 
@@ -1563,7 +1575,8 @@ test "Fix 2: root bind_letters never hijacks Filter, Boundary Dock, or Secrets D
         send(mut r, mut w, .State(.ToggleBoundary))
         assert w.app.s.dock == .Some(.Boundary) && w.app.s.dock_form is .None
         let bd_host_field = ravine.boundary_dock.body_scroll_id(ravine.app.boundary_dock_root())
-            .child("hosts_sec").child("add_host").child("host_field")
+            .child("hosts_sec").child("add_host").child("host_field").child("field")
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
         click_node(mut r, mut w, bd_host_field)
         assert w.app.any_text_focused() && w.app.scene_text_focused
         let bkeys: [u32; 3] = ['1', 'b', 'j']
@@ -2488,10 +2501,12 @@ test "every part of the window that scrolls has a bar, and a press on the bar of
         send(mut r, mut w, .State(.Toggle(.Switcher)))
         assert ravine.turn(mut r, mut w) && scrolls(mut r, w, .Main, mut seen) == 0
         send(mut r, mut w, .State(.Escape))
+        send(mut r, mut w, .State(.Mac(.Appearance { dark: true, more_contrast: false, less_motion: true, look: .Dark })))
         send(mut r, mut w, .State(.ToggleBoundary))
+        let bd_scroll = ravine.boundary_dock.body_scroll_id(ravine.app.boundary_dock_root())
         for _ in 0..3 { assert ravine.turn(mut r, mut w) }
         assert scrolls(mut r, w, .Main, mut seen) == 0
-        assert paged(mut r, mut w, ravine.boundary_dock.body_scroll_id(ravine.app.boundary_dock_root())) > 0.0
+        assert paged(mut r, mut w, bd_scroll) > 0.0
         // The hosts, the lanes, New computer, Servers, the three of Extensions, an ask read whole, the deck, Secrets,
         // the Inspector, the Switcher and Boundary.
         assert seen.len() == 13
@@ -2517,15 +2532,15 @@ test "the parts of a computer say what they do while they are pointed at" {
         send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
         send(mut r, mut w, .State(.Select(.Some(ravine.state.LineSelection.at(8)))))
         send(mut r, mut w, .State(.ToggleInspector))
-        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
         let lens = ravine.app.stage_id().child("workspace").child("lens")
+        assert settle_in_window(mut r, mut w, lens.child("inspector").child("head").child("close"))
         let bar = ravine.app.stage_id().child("workspace").child("lensbar")
         let rows = lens.child("rows").child("Record").child("rows")
         assert tip_on(mut r, mut w, bar.child("search")) == "Filter rows (F)"
         assert tip_on(mut r, mut w, bar.child("inspector")) == "Inspector (⌘I)" && tip_on(mut r, mut w, bar.child("kinds")) == "Filter line kinds"
         assert tip_on(mut r, mut w, bar.child("span")) == "Hold to a receipt (R)"
         assert tip_on(mut r, mut w, rows.index(0)) == "Fact"
-        assert tip_on(mut r, mut w, lens.child("inspector").child("head").child("close")) == "Close"
+        assert tip_on(mut r, mut w, lens.child("inspector").child("head").child("close")) == "Close (⌘I)"
         assert tip_on(mut r, mut w, ravine.workspace.inspector_facts_id(ravine.app.stage_id()).index(0).child("name")) == "Copy value"
 
         // What was typed in the filter is cleared by its own button.
@@ -2598,7 +2613,8 @@ test "the controls of the Extensions panel say what they do while they are point
         send(mut r, mut w, .Woken)
         assert w.app.ext_cache.rows.len() == 2
         let panel = ravine.app.extensions_panel_root()
-        let right = panel.child("ext_body").child("right")
+        let card = ravine.extensions_panel.card_id(panel)
+        let right = card.child("ext_body").child("right")
         for at in 0..2u64 {
             send(mut r, mut w, .ExtensionsPanel(.SelectExtension(at)))
             for _ in 0..2 { assert ravine.turn(mut r, mut w) }
@@ -2610,9 +2626,9 @@ test "the controls of the Extensions panel say what they do while they are point
             assert tip_on(mut r, mut w, right.child("foot").child("install")) == ravine.copy.EXTENSIONS_INSTALL_WHY
             assert tip_on(mut r, mut w, right.child("foot").child("remove")) == ravine.copy.EXTENSIONS_REMOVE_WHY
         }
-        let head = panel.child("head")
+        let head = card.child("top").child("head")
         assert tip_on(mut r, mut w, head.child("import")) == ravine.copy.EXTENSIONS_IMPORT_WHY
-        assert tip_on(mut r, mut w, head.child("close")) == "Close (esc)"
+        assert tip_on(mut r, mut w, head.child("close")) == "Close (Esc)"
     }
 }
 
@@ -2704,8 +2720,11 @@ test "a computer paused for its disk is told until it runs again, and a secret a
         assert ravine.presenter.MacShellApi.FakeControl.announcements() == [ravine.presenter.Announced { text: words, polite: true }]
         send(mut r, mut w, .Woken)
         assert w.app.toasts.shown.len() == 1
+        // The duplicate disk-full toast is suppressed on screen while the health strip already shows Resume.
         let said_at = ui.key("window").child("toasts").index(w.app.toasts.shown[0].id).child("said")
-        press_on(mut r, mut w, said_at.child("keys").child("resume"))
+        assert shown(mut r, said_at).at is .None
+        let disk_strip = ui.key("window").child("page").child("strips").child("disk").index(7)
+        press_on(mut r, mut w, disk_strip.child("resume"))
         assert ravine.presenter.PresenterApi.FakeControl.acts().any({ act => act.contains("\"resume\"") && act.contains("\"computer\":7") })
         ravine.presenter.PresenterApi.FakeControl.set_disk_full(false)
         send(mut r, mut w, .Woken)
@@ -2799,7 +2818,8 @@ test "a notice stands beside the raw line the Mac draws, and moves away once tha
         assert before.right() == w.app.size.w - 16.0
 
         send(mut r, mut w, .State(.ToggleInspector))
-        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert turns_until(mut r, mut w) { w => w.app.chrome().natives[0] is .Some(_) }
+        assert ravine.turn(mut r, mut w)
         let .Some(pane) = w.app.chrome().natives[0] else { assert false; return }
         let .Some(after) = shown(mut r, notice).at else { assert false; return }
         assert said(w.app) == ["Copied"] && overlaps(before, pane) && !overlaps(after, pane)

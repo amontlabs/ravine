@@ -715,6 +715,7 @@ priv fn Harness.workspace_data(h: Harness) -> ravine.workspace.WorkspaceData {
         diff: h.diff, diff_gaps: h.diff_gaps
         since: if h.since is .Some(since) { .Some(since) } else { .None }
         hosts: h.totals, exchanges: h.exchanges, panels: h.panels, ssh: h.ssh, screen: h.workspace
+        hosts_read: true, exchanges_read: true
         conversations: .Some(h.conversations), panel_cards: .Some(h.panel_cards)
     }
 }
@@ -786,7 +787,7 @@ priv fn Harness.panels_data(h: Harness) -> ravine.panels.PanelsData {
 }
 
 priv fn draw_harness_extensions(h: Harness, mut v: ui.View<Msg>) {
-    let veil = ui.Color.from_rgb(0x000000, if h.look.appearance.is_dark() { 0.45 } else { 0.25 })
+    let veil = ravine.parts.scrim(h.look)
     v.stack("extensions_overlay", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(veil) }) }) { mut v =>
         v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(.ExtensionsPanel(.State(.Escape)))
@@ -888,7 +889,11 @@ priv fn render_one(
     let id = "$slug-$theme_name"
     let file = "$id.png"
     let out_path = "$out_dir/$file"
-    let (w, h) = screen.dims()
+    let harness = base_harness(appearance, screen)
+    let (w, h) = match screen {
+        .Deck => (DECK_W, ravine.chrome.deck_height(harness.s, harness.chrome_data()))
+        _ => screen.dims()
+    }
     let want_px_w = (w * 2.0).to_u32()
     let want_px_h = (h * 2.0).to_u32()
 
@@ -907,7 +912,6 @@ priv fn render_one(
     let _ = sh.font(FACE_MONO, "IBM Plex Mono", 0u8)
     let _ = sh.font(FACE_ITALIC, ravine.italic_font_name(fonts_reg), 0u8)
 
-    let harness = base_harness(appearance, screen)
     let scene = ui.Scene.open<Msg>(4096, w, h)
     scene.prefer(.Instant)
 

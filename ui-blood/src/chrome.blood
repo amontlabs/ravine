@@ -611,10 +611,9 @@ pub fn draw_window<Msg: std.Clone>(
                 if s.place == .Overview { draw_host_sidebar(mut v, s, data, look, send) }
                 v.col("stage", ui.Box { w: if comes { .Fixed(at.stage.w) } else { .Fill }, h: .Fill }) { mut v => stage(mut v) }
                 if at.dock.w > 0.0 {
-                    if comes { v.spacer("dock_room", .Fixed((1.0 - open) * at.dock.w), .Fixed(0.0)) }
-                    v.stack("dock", ui.Box { w: .Fixed(at.dock.w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v => dock(mut v) }
-                } else if open > DOCK_GONE {
-                    draw_leaving_dock(mut v, open, at.dock.h, look)
+                    if comes { v.spacer("dock_room", .Fixed((1.0 - open) * DOCK_SLIDE), .Fixed(0.0)) }
+                    let dock_alpha = if comes { ARRIVE_LEAST + (1.0 - ARRIVE_LEAST) * open } else { 1.0 }
+                    v.stack("dock", ui.Box { w: .Fixed(at.dock.w), h: .Fill, style: v.style(ui.Style { clip_children: true, opacity: dock_alpha }) }) { mut v => dock(mut v) }
                 }
             }
         }
@@ -628,20 +627,9 @@ pub fn draw_window<Msg: std.Clone>(
     }
 }
 
-/// How little of a dock that closes still shows when it is over.
-priv const DOCK_GONE: f32 = 0.005
-
-/// The bare surface of a dock that was closed, `open` of it still in the window, on its way out over the screen that has
-/// its room back. It takes no room and no click.
-priv fn draw_leaving_dock<Msg>(mut v: ui.View<Msg>, open: f32, height: f32, look: ravine.parts.Look) {
-    v.stack("dock_leaving", ui.Box { w: .Fixed(0.0), h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        v.decorative()
-        let width = open * ravine.theme.LAYOUT_DOCK_WIDTH
-        let at = ui.Rect.new(-width, 0.0, width, height)
-        let _ = v.paint_rect(ui.PaintRect { at, fill: look.palette.e1 })
-        ravine.parts.hairline(mut v, ui.Rect { w: 1.0, ..at }, look)
-    }
-}
+/// How far a dock glides in from the right while fading up (`ARRIVE_LEAST -> 1.0`): short enough that its
+/// controls — including its close button — are inside the window and focusable from frame 1.
+priv const DOCK_SLIDE: f32 = 20.0
 
 // Titlebar
 
