@@ -3845,19 +3845,35 @@ test "a Mac that is not reached is said once: by the first page of Overview, or 
     // Under extreme strip stacking where even 1 row cannot fit, secret_slot returns .None rather than protruding outside the window.
     let cramped_data = ravine.secrets_dock.SecretsData { viewport_height: 200.0, ..tight_data }
     assert ravine.secrets_dock.secret_slot(sd.s, cramped_data) is .None
-    // Tight 1-row pill tray (`pills_cap == 1`): CommitHostInput scrolls to row 2 (32pt), RemoveHostPill preserves scroll,
-    // resize-up PillsScroll has no dead wheel zone, and compact scroller thumb retains positive drag travel (> 0pt).
+    // Tight 1-row pill tray: row 1 -> row 2 HostInput/CommitHostInput, RemoveHostPill, PickPreset (adding preset_hint + 2 rows),
+    // resize-up PillsScroll, and compact scroller thumb all work directly against viewport_height without pre-seeding!
     provide { ravine.presenter.MacShellApi.Fake } {
-        let cap = ravine.secrets_dock.pill_rows_cap(sd.s, tight_data)
-        assert cap == 1
-        let d = ravine.secrets_dock.Drafts { host_pills: ["api.github.com", "uploads.github.com"] }
-        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .HostInput("a.example.com b.example.com "), cap)
+        let d = ravine.secrets_dock.Drafts {
+            host_pills: ["api.github.com", "uploads.github.com"]
+            preset_hint: "Env var GITHUB_TOKEN"
+        }
+        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .HostInput("a.example.com b.example.com "), 450.0)
         assert d.host_pills_scroll == 32.0
         // Removing one of two pills on row 2 keeps 2 rows and preserves scroll at 32pt (never snapping to 0pt!).
-        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .RemoveHostPill(2), cap)
+        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .RemoveHostPill(2), 450.0)
         assert d.host_pills_scroll == 32.0
-        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .PillsScroll { dy: -4.0, most: 10.0, at_ns: 1_000_000 }, cap)
+        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .PillsScroll { dy: -4.0, most: 10.0, at_ns: 1_000_000 }, 450.0)
         assert d.host_pills_scroll == 6.0
+
+        // PickPreset from empty form (no host_pills, no preset_hint) at 470pt (fits 2 rows without hint, collapses to 1 row WITH hint):
+        // post-mutation preset_hint MUST cause scroll_pills_to_end to scroll to row 2 (32pt)!
+        let pm = sd.secrets_model
+        pm.presets = [ravine.secrets_dock.SecretPreset {
+            name: "GitHub", extension_id: "com.ravine.gh", template: "GITHUB_TOKEN", env_var: "GITHUB_TOKEN"
+            hosts: ["api.github.com", "uploads.github.com", "raw.githubusercontent.com"]
+        }]
+        let fresh_d = ravine.secrets_dock.Drafts {}
+        let _ = fresh_d.apply(sd.s, 0, pm, [], [], [], .PickPreset(0), 470.0)
+        assert !fresh_d.preset_hint.is_empty() && fresh_d.host_pills_scroll == 32.0
+        // Clearing preset removes preset_hint -> cap rises 1 -> 2 -> scroll clamps cleanly to 0pt.
+        let _ = fresh_d.apply(sd.s, 0, pm, [], [], [], .ClearPreset, 470.0)
+        assert fresh_d.preset_hint.is_empty() && fresh_d.host_pills_scroll == 0.0
+
         let geom = ui.kit.scroller_geometry(ui.kit.ScrollerSpec { offset: 0.0, viewport_height: 26.0, content_height: 58.0, min_thumb_h: 9.0 }, 26.0)
         assert geom.scrollable && geom.track_h > geom.thumb_h
     }
