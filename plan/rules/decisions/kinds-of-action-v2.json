@@ -4,8 +4,6 @@
   "replaces": [
     "kinds-of-action"
   ],
-  "adds": [
-    "every-action-has-a-kind"
-  ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "kinds-of-action-v3"
 }

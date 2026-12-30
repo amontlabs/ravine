@@ -4,21 +4,8 @@
   "replaces": [
     "kinds-of-action-v2"
   ],
-  "sets": [
-    {
-      "in": "rules/properties",
-      "id": "every-action-has-a-kind",
-      "says": "Every action Ravine can take is filed as granting, destructive or protective.",
-      "kind": "safety",
-      "from": "kind-before-design",
-      "check": [
-        "types"
-      ],
-      "at": [
-        "engine/src/command/table.zig",
-        "engine/src/command/table.zig::an action's group and name are the protocol's",
-        "engine/test/driver_contract_test.zig::comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, PortKind, and NetworkMode"
-      ]
-    }
-  ]
+  "adds": [
+    "every-action-has-a-kind"
+  ],
+  "verdict": "take"
 }

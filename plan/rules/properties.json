@@ -115,6 +115,7 @@
       "types"
     ],
     "at": [
+      "engine/src/command/table.zig",
       "engine/src/command/table.zig::an action's group and name are the protocol's",
       "engine/test/driver_contract_test.zig::comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, PortKind, and NetworkMode"
     ]
