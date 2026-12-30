@@ -3,8 +3,10 @@
  *
  * Security invariants matching ui-blood/mac/secret_field.m and ui-blood/src/secret.blood:
  *   - Secret bytes live ONLY in a dedicated anonymous mmap page (never malloc/realloc'd).
- *   - Locked against swap via mlock() (best-effort under RLIMIT_MEMLOCK) and excluded from
- *     core dumps on Linux via madvise(..., MADV_DONTDUMP).
+ *   - The page is locked against swap (mlock) and, on Linux, left out of core dumps
+ *     (MADV_DONTDUMP) and of forked children (MADV_WIPEONFORK). When any of these fails the page
+ *     is unmapped, the field takes no input, and ravine_linux_secret_refusal says
+ *     "memory_not_locked".
  *   - Every deletion (backspace, delete, take, clear, hide, window close, app hide) performs
  *     an explicit volatile zeroize + compiler barrier before releasing or shrinking.
  *   - Clipboard copy / cut is disabled by design (no copy API exists on the secret buffer).
@@ -32,6 +34,14 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+/* The kernel's numbers, for a libc whose headers are older: a kernel that lacks one answers EINVAL. */
+#if defined(__linux__) && !defined(MADV_DONTDUMP)
+#  define MADV_DONTDUMP 16
+#endif
+#if defined(__linux__) && !defined(MADV_WIPEONFORK)
+#  define MADV_WIPEONFORK 18
+#endif
+
 enum {
     SECRET_MAX_SLOTS = 16,
     SECRET_MIN_CAP = 8192
@@ -46,7 +56,7 @@ typedef struct {
     float    x, y, w, h;
     uint8_t *buf;
     size_t   buf_cap;
-    bool     locked;
+    bool     refused; /* the last buffer asked for could not be protected */
     size_t   len;
     size_t   cursor;
 } SecretSlot;
@@ -61,18 +71,27 @@ static size_t secret_page_size(void) {
     return ((want + page - 1u) / page) * page;
 }
 
+/* Keeps `mem` out of swap, core dumps and forked children. False when any of them cannot be had. */
+static bool protect_page(void *mem, size_t cap) {
+    if (mlock(mem, cap) != 0) return false;
+#if defined(__linux__)
+    if (madvise(mem, cap, MADV_DONTDUMP) != 0) return false;
+    if (madvise(mem, cap, MADV_WIPEONFORK) != 0) return false;
+#endif
+    return true;
+}
+
 static bool slot_alloc_buffer(SecretSlot *s) {
     if (s->buf) return true;
     size_t cap = secret_page_size();
     void *mem = mmap(NULL, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) return false;
-#if defined(__linux__) && defined(MADV_DONTDUMP)
-    (void)madvise(mem, cap, MADV_DONTDUMP);
-#endif
-#if defined(__linux__) && defined(MADV_WIPEONFORK)
-    (void)madvise(mem, cap, MADV_WIPEONFORK);
-#endif
-    s->locked = (mlock(mem, cap) == 0);
+    if (mem != MAP_FAILED && !protect_page(mem, cap)) {
+        rv_linux_secure_zero(mem, cap);
+        (void)munmap(mem, cap); /* also unlocks it */
+        mem = MAP_FAILED;
+    }
+    s->refused = (mem == MAP_FAILED);
+    if (s->refused) return false;
     s->buf = (uint8_t *)mem;
     s->buf_cap = cap;
     s->len = 0;
@@ -93,10 +112,7 @@ static void slot_wipe_contents(SecretSlot *s) {
 static void slot_release_buffer(SecretSlot *s) {
     if (!s || !s->buf) return;
     rv_linux_secure_zero(s->buf, s->buf_cap);
-    if (s->locked) {
-        (void)munlock(s->buf, s->buf_cap);
-        s->locked = false;
-    }
+    (void)munlock(s->buf, s->buf_cap);
     (void)munmap(s->buf, s->buf_cap);
     s->buf = NULL;
     s->buf_cap = 0;
@@ -206,16 +222,11 @@ static bool sanitize_secret_slice(
 }
 
 void ravine_linux_secret_show(uint64_t host, float x, float y, float w, float h, bool dark) {
-    bool is_new = (find_slot(host) == NULL);
     SecretSlot *s = find_or_create_slot(host);
     if (!s) return;
-    if (!slot_alloc_buffer(s)) {
-        if (is_new) {
-            s->in_use = false;
-            s->host = 0;
-        }
-        return;
-    }
+    /* A refused field stays hidden, which every input call checks. It is tried again the next time it is
+     * shown, and forgotten when it is hidden. */
+    if (!slot_alloc_buffer(s)) return;
     s->x = x;
     s->y = y;
     s->w = w;
@@ -428,6 +439,14 @@ void ravine_linux_secret_on_app_hide(void) {
 bool ravine_linux_secret_is_visible(uint64_t host) {
     SecretSlot *s = find_slot(host);
     return s != NULL && s->visible;
+}
+
+/* Why the field of `host` takes no input, or NULL. Declared here because ravine_linux.h holds only what
+ * ravine_mac.h also has. */
+const char *ravine_linux_secret_refusal(uint64_t host);
+const char *ravine_linux_secret_refusal(uint64_t host) {
+    SecretSlot *s = find_slot(host);
+    return s != NULL && s->refused ? "memory_not_locked" : NULL;
 }
 
 bool ravine_linux_secret_is_focused(uint64_t host) {

@@ -310,6 +310,7 @@ verify_hardened_bundle() {
       com.apple.security.cs.allow-dyld-environment-variables \
       com.apple.security.cs.disable-library-validation \
       com.apple.security.cs.disable-executable-page-protection \
+      com.apple.security.cs.allow-jit \
       com.apple.security.cs.allow-unsigned-executable-memory \
       com.apple.security.cs.debugger; do
       if printf '%s\n' "$ents" | grep -Fq "$forbidden"; then

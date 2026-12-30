@@ -966,20 +966,20 @@ test "overview History: multi-host filter, dropped menu persistence, cross-host 
     let row0 = ravine.overview.RowId { host: 0, seq: 10, time_ns: .Some(50_000_000_000) }
     let row_restore = ravine.overview.RowId { host: 0, seq: 8, time_ns: .Some(35_000_000_000) }
     let pin = ravine.state.Pin.of(ob.s, 0)
-    // Pointer press at 1699ms, release at 1900ms -> blocked because Down was within 700ms!
-    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_699_000_000))
-    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, clicked_ns: .Some(1_900_000_000) }).is_empty()
+    // Pointer press at 1699ms, released later -> blocked because Down was within 700ms!
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed { on: .Revert(row0), at_ns: 1_699_000_000 })
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, is_click: true }).is_empty()
     // Pointer press at 1700ms -> allowed!
-    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_700_000_000))
-    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, clicked_ns: .Some(1_720_000_000) }).len() == 1
-    // Keyboard / VoiceOver (clicked_ns: .None) -> always allowed!
-    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, clicked_ns: .None }).len() == 1
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed { on: .Revert(row0), at_ns: 1_700_000_000 })
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin, is_click: true }).len() == 1
+    // Keyboard / VoiceOver (not a click) -> always allowed!
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row0, pin }).len() == 1
 
     // Open Restore confirmation row and verify RestoreClicked enforces Down-timestamp 700ms guard AND ⌘↩ is gated on no overlay/popover!
-    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row_restore, pin, clicked_ns: .None })
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .Revert { row: row_restore, pin })
     assert ob.screen.restoring is .Some(_)
-    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_699_000_000))
-    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .RestoreClicked(1_900_000_000)).is_empty()
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed { on: .Restore(row_restore), at_ns: 1_699_000_000 })
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .RestoreClicked).is_empty()
     assert ob.screen.restoring is .Some(_)
 
     // Persisted height load/save clamps out-of-range values and rejects NaN / Infinity.
@@ -1022,8 +1022,8 @@ test "overview History: multi-host filter, dropped menu persistence, cross-host 
     }
     assert ob.events.any({ e => e is .Restore })
     // Press >= 1700ms on RestoreClicked executes and clears restoring.
-    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed(1_700_000_000))
-    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .RestoreClicked(1_750_000_000)).len() == 1
+    let _ = ob.screen.apply(ob.s, ob.fleet, ob.hosts, .HistoryPressed { on: .Restore(row_restore), at_ns: 1_700_000_000 })
+    assert ob.screen.apply(ob.s, ob.fleet, ob.hosts, .RestoreClicked).len() == 1
     assert ob.screen.restoring is .None
 
     // Render Overview at rest: Splitter role in VoiceOver tree, uniform 28pt HISTORY_EARLIER divider, dropped strikethrough.

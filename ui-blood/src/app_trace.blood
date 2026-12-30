@@ -37,7 +37,8 @@ priv fn msg_kind(app: App, msg: ravine.state.Msg) -> ravine.trace.MsgKind {
         .Act(_) => .Act
         .Fleet(_) => .Fleet
         .Asks { .. } => .Asks
-        .Pressed { .. } => .Pressed
+        .Pressed { .. } | .PressEnded => .Pressed
+        .KeysOn { .. } | .KeysOff(_) => .Key
         .Answer { .. } => .Answer
         .ReadAsk(_) => .ReadAsk
         .AllAsks(_) => .AllAsks

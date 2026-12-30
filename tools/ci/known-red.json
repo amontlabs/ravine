@@ -1,0 +1,30 @@
+[
+  {
+    "id": "B2",
+    "bug": "A secret's value is copied to the general heap on its way from a window to the engine.",
+    "at": ["engine/src/appcore/presenter_actions.zig", "engine/src/appcore/presenter_calls.zig"],
+    "owner": "W3-appcore",
+    "removal_wave": "W3B"
+  },
+  {
+    "id": "B5",
+    "bug": "Showing a page far down a record reads every row above it under the presenter's lock.",
+    "at": ["engine/src/appcore/presenter_read.zig"],
+    "owner": "W3-appcore",
+    "removal_wave": "W3B"
+  },
+  {
+    "id": "B6",
+    "bug": "The first view to ask what changed clears it for every other view.",
+    "at": ["engine/src/appcore/presenter.zig"],
+    "owner": "W3-appcore",
+    "removal_wave": "W3B"
+  },
+  {
+    "id": "unread_host",
+    "bug": "Turning reading off for a model host of a limited computer lets through a model call refused while it was read, and the engine files the change as a narrowing.",
+    "at": ["engine/src/core/core.zig"],
+    "owner": "W3-engine",
+    "removal_wave": "W3B"
+  }
+]

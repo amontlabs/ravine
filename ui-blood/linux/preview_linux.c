@@ -4,8 +4,8 @@
  * Mirrors ui-blood/mac/preview_window.m on Linux using an out-of-process `ravine-preview-linux`
  * WebKitGTK 6.0 helper (so GTK4/GLib never collides with Blood's Wayland/X11+wgpu loop):
  *   - Strict validation of store UUID, proxy port, 64-hex key, and preview URL
- *   - Proxy credentials sent ONLY over a private O_CLOEXEC control pipe (never argv/env) and
- *     volatile-zeroed immediately after write
+ *   - The proxy key stays in this process: the helper, which runs the page, is told where the proxy
+ *     is and never what it asks for, so its requests are refused until something outside it adds the key
  *   - WebKitNetworkSession HTTP CONNECT proxy with failover disabled (`WEBKIT_NETWORK_PROXY_MODE_CUSTOM`)
  *   - Exact WebKitUserContentFilterStore loopback rule list matching preview_window.m
  *   - `allowsLinkPreview` equivalent disabled (`disable_link_preview: true`), WebRTC stripped
@@ -75,7 +75,6 @@ typedef struct {
     uint64_t      computer;
     char          store[37];
     uint16_t      proxy_port;
-    bool          has_key;
     uint8_t       key_digest[32];
     pid_t         pid;
     int           ctrl_fd;
@@ -334,7 +333,6 @@ static bool is_valid_uuid(const uint8_t *s, size_t len) {
 }
 
 static bool is_valid_key(const uint8_t *key, size_t len) {
-    if (len == 0) return true;
     if (len != 64u || !key) return false;
     for (size_t i = 0; i < len; i++) {
         if (!is_hex_digit(key[i], true)) return false;
@@ -713,10 +711,9 @@ static bool append_ports_and_schemes(
 static bool send_open_or_nav_cmd(
     int ctrl_fd, const char *op, uint64_t preview, uint64_t computer,
     const char *store_uuid, const char *storage_dir,
-    uint16_t proxy_port, const uint8_t *key, size_t key_len,
-    const uint32_t *ports, size_t port_count,
+    uint16_t proxy_port, const uint32_t *ports, size_t port_count,
     const uint8_t *name, size_t name_len, const uint8_t *url, size_t url_len) {
-    /* Control message buffer is volatile-zeroed before return because it carries the proxy key. */
+    /* The buffer is volatile-zeroed before return: the address of a page can carry a token. */
     size_t cap = 32768;
     char *msg = calloc(1, cap);
     if (!msg) return false;
@@ -744,15 +741,7 @@ static bool send_open_or_nav_cmd(
         if (ok) {
             snprintf(num, sizeof num, "%u", (unsigned)proxy_port);
             ok = rv_linux_json_append_raw(msg, cap, &pos, num)
-              && rv_linux_json_append_raw(msg, cap, &pos, ",\"username\":\"ravine\",\"password\":");
-            if (ok) {
-                if (key_len == 64u) {
-                    ok = rv_linux_json_append_str(msg, cap, &pos, (const char *)key, key_len);
-                } else {
-                    ok = rv_linux_json_append_raw(msg, cap, &pos, "\"none\"");
-                }
-            }
-            ok = ok && rv_linux_json_append_raw(
+              && rv_linux_json_append_raw(
                 msg, cap, &pos,
                 ",\"failover_allowed\":false},"
                 "\"webkit_hardening\":{"
@@ -787,19 +776,14 @@ static bool send_open_or_nav_cmd(
     return ok;
 }
 
-static void hash_preview_key(const uint8_t *key, size_t key_len, bool *has_key, uint8_t out[32]) {
-    memset(out, 0, 32);
-    *has_key = (key_len > 0 && key != NULL);
-    if (!*has_key) return;
+static void hash_preview_key(const uint8_t *key, size_t key_len, uint8_t out[32]) {
     Sha256Ctx ctx;
     sha256_init(&ctx);
     sha256_update(&ctx, key, key_len);
     sha256_final(&ctx, out);
 }
 
-static bool preview_key_matches(const LinuxPreview *it, bool has_key, const uint8_t digest[32]) {
-    if (it->has_key != has_key) return false;
-    if (!has_key) return true;
+static bool preview_key_matches(const LinuxPreview *it, const uint8_t digest[32]) {
     uint8_t diff = 0;
     for (size_t i = 0; i < 32; i++) diff |= (uint8_t)(it->key_digest[i] ^ digest[i]);
     return diff == 0;
@@ -821,21 +805,20 @@ uint32_t ravine_linux_preview_open(
     char uuid[37];
     normalize_uuid_lower(store, uuid);
 
-    bool has_key = false;
     uint8_t key_digest[32];
-    hash_preview_key(key, key_len, &has_key, key_digest);
+    hash_preview_key(key, key_len, key_digest);
 
     LinuxPreview *it = find_preview(preview);
     if (it) {
         bool ok_reuse = it->computer == computer && strcmp(it->store, uuid) == 0
-            && it->proxy_port == proxy_port && preview_key_matches(it, has_key, key_digest);
+            && it->proxy_port == proxy_port && preview_key_matches(it, key_digest);
         rv_linux_secure_zero(key_digest, sizeof key_digest);
         if (!ok_reuse) {
             return 0;
         }
         if (!send_open_or_nav_cmd(
                 it->ctrl_fd, "navigate", preview, it->computer, it->store, "",
-                proxy_port, NULL, 0, ports, port_count, name, name_len, url, url_len)) {
+                proxy_port, ports, port_count, name, name_len, url, url_len)) {
             stop_preview_slot(it, false);
             return 0u;
         }
@@ -951,13 +934,12 @@ uint32_t ravine_linux_preview_open(
     slot->computer = computer;
     memcpy(slot->store, uuid, sizeof slot->store);
     slot->proxy_port = proxy_port;
-    slot->has_key = has_key;
     memcpy(slot->key_digest, key_digest, sizeof slot->key_digest);
     rv_linux_secure_zero(key_digest, sizeof key_digest);
     slot->pid = pid;
     slot->ctrl_fd = ctrl_pipe[1];
 
-    /* A helper whose end would wake nobody is not kept, and is sent no proxy key. */
+    /* A helper whose end would wake nobody is not kept, and is told nothing. */
     if (!watch_preview_exit(slot)) {
         stop_preview_slot(slot, true);
         return 0;
@@ -965,7 +947,7 @@ uint32_t ravine_linux_preview_open(
 
     if (!send_open_or_nav_cmd(
             slot->ctrl_fd, "open", preview, computer, uuid, storage_dir,
-            proxy_port, key, key_len, ports, port_count, name, name_len, url, url_len)) {
+            proxy_port, ports, port_count, name, name_len, url, url_len)) {
         stop_preview_slot(slot, true);
         return 0;
     }

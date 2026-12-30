@@ -2144,6 +2144,9 @@ static NSArray<NSString *> *stores(void) {
     return all;
 }
 
+// A key as the engine makes one: 64 characters.
+static const char whole_key[] = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
 static uint32_t open_preview(uint64_t preview, uint16_t proxy, const char *key, const char *url) {
     const char *store = STORE.UTF8String;
     uint32_t ports[] = {3000u << 16 | 49152, 5173u << 16 | 49153};
@@ -2186,10 +2189,10 @@ static void test_leaves_nothing(void) {
     LEAVES_NOTHING(ravine_mac_text_pane_show_styled(g_host, 440, 100, 340, 400, (const uint8_t *)"{\"a\":1}", 7, 1, RAVINE_MAC_PANE_JSON));
     LEAVES_NOTHING(ravine_mac_text_pane_hide(g_host));
     uint32_t ports[] = {3000u << 16 | 49152}, *port = ports;
-    LEAVES_NOTHING(open_preview(8, 1, "", "http://3000.c7.localhost:49152/"));
+    LEAVES_NOTHING(open_preview(8, 1, whole_key, "http://3000.c7.localhost:49152/"));
     LEAVES_NOTHING(ravine_mac_preview_allow(8, port, 1));
     LEAVES_NOTHING(ravine_mac_preview_close(8));
-    CHECK(!find(8) && open_preview(8, 1, "", "http://3000.c7.localhost:49152/") == 1);
+    CHECK(!find(8) && open_preview(8, 1, whole_key, "http://3000.c7.localhost:49152/") == 1);
     LEAVES_NOTHING(ravine_mac_preview_close_all());
     LEAVES_NOTHING(ravine_mac_preview_store((const uint8_t *)"0000000000000000000000000000abcd", 32, 7, into, 36));
     LEAVES_NOTHING(ravine_mac_preview_sweep(store, 36));
@@ -2931,7 +2934,7 @@ static void test_signal(void) {
     wait_up_to(0.95, ^bool { return false; });
     uint64_t deck = open_deck();
     ravine_mac_configure_deck(deck);
-    CHECK(open_preview(9, 1, "", "http://3000.c7.localhost:49152/") == 1);
+    CHECK(open_preview(9, 1, whole_key, "http://3000.c7.localhost:49152/") == 1);
     said = told(file);
     CHECK([said[@"deck"][@"visible"] isEqual:@NO] && [said[@"deck"][@"frame"] isEqual:sides(((__bridge NSWindow *)blood_mac_nswindow(deck)).frame)]);
     CHECK([said[@"previews"] isEqual:@1] && [said[@"events"] isEqual:@0]);
@@ -4089,10 +4092,9 @@ static void test_preview(void) {
     NSMutableArray *asked = [NSMutableArray new];
     uint16_t proxy = start_proxy(key, asked);
     CHECK(open_preview(1, proxy, "not a key", url) == 0 && open_preview(1, 0, key, url) == 0 && !find(1));
-    CHECK(is_key(NULL, 0) && !is_key(NULL, 64) && set_of(NULL, 2).count == 0);
+    CHECK(!is_key(NULL, 0) && !is_key((const uint8_t *)"", 0) && !is_key(NULL, 64) && set_of(NULL, 2).count == 0);
     CHECK(open_preview(1, proxy, key, url) == 1);
     RavinePreview *first = find(1);
-    CHECK(first->_notices.count == 0); // both ways around the proxy are off in this WebKit
     CHECK(!first->_web.allowsLinkPreview); // a firm press on a link opens no page of its own beside this one
     CHECK(!nw_proxy_config_get_failover_allowed(first->_web.configuration.websiteDataStore.proxyConfigurations[0]));
     CHECK(wait_for(^bool { return first->_web.title.length > 0; }) && [first->_web.title isEqualToString:@"rtc undefined"]);
@@ -4117,10 +4119,62 @@ static void test_preview(void) {
     [second->_window close];
     CHECK(!find(2) && next_is(RAVINE_MAC_PREVIEW_CLOSED, 2));
 
-    CHECK(open_preview(3, proxy, "", url) == 1 && find(3)->_notices.count == 1);
+    // Without the whole key any program on the Mac could use the proxy: no window opens.
+    NSUInteger windows = NSApp.windows.count;
+    const char *short_of_one = key + 1, *one_too_many = "00123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    for (int i = 0; i < 3; i++) {
+        const char *not_whole[] = {"", short_of_one, one_too_many};
+        CHECK(open_preview(3, proxy, not_whole[i], url) == 0 && !find(3));
+    }
+    CHECK(NSApp.windows.count == windows && next_is(RAVINE_MAC_NONE, 0));
+
+    CHECK(open_preview(3, proxy, key, url) == 1 && find(3));
     ravine_mac_preview_close_all();
     CHECK(!find(3) && next_is(RAVINE_MAC_NONE, 0));
     CHECK([stores() containsObject:STORE]);
+}
+
+// Answers `body` with one method of WKPreferences replaced by `block`.
+static bool with_preferences(Method method, id block, bool (^body)(void)) {
+    if (!method) return false;
+    IMP own = method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(block));
+    bool answer = body();
+    method_setImplementation(method, own);
+    return answer;
+}
+
+// WebRTC, DNS lookups ahead of a click and WebTransport each go around the proxy. A WebKit that keeps one of them
+// on, or has no way to say, opens no window.
+static void test_preview_guards(void) {
+    const char *key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *url = "http://3000.c7.localhost:49152/";
+    uint16_t proxy = start_proxy(key, [NSMutableArray new]);
+    NSUInteger windows = NSApp.windows.count;
+    bool (^refused)(void) = ^bool { return open_preview(6, proxy, key, url) == 0 && !find(6) && NSApp.windows.count == windows; };
+    BOOL (^stays_on)(id) = ^BOOL(id self) { (void)self; return YES; };
+    Class prefs = WKPreferences.class;
+    CHECK(with_preferences(class_getInstanceMethod(prefs, NSSelectorFromString(@"_peerConnectionEnabled")), stays_on, refused));
+    ravine_mac_preview_close_all();
+    CHECK(with_preferences(class_getInstanceMethod(prefs, NSSelectorFromString(@"_dnsPrefetchingEnabled")), stays_on, refused));
+    ravine_mac_preview_close_all();
+    Method is_enabled = class_getInstanceMethod(prefs, NSSelectorFromString(@"_isEnabledForFeature:"));
+    CHECK(with_preferences(is_enabled, ^BOOL(id self, id feature) { (void)self, (void)feature; return YES; }, refused));
+    ravine_mac_preview_close_all();
+    CHECK(with_preferences(class_getClassMethod(prefs, NSSelectorFromString(@"_features")), ^NSArray *(id self) { (void)self; return @[]; }, refused));
+    ravine_mac_preview_close_all();
+
+    // With all of them off it opens, and the preferences its page runs with say so.
+    CHECK(open_preview(6, proxy, key, url) == 1 && NSApp.windows.count == windows + 1);
+    WKPreferences *in_use = find(6)->_web.configuration.preferences;
+    int transports = 0;
+    for (id feature in ((NSArray *(*)(id, SEL))[prefs methodForSelector:NSSelectorFromString(@"_features")])(prefs, NSSelectorFromString(@"_features"))) {
+        if (![[feature valueForKey:@"key"] isEqualToString:@"WebTransportEnabled"]) continue;
+        transports++;
+        CHECK(!((BOOL (*)(id, SEL, id))method_getImplementation(is_enabled))(in_use, method_getName(is_enabled), feature));
+    }
+    CHECK(transports == 1);
+    ravine_mac_preview_close_all();
 }
 
 // Every web data but the preview's stays. WebKit lets go of it a moment after its web view, so the sweep
@@ -4181,7 +4235,8 @@ static void test_preview_reopened(void) {
 }
 
 static void test_preview_ui_delegate(void) {
-    CHECK(open_preview(12, 1, "", "http://3000.c7.localhost:49152/") == 1);
+    const char *key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    CHECK(open_preview(12, 1, key, "http://3000.c7.localhost:49152/") == 1);
     RavinePreview *p = find(12);
     CHECK(p != nil);
     if (!p) return;
@@ -4490,6 +4545,7 @@ int main(int argc, char **argv) {
         RUN(test_preview_policy());
         RUN(test_preview_ui_delegate());
         RUN(test_preview());
+        RUN(test_preview_guards());
         RUN(test_preview_sweep());
         RUN(test_preview_reopened());
         RUN(test_wave_c_mac_regressions());

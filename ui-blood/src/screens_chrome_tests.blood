@@ -22,6 +22,8 @@ priv struct Page {
     engines: Vec<ravine.presenter.Engine>
     ssh_command: str = "ssh api-refactor"
     ssh_enabled: bool = true
+    /// The window's clock when it takes a message.
+    awake_ns: u64 = 0
     toasts: Vec<ravine.toasts.Toast> = []
     /// Where the Mac draws fields of its own over the window.
     natives: [Option<ui.Rect>; 2] = [Option.None, Option.None]
@@ -148,7 +150,7 @@ priv fn dressed(move page: Page, appearance: ravine.theme.Appearance) -> Page {
 priv fn Page.chrome(page: Page) -> ravine.chrome.ChromeData {
     ravine.chrome.ChromeData {
         fleet: page.fleet, engines: page.engines, ssh_command: page.ssh_command, ssh_enabled: page.ssh_enabled, toasts: page.toasts
-        natives: page.natives
+        natives: page.natives, awake_ns: page.awake_ns
     }
 }
 
@@ -715,7 +717,7 @@ test "a row moves down under a new strip, and the rows the strip tells follow it
     assert ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h
 }
 
-test "a click answers only a row that has stood for 700 ms, and the keyboard answers at once" {
+test "a click answers only a row that has stood for 700 ms, and Return only a key the keyboard has been on for as long" {
     let page = in_computer()
     let b = open(page)
     b.stand(mut page, 1_000_000_000)
@@ -731,16 +733,55 @@ test "a click answers only a row that has stood for 700 ms, and the keyboard ans
     assert answer.computer == 7 && answer.line == 6 && answer.action == .AllowOnce && answer.revision == 4
     assert answer.fingerprint.len() == 64
 
-    // The rows were drawn again where they were not: none takes a click, and Return still answers.
+    // The rows were drawn again where they were not: none takes a click.
     let _ = ravine.state.reduce(mut page.s, .Resized(ui.WindowInfo { w: WIDTH, h: HEIGHT, scale: 2.0, focused: true }))
     b.stand(mut page, 1_800_000_000)
+    page.awake_ns = 1_900_000_000
     b.play(mut page, [.Tick { now_ns: 1_900_000_000 }])
     b.play(mut page, click(rect(b, key_of(link_row(), "deny"))))
     assert page.effects.len() == 1
-    b.play(mut page, [.Focus { id: key_of(link_row(), "deny") }, .Key { key: .Enter }])
+    // The keyboard came to that key with the click: Return and Space wait, and one held down since is never taken.
+    b.play(mut page, [.Focus { id: key_of(link_row(), "deny") }, .Key { key: .Enter }, .Key { key: .Space }])
+    b.play(mut page, [.Tick { now_ns: 2_599_000_000 }, .Key { key: .Enter }])
+    assert page.effects.len() == 1
+    b.play(mut page, [.Tick { now_ns: 2_600_000_000 }, .Key { key: .Enter, is_repeat: true }, .Key { key: .Space, is_repeat: true }])
+    assert page.effects.len() == 1
+    // It goes to the next key and back, and waits again.
+    page.awake_ns = 2_600_000_000
+    b.play(mut page, [.Focus { id: key_of(link_row(), "allow") }, .Focus { id: key_of(link_row(), "deny") }, .Key { key: .Enter }])
+    assert page.effects.len() == 1
+    b.play(mut page, [.Tick { now_ns: 3_300_000_000 }, .Key { key: .Enter }])
     assert page.effects.len() == 2
     let .Act(denied) = page.effects[1] else { assert false; return }
     assert denied.do == .Call(.Links(.Deny(ravine.presenter.LinkRef { link: 5 })))
+    assert page.s.answered_by == .Some(.Keyboard { at_ns: 3_300_000_000 })
+}
+
+test "a press on one key let go on another, or off it, answers nothing" {
+    let page = in_computer()
+    let b = open(page)
+    b.stand(mut page, 1_000_000_000)
+    b.play(mut page, [.Tick { now_ns: 9_000_000_000 }])
+    let (deny, allow) = (rect(b, key_of(ask_row(), "deny")), rect(b, key_of(ask_row(), "allow")))
+    let (from_x, to_x, y) = (deny.x + deny.w / 2.0, allow.x + allow.w / 2.0, deny.y + deny.h / 2.0)
+    b.play(mut page, [.Move { x: from_x, y }, .Down { x: from_x, y }, .Move { x: to_x, y }, .Up { x: to_x, y }])
+    // The button comes up over the second key with no press on it told.
+    b.play(mut page, [.Up { x: to_x, y }])
+    assert page.effects.is_empty()
+    b.play(mut page, click(allow))
+    assert page.effects.len() == 1 && page.s.answered_by == .Some(.Pointer)
+}
+
+test "an accessibility press waits as a click does, and is recorded as one" {
+    let page = in_computer()
+    let b = open(page)
+    b.stand(mut page, 1_000_000_000)
+    page.awake_ns = 1_699_999_999
+    b.play(mut page, [.Activate { id: key_of(ask_row(), "deny") }])
+    assert page.effects.is_empty()
+    page.awake_ns = 1_700_000_000
+    b.play(mut page, [.Activate { id: key_of(ask_row(), "deny") }])
+    assert page.effects.len() == 1 && page.s.answered_by == .Some(.Accessibility)
 }
 
 test "an answer on its way takes the place of the keys, and the strip shows three asks and counts the rest" {
@@ -1768,6 +1809,10 @@ priv fn line_row(line: u64) -> ui.Id { strips().child("ask").index((7 << 32) | l
 
 priv fn ask_of(line: u32) -> ravine.state.AskKey { ravine.state.AskKey { host: 0, kind: .Line, id: 7, line } }
 
+priv fn spot(surface: ravine.state.AskSurface, ask: ravine.state.AskKey, key: ravine.state.AnswerKey) -> ravine.state.AnswerSpot {
+    ravine.state.AnswerSpot { surface, ask, key }
+}
+
 // What waits for an answer
 
 test "a held line offers every answer, Deny first, and no rule to a line that is answered once" {
@@ -1793,7 +1838,7 @@ test "a held line offers every answer, Deny first, and no rule to a line that is
     // A call to a service is answered once, and so is a line a rule could not name.
     let service = line_row(12).child("keys")
     assert is_drawn(c, service.child("deny")) && !is_drawn(c, service.child("never")) && !is_drawn(c, service.child("add"))
-    let said = ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(12), answer: .AlwaysDeny, revision: 4, pin: ravine.state.Pin.of(crowd.s, 0), clicked_ns: .None }
+    let said = ravine.chrome.Event.Answer { on: spot(.Strip, ask_of(12), .AlwaysDeny), revision: 4, pin: ravine.state.Pin.of(crowd.s, 0), by: .Accessibility }
     assert said.msgs(crowd.s, crowd.chrome()).is_empty()
 }
 
@@ -1812,9 +1857,9 @@ test "a request too long to read in its row is not allowed there: Read all opens
     assert !is_drawn(b, whole)
     // A yes that the row never offered asks nothing, however it is sent.
     let pin = ravine.state.Pin.of(page.s, 0)
-    let unread = ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(9), answer: .AllowOnce, revision: 4, pin, clicked_ns: .None }
+    let unread = ravine.chrome.Event.Answer { on: spot(.Strip, ask_of(9), .AllowOnce), revision: 4, pin, by: .Accessibility }
     assert unread.msgs(page.s, page.chrome()).is_empty()
-    assert ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(9), answer: .Deny, revision: 4, pin, clicked_ns: .None }.msgs(page.s, page.chrome()).len() == 1
+    assert ravine.chrome.Event.Answer { on: spot(.Strip, ask_of(9), .Deny), revision: 4, pin, by: .Accessibility }.msgs(page.s, page.chrome()).len() == 1
 
     let before = rect(b, line_row(10)).y
     b.play(mut page, click(rect(b, keys.child("read"))))
@@ -1901,9 +1946,9 @@ test "a sign-in is opened by the engine of this Mac alone, and a server's is den
     assert is_drawn(b, key_of(link_row(), "allow"))
     let server = ravine.state.AskKey { host: 1, kind: .Link, id: 9, line: 0 }
     let pin = ravine.state.Pin.of(page.s, 1)
-    let open_it = ravine.chrome.Event.Answer { surface: .Strip, ask: server, answer: .AllowOnce, revision: 0, pin, clicked_ns: .None }
+    let open_it = ravine.chrome.Event.Answer { on: spot(.Strip, server, .AllowOnce), revision: 0, pin, by: .Accessibility }
     assert open_it.msgs(page.s, page.chrome()).is_empty()
-    let deny = ravine.chrome.Event.Answer { surface: .Strip, ask: server, answer: .Deny, revision: 0, pin, clicked_ns: .None }.msgs(page.s, page.chrome())
+    let deny = ravine.chrome.Event.Answer { on: spot(.Strip, server, .Deny), revision: 0, pin, by: .Accessibility }.msgs(page.s, page.chrome())
     assert deny.len() == 1 && deny[0] is .Answer { action, .. } && action.host == 1 && action.do == .Call(.Links(.Deny(ravine.presenter.LinkRef { link: 9 })))
     // The deck lists the asks of every host, and offers no browser for the server's either.
     let small = Page { shown: .Deck, size: DECK, ..page }
@@ -1916,11 +1961,11 @@ test "an answer drawn in one history, or to a sign-in that is gone, asks nothing
     let page = in_computer()
     let pin = ravine.state.Pin.of(page.s, 0)
     let link = ravine.state.AskKey { host: 0, kind: .Link, id: 5, line: 0 }
-    let approve = ravine.chrome.Event.Answer { surface: .Strip, ask: link, answer: .AllowOnce, revision: 0, pin, clicked_ns: .None }
-    let allow = ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(6), answer: .AllowOnce, revision: 4, pin, clicked_ns: .None }
+    let approve = ravine.chrome.Event.Answer { on: spot(.Strip, link, .AllowOnce), revision: 0, pin, by: .Accessibility }
+    let allow = ravine.chrome.Event.Answer { on: spot(.Strip, ask_of(6), .AllowOnce), revision: 4, pin, by: .Accessibility }
     assert approve.msgs(page.s, page.chrome()).len() == 1 && allow.msgs(page.s, page.chrome()).len() == 1
     // An answer to an older revision of the ask is one to an ask that was not read.
-    assert ravine.chrome.Event.Answer { surface: .Strip, ask: ask_of(6), answer: .AllowOnce, revision: 3, pin, clicked_ns: .None }.msgs(page.s, page.chrome()).is_empty()
+    assert ravine.chrome.Event.Answer { on: spot(.Strip, ask_of(6), .AllowOnce), revision: 3, pin, by: .Accessibility }.msgs(page.s, page.chrome()).is_empty()
     // Link 5 of another sign-in: the number is the same, and the link is not there.
     let gone = Page { ..in_computer() }
     gone.engines[0].projection.links.clear()
@@ -1930,7 +1975,7 @@ test "an answer drawn in one history, or to a sign-in that is gone, asks nothing
     let _ = ravine.state.reduce(mut page.s, .Fleet(ravine.state.seen(page.fleet)))
     assert approve.msgs(page.s, page.chrome()).is_empty() && allow.msgs(page.s, page.chrome()).is_empty()
     // A host the window reads no state of is answered nothing.
-    let nowhere = ravine.chrome.Event.Answer { surface: .Strip, ask: ravine.state.AskKey { host: 4, kind: .Link, id: 5, line: 0 }, answer: .Deny, revision: 0, pin, clicked_ns: .None }
+    let nowhere = ravine.chrome.Event.Answer { on: spot(.Strip, ravine.state.AskKey { host: 4, kind: .Link, id: 5, line: 0 }, .Deny), revision: 0, pin, by: .Accessibility }
     assert nowhere.msgs(page.s, page.chrome()).is_empty()
 }
 

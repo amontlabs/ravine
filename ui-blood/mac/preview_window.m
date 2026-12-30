@@ -91,28 +91,48 @@ static bool switch_off(WKPreferences *preferences, NSString *setter, NSString *g
     return !((BOOL (*)(id, SEL))[preferences methodForSelector:get])(preferences, get);
 }
 
-// `guarded` says whether both ways WebKit has around the proxy are off: WebRTC, and the DNS lookups of
-// the names a page links to. The answer is nil when macOS makes no proxy: nothing may load without one.
-static WKWebViewConfiguration *web_configuration(NSUUID *store, uint16_t proxy_port, const uint8_t *key, size_t key_len, bool *guarded) {
-    char port[6], password[65] = "none";
+// Turns off WebTransport, which WebKit lists among its features by name, and says whether it is off. It runs over
+// QUIC, which the proxy does not carry. A WebKit that does not list it is not known to have it off.
+static bool switch_off_web_transport(WKPreferences *preferences) {
+    SEL list = NSSelectorFromString(@"_features"), set = NSSelectorFromString(@"_setEnabled:forFeature:");
+    SEL get = NSSelectorFromString(@"_isEnabledForFeature:"), named = NSSelectorFromString(@"key");
+    if (![WKPreferences respondsToSelector:list] || ![preferences respondsToSelector:set] || ![preferences respondsToSelector:get]) return false;
+    bool off = false;
+    for (id feature in ((NSArray *(*)(id, SEL))[WKPreferences methodForSelector:list])(WKPreferences.class, list)) {
+        if (![feature respondsToSelector:named]) return false;
+        if (![((NSString *(*)(id, SEL))[feature methodForSelector:named])(feature, named) isEqual:@"WebTransportEnabled"]) continue;
+        ((void (*)(id, SEL, BOOL, id))[preferences methodForSelector:set])(preferences, set, NO, feature);
+        if (((BOOL (*)(id, SEL, id))[preferences methodForSelector:get])(preferences, get, feature)) return false;
+        off = true;
+    }
+    return off;
+}
+
+// What a preview's page runs with: everything it loads goes through the proxy, which takes `key`, 64 digits.
+// Nil unless macOS makes the proxy and each way WebKit has around it reads back as off: WebRTC, WebTransport and
+// the DNS lookups of the names a page links to.
+static WKWebViewConfiguration *web_configuration(NSUUID *store, uint16_t proxy_port, const uint8_t *key) {
+    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
+    if (!switch_off(config.preferences, @"_setPeerConnectionEnabled:", @"_peerConnectionEnabled")
+        || !switch_off(config.preferences, @"_setDNSPrefetchingEnabled:", @"_dnsPrefetchingEnabled")
+        || !switch_off_web_transport(config.preferences)) return nil;
+
+    char port[6], password[65] = "";
     snprintf(port, sizeof port, "%u", proxy_port);
     nw_proxy_config_t proxy = nw_proxy_config_create_http_connect(nw_endpoint_create_host("127.0.0.1", port), NULL);
     if (!proxy) return nil;
-    // With no password, a proxy that asks for one has macOS ask the person. A wrong one is refused at once.
-    if (key_len == 64) memcpy(password, key, key_len);
+    memcpy(password, key, sizeof password - 1);
     nw_proxy_config_set_username_and_password(proxy, "ravine", password);
     memset_s(password, sizeof password, 0, sizeof password);
     // Never around the proxy: a request it cannot carry fails.
     nw_proxy_config_set_failover_allowed(proxy, false);
 
-    WKWebViewConfiguration *config = [WKWebViewConfiguration new];
     config.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:store];
     config.websiteDataStore.proxyConfigurations = @[proxy];
+    if (config.websiteDataStore.proxyConfigurations.count != 1) return nil;
     config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     // Safe Browsing would look the page up from the Mac, outside the proxy.
     config.preferences.fraudulentWebsiteWarningEnabled = NO;
-    bool no_peers = switch_off(config.preferences, @"_setPeerConnectionEnabled:", @"_peerConnectionEnabled");
-    *guarded = switch_off(config.preferences, @"_setDNSPrefetchingEnabled:", @"_dnsPrefetchingEnabled") && no_peers;
     [config.userContentController addUserScript:[[WKUserScript alloc]
         initWithSource:WITHOUT_WEBRTC injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
     return config;
@@ -130,12 +150,10 @@ static NSMutableArray<RavinePreview *> *g_previews;
     uint64_t _preview, _computer;
     NSUUID *_store;
     uint16_t _proxy_port;
-    bool _has_key;
     uint8_t _key_sha256[CC_SHA256_DIGEST_LENGTH];
     NSSet<NSNumber *> *_ports;
     NSWindow *_window;
     WKWebView *_web;
-    NSArray<NSString *> *_notices; // said after the address
     NSURL *_asked;                 // where the main frame last went, or was to go when it shows no page
     NSURL *_pending;               // what Ravine asked for since, until the policy answers for it
     NSView *_failure;              // covers the web view when the page did not load
@@ -153,7 +171,7 @@ static NSMutableArray<RavinePreview *> *g_previews;
 }
 
 - (void)say:(NSString *)problem {
-    _window.subtitle = [[@[problem ?: _asked.host ?: @""] arrayByAddingObjectsFromArray:_notices] componentsJoinedByString:@" · "];
+    _window.subtitle = problem ?: _asked.host ?: @"";
 }
 
 - (void)allow:(NSSet<NSNumber *> *)ports {
@@ -435,18 +453,9 @@ static NSSet<NSNumber *> *set_of(const uint32_t *ports, size_t count) {
 }
 
 static bool is_key(const uint8_t *key, size_t len) {
-    if (len == 0) return true;
     if (len != 64 || !key) return false;
     for (size_t i = 0; i < len; i++) if (!(key[i] >= '0' && key[i] <= '9') && !(key[i] >= 'a' && key[i] <= 'f')) return false;
     return true;
-}
-
-static void compute_key_digest(const uint8_t *key, size_t len, uint8_t out[CC_SHA256_DIGEST_LENGTH]) {
-    if (key && len > 0) {
-        CC_SHA256(key, (CC_LONG)len, out);
-    } else {
-        memset(out, 0, CC_SHA256_DIGEST_LENGTH);
-    }
 }
 
 static bool digest_eq(const uint8_t a[CC_SHA256_DIGEST_LENGTH], const uint8_t b[CC_SHA256_DIGEST_LENGTH]) {
@@ -464,24 +473,21 @@ uint32_t ravine_mac_preview_open(
         NSUUID *data = [[NSUUID alloc] initWithUUIDString:rv_text(store, store_len)];
         NSURL *address = [NSURL URLWithString:rv_text(url, url_len)];
         if (!data || !address || !is_key(key, key_len) || proxy_port == 0) return 0;
-        bool has_key = (key_len > 0);
         uint8_t key_digest[CC_SHA256_DIGEST_LENGTH];
-        compute_key_digest(key, key_len, key_digest);
+        CC_SHA256(key, (CC_LONG)key_len, key_digest);
         RavinePreview *it = find(preview);
         if (it) {
             bool same = (it->_computer == computer)
                 && [it->_store isEqual:data]
                 && (it->_proxy_port == proxy_port)
-                && (it->_has_key == has_key)
-                && (!has_key || digest_eq(it->_key_sha256, key_digest));
+                && digest_eq(it->_key_sha256, key_digest);
             memset_s(key_digest, sizeof key_digest, 0, sizeof key_digest);
             if (!same) return 0;
         }
         if (!it) {
             // The computer's proxy was opened again: the window of the last opening has a key that is gone.
             for (RavinePreview *old in g_previews.copy) if ([old->_store isEqual:data]) [old close];
-            bool guarded = false;
-            WKWebViewConfiguration *config = web_configuration(data, proxy_port, key, key_len, &guarded);
+            WKWebViewConfiguration *config = web_configuration(data, proxy_port, key);
             if (!config) {
                 memset_s(key_digest, sizeof key_digest, 0, sizeof key_digest);
                 return 0;
@@ -492,7 +498,6 @@ uint32_t ravine_mac_preview_open(
             it->_computer = computer;
             it->_store = data;
             it->_proxy_port = proxy_port;
-            it->_has_key = has_key;
             memcpy(it->_key_sha256, key_digest, sizeof key_digest);
             memset_s(key_digest, sizeof key_digest, 0, sizeof key_digest);
             NSRect frame = NSMakeRect(0, 0, 1100, 760);
@@ -509,10 +514,6 @@ uint32_t ravine_mac_preview_open(
             it->_window.identifier = @"ravine.preview.window";
             it->_window.delegate = it;
             [it->_window.contentView addSubview:it->_web];
-            NSMutableArray *notices = [NSMutableArray new];
-            if (key_len == 0) [notices addObject:@"Other programs on this Mac can use this preview until the computer restarts"];
-            if (!guarded) [notices addObject:@"Some lookups may skip this computer's rules"];
-            it->_notices = notices;
             // Over the window Ravine shows now, on its screen.
             NSWindow *over = NSApp.mainWindow;
             NSRect at = [it->_window frameRectForContentRect:frame], on = over.frame;

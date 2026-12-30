@@ -23,9 +23,13 @@ pub struct LensStanding {
     pub last_shift_ns: u64 = 0u64
     pub has_shifted: bool = false
     pub pending_shift_arm: bool = false
-    pub pressed_target: Option<GuardedTarget> = .None
-    pub pressed_ns: Option<u64> = .None
+    /// Where the button went down, in which history of the host, and when.
+    pub pressed: Option<LensPress> = .None
 }
+
+/// The button of the pointer went down on `target` at `at_ns`, while its host was in the history `pin`.
+@derive(Eq, Show)
+pub struct LensPress { pub target: GuardedTarget, pub pin: ravine.state.Pin, pub at_ns: u64 }
 
 /// Records that streaming rows shifted at known monotonic timestamp `at_ns`, arming the 700 ms standing window.
 pub fn LensStanding.note_shift(mut st: LensStanding, at_ns: u64) {
@@ -51,10 +55,9 @@ pub fn LensStanding.reconcile_clock(mut st: LensStanding, at_ns: u64) {
 }
 
 /// Records pointer-down aim time on `target`, matching `state.blood`'s `RowStanding` aim discipline.
-pub fn LensStanding.note_press(mut st: LensStanding, target: GuardedTarget, at_ns: u64) {
+pub fn LensStanding.note_press(mut st: LensStanding, target: GuardedTarget, pin: ravine.state.Pin, at_ns: u64) {
     st.reconcile_clock(at_ns)
-    st.pressed_target = .Some(target)
-    st.pressed_ns = .Some(at_ns)
+    st.pressed = .Some(LensPress { target, pin, at_ns })
 }
 
 /// Whether a pointer click aimed at `at_ns` is accepted: always true before any streaming shift, and after a
@@ -65,13 +68,11 @@ pub fn LensStanding.takes_click(st: LensStanding, at_ns: u64) -> bool {
     at_ns >= st.last_shift_ns && at_ns - st.last_shift_ns >= ravine.state.STANDING_NS
 }
 
-/// Resolves the aim timestamp for a pointer release on `target` at `up_ns` and clears the active press.
-pub fn LensStanding.take_release(mut st: LensStanding, target: GuardedTarget, up_ns: u64) -> bool {
-    st.reconcile_clock(up_ns)
-    let aimed_ns = if st.pressed_target == .Some(target) && st.pressed_ns is .Some(down_ns) { down_ns } else { up_ns }
-    st.pressed_target = .None
-    st.pressed_ns = .None
-    st.takes_click(aimed_ns)
+/// Whether a pointer release on `target`, in the history `pin`, ends a press that was made on it in that history
+/// and is accepted. The press is spent either way, and a release whose press was not told is not accepted.
+pub fn LensStanding.take_release(mut st: LensStanding, target: GuardedTarget, pin: ravine.state.Pin) -> bool {
+    let .Some(press) = std.mem.take(mut st.pressed) else { return false }
+    press.target == target && press.pin == pin && st.takes_click(press.at_ns)
 }
 
 /// Whether a trackpad/wheel gesture or its coasting momentum is actively in flight (`MayBegin`/`Began`/`Changed`/`Stationary`).
@@ -1673,14 +1674,14 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, reads: Reads, mov
         }
         .LensPressed { target, at_ns, .. } => {
             if at_ns > screen.now_ns { screen.now_ns = at_ns }
-            screen.row_standing.note_press(target, at_ns)
+            screen.row_standing.note_press(target, ravine.state.Pin.of(s, reads.host), at_ns)
             .None
         }
         .GuardedPick { target, clicked_ns, cmd } => {
             let is_double = false
             if clicked_ns is .Some(at_ns) {
                 if at_ns > screen.now_ns { screen.now_ns = at_ns }
-                if !screen.row_standing.take_release(target, at_ns) { return [] }
+                if !screen.row_standing.take_release(target, ravine.state.Pin.of(s, reads.host)) { return [] }
                 if !cmd && screen.last_click_target == .Some(target) && at_ns >= screen.last_click_ns
                     && at_ns - screen.last_click_ns <= DOUBLE_CLICK_NS
                 {

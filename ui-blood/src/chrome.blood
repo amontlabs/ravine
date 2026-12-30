@@ -95,18 +95,16 @@ pub fn takes_power(host: ravine.presenter.FleetHost, c: ravine.presenter.FleetCo
     }
 }
 
-/// What a key of an ask's row says.
-@derive(Copy, Eq, Show)
-pub enum Answer { Deny, AlwaysDeny, AllowAndAdd, AllowOnce, SetAside }
-
 pub enum Event {
     /// A message the window's state takes as it is. One built in each frame owns no text.
     State(ravine.state.Msg)
     /// Copy `ChromeData.ssh_command`.
     CopySsh
-    /// An answer to an ask as its row on `surface` drew it: at the `revision` of the ask, in the history `pin`
-    /// was taken in. A click gives its moment, the keyboard none. `AllowOnce` opens a sign-in in the browser.
-    Answer { surface: ravine.state.AskSurface, ask: ravine.state.AskKey, answer: Answer, revision: u64, pin: ravine.state.Pin, clicked_ns: Option<u64> }
+    /// An answer to an ask as the row of `on` drew it: at the `revision` of the ask, in the history `pin` was
+    /// taken in. `AllowOnce` opens a sign-in in the browser.
+    Answer { on: ravine.state.AnswerSpot, revision: u64, pin: ravine.state.Pin, by: ravine.state.AnswerBy }
+    /// The keyboard came to an answer. It has been there since the window is told, never since a moment before.
+    KeysOn(ravine.state.AnswerSpot)
     /// `origin` is where a stop is asked about first.
     Power { host: u32, computer: u64, pin: ravine.state.Pin, to: Power, origin: ravine.state.Origin }
     /// Retries an integrity check of a computer's record (`computer: 0` for the engine's own record). History-pinned.
@@ -449,12 +447,14 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
             for toast in data.toasts { if toast.id == id && toast.detail is .Some(detail) { return [.Copy(detail.text.clone())] } }
             []
         }
-        .Answer { surface, ask, answer, revision, pin, clicked_ns } => {
+        .KeysOn(on) => [.KeysOn { on, at_ns: data.awake_ns }]
+        .Answer { on, revision, pin, by } => {
+            let ask = on.ask
             let .Some(engine) = ravine.presenter.engine_of(data.engines, ask.host) else { return [] }
             let is_read = s.ask_read == .Some(ask) || link_auto_expanded_key(s, data, ask)
-            let .Some(call) = answer_call(data.fleet, engine.projection, ask, answer, revision, is_read) else { return [] }
+            let .Some(call) = answer_call(data.fleet, engine.projection, ask, on.key, revision, is_read) else { return [] }
             let .Some(action) = pin.action(s, ask.host, .Call(move call)) else { return [] }
-            [.Answer { surface, ask, action, clicked_ns }]
+            [.Answer { on, action, by, now_ns: data.awake_ns }]
         }
         .Power { host, computer, pin, to, origin } => {
             let .Some(action) = pin.action(s, host, .Call(.Computers(to.call(computer)))) else { return [] }
@@ -490,7 +490,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
 /// The call that gives `answer` to `ask`, as the state `p` has it now. A yes is given only to what was read
 /// whole, short in its row or with its row open (`is_read`), and a sign-in is opened only by the engine of
 /// this Mac, whose browser is the person's.
-priv fn answer_call(fleet: ravine.presenter.Fleet, p: ravine.presenter.Projection, ask: ravine.state.AskKey, answer: Answer, revision: u64, is_read: bool) -> Option<ravine.presenter.Call> {
+priv fn answer_call(fleet: ravine.presenter.Fleet, p: ravine.presenter.Projection, ask: ravine.state.AskKey, answer: ravine.state.AnswerKey, revision: u64, is_read: bool) -> Option<ravine.presenter.Call> {
     let says_yes = answer is .AllowOnce | .AllowAndAdd
     if ask.kind == .Link {
         for link in p.links {
@@ -1562,11 +1562,11 @@ priv fn draw_link_shown<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: C
                     ravine.parts.tip(mut v, "read", if is_open { "Hide the full link" } else { "Show the full link" }, look)
                 }
                 raise_next(mut v, "deny_plate", GROUP_GAP, deny, look)
-                answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, surface, ask, .Deny, 0, pin, who, send)
+                answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, ravine.state.AnswerSpot { surface, ask, key: .Deny }, 0, pin, who, send)
                 ravine.parts.tip(mut v, "deny", ravine.copy.ASKS_DENY_WHY, look)
                 if opens && (is_whole || show_whole) {
                     raise_next(mut v, "allow_plate", GROUP_GAP, yes, look)
-                    answer_key(mut v, "allow", ravine.copy.PORTS_BROWSER, yes, inks.raised, surface, ask, .AllowOnce, 0, pin, who, send)
+                    answer_key(mut v, "allow", ravine.copy.PORTS_BROWSER, yes, inks.raised, ravine.state.AnswerSpot { surface, ask, key: .AllowOnce }, 0, pin, who, send)
                     ravine.parts.tip(mut v, "allow", if plain { ravine.copy.PORTS_BROWSER } else { ravine.copy.WAITING_READ_WHOLE_LINK }, look)
                 }
             }
@@ -1681,28 +1681,28 @@ priv fn draw_line<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeD
                 }
                 if line.may_be_set_aside() {
                     room_before(mut v, "aside_room", KEY_GAP)
-                    answer_key(mut v, "aside", ravine.copy.ASKS_DISMISS, aside, inks.flat, surface, ask, .SetAside, revision, pin, line.host, send)
+                    answer_key(mut v, "aside", ravine.copy.ASKS_DISMISS, aside, inks.flat, ravine.state.AnswerSpot { surface, ask, key: .SetAside }, revision, pin, line.host, send)
                     ravine.parts.tip(mut v, "aside", ravine.copy.ASKS_DISMISS_WHY, look)
                 }
                 if !line.awaits_answer() { return }
                 raise_next(mut v, "deny_plate", GROUP_GAP, deny, look)
-                answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, surface, ask, .Deny, revision, pin, line.host, send)
+                answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, ravine.state.AnswerSpot { surface, ask, key: .Deny }, revision, pin, line.host, send)
                 ravine.parts.tip(mut v, "deny", ravine.copy.ASKS_DENY_WHY, look)
                 if !once {
                     room_before(mut v, "never_room", KEY_GAP)
-                    answer_key(mut v, "never", ravine.copy.ASKS_ALWAYS_DENY, never, inks.flat, surface, ask, .AlwaysDeny, revision, pin, line.host, send)
+                    answer_key(mut v, "never", ravine.copy.ASKS_ALWAYS_DENY, never, inks.flat, ravine.state.AnswerSpot { surface, ask, key: .AlwaysDeny }, revision, pin, line.host, send)
                     let is_unnamed = data.tools_unnamed is .Some(all) && all.any { t => t.host == engine.host && t.computer == line.computer && t.line == line.line }
                     ravine.parts.tip(mut v, "never", if is_unnamed { ravine.copy.ASKS_ANY_TOOL_ALWAYS_DENY_WHY } else { always_deny_why(line.tool) }, look)
                 }
                 let adds = reads && !once && line.rule.is_empty()
                 if adds {
                     room_before(mut v, "add_room", GROUP_GAP)
-                    answer_key(mut v, "add", ravine.copy.ASKS_ALLOW_AND_ADD, add, inks.flat, surface, ask, .AllowAndAdd, revision, pin, line.host, send)
+                    answer_key(mut v, "add", ravine.copy.ASKS_ALLOW_AND_ADD, add, inks.flat, ravine.state.AnswerSpot { surface, ask, key: .AllowAndAdd }, revision, pin, line.host, send)
                     ravine.parts.tip(mut v, "add", ravine.copy.ASKS_ALLOW_AND_ADD_WHY, look)
                 }
                 if reads {
                     raise_next(mut v, "allow_plate", if adds { KEY_GAP } else { GROUP_GAP }, allow, look)
-                    answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, allow, inks.raised, surface, ask, .AllowOnce, revision, pin, line.host, send)
+                    answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, allow, inks.raised, ravine.state.AnswerSpot { surface, ask, key: .AllowOnce }, revision, pin, line.host, send)
                     ravine.parts.tip(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE_WHY, look)
                 }
             }
@@ -1779,18 +1779,24 @@ priv fn read_key<Msg>(mut v: ui.View<Msg>, ask: ravine.state.AskKey, is_open: bo
     v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "")
 }
 
-/// A key that answers an ask. A click tells when its button went down and when it came up: the state weighs
-/// the first against how long the row has stood where it is. Return, Space and VoiceOver carry no moment: they
-/// answer the row they are on, wherever it moved. VoiceOver reads `about` after the key's name.
-priv fn answer_key<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, style: ui.StyleId, surface: ravine.state.AskSurface, ask: ravine.state.AskKey, answer: Answer, revision: u64, pin: ravine.state.Pin, about: str, send: |move Event| -> Msg) {
-    v.button_box(key, label, .Fixed(width), .Fixed(KEY_HEIGHT), style, send(.Answer { surface, ask, answer, revision, pin, clicked_ns: .None }))
+/// A key that answers an ask. It tells when the button goes down on it and when the keyboard comes to it, which the
+/// state weighs an answer by. A key held down answers once at most. The button's own message is then left to an
+/// accessibility press alone. VoiceOver reads `about` after the key's name.
+priv fn answer_key<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, style: ui.StyleId, on: ravine.state.AnswerSpot, revision: u64, pin: ravine.state.Pin, about: str, send: |move Event| -> Msg) {
+    v.button_box(key, label, .Fixed(width), .Fixed(KEY_HEIGHT), style, send(.Answer { on, revision, pin, by: .Accessibility }))
     v.describe(0u8, about)
     v.on_input { move e =>
         match e.kind {
-            .Down { button: .Left, .. } => .Send(send(.State(.Pressed { surface, ask, at_ns: e.time_ns })))
+            .Down { button: .Left, .. } => .Send(send(.State(.Pressed { on, at_ns: e.time_ns })))
             .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
-                .Send(send(.Answer { surface, ask, answer, revision, pin, clicked_ns: .Some(e.time_ns) }))
-            } else { .Take }
+                .Send(send(.Answer { on, revision, pin, by: .Pointer }))
+            } else { .Send(send(.State(.PressEnded))) }
+            .Cancel => .Send(send(.State(.PressEnded)))
+            .Focus => .Send(send(.KeysOn(on)))
+            .Blur => .Send(send(.State(.KeysOff(on))))
+            .Key { key: .Enter | .Space, repeat } => if ravine.state.is_plain(e.mods) {
+                if repeat { .Take } else { .Send(send(.Answer { on, revision, pin, by: .Keyboard { at_ns: e.time_ns } })) }
+            } else { .Pass }
             _ => .Pass
         }
     }
@@ -2222,11 +2228,11 @@ priv fn draw_deck_asks<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Ch
                             return
                         }
                         raise_next(mut v, "deny_plate", KEY_GAP, deny, look)
-                        answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, .Deck, ask, .Deny, revision, pin, line.host, send)
+                        answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, ravine.state.AnswerSpot { surface: .Deck, ask, key: .Deny }, revision, pin, line.host, send)
                         ravine.parts.tip(mut v, "deny", ravine.copy.ASKS_DENY_WHY, look)
                         if is_whole {
                             raise_next(mut v, "allow_plate", GROUP_GAP, once, look)
-                            answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, once, inks.raised, .Deck, ask, .AllowOnce, revision, pin, line.host, send)
+                            answer_key(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE, once, inks.raised, ravine.state.AnswerSpot { surface: .Deck, ask, key: .AllowOnce }, revision, pin, line.host, send)
                             ravine.parts.tip(mut v, "allow", ravine.copy.ASKS_ALLOW_ONCE_WHY, look)
                         }
                     }
@@ -2280,10 +2286,10 @@ priv fn draw_deck_link_shown<Msg>(
                 }
                 let (deny, yes) = (key_width(mut v, ravine.copy.ASKS_DENY, look), key_width(mut v, ravine.copy.PORTS_BROWSER, look))
                 raise_next(mut v, "deny_plate", KEY_GAP, deny, look)
-                answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, .Deck, ask, .Deny, 0, pin, who, send)
+                answer_key(mut v, "deny", ravine.copy.ASKS_DENY, deny, inks.raised, ravine.state.AnswerSpot { surface: .Deck, ask, key: .Deny }, 0, pin, who, send)
                 if opens && is_whole {
                     raise_next(mut v, "allow_plate", GROUP_GAP, yes, look)
-                    answer_key(mut v, "allow", ravine.copy.PORTS_BROWSER, yes, inks.raised, .Deck, ask, .AllowOnce, 0, pin, who, send)
+                    answer_key(mut v, "allow", ravine.copy.PORTS_BROWSER, yes, inks.raised, ravine.state.AnswerSpot { surface: .Deck, ask, key: .AllowOnce }, 0, pin, who, send)
                 }
             }
         }

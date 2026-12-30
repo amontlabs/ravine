@@ -1622,11 +1622,30 @@ test "a yes to a question asked in a history that is no more starts nothing" {
     assert reduce(mut s, .Confirmed).is_empty() && s.confirm is .None
 }
 
+/// The key that allows `ask` once, on the strip.
+priv fn allow_key(ask: AskKey) -> AnswerSpot { AnswerSpot { surface: .Strip, ask, key: .AllowOnce } }
+
+/// What a click on `on` asks for: its button goes down at `down_ns`, and comes up there 90 ms later.
+priv fn click_on(mut s: State, on: AnswerSpot, action: ravine.presenter.Action, down_ns: u64) -> Vec<Effect> {
+    let _ = reduce(mut s, .Pressed { on, at_ns: down_ns })
+    reduce(mut s, .Answer { on, action: action.clone(), by: .Pointer, now_ns: down_ns.saturating_add(90_000_000) })
+}
+
+/// What Return pressed on `on` at `at_ns` asks for.
+priv fn return_on(mut s: State, on: AnswerSpot, action: ravine.presenter.Action, at_ns: u64) -> Vec<Effect> {
+    reduce(mut s, .Answer { on, action: action.clone(), by: .Keyboard { at_ns }, now_ns: at_ns })
+}
+
+/// What an accessibility press of `on` that the window takes at `now_ns` asks for.
+priv fn voice_on(mut s: State, on: AnswerSpot, action: ravine.presenter.Action, now_ns: u64) -> Vec<Effect> {
+    reduce(mut s, .Answer { on, action: action.clone(), by: .Accessibility, now_ns })
+}
+
 test "an ask takes a click once its row has stood for 700 ms" {
     let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(line(7, 6), 80.0), row(line(7, 7), 108.0)], at_ns: 1_000_000_000 }])
     let allow = stop_in(MAC, 7)
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 6), action: allow.clone(), clicked_ns: .Some(1_699_999_999) }).is_empty()
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 6), action: allow.clone(), clicked_ns: .Some(1_700_000_000) }) == [.Act(allow)]
+    assert click_on(mut s, allow_key(line(7, 6)), allow, 1_699_999_999).is_empty() && s.answered_by is .None
+    assert click_on(mut s, allow_key(line(7, 6)), allow, 1_700_000_000) == [.Act(allow)] && s.answered_by == .Some(.Pointer)
 }
 
 test "an ask whose row moved waits again, and one that kept its place does not" {
@@ -1636,11 +1655,11 @@ test "an ask whose row moved waits again, and one that kept its place does not" 
     ])
     assert s.asks == [Standing { surface: .Strip, key: line(7, 7), y: 80.0, since_ns: 5_000_000_000 }, Standing { surface: .Strip, key: line(7, 8), y: 108.0, since_ns: 5_000_000_000 }]
     let deny = stop_in(MAC, 7)
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 7), action: deny.clone(), clicked_ns: .Some(5_500_000_000) }).is_empty()
+    assert click_on(mut s, allow_key(line(7, 7)), deny, 5_500_000_000).is_empty()
     let _ = reduce(mut s, .Asks { surface: .Strip, rows: [row(line(7, 7), 80.0), row(line(7, 8), 108.0), row(line(7, 9), 136.0)], at_ns: 9_000_000_000 })
     assert s.asks[0].since_ns == 5_000_000_000 && s.asks[2].since_ns == 9_000_000_000
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 7), action: deny.clone(), clicked_ns: .Some(9_000_000_001) }) == [.Act(deny.clone())]
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 9), action: deny, clicked_ns: .Some(9_000_000_001) }).is_empty()
+    assert click_on(mut s, allow_key(line(7, 7)), deny, 9_000_000_001) == [.Act(deny.clone())]
+    assert click_on(mut s, allow_key(line(7, 9)), deny, 9_000_000_001).is_empty()
 }
 
 test "an ask is one by its host, its kind, its number and its line" {
@@ -1688,19 +1707,59 @@ test "a row says whether it takes a click, for the window to dim it until it doe
     assert !s.takes_click(.Strip, line(7, 7), 60_000_000_000) && !s.takes_click(.Strip, line(7, 6), 999_999_999)
 }
 
-test "the keyboard answers the ask it is on at once, and nothing answers an ask that is gone" {
-    let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(line(7, 6), 80.0)], at_ns: 1_000_000_000 }])
+test "Return answers an ask once the keyboard has been on that key for 700 ms of it" {
     let allow = stop_in(MAC, 7)
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 6), action: allow.clone(), clicked_ns: .None }) == [.Act(allow.clone())]
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 99), action: allow.clone(), clicked_ns: .None }).is_empty()
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 6), action: allow, clicked_ns: .Some(999_999_999) }).is_empty()
+    let on = allow_key(line(7, 6))
+    let rows: [AskRow; 2] = [row(line(7, 6), 80.0), row(line(7, 7), 108.0)]
+    let s = window(1440.0, [.Asks { surface: .Strip, rows: [rows[0], rows[1]], at_ns: 1_000_000_000 }])
+    // The keyboard was not told to be on it.
+    assert return_on(mut s, on, allow, 60_000_000_000).is_empty()
+    let _ = reduce(mut s, .KeysOn { on, at_ns: 61_000_000_000 })
+    assert return_on(mut s, on, allow, 61_699_999_999).is_empty()
+    assert return_on(mut s, on, allow, 60_999_999_999).is_empty()
+    // On another key of the same ask, on the same key of another ask, and on another surface.
+    assert return_on(mut s, AnswerSpot { key: .Deny, ..on }, allow, 62_000_000_000).is_empty()
+    assert return_on(mut s, allow_key(line(7, 7)), allow, 62_000_000_000).is_empty()
+    assert return_on(mut s, AnswerSpot { surface: .Deck, ..on }, allow, 62_000_000_000).is_empty()
+    assert s.answered_by is .None
+    // The row moves: the keyboard goes with it, and its wait does not start again.
+    let _ = reduce(mut s, .Asks { surface: .Strip, rows: [rows[1], rows[0]], at_ns: 61_600_000_000 })
+    assert return_on(mut s, on, allow, 61_700_000_000) == [.Act(allow.clone())]
+    assert s.answered_by == .Some(.Keyboard { at_ns: 61_700_000_000 })
+    // Another key says the keyboard left it, which changes nothing here. Then it leaves.
+    let _ = reduce(mut s, .KeysOff(AnswerSpot { key: .Deny, ..on }))
+    assert return_on(mut s, on, allow, 61_800_000_000).len() == 1
+    let _ = reduce(mut s, .KeysOff(on))
+    assert return_on(mut s, on, allow, 90_000_000_000).is_empty()
+}
+
+test "an ask that comes under a keyboard already there waits its own 700 ms" {
+    let allow = stop_in(MAC, 7)
+    let on = allow_key(line(7, 6))
+    let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(line(7, 6), 80.0)], at_ns: 1_000_000_000 }])
+    let _ = reduce(mut s, .KeysOn { on, at_ns: 2_000_000_000 })
+    let _ = reduce(mut s, .Asks { surface: .Strip, rows: [], at_ns: 3_000_000_000 })
+    assert return_on(mut s, on, allow, 9_000_000_000).is_empty()
+    let _ = reduce(mut s, .Asks { surface: .Strip, rows: [row(line(7, 6), 80.0)], at_ns: 10_000_000_000 })
+    assert return_on(mut s, on, allow, 10_699_999_999).is_empty()
+    assert return_on(mut s, on, allow, 10_700_000_000) == [.Act(allow)]
+}
+
+test "an accessibility press waits the same 700 ms as a click, and is recorded as one" {
+    let allow = stop_in(MAC, 7)
+    let on = allow_key(line(7, 6))
+    let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(line(7, 6), 80.0)], at_ns: 1_000_000_000 }])
+    assert voice_on(mut s, on, allow, 1_699_999_999).is_empty() && s.answered_by is .None
+    assert voice_on(mut s, allow_key(line(7, 99)), allow, 60_000_000_000).is_empty()
+    assert voice_on(mut s, on, allow, 1_700_000_000) == [.Act(allow)] && s.answered_by == .Some(.Accessibility)
 }
 
 test "an answer given to an ask of a history that is no more is not sent" {
     let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(line(7, 6), 80.0)], at_ns: 1_000_000_000 }])
-    let stale = stop_in(OTHER, 7)
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 6), action: stale.clone(), clicked_ns: .None }).is_empty()
-    assert reduce(mut s, .Answer { surface: .Strip, ask: line(7, 6), action: stale, clicked_ns: .Some(60_000_000_000) }).is_empty()
+    let (on, stale) = (allow_key(line(7, 6)), stop_in(OTHER, 7))
+    let _ = reduce(mut s, .KeysOn { on, at_ns: 1_000_000_000 })
+    assert return_on(mut s, on, stale, 60_000_000_000).is_empty() && voice_on(mut s, on, stale, 60_000_000_000).is_empty()
+    assert click_on(mut s, on, stale, 60_000_000_000).is_empty()
 }
 
 test "a quit with nothing active leaves at once, stopping an idle engine" {
@@ -2149,10 +2208,10 @@ test "a person opens a computer, picks a line, copies it, answers an ask and can
             line: state.ask_lines[0].line, action: .AllowOnce, revision: state.ask_lines[0].revision
         })))
         let .Some(action) = s.action(0, move answer) else { fail ravine.presenter.Error { code: 0 } }
-        let early = reduce(mut s, .Answer { surface: .Strip, ask, action: action.clone(), clicked_ns: .Some(1_100_000_000) })
+        let early = click_on(mut s, allow_key(ask), action, 1_100_000_000)
         carry_out(s, move early, mut scratch)?
         assert ravine.presenter.PresenterApi.FakeControl.acts().is_empty()
-        let late = reduce(mut s, .Answer { surface: .Strip, ask, action: action.clone(), clicked_ns: .Some(1_800_000_000) })
+        let late = click_on(mut s, allow_key(ask), action, 1_800_000_000)
         carry_out(s, move late, mut scratch)?
         assert ravine.presenter.PresenterApi.FakeControl.acts() == [std.json.encode(action)]
         assert ravine.presenter.PresenterApi.FakeControl.acts()[0].starts_with("{\"host\":0,\"history\":\"000000000000000000000000000000a1\",\"do\":{\"kind\":\"call\",\"data\":{\"kind\":\"network\",\"data\":{\"kind\":\"answer_ask\",\"data\":{\"computer\":7,\"fingerprint\":\"9c1f")
@@ -2459,21 +2518,56 @@ test "the same ask stands on each surface on a row of its own, and one surface d
     let _ = reduce(mut s, .Asks { surface: .CardMenu, rows: [row(ask, 300.0)], at_ns: 5_000_000_000 })
     assert !s.takes_click(.CardMenu, ask, 5_600_000_000) && s.takes_click(.CardMenu, ask, 5_700_000_000)
     let allow = stop_in(MAC, 7)
-    assert reduce(mut s, .Answer { surface: .CardMenu, ask, action: allow.clone(), clicked_ns: .Some(5_100_000_000) }).is_empty()
-    assert reduce(mut s, .Answer { surface: .Strip, ask, action: allow.clone(), clicked_ns: .Some(5_100_000_000) }) == [.Act(allow)]
+    assert click_on(mut s, AnswerSpot { surface: .CardMenu, ask, key: .AllowOnce }, allow, 5_100_000_000).is_empty()
+    assert click_on(mut s, allow_key(ask), allow, 5_100_000_000) == [.Act(allow)]
 }
 
 test "a click is weighed at the moment its button went down, not when it came up" {
-    let ask = line(7, 6)
+    let on = allow_key(line(7, 6))
     let allow = stop_in(MAC, 7)
-    let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(ask, 80.0)], at_ns: 1_000_000_000 }])
+    let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(on.ask, 80.0)], at_ns: 1_000_000_000 }])
     // The button went down on a row that had just come, and was held until the row had stood.
-    let _ = reduce(mut s, .Pressed { surface: .Strip, ask, at_ns: 1_100_000_000 })
-    assert reduce(mut s, .Answer { surface: .Strip, ask, action: allow.clone(), clicked_ns: .Some(1_900_000_000) }).is_empty()
-    // A press is told once: the next click is weighed by its own.
-    assert reduce(mut s, .Answer { surface: .Strip, ask, action: allow.clone(), clicked_ns: .Some(1_900_000_000) }) == [.Act(allow.clone())]
-    let _ = reduce(mut s, .Pressed { surface: .Deck, ask, at_ns: 1_100_000_000 })
-    assert reduce(mut s, .Answer { surface: .Strip, ask, action: allow.clone(), clicked_ns: .Some(2_000_000_000) }) == [.Act(allow)]
+    let _ = reduce(mut s, .Pressed { on, at_ns: 1_100_000_000 })
+    assert reduce(mut s, .Answer { on, action: allow.clone(), by: .Pointer, now_ns: 1_900_000_000 }).is_empty()
+    // A press is told once: the next click needs its own.
+    assert click_on(mut s, on, allow, 1_900_000_000) == [.Act(allow)]
+}
+
+test "a release answers only what its own press was on" {
+    let allow = stop_in(MAC, 7)
+    let on = allow_key(line(7, 6))
+    let s = window(1440.0, [
+        .Asks { surface: .Strip, rows: [row(line(7, 6), 80.0), row(line(7, 7), 108.0)], at_ns: 1_000_000_000 }
+        .Asks { surface: .Deck, rows: [row(line(7, 6), 80.0)], at_ns: 1_000_000_000 }
+    ])
+    // Let go on another ask, on another key of the ask, and on the same key of another surface.
+    for other in [allow_key(line(7, 7)), AnswerSpot { key: .Deny, ..on }, AnswerSpot { surface: .Deck, ..on }] {
+        let _ = reduce(mut s, .Pressed { on, at_ns: 9_000_000_000 })
+        assert reduce(mut s, .Answer { on: other, action: allow.clone(), by: .Pointer, now_ns: 9_100_000_000 }).is_empty()
+        // That press is spent.
+        assert reduce(mut s, .Answer { on, action: allow.clone(), by: .Pointer, now_ns: 9_200_000_000 }).is_empty()
+    }
+}
+
+test "a release no press was told for answers nothing, however long the row has stood" {
+    let allow = stop_in(MAC, 7)
+    let on = allow_key(line(7, 6))
+    let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(on.ask, 80.0)], at_ns: 1_000_000_000 }])
+    assert reduce(mut s, .Answer { on, action: allow.clone(), by: .Pointer, now_ns: 60_000_000_000 }).is_empty()
+    // A press that was called off is none.
+    let _ = reduce(mut s, .Pressed { on, at_ns: 61_000_000_000 })
+    let _ = reduce(mut s, .PressEnded)
+    assert reduce(mut s, .Answer { on, action: allow, by: .Pointer, now_ns: 61_100_000_000 }).is_empty()
+}
+
+test "a press made in one history answers nothing in the next" {
+    let on = allow_key(line(7, 6))
+    let s = window(1440.0, [.Asks { surface: .Strip, rows: [row(on.ask, 80.0)], at_ns: 1_000_000_000 }])
+    let _ = reduce(mut s, .Pressed { on, at_ns: 2_000_000_000 })
+    s.histories.insert(0, OTHER.clone())
+    let act = stop_in(OTHER, 7)
+    assert reduce(mut s, .Answer { on, action: act.clone(), by: .Pointer, now_ns: 2_100_000_000 }).is_empty()
+    assert click_on(mut s, on, act, 2_200_000_000) == [.Act(act)]
 }
 
 test "a row that opens to be read, and a strip that lists more, move the rows under them" {

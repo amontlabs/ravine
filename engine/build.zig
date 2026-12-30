@@ -107,6 +107,7 @@ const modules = [_]Mod{
     .{ .name = "test_persistence", .root = "test/persistence_test.zig", .imports = &suite_imports, .tested = false, .step = "test-persistence", .about = "Secrets, the record and the data directory in the cases the simulators do not generate" },
     .{ .name = "test_record_stream", .root = "test/record_stream_test.zig", .imports = &(suite_imports ++ [_][]const u8{ "helper_runner", "helper_daemon", "storage", "matcher" }), .step = "test-record-stream", .about = "A helper's lines sent over record.sock to a live engine, and read back through its reads" },
     .{ .name = "test_extension_rules", .root = "test/extension_rules_test.zig", .imports = &.{ "engine", "io", "drivers", "client", "support", "extensions", "helper_daemon", "helper_runner", "boundary", "storage" }, .tested = false, .step = "test-extension-rules", .about = "The shipped model extensions' rules installed together on one computer through a live engine, in its lease, and decided by the boundary" },
+    .{ .name = "test_known_red", .root = "test/known_red.zig", .imports = &.{ "engine", "io", "drivers", "client", "support", "appcore", "helper_adapters", "helper_daemon", "helper_runner", "boundary", "storage" }, .step = "test-known-red", .about = "The bugs known and not fixed yet: each still reproduces, or its quarantine is over" },
     .{ .name = "test_driver_contract", .root = "test/driver_contract_test.zig", .imports = &.{ "engine", "io", "drivers", "helper_daemon", "storage", "signin", "helper_runner" }, .tested = false, .step = "test-driver-contract", .about = "Parametric contract matrix over every API call, effect, and MockDriver vs HelperDriver parity" },
     .{ .name = "test_said_once", .root = "test/said_once_test.zig", .imports = &.{ "engine", "io", "loop", "drivers", "client", "support", "helper_daemon", "helper_runner", "signin", "boundary" }, .tested = false, .step = "test-said-once", .about = "What a helper says once, from its real socket server through the real driver into an engine" },
     .{ .name = "acceptance_harness", .root = "test/acceptance/harness.zig", .imports = &.{"io"}, .tested = false, .tiny = false, .step = "test-acceptance-harness", .about = "Scenario clause tracker, contrast non-vacuity checks, and executed-checks JSONL manifest writer" },
@@ -581,6 +582,9 @@ fn makeModules(
         // prepared before them.
         if (std.mem.eql(u8, m.name, "drivers") or std.mem.eql(u8, m.name, "acceptance")) {
             mod.addAnonymousImport("guest_setup_sh", .{ .root_source_file = b.path("../vm/image/guest-setup.sh") });
+        }
+        if (std.mem.eql(u8, m.name, "test_known_red")) {
+            mod.addAnonymousImport("known_red_list", .{ .root_source_file = b.path("../tools/ci/known-red.json") });
         }
         if (std.mem.eql(u8, m.name, "recorder") or std.mem.eql(u8, m.name, "fast_unit_records_tests")) {
             mod.addAnonymousImport("boundary_relay_text", .{ .root_source_file = shared.relay_text });

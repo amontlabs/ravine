@@ -213,6 +213,19 @@ pub fn Naming.offer(naming: Naming) -> Option<ravine.state.Offer> {
 @derive(Eq, Show)
 pub struct Restoring { pub row: RowId, pub question: str, pub offer: ravine.state.Offer }
 
+/// A button of History that takes something back: the one of a line, or the one that confirms the restore a line
+/// asked about.
+@derive(Copy, Eq, Show)
+pub enum HistoryButton { Revert(RowId), Restore(RowId) }
+
+/// The pointer's button went down on `on` at `at_ns`, while its host was in the history `pin`.
+@derive(Eq, Show)
+pub struct HistoryPress { pub on: HistoryButton, pub pin: ravine.state.Pin, pub at_ns: u64 }
+
+priv fn HistoryButton.host(on: HistoryButton) -> u32 {
+    match on { .Revert(row) | .Restore(row) => row.host }
+}
+
 /// An answer to a line of an ask as a frame drew it: at the `revision` of the ask, in the history `pin` was
 /// taken in. The engine refuses one given to an older revision.
 @derive(Eq, Show)
@@ -221,14 +234,24 @@ pub struct Answer {
     pub revision: u64
     pub pin: ravine.state.Pin
     pub action: ravine.presenter.AskAction
-    /// When its button came up, and none from the keyboard.
-    pub clicked_ns: Option<u64> = .None
+    pub by: ravine.state.AnswerBy = .Accessibility
 }
 
-/// The message that gives `answer`, when the ask is still the one that was read: the state weighs a click on it
+/// The key of the card's menu that gives `action` to `ask`.
+priv fn answer_spot(ask: ravine.state.AskKey, action: ravine.presenter.AskAction) -> ravine.state.AnswerSpot {
+    let key: ravine.state.AnswerKey = match action {
+        .Deny => .Deny
+        .AlwaysDeny => .AlwaysDeny
+        .AllowAndAdd => .AllowAndAdd
+        .AllowOnce => .AllowOnce
+    }
+    ravine.state.AnswerSpot { surface: .CardMenu, ask, key }
+}
+
+/// The message that gives `answer` at `now_ns`, when the ask is still the one that was read: the state weighs it
 /// against how long its row has stood in the card's menu.
-priv fn Answer.message(answer: Answer, s: ravine.state.State, hosts: [ravine.presenter.Engine]) -> Option<ravine.state.Msg> {
-    let (ask, said, revision, pin, clicked_ns) = (answer.ask, answer.action, answer.revision, answer.pin, answer.clicked_ns)
+priv fn Answer.message(answer: Answer, s: ravine.state.State, hosts: [ravine.presenter.Engine], now_ns: u64) -> Option<ravine.state.Msg> {
+    let (ask, said, revision, pin) = (answer.ask, answer.action, answer.revision, answer.pin)
     for engine in hosts {
         if engine.host != ask.host { continue }
         if said is .AllowOnce | .AllowAndAdd {
@@ -238,7 +261,7 @@ priv fn Answer.message(answer: Answer, s: ravine.state.State, hosts: [ravine.pre
         }
         let .Some(call) = engine.projection.answer(ask.id, ask.line, said, revision) else { return .None }
         let .Some(action) = pin.action(s, ask.host, .Call(move call)) else { return .None }
-        return .Some(.Answer { surface: .CardMenu, ask, action, clicked_ns })
+        return .Some(.Answer { on: answer_spot(ask, said), action, by: answer.by, now_ns })
     }
     .None
 }
@@ -263,6 +286,8 @@ pub enum Event {
     /// Asked for, once the window's own question is answered.
     Confirm(ravine.state.Offer)
     Answer(Answer)
+    /// The keyboard came to an answer. It has been there since the window is told, never since a moment before.
+    KeysOn(ravine.state.AnswerSpot)
     Show(Mode)
     /// The pointer moved over the lanes, left them, clicked a checkpoint, swept a receipt, or opened a lane.
     Point(ravine.parts.OverviewAction)
@@ -299,15 +324,18 @@ pub enum Event {
     SelectHistory(RowId)
     /// Opens the picked History line's computer (or checkpoint receipt) via Enter.
     OpenPicked
-    /// Records the `.Down` timestamp of a pointer press on a History action button for the 700ms guard.
-    HistoryPressed(u64)
-    /// Takes back what a line of History did, asking first when that is a restore. Clicks carry `clicked_ns` for the 700ms guard.
-    Revert { row: RowId, pin: ravine.state.Pin, clicked_ns: Option<u64> = .None }
+    /// The pointer's button went down on a button of History, at `at_ns`: its release is weighed by this moment.
+    HistoryPressed { on: HistoryButton, at_ns: u64 }
+    /// That press gave nothing: the button came up off the one it went down on, or the press was called off.
+    HistoryPressEnded
+    /// Takes back what a line of History did, asking first when that is a restore. `is_click` is a pointer's
+    /// release, which acts only when its own press was told.
+    Revert { row: RowId, pin: ravine.state.Pin, is_click: bool = false }
     /// Records that History rows shifted at `at_ns`, arming the 700ms `RowStanding` guard.
     HistoryMoved(u64)
     Restore
-    /// Pointer confirmation of an inline Restore prompt carrying the click timestamp for the 700ms guard.
-    RestoreClicked(u64)
+    /// A pointer's release on the Restore of the question asked, which acts only when its own press was told.
+    RestoreClicked
     Name(Naming)
     Named(str)
     Fork
@@ -422,8 +450,8 @@ pub struct Screen {
     /// Timestamp when History rows last shifted (`RowStanding` 700ms anti-misclick guard).
     pub history_standing_since_ns: u64 = 0
     pub history_guard_armed: bool = false
-    /// Timestamp captured at pointer `.Down` on a History action button.
-    pub history_down_ns: Option<u64> = .None
+    /// The button that went down on a button of History, until it comes up.
+    pub history_press: Option<HistoryPress> = .None
     /// Snapshot of top History rows and host histories used by `settle` to auto-arm the guard & reset paging.
     pub history_top_sig: Vec<RowId> = []
     pub history_host_histories: Vec<(u32, str)> = []
@@ -458,7 +486,14 @@ pub fn Screen.save_persisted_height(screen: Screen) needs { ravine.presenter.Mac
 pub fn Screen.note_history_moved(mut screen: Screen, at_ns: u64) {
     screen.history_standing_since_ns = at_ns
     screen.history_guard_armed = true
-    screen.history_down_ns = .None
+    screen.history_press = .None
+}
+
+/// Whether a pointer release on `on` ends a press that was made on it, in the history its host is in now and once
+/// the rows had stood still. The press is spent either way, and a release whose press was not told is not accepted.
+priv fn Screen.takes_history_release(mut screen: Screen, s: ravine.state.State, on: HistoryButton) -> bool {
+    let .Some(press) = std.mem.take(mut screen.history_press) else { return false }
+    press.on == on && press.pin == ravine.state.Pin.of(s, on.host()) && screen.history_takes_click(press.at_ns)
 }
 
 /// Whether History action buttons accept a pointer press at `at_ns` (after standing still >= 700ms).
@@ -695,7 +730,8 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             return [.Popover(.None), act]
         }
         .Confirm(offer) => return one(offer.confirm(s))
-        .Answer(answer) => return one(answer.message(s, hosts))
+        .Answer(answer) => return one(answer.message(s, hosts, screen.now_ns))
+        .KeysOn(on) => return [.KeysOn { on, at_ns: screen.now_ns }]
         .Show(mode) => { screen.mode = mode; screen.let_go() }
         .Point(did) => match did {
             .Hover { at } => { screen.lit = .Some(at) }
@@ -808,13 +844,12 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             let .Some(id) = screen.picked else { return [] }
             return open_history_row(fleet, hosts, id)
         }
-        .HistoryPressed(at_ns) => { screen.history_down_ns = .Some(at_ns) }
-        .Revert { row, pin, clicked_ns } => {
-            let down = std.mem.take(mut screen.history_down_ns)
-            if clicked_ns is .Some(up_ns) {
-                let press_ns = down ?? up_ns
-                if !screen.history_takes_click(press_ns) { return [] }
-            }
+        .HistoryPressed { on, at_ns } => {
+            screen.history_press = .Some(HistoryPress { on, pin: ravine.state.Pin.of(s, on.host()), at_ns })
+        }
+        .HistoryPressEnded => { screen.history_press = .None }
+        .Revert { row, pin, is_click } => {
+            if is_click && !screen.takes_history_release(s, .Revert(row)) { return [] }
             let .Some(found) = row_of(hosts, row) else { return [] }
             let .Some(call) = found.revert else { return [] }
             let offer = ravine.state.Offer { host: row.host, pin, do: .Call(call.clone()) }
@@ -827,10 +862,9 @@ pub fn Screen.apply(mut screen: Screen, s: ravine.state.State, fleet: ravine.pre
             let .Some(asked) = std.mem.take(mut screen.restoring) else { return [] }
             return one(asked.offer.act(s))
         }
-        .RestoreClicked(up_ns) => {
-            let down = std.mem.take(mut screen.history_down_ns)
-            let press_ns = down ?? up_ns
-            if !screen.history_takes_click(press_ns) { return [] }
+        .RestoreClicked => {
+            let row = if screen.restoring is .Some(asked) { asked.row } else { return [] }
+            if !screen.takes_history_release(s, .Restore(row)) { return [] }
             let .Some(asked) = std.mem.take(mut screen.restoring) else { return [] }
             return one(asked.offer.act(s))
         }
@@ -2260,12 +2294,19 @@ priv fn draw_ask<Msg>(mut v: ui.View<Msg>, state: ravine.presenter.Engine, line:
                 ravine.parts.menu_row(mut v, title, title, .Disabled, send(.Answer(Answer { ask, revision, pin, action })), look)
                 continue
             }
+            let on = answer_spot(ask, action)
             ravine.parts.menu_row(mut v, title, title, .Ready, send(.Answer(Answer { ask, revision, pin, action })), look)
             v.on_input { move e => match e.kind {
-                .Down { button: .Left, .. } => .Send(send(.App(.Pressed { surface: .CardMenu, ask, at_ns: e.time_ns })))
+                .Down { button: .Left, .. } => .Send(send(.App(.Pressed { on, at_ns: e.time_ns })))
                 .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
-                    .Send(send(.Answer(Answer { ask, revision, pin, action, clicked_ns: .Some(e.time_ns) })))
-                } else { .Take }
+                    .Send(send(.Answer(Answer { ask, revision, pin, action, by: .Pointer })))
+                } else { .Send(send(.App(.PressEnded))) }
+                .Cancel => .Send(send(.App(.PressEnded)))
+                .Focus => .Send(send(.KeysOn(on)))
+                .Blur => .Send(send(.App(.KeysOff(on))))
+                .Key { key: .Enter | .Space, repeat } => if ravine.state.is_plain(e.mods) {
+                    if repeat { .Take } else { .Send(send(.Answer(Answer { ask, revision, pin, action, by: .Keyboard { at_ns: e.time_ns } }))) }
+                } else { .Pass }
                 _ => .Pass
             } }
         }
@@ -2534,13 +2575,14 @@ priv fn draw_entry<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Overvi
             let pin = ravine.state.Pin.of(s, state.host)
             let rw = ravine.parts.button_width(mut v, revert, look)
             v.stack("revert", ui.Box { w: .Fixed(rw), h: .Fixed(26.0) }) { mut v =>
-                v.button_box("action", revert, .Fill, .Fill, v.style(ravine.parts.flat_style(.Off, look)), send(.Revert { row: id, pin, clicked_ns: .None }))
+                v.button_box("action", revert, .Fill, .Fill, v.style(ravine.parts.flat_style(.Off, look)), send(.Revert { row: id, pin }))
                 v.describe(0u8, row.title)
                 v.on_input { move e => match e.kind {
-                    .Down { button: .Left, .. } => .Send(send(.HistoryPressed(e.time_ns)))
+                    .Down { button: .Left, .. } => .Send(send(.HistoryPressed { on: .Revert(id), at_ns: e.time_ns }))
                     .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
-                        .Send(send(.Revert { row: id, pin, clicked_ns: .Some(e.time_ns) }))
-                    } else { .Take }
+                        .Send(send(.Revert { row: id, pin, is_click: true }))
+                    } else { .Send(send(.HistoryPressEnded)) }
+                    .Cancel => .Send(send(.HistoryPressEnded))
                     _ => .Pass
                 } }
             }
@@ -2602,11 +2644,13 @@ priv fn draw_restoring<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Ov
         ravine.parts.text_line(mut v, "cost", ravine.copy.CONSEQUENCES_RESTORE, quiet_font, p.ink3, .End)
         ravine.parts.flat_button(mut v, "keep", "Cancel", .Off, send(.LetGo), look)
         ravine.parts.optical_button(mut v, "restore", "Restore", .Primary, .Ready, send(.Restore), look)
+        let row: Option<RowId> = if data.screen.restoring is .Some(asked) { .Some(asked.row) } else { .None }
         v.on_input { move e => match e.kind {
-            .Down { button: .Left, .. } => .Send(send(.HistoryPressed(e.time_ns)))
+            .Down { button: .Left, .. } => if row is .Some(on) { .Send(send(.HistoryPressed { on: .Restore(on), at_ns: e.time_ns })) } else { .Take }
             .Up { button: .Left } => if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
-                .Send(send(.RestoreClicked(e.time_ns)))
-            } else { .Take }
+                .Send(send(.RestoreClicked))
+            } else { .Send(send(.HistoryPressEnded)) }
+            .Cancel => .Send(send(.HistoryPressEnded))
             _ => .Pass
         } }
         ravine.parts.keycap(mut v, "shortcut", "⌘↩", look)

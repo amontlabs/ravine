@@ -910,10 +910,12 @@ test "P2 Inspector copyable & Copied 1.2s feedback, cross-lens jumps, shortcuts,
 
     // RowStanding 700ms guard on streaming rows
     let _ = h.apply_event(.RowsShifted(10_000_000_000u64))
+    let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 31, sub: 0 }, at_ns: 10_400_000_000u64 })
     let rejected = h.apply_event(.GuardedPick { target: .RecordLine { seq: 31, sub: 0 }, clicked_ns: .Some(10_400_000_000u64) })
     assert rejected.is_empty()
     let kb_ok = h.apply_event(.GuardedPick { target: .RecordLine { seq: 31, sub: 0 }, clicked_ns: .None })
     assert !kb_ok.is_empty()
+    let _ = h.apply_event(.LensPressed { target: .RecordLine { seq: 32, sub: 0 }, at_ns: 10_700_000_000u64 })
     let stood_ok = h.apply_event(.GuardedPick { target: .RecordLine { seq: 32, sub: 0 }, clicked_ns: .Some(10_700_000_000u64) })
     assert !stood_ok.is_empty()
     let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_p2)
@@ -1526,8 +1528,10 @@ test "P2 settle clears scroll holds, offer_window is monotonic, ListScroll handl
     let _ = fresh.apply_event(.Arrived { place: fresh.s.place, lens: .Record, lines: 1 })
     let _ = fresh.apply_event(.Tick(0u64))
     assert fresh.screen.row_standing.pending_shift_arm
+    let _ = fresh.apply_event(.LensPressed { target: .RecordLine { seq: 10, sub: 0 }, at_ns: 50_000_000_000u64 })
     let first_early = fresh.apply_event(.GuardedPick { target: .RecordLine { seq: 10, sub: 0 }, clicked_ns: .Some(50_000_000_000u64) })
     assert first_early.is_empty()
+    let _ = fresh.apply_event(.LensPressed { target: .RecordLine { seq: 10, sub: 0 }, at_ns: 50_700_000_000u64 })
     let after_stand = fresh.apply_event(.GuardedPick { target: .RecordLine { seq: 10, sub: 0 }, clicked_ns: .Some(50_700_000_000u64) })
     assert !after_stand.is_empty()
 
@@ -2748,4 +2752,75 @@ test "a lens that is being read shows where its rows will be, and says so" {
         assert scene_has_text(w, "Reading") && scene_has_text(w, "…")
         assert scene_lint_findings(w, h.look) == ""
     }
+}
+
+test "a release on a line acts only when its own press was told on that line" {
+    let rows = make_rows([
+        make_line(32, T_DAY1 + 32_000_000_000, .Fact, .FileChange, raw_fc("src/b.zig"))
+        make_line(31, T_DAY1 + 31_000_000_000, .Fact, .FileChange, raw_fc("src/a.zig"))
+    ], false, 2)
+    let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 2, rows, 0))
+    let _ = h.apply_event(.RowsShifted(10_000_000_000u64))
+    let a = ravine.workspace.GuardedTarget.RecordLine { seq: 31, sub: 0 }
+    let b = ravine.workspace.GuardedTarget.RecordLine { seq: 32, sub: 0 }
+    // No press was told.
+    assert h.apply_event(.GuardedPick { target: a, clicked_ns: .Some(20_000_000_000u64) }).is_empty()
+    // Pressed on one line and let go on another.
+    let _ = h.apply_event(.LensPressed { target: a, at_ns: 21_000_000_000u64 })
+    assert h.apply_event(.GuardedPick { target: b, clicked_ns: .Some(21_100_000_000u64) }).is_empty()
+    // The press is spent: letting go on its own line afterwards does nothing either.
+    assert h.apply_event(.GuardedPick { target: a, clicked_ns: .Some(21_200_000_000u64) }).is_empty()
+    assert h.s.rows[0].selected is .None
+    // The host's engine is rebuilt between the press and the release: line 31 is another one there.
+    let _ = h.apply_event(.LensPressed { target: a, at_ns: 21_500_000_000u64 })
+    h.s.histories.insert(0, "000000000000000000000000000000b2")
+    assert h.apply_event(.GuardedPick { target: a, clicked_ns: .Some(21_600_000_000u64) }).is_empty()
+    // Pressed and let go on the same line.
+    let _ = h.apply_event(.LensPressed { target: a, at_ns: 22_000_000_000u64 })
+    assert !h.apply_event(.GuardedPick { target: a, clicked_ns: .Some(22_100_000_000u64) }).is_empty()
+}
+
+test "History takes nothing back for a release whose press was not told" {
+    let history = "000000000000000000000000000000a1"
+    let allow = ravine.presenter.Call.Network(.RevokeHost(ravine.presenter.HostChange { computer: 7, host: "example.com" }))
+    let restore = ravine.presenter.Call.Checkpoints(.Restore(ravine.presenter.Restore { computer: 7, checkpoint: 2 }))
+    let s = ravine.state.State.new()
+    s.histories.insert(0, history.clone())
+    let rows: Vec<ravine.presenter.HistoryRow> = [
+        ravine.presenter.HistoryRow { seq: 10, history: .Some(history.clone()), time_ns: .Some(50), computer: .Some(7), category: .Boundary, title: "Allowed example.com", revert: .Some(allow) }
+        ravine.presenter.HistoryRow { seq: 8, history: .Some(history.clone()), time_ns: .Some(35), computer: .Some(7), category: .Checkpoint, title: "Checkpoint #2", revert: .Some(restore) }
+    ]
+    let hosts = [ravine.presenter.Engine {
+        host: 0
+        projection: ravine.presenter.Projection {
+            history: history.clone(), seq: 10, computers: [], secrets: [], attachments: [], links: [], ports: [], operations: [], ask_lines: []
+        }
+        actions: ravine.presenter.Actions { under_way: [], ended: [], sequences: [], imports: [], failed: [], jobs: [] }
+        history: ravine.presenter.HistoryRows { rows, has_more: false, is_partial: false }
+    }]
+    let fleet = ravine.presenter.Fleet { hosts: [] }
+    let screen = ravine.overview.Screen {}
+    let pin = ravine.state.Pin.of(s, 0)
+    let revoked = ravine.overview.RowId { host: 0, seq: 10, time_ns: .Some(50) }
+    let restored = ravine.overview.RowId { host: 0, seq: 8, time_ns: .Some(35) }
+    screen.note_history_moved(1_000_000_000)
+    assert screen.apply(s, fleet, hosts, .Revert { row: revoked, pin, is_click: true }).is_empty()
+    let _ = screen.apply(s, fleet, hosts, .Revert { row: restored, pin })
+    assert screen.restoring is .Some(_)
+    assert screen.apply(s, fleet, hosts, .RestoreClicked).is_empty()
+    // Pressed on a line's button, or called off, and let go on the question's.
+    for told in [ravine.overview.Event.HistoryPressed { on: .Revert(restored), at_ns: 9_000_000_000 }, .HistoryPressEnded] {
+        let _ = screen.apply(s, fleet, hosts, .HistoryPressed { on: .Restore(restored), at_ns: 9_000_000_000 })
+        let _ = screen.apply(s, fleet, hosts, told.clone())
+        assert screen.apply(s, fleet, hosts, .RestoreClicked).is_empty()
+    }
+    // Pressed on one line's button and let go on another's.
+    let _ = screen.apply(s, fleet, hosts, .HistoryPressed { on: .Revert(restored), at_ns: 9_000_000_000 })
+    assert screen.apply(s, fleet, hosts, .Revert { row: revoked, pin, is_click: true }).is_empty()
+    assert screen.restoring is .Some(_)
+    // Its own press, too soon and then once the rows have stood.
+    let _ = screen.apply(s, fleet, hosts, .HistoryPressed { on: .Restore(restored), at_ns: 1_699_999_999 })
+    assert screen.apply(s, fleet, hosts, .RestoreClicked).is_empty()
+    let _ = screen.apply(s, fleet, hosts, .HistoryPressed { on: .Restore(restored), at_ns: 1_700_000_000 })
+    assert screen.apply(s, fleet, hosts, .RestoreClicked).len() == 1 && screen.restoring is .None
 }

@@ -47,7 +47,13 @@
 #include <string.h>
 #include <sys/file.h>
 #if defined(__linux__)
+#  include <linux/capability.h>
+#  include <linux/filter.h>
+#  include <linux/seccomp.h>
+#  include <stddef.h>
 #  include <sys/mman.h>
+#  include <sys/prctl.h>
+#  include <sys/syscall.h>
 #  include <sys/uio.h>
 #endif
 #include <sys/resource.h>
@@ -1123,6 +1129,193 @@ static void test_secret_buffer(void) {
     /* Safe no-op calls on hidden/null host. */
     ravine_host_secret_hide(host);
     CHECK(ravine_linux_secret_take(host, NULL, 0, NULL) == 0);
+}
+
+/* --------------------------------------------------------------------------
+ * A secret field whose page cannot be kept out of swap, core dumps and forks takes no input
+ * -------------------------------------------------------------------------- */
+
+/* Declared here and in secret_linux.c: ravine_linux.h holds only what ravine_mac.h also has. */
+const char *ravine_linux_secret_refusal(uint64_t host);
+
+/* How many bytes of address space this process maps. It allocates nothing, so that two answers differ
+ * only by what was mapped in between. */
+static uint64_t mapped_bytes(void) {
+    uint64_t total = 0;
+#if defined(__APPLE__)
+    mach_vm_address_t at = 0;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    for (;; at += size) {
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS) {
+            return total;
+        }
+        total += size;
+    }
+#elif defined(__linux__)
+    static char maps[1u << 20];
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    size_t len = 0;
+    ssize_t n;
+    while (len < sizeof maps - 1 && (n = read(fd, maps + len, sizeof maps - 1 - len)) > 0) len += (size_t)n;
+    close(fd);
+    maps[len] = '\0';
+    for (char *line = maps; line && *line; line = strchr(line, '\n')) {
+        if (*line == '\n') line++;
+        char *end = NULL;
+        unsigned long long lo = strtoull(line, &end, 16);
+        if (end == line || *end != '-') break;
+        total += strtoull(end + 1, NULL, 16) - lo;
+    }
+    return total;
+#else
+    return total;
+#endif
+}
+
+static void check_secret_refused(uint64_t host) {
+    const uint8_t typed[] = "a value that must not be kept";
+    uint8_t out[64];
+    uint64_t out_len = 99;
+    uint64_t before = mapped_bytes();
+    ravine_linux_secret_show(host, 10, 10, 200, 28, true);
+    CHECK(before > 0 && mapped_bytes() == before);
+    const char *why = ravine_linux_secret_refusal(host);
+    CHECK(why != NULL && strcmp(why, "memory_not_locked") == 0);
+    ravine_linux_secret_focus(host);
+    CHECK(!ravine_linux_secret_is_visible(host) && !ravine_linux_secret_is_focused(host));
+    CHECK(!ravine_linux_secret_insert(host, typed, sizeof typed - 1));
+    CHECK(ravine_linux_secret_glyph_count(host) == 0);
+    memset(out, 0xAA, sizeof out);
+    CHECK(ravine_linux_secret_take(host, out, sizeof out, &out_len) == 0 && out_len == 0);
+    CHECK(out[0] == 0 && memcmp(out, out + 1, sizeof out - 1) == 0);
+}
+
+/* The field works once its page can be kept, and hiding it unmaps the page and forgets the refusal. */
+static void check_secret_taken(uint64_t host) {
+    uint64_t before = mapped_bytes();
+    ravine_linux_secret_show(host, 10, 10, 200, 28, true);
+    CHECK(ravine_linux_secret_is_visible(host) && ravine_linux_secret_refusal(host) == NULL);
+    CHECK(mapped_bytes() > before);
+    CHECK(ravine_linux_secret_insert(host, (const uint8_t *)"abc", 3) && ravine_linux_secret_glyph_count(host) == 3);
+    ravine_linux_secret_hide(host);
+    CHECK(mapped_bytes() == before && ravine_linux_secret_refusal(host) == NULL);
+}
+
+static bool set_memlock(rlim_t bytes) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_MEMLOCK, &limit) != 0) return false;
+    limit.rlim_cur = bytes == RLIM_INFINITY || bytes > limit.rlim_max ? limit.rlim_max : bytes;
+    return setrlimit(RLIMIT_MEMLOCK, &limit) == 0;
+}
+
+/* CAP_IPC_LOCK, which root has, locks memory whatever the limit says. */
+static bool drop_ipc_lock(void) {
+#if defined(__linux__)
+    struct __user_cap_header_struct head = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct caps[2];
+    memset(caps, 0, sizeof caps);
+    if (syscall(SYS_capget, &head, caps) != 0) return false;
+    caps[CAP_TO_INDEX(CAP_IPC_LOCK)].effective &= ~CAP_TO_MASK(CAP_IPC_LOCK);
+    return syscall(SYS_capset, &head, caps) == 0;
+#else
+    return true;
+#endif
+}
+
+/* AddressSanitizer puts an mlock in place of the system's that does nothing and answers that it worked:
+ * no limit makes it fail there. */
+#if defined(__SANITIZE_ADDRESS__)
+#  define MLOCK_CAN_FAIL 0
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define MLOCK_CAN_FAIL 0
+#  endif
+#endif
+#ifndef MLOCK_CAN_FAIL
+#  define MLOCK_CAN_FAIL 1
+#endif
+
+static void secret_without_locked_memory(void) {
+    CHECK(drop_ipc_lock() && set_memlock(0));
+    check_secret_refused(901);
+    /* The same field, asked for again with the limit back, and one that was hidden while refused. */
+    CHECK(set_memlock(RLIM_INFINITY));
+    check_secret_taken(901);
+    CHECK(set_memlock(0));
+    check_secret_refused(902);
+    ravine_linux_secret_hide(902);
+    CHECK(ravine_linux_secret_refusal(902) == NULL);
+}
+
+#if defined(__linux__)
+/* From now on the system call `nr` of this process fails with `err`, when its third argument is `third`
+ * or `third` is negative. */
+static bool fail_syscall(long nr, int third, int err) {
+    struct sock_filter any[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)nr, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((uint32_t)err & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_filter one[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)nr, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)third, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ((uint32_t)err & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = third < 0
+        ? (struct sock_fprog){ sizeof any / sizeof any[0], any }
+        : (struct sock_fprog){ sizeof one / sizeof one[0], one };
+    return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+        && prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0;
+}
+
+static void secret_kept_in_core_dumps(void) {
+    CHECK(fail_syscall(SYS_madvise, 16 /* MADV_DONTDUMP */, EINVAL));
+    check_secret_refused(903);
+}
+
+static void secret_kept_in_forks(void) {
+    CHECK(fail_syscall(SYS_madvise, 18 /* MADV_WIPEONFORK */, EINVAL));
+    check_secret_refused(904);
+}
+
+static void secret_without_a_page(void) {
+    CHECK(fail_syscall(SYS_mmap, -1, ENOMEM));
+    check_secret_refused(905);
+}
+#endif
+
+/* Runs `body` in a child process, so that the limits it sets end with it, and answers whether every check
+ * in it held. */
+static bool holds_in_child(void (*body)(void)) {
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int was_failed = g_failed, was_checks = g_checks;
+        body();
+        _exit(g_failed == was_failed && g_checks > was_checks ? 0 : 1);
+    }
+    int status = -1;
+    while (pid > 0 && waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return pid > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+static void test_secret_memory_not_locked(void) {
+    check_secret_taken(900);
+    if (MLOCK_CAN_FAIL) CHECK(holds_in_child(secret_without_locked_memory));
+#if defined(__linux__)
+    CHECK(holds_in_child(secret_kept_in_core_dumps));
+    CHECK(holds_in_child(secret_kept_in_forks));
+    CHECK(holds_in_child(secret_without_a_page));
+#endif
 }
 
 /* --------------------------------------------------------------------------
@@ -2826,6 +3019,18 @@ static void test_preview_protocol_and_lifecycle(void) {
             (const uint8_t *)key, 64, ports, 2, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
     CHECK(ravine_linux_preview_open(1, 7, store, 36, 9999,
             (const uint8_t *)"not-a-key", 9, ports, 2, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
+    /* Without the whole key any program could use the proxy: no key, a digit short, or a digit too many. */
+    const char *key_and_one = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+    const size_t not_whole[] = { 0, 63, 65 };
+    for (size_t i = 0; i < sizeof not_whole / sizeof not_whole[0]; i++) {
+        CHECK(ravine_linux_preview_open(1, 7, store, 36, 9999,
+                (const uint8_t *)key_and_one, not_whole[i], ports, 2, (const uint8_t *)"api", 3,
+                (const uint8_t *)url, strlen(url)) == 0);
+        CHECK(ravine_linux_preview_count() == 0);
+        ravine_linux_preview_close_all();
+    }
+    CHECK(ravine_linux_preview_open(1, 7, store, 36, 9999,
+            NULL, 0, ports, 2, (const uint8_t *)"api", 3, (const uint8_t *)url, strlen(url)) == 0);
     CHECK(ravine_linux_preview_open(1, 7, store, 36, 9999,
             (const uint8_t *)key, 64, ports, 2, (const uint8_t *)"api", 3, (const uint8_t *)"file:///etc/passwd", 18) == 0);
     CHECK(ravine_linux_preview_count() == 0);
@@ -2867,7 +3072,9 @@ static void test_preview_protocol_and_lifecycle(void) {
         CHECK(strstr(hlog, "\"disable_link_preview\":true") != NULL);
         CHECK(strstr(hlog, "\"disable_webrtc\":true") != NULL);
         CHECK(strstr(hlog, "\"network_session_proxy\":\"WEBKIT_NETWORK_PROXY_MODE_CUSTOM\"") != NULL);
-        CHECK(strstr(hlog, key) != NULL);
+        /* The helper runs the page: it is told which proxy, and never what the proxy asks for. */
+        CHECK(strstr(hlog, "\"host\":\"127.0.0.1\",\"port\":49999") != NULL);
+        CHECK(strstr(hlog, key) == NULL && strstr(hlog, "password") == NULL);
         CHECK(strstr(hlog, "\"op\":\"allow\"") != NULL);
         CHECK(strstr(hlog, "\"op\":\"navigate\"") != NULL);
         free(hlog);
@@ -5307,6 +5514,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_event_ring_and_wake(wake[0], wake[1]));
     RUN_TEST(test_lifecycle_events(wake[0]));
     RUN_TEST(test_secret_buffer());
+    RUN_TEST(test_secret_memory_not_locked());
     RUN_TEST(test_text_pane());
     RUN_TEST(test_text_pane_styled());
     RUN_TEST(test_sigusr1_dump());

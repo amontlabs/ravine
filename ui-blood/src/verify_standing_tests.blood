@@ -1,5 +1,6 @@
 /// Experiment 2: Exhaustive model check, exact SUT refinement, randomized Antithesis reachability
-/// campaign, and coverage-guided BIR VM fuzzer for the 700ms Click-Standing Guard (`STANDING_NS`).
+/// campaign, and coverage-guided BIR VM fuzzer for the 700ms Click-Standing Guard (`STANDING_NS`), for the
+/// three ways an ask is answered: the pointer, the keyboard and an accessibility press.
 namespace ravine.state
 
 priv const S_H1: str = "000000000000000000000000000000b1"
@@ -12,6 +13,10 @@ priv const Y1: f32 = 40.0
 
 priv fn ask_key(id: u64) -> AskKey {
     AskKey { host: 0, kind: .Line, id, line: 0 }
+}
+
+priv fn spot(deck: bool, key: AnswerKey = .AllowOnce) -> AnswerSpot {
+    AnswerSpot { surface: if deck { .Deck } else { .Strip }, ask: ask_key(1), key }
 }
 
 priv fn ask_action(h_is_h2: bool) -> ravine.presenter.Action {
@@ -41,7 +46,7 @@ priv enum Slot {
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv struct PressM { deck: bool, at: u8 }
+priv struct PressM { deck: bool, h2: bool, at: u8 }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct StandState {
@@ -49,10 +54,12 @@ priv struct StandState {
     strip: Slot
     deck: Slot
     pressed: Option<PressM>
+    /// Since when the keyboard has been on the strip's answer, for the ask that waits there now.
+    keys: Option<u8>
     h2: bool
     read_open: bool
     all_open: bool
-    /// Ghost flag set only when a planted mutant accepts a premature click.
+    /// Ghost flag set only when a planted mutant accepts an answer too soon, or a click with no press of its own.
     premature: bool
 }
 
@@ -63,7 +70,11 @@ priv enum StandAct {
     DrawDeck { present: bool, y: u8 }
     Press { deck: bool }
     AnswerClick { deck: bool, stale_hist: bool }
+    PressEnded
+    KeysOn
+    KeysOff
     AnswerKey { deck: bool, stale_hist: bool }
+    AnswerVoice { deck: bool, stale_hist: bool }
     Resize
     ToggleReadAsk
     ToggleAllAsks
@@ -72,10 +83,14 @@ priv enum StandAct {
 }
 
 @derive(Copy, Eq)
-priv enum StandFault { None, IgnoreStandingDelay, SkipUnsettleOnMove }
+priv enum StandFault { None, IgnoreStandingDelay, SkipUnsettleOnMove, WeighReleaseByItself, KeyNeverWaits, VoiceNeverWaits }
 
 @derive(Copy)
-priv struct StandSpec { fault: StandFault }
+priv struct StandSpec {
+    fault: StandFault
+    /// The keyboard and the pointer are explored apart, which together are too many states to go through.
+    is_keyboard: bool = false
+}
 
 priv fn slot_draw(prev: Slot, present: bool, y: u8, tick: u8, skip_move_reset: bool) -> Slot {
     if !present { return .Absent }
@@ -102,9 +117,19 @@ priv fn slot_takes(slot: Slot, at_tick: u8) -> bool {
 
 priv fn slot_present(slot: Slot) -> bool { !(slot is .Absent) }
 
-priv fn aimed_tick(s: StandState, deck: bool) -> u8 {
-    if s.pressed is .Some(p) && p.deck == deck { p.at } else { s.tick }
+/// When the button went down on the row that is let go of, in the history shown now. None when it went down
+/// elsewhere, in another history, or was not told.
+priv fn aimed_tick(s: StandState, deck: bool) -> Option<u8> {
+    if s.pressed is .Some(p) && p.deck == deck && p.h2 == s.h2 { .Some(p.at) } else { .None }
 }
+
+/// Whether Return answers the row of `deck` now.
+priv fn key_takes(s: StandState, deck: bool) -> bool {
+    !deck && slot_present(s.strip) && s.keys is .Some(at) && s.tick - at >= 2u8
+}
+
+/// Whether letting go on the row of `slot` answers it, for a button that went down at `aimed`.
+priv fn click_takes(slot: Slot, aimed: Option<u8>) -> bool { aimed is .Some(at) && slot_takes(slot, at) }
 
 impl verify.Named<StandAct> for StandSpec {
     fn action_name(_m: Self, a: StandAct) -> str {
@@ -122,6 +147,13 @@ impl verify.Named<StandAct> for StandSpec {
             .AnswerClick { deck: false, stale_hist: true } => "click_strip_stale"
             .AnswerClick { deck: true, stale_hist: false } => "click_deck"
             .AnswerClick { deck: true, stale_hist: true } => "click_deck_stale"
+            .PressEnded => "press_ended"
+            .KeysOn => "keys_on"
+            .KeysOff => "keys_off"
+            .AnswerVoice { deck: false, stale_hist: false } => "voice_strip"
+            .AnswerVoice { deck: false, stale_hist: true } => "voice_strip_stale"
+            .AnswerVoice { deck: true, stale_hist: false } => "voice_deck"
+            .AnswerVoice { deck: true, stale_hist: true } => "voice_deck_stale"
             .AnswerKey { deck: false, stale_hist: false } => "key_strip"
             .AnswerKey { deck: false, stale_hist: true } => "key_strip_stale"
             .AnswerKey { deck: true, stale_hist: false } => "key_deck"
@@ -138,29 +170,38 @@ impl verify.Named<StandAct> for StandSpec {
 impl verify.Model<StandState, StandAct> for StandSpec {
     fn init(_m: Self, mut out: Vec<StandState>) {
         out.push(StandState {
-            tick: 0u8, strip: .Absent, deck: .Absent, pressed: .None
+            tick: 0u8, strip: .Absent, deck: .Absent, pressed: .None, keys: .None
             h2: false, read_open: false, all_open: false, premature: false
         })
     }
 
-    fn actions(_m: Self, s: StandState, mut out: Vec<StandAct>) {
+    fn actions(m: Self, s: StandState, mut out: Vec<StandAct>) {
         if s.tick < MAX_TICK { out.push(.Tick) }
         out.push(.DrawStrip { present: true, y: 0u8 })
         out.push(.DrawStrip { present: true, y: 1u8 })
         if slot_present(s.strip) { out.push(.DrawStrip { present: false, y: 0u8 }) }
-        out.push(.DrawDeck { present: true, y: 0u8 })
-        if slot_present(s.deck) { out.push(.DrawDeck { present: false, y: 0u8 }) }
-        out.push(.Press { deck: false })
-        out.push(.Press { deck: true })
-        out.push(.AnswerClick { deck: false, stale_hist: false })
-        out.push(.AnswerClick { deck: false, stale_hist: true })
-        out.push(.AnswerClick { deck: true, stale_hist: false })
         out.push(.AnswerKey { deck: false, stale_hist: false })
-        out.push(.AnswerKey { deck: true, stale_hist: true })
+        out.push(.AnswerVoice { deck: false, stale_hist: false })
         out.push(.Resize)
-        out.push(.ToggleReadAsk)
-        out.push(.ToggleAllAsks)
-        out.push(.OpenDeck)
+        out.push(.DrawDeck { present: true, y: 0u8 })
+        if m.is_keyboard {
+            out.push(.KeysOn)
+            out.push(.KeysOff)
+            out.push(.AnswerKey { deck: false, stale_hist: true })
+            out.push(.AnswerKey { deck: true, stale_hist: false })
+        } else {
+            if slot_present(s.deck) { out.push(.DrawDeck { present: false, y: 0u8 }) }
+            out.push(.Press { deck: false })
+            out.push(.Press { deck: true })
+            if s.pressed is .Some(_) { out.push(.PressEnded) }
+            out.push(.AnswerClick { deck: false, stale_hist: false })
+            out.push(.AnswerClick { deck: false, stale_hist: true })
+            out.push(.AnswerClick { deck: true, stale_hist: false })
+            out.push(.AnswerVoice { deck: true, stale_hist: true })
+            out.push(.ToggleReadAsk)
+            out.push(.ToggleAllAsks)
+            out.push(.OpenDeck)
+        }
         out.push(.FleetChangeHistory)
     }
 
@@ -168,25 +209,40 @@ impl verify.Model<StandState, StandAct> for StandSpec {
         let skip_move = m.fault == .SkipUnsettleOnMove
         match a {
             .Tick => if s.tick < MAX_TICK { .Some(StandState { tick: s.tick + 1u8, ..s }) } else { .None }
-            .DrawStrip { present, y } => .Some(StandState { strip: slot_draw(s.strip, present, y, s.tick, skip_move), ..s })
+            .DrawStrip { present, y } => {
+                let comes = present && !slot_present(s.strip)
+                let keys: Option<u8> = if comes && s.keys is .Some(_) { .Some(s.tick) } else { s.keys }
+                .Some(StandState { strip: slot_draw(s.strip, present, y, s.tick, skip_move), keys, ..s })
+            }
             .DrawDeck { present, y } => .Some(StandState { deck: slot_draw(s.deck, present, y, s.tick, skip_move), ..s })
-            .Press { deck } => .Some(StandState { pressed: .Some(PressM { deck, at: s.tick }), ..s })
+            .Press { deck } => .Some(StandState { pressed: .Some(PressM { deck, h2: s.h2, at: s.tick }), ..s })
             .AnswerClick { deck, stale_hist } => {
                 let slot = if deck { s.deck } else { s.strip }
-                let at = aimed_tick(s, deck)
-                let sound_ok = !stale_hist && slot_takes(slot, at)
+                let sound_ok = !stale_hist && click_takes(slot, aimed_tick(s, deck))
                 let bad = match m.fault {
                     .IgnoreStandingDelay => !stale_hist && slot_present(slot) && !sound_ok
+                    .WeighReleaseByItself => !stale_hist && slot_takes(slot, aimed_tick(s, deck) ?? s.tick) && !sound_ok
                     .SkipUnsettleOnMove => {
                         // In SkipUnsettleOnMove, `slot` may have kept an older `since` after moving.
                         // Checked via `bad` when a moved slot allows click too early — caught by SUT/invariant below.
                         false
                     }
-                    .None => false
+                    .None | .KeyNeverWaits | .VoiceNeverWaits => false
                 }
                 .Some(StandState { pressed: .None, premature: s.premature || bad, ..s })
             }
-            .AnswerKey { .. } => .Some(StandState { pressed: .None, ..s })
+            .PressEnded => .Some(StandState { pressed: .None, ..s })
+            .KeysOn => .Some(StandState { keys: .Some(s.tick), ..s })
+            .KeysOff => .Some(StandState { keys: .None, ..s })
+            .AnswerKey { deck, stale_hist } => {
+                let bad = m.fault == .KeyNeverWaits && !stale_hist && slot_present(if deck { s.deck } else { s.strip }) && !key_takes(s, deck)
+                .Some(StandState { pressed: .None, premature: s.premature || bad, ..s })
+            }
+            .AnswerVoice { deck, stale_hist } => {
+                let slot = if deck { s.deck } else { s.strip }
+                let bad = m.fault == .VoiceNeverWaits && !stale_hist && slot_present(slot) && !slot_takes(slot, s.tick)
+                .Some(StandState { pressed: .None, premature: s.premature || bad, ..s })
+            }
             .Resize | .OpenDeck => .Some(StandState { strip: slot_unsettle(s.strip), deck: slot_unsettle(s.deck), ..s })
             .ToggleReadAsk => .Some(StandState {
                 read_open: !s.read_open, strip: slot_unsettle(s.strip), deck: slot_unsettle(s.deck), ..s
@@ -222,6 +278,7 @@ priv struct StandSutSnap {
     asks_all: bool
     deck_open: bool
     pressed: Option<Press>
+    keys_at: Option<KeysAt>
     h0: Option<str>
     breakpoint: Breakpoint
 }
@@ -230,6 +287,13 @@ priv fn init_stand_state() -> State {
     let s = State.new()
     let _ = reduce(mut s, .Fleet(standing_fleet(false)))
     s
+}
+
+/// The pin of host 0 in the first history, or in the second.
+priv fn pin_of(h2: bool) -> Pin {
+    let s = State.new()
+    let _ = reduce(mut s, .Fleet(standing_fleet(h2)))
+    Pin.of(s, 0)
 }
 
 priv fn StandSut.fresh() -> StandSut {
@@ -274,19 +338,21 @@ impl verify.Sut<StandState, StandAct> for StandSut {
                 let rows: Vec<AskRow> = if present { [AskRow { key: ask_key(1), y: if y == 1u8 { Y1 } else { Y0 } }] } else { [] }
                 reduce(mut sut.state, .Asks { surface: .Deck, rows, at_ns: now })
             }
-            .Press { deck } => {
-                let surface: AskSurface = if deck { .Deck } else { .Strip }
-                reduce(mut sut.state, .Pressed { surface, ask: ask_key(1), at_ns: now })
-            }
+            .Press { deck } => reduce(mut sut.state, .Pressed { on: spot(deck), at_ns: now })
+            .PressEnded => reduce(mut sut.state, .PressEnded)
+            .KeysOn => reduce(mut sut.state, .KeysOn { on: spot(false), at_ns: now })
+            .KeysOff => reduce(mut sut.state, .KeysOff(spot(false)))
             .AnswerClick { deck, stale_hist } => {
-                let surface: AskSurface = if deck { .Deck } else { .Strip }
-                let act = ask_action(if stale_hist { !h2 } else { h2 })
-                reduce(mut sut.state, .Answer { surface, ask: ask_key(1), action: act, clicked_ns: .Some(now) })
+                let action = ask_action(if stale_hist { !h2 } else { h2 })
+                reduce(mut sut.state, .Answer { on: spot(deck), action, by: .Pointer, now_ns: now })
             }
             .AnswerKey { deck, stale_hist } => {
-                let surface: AskSurface = if deck { .Deck } else { .Strip }
-                let act = ask_action(if stale_hist { !h2 } else { h2 })
-                reduce(mut sut.state, .Answer { surface, ask: ask_key(1), action: act, clicked_ns: .None })
+                let action = ask_action(if stale_hist { !h2 } else { h2 })
+                reduce(mut sut.state, .Answer { on: spot(deck), action, by: .Keyboard { at_ns: now }, now_ns: now })
+            }
+            .AnswerVoice { deck, stale_hist } => {
+                let action = ask_action(if stale_hist { !h2 } else { h2 })
+                reduce(mut sut.state, .Answer { on: spot(deck), action, by: .Accessibility, now_ns: now })
             }
             .Resize => reduce(mut sut.state, .Resized(ui.WindowInfo { w: 1200.0, h: 720.0, scale: 2.0, focused: true }))
             .ToggleReadAsk => {
@@ -302,13 +368,17 @@ impl verify.Sut<StandState, StandAct> for StandSut {
     fn observe(sut: Self) -> StandState {
         let pressed: Option<PressM> = match sut.state.pressed {
             .None => .None
-            .Some(p) => .Some(PressM { deck: p.surface == .Deck, at: (p.at_ns / HALF_STAND).to_u8() })
+            .Some(p) => .Some(PressM {
+                deck: p.on.surface == .Deck, h2: p.pin == pin_of(true), at: (p.at_ns / HALF_STAND).to_u8()
+            })
         }
+        let keys: Option<u8> = if sut.state.keys_at is .Some(k) { .Some((k.at_ns / HALF_STAND).to_u8()) } else { .None }
         StandState {
             tick: sut.tick
             strip: slot_of_real(sut.state, .Strip)
             deck: slot_of_real(sut.state, .Deck)
             pressed
+            keys
             h2: sut.state.histories.get_view(0) == .Some(S_H2)
             read_open: sut.state.ask_read is .Some(_)
             all_open: sut.state.asks_all
@@ -325,7 +395,8 @@ impl verify.Snapshot<StandSutSnap> for StandSut {
             ask_read: sut.state.ask_read
             asks_all: sut.state.asks_all
             deck_open: sut.state.deck_open
-            pressed: sut.state.pressed
+            pressed: sut.state.pressed.clone()
+            keys_at: sut.state.keys_at
             h0: sut.state.histories.get_cloned(0)
             breakpoint: sut.state.breakpoint
         }
@@ -339,6 +410,7 @@ impl verify.Snapshot<StandSutSnap> for StandSut {
         sut.state.asks_all = snap.asks_all
         sut.state.deck_open = snap.deck_open
         sut.state.pressed = snap.pressed
+        sut.state.keys_at = snap.keys_at
         if snap.h0 is .Some(h) { sut.state.histories.insert(0, h) }
         sut.state.breakpoint = snap.breakpoint
         sut.last_effects = []
@@ -349,15 +421,16 @@ impl verify.Snapshot<StandSutSnap> for StandSut {
 // Independent full-u64 shadow oracle for randomized & fuzz testing
 // ===========================================================================
 
-@derive(Copy)
 priv struct ShadowStanding {
     /// Per surface (0 = Strip, 1 = Deck): `(present, settled, y, since_ns)`.
     present: [bool; 2] = [false, false]
     settled: [bool; 2] = [false, false]
     y: [f32; 2] = [0.0, 0.0]
     since_ns: [u64; 2] = [0u64, 0u64]
-    /// Most recent `Pressed` matching real `s.pressed`.
-    pressed: Option<(u64, u64)> = .None
+    /// The press that waits for its release: its surface, its key, whether it was in the second history, and when.
+    pressed: Option<(u64, AnswerKey, bool, u64)> = .None
+    /// The surface and the key the keyboard is on, and since when for the ask that waits there.
+    keys: Option<(u64, AnswerKey, u64)> = .None
     h2: bool = false
     read_open: bool = false
     all_open: bool = false
@@ -382,6 +455,9 @@ priv fn draw_extreme_u64(mut t: std.Tape, base: u64) -> u64 {
     }
 }
 
+/// The operations of a trial, each as many times as it weighs.
+priv const OPS: [u64; 26] = [0, 0, 0, 0, 0, 1, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+
 priv fn run_standing_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool {
     let s = init_stand_state()
     let sh = ShadowStanding {}
@@ -394,9 +470,22 @@ priv fn run_standing_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool
     }
     let steps = t.uint_span(8u64, 48u64)
     for _ in 0..steps {
-        let op = t.pick(11)
-        let si: u64 = t.pick(2)
-        let surface: AskSurface = if si == 0 { .Strip } else { .Deck }
+        // The steps an answer is made of come more often than those that start its wait again.
+        let op = OPS[t.pick(OPS.len())]
+        let si: u64 = if t.pick(4) == 0 { 1 } else { 0 }
+        let key: AnswerKey = if t.pick(4) == 0 { .Deny } else { .AllowOnce }
+        // An answer is mostly given where the button went down, or where the keyboard is.
+        if t.pick(4) != 0 {
+            if (op == 4 || op == 5) && sh.pressed is .Some((psi, pkey, _, _)) {
+                si = psi
+                key = pkey
+            } else if op == 6 && sh.keys is .Some((ksi, kkey, _)) {
+                si = ksi
+                key = kkey
+            }
+        }
+        let on = spot(si == 1, key)
+        let surface = on.surface
         if op == 0 {
             // Advance clock by interesting delta (including 0, STANDING_NS-1, STANDING_NS, saturating MAX).
             let delta = match t.pick(6) {
@@ -410,8 +499,8 @@ priv fn run_standing_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool
             clock = clock.saturating_add(delta)
         } else if op == 1 || op == 2 {
             // DrawAsks (present or absent, y = Y0 or Y1).
-            let present = t.bool()
-            let y: f32 = if t.bool() { Y0 } else { Y1 }
+            let present = t.pick(4) != 0
+            let y: f32 = if t.pick(4) != 0 { Y0 } else { Y1 }
             let draw_ns = if t.pick(8) == 0 { draw_extreme_u64(mut t, clock) } else { clock }
             let rows: Vec<AskRow> = if present { [AskRow { key: ask_key(1), y }] } else { [] }
             let _ = reduce(mut s, .Asks { surface, rows, at_ns: draw_ns })
@@ -422,6 +511,9 @@ priv fn run_standing_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool
             } else {
                 let moved = sh.present[si] && sh.y[si] != y
                 let kept = sh.present[si] && sh.settled[si] && sh.y[si] == y && sh.since_ns[si] != UNSETTLED
+                if !sh.present[si] && sh.keys is .Some((ksi, kkey, k_ns)) && ksi == si {
+                    sh.keys = .Some((ksi, kkey, if draw_ns > k_ns { draw_ns } else { k_ns }))
+                }
                 if !kept {
                     sh.since_ns[si] = draw_ns
                     sh.settled[si] = draw_ns != UNSETTLED
@@ -433,45 +525,73 @@ priv fn run_standing_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool
         } else if op == 3 {
             // Press on surface at `press_ns` (including extreme timestamps).
             let press_ns = if t.pick(6) == 0 { draw_extreme_u64(mut t, clock) } else { clock }
-            let _ = reduce(mut s, .Pressed { surface, ask: ask_key(1), at_ns: press_ns })
-            sh.pressed = .Some((si, press_ns))
+            let _ = reduce(mut s, .Pressed { on, at_ns: press_ns })
+            sh.pressed = .Some((si, key, sh.h2, press_ns))
         } else if op == 4 || op == 5 {
-            // AnswerClick at `up_ns` (including non-monotonic `up_ns < press_ns` and u64 extremes).
-            let up_ns = if t.pick(4) == 0 { draw_extreme_u64(mut t, clock) } else { clock }
+            // A click's release, at any `now_ns`: only its own press is weighed.
+            let now_ns = if t.pick(4) == 0 { draw_extreme_u64(mut t, clock) } else { clock }
             let stale_hist = t.pick(5) == 0
-            let act = ask_action(if stale_hist { !sh.h2 } else { sh.h2 })
-            let had_matching_press = sh.pressed is .Some((psi, _)) && psi == si
-            let press_before_since = match sh.pressed {
-                .Some((psi, p_ns)) => psi == si && sh.present[si] && p_ns < sh.since_ns[si]
-                .None => false
+            let action = ask_action(if stale_hist { !sh.h2 } else { sh.h2 })
+            let row_stood = sh.present[si] && sh.settled[si]
+            let (own_press, press_ns): (bool, u64) = match sh.pressed {
+                .Some((psi, pkey, ph2, p_ns)) => (psi == si && pkey == key && ph2 == sh.h2, p_ns)
+                .None => (false, 0u64)
             }
-            let stale_other_press = sh.pressed is .Some((psi, _)) && psi != si
-            let aimed_ns: u64 = match sh.pressed {
-                .Some((psi, p_ns)) if psi == si => p_ns
-                _ => up_ns
-            }
-            let stood_long_enough = sh.present[si] && sh.settled[si]
-                && aimed_ns >= sh.since_ns[si] && (aimed_ns - sh.since_ns[si]) >= STANDING_NS
+            let press_before_since = own_press && sh.present[si] && press_ns < sh.since_ns[si]
+            let stood_long_enough = own_press && row_stood && press_ns >= sh.since_ns[si] && press_ns - sh.since_ns[si] >= STANDING_NS
+            // What a rule that weighs the release itself would take.
+            let release_stood = !stale_hist && row_stood && now_ns >= sh.since_ns[si] && now_ns - sh.since_ns[si] >= STANDING_NS
             let expect_accept = !stale_hist && stood_long_enough
-            let effects = reduce(mut s, .Answer { surface, ask: ask_key(1), action: act, clicked_ns: .Some(up_ns) })
+            let had_press = sh.pressed is .Some(_)
+            let other_history = sh.pressed is .Some((_, _, ph2, _)) && ph2 != sh.h2
+            let effects = reduce(mut s, .Answer { on, action, by: .Pointer, now_ns })
             let accepted = !effects.is_empty()
             sh.pressed = .None
 
             // Core Antithesis invariant: premature click is NEVER accepted, and oracle matches exactly!
-            let no_premature = !accepted || expect_accept
-            if !rt.always("no_premature_click", no_premature && accepted == expect_accept) { return false }
+            if !rt.always("no_premature_click", accepted == expect_accept) { return false }
             let _ = rt.sometimes("valid_click_accepted", accepted)
             let _ = rt.sometimes("position_jump_blocked", sh.jumped[si] && !stale_hist && !accepted)
-            let _ = rt.sometimes("press_before_jump_blocked", had_matching_press && press_before_since && !stale_hist && !accepted)
-            let _ = rt.sometimes("stale_press_harmless", (stale_other_press || (had_matching_press && press_before_since)) && (!accepted || stood_long_enough))
+            let _ = rt.sometimes("press_before_jump_blocked", press_before_since && !stale_hist && !accepted)
+            let _ = rt.sometimes("release_without_press_blocked", release_stood && !had_press && !accepted)
+            let _ = rt.sometimes("release_on_another_key_blocked", release_stood && had_press && !own_press && !accepted)
+            let _ = rt.sometimes("press_of_another_history_blocked", other_history && !accepted)
         } else if op == 6 {
-            // AnswerKey: keyboard never waits for standing, only requires ask present & history match.
+            // Return at `key_ns`: the keyboard has been on that very key for `STANDING_NS` of the ask.
+            let key_ns = if t.pick(4) == 0 { draw_extreme_u64(mut t, clock) } else { clock }
             let stale_hist = t.pick(4) == 0
-            let act = ask_action(if stale_hist { !sh.h2 } else { sh.h2 })
-            let effects = reduce(mut s, .Answer { surface, ask: ask_key(1), action: act, clicked_ns: .None })
+            let action = ask_action(if stale_hist { !sh.h2 } else { sh.h2 })
+            let expect = match sh.keys {
+                .Some((ksi, kkey, k_ns)) => !stale_hist && ksi == si && kkey == key && sh.present[si] && key_ns >= k_ns && key_ns - k_ns >= STANDING_NS
+                .None => false
+            }
+            let effects = reduce(mut s, .Answer { on, action, by: .Keyboard { at_ns: key_ns }, now_ns: clock })
             sh.pressed = .None
-            let expect = !stale_hist && sh.present[si]
             if !rt.always("no_premature_click", (!effects.is_empty()) == expect) { return false }
+            let _ = rt.sometimes("valid_key_accepted", expect)
+            let _ = rt.sometimes("early_key_blocked", !stale_hist && sh.present[si] && !expect)
+        } else if op == 11 {
+            let keys_ns = if t.pick(6) == 0 { draw_extreme_u64(mut t, clock) } else { clock }
+            let _ = reduce(mut s, .KeysOn { on, at_ns: keys_ns })
+            sh.keys = .Some((si, key, keys_ns))
+        } else if op == 12 {
+            let _ = reduce(mut s, .KeysOff(on))
+            if sh.keys is .Some((ksi, kkey, _)) && ksi == si && kkey == key { sh.keys = .None }
+        } else if op == 13 {
+            let _ = reduce(mut s, .PressEnded)
+            sh.pressed = .None
+        } else if op == 14 {
+            // An accessibility press is weighed at the moment the window takes it.
+            let now_ns = if t.pick(4) == 0 { draw_extreme_u64(mut t, clock) } else { clock }
+            let stale_hist = t.pick(5) == 0
+            let action = ask_action(if stale_hist { !sh.h2 } else { sh.h2 })
+            let expect = !stale_hist && sh.present[si] && sh.settled[si] && now_ns >= sh.since_ns[si] && now_ns - sh.since_ns[si] >= STANDING_NS
+            let effects = reduce(mut s, .Answer { on, action, by: .Accessibility, now_ns })
+            sh.pressed = .None
+            if !rt.always("no_premature_click", (!effects.is_empty()) == expect) { return false }
+            if !rt.always("recorded_as_accessibility", !expect || s.answered_by == .Some(.Accessibility)) { return false }
+            let _ = rt.sometimes("valid_voice_accepted", expect)
+            let _ = rt.sometimes("early_voice_blocked", !stale_hist && sh.present[si] && !expect)
         } else if op == 7 {
             let _ = reduce(mut s, .Resized(ui.WindowInfo { w: 1000.0, h: 640.0, scale: 2.0, focused: true }))
             sh.settled = [false, false]
@@ -509,16 +629,19 @@ priv fn run_standing_trial(mut t: std.Tape, mut rt: verify.ReachTracker) -> bool
 // Tests
 // ===========================================================================
 
-test "Exp 2A: exhaustive model check + exact SUT refinement for 700ms Click-Standing Guard" {
-    let sp = verify.spec<StandSpec, StandState, StandAct>(StandSpec { fault: .None })
+/// The states and edges of a model, its depth, and the states and edges of its refinement.
+@derive(Copy, Eq, Show)
+priv struct Sizes { states: u64, edges: u64, depth: u32, rs: u64, re: u64 }
+
+/// Goes through every state of `spec`, and holds the real `reduce` to each.
+priv fn proved(spec: StandSpec) -> Sizes needs { std.test.Asserts } {
+    let sp = verify.spec<StandSpec, StandState, StandAct>(spec)
     let found = sp.try_explore(.{ name: "standing_guard", deadlock: true })
     found.verdict.assert_proved()
     let (states, edges, depth) = match found.verdict {
         verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => (states, edges, depth)
         _ => (0u64, 0u64, 0u32)
     }
-    assert states >= 500u64 && edges >= 5000u64
-
     let sut = StandSut.fresh()
     let s_ref = sp.try_refine_out(
         found.space,
@@ -526,20 +649,13 @@ test "Exp 2A: exhaustive model check + exact SUT refinement for 700ms Click-Stan
         .{ name: "standing_guard_sut" },
         |st: StandState| -> StandState { st },
         |pre: StandState, a: StandAct, code: StandSut| -> bool {
-            match a {
-                .AnswerClick { deck, stale_hist } => {
-                    let slot = if deck { pre.deck } else { pre.strip }
-                    let at = aimed_tick(pre, deck)
-                    let expect = !stale_hist && slot_takes(slot, at)
-                    (!code.last_effects.is_empty()) == expect
-                }
-                .AnswerKey { deck, stale_hist } => {
-                    let slot = if deck { pre.deck } else { pre.strip }
-                    let expect = !stale_hist && slot_present(slot)
-                    (!code.last_effects.is_empty()) == expect
-                }
-                _ => code.last_effects.is_empty()
+            let expect = match a {
+                .AnswerClick { deck, stale_hist } => !stale_hist && click_takes(if deck { pre.deck } else { pre.strip }, aimed_tick(pre, deck))
+                .AnswerKey { deck, stale_hist } => !stale_hist && key_takes(pre, deck)
+                .AnswerVoice { deck, stale_hist } => !stale_hist && slot_takes(if deck { pre.deck } else { pre.strip }, pre.tick)
+                _ => false
             }
+            (!code.last_effects.is_empty()) == expect
         },
     )
     s_ref.assert_proved()
@@ -547,8 +663,15 @@ test "Exp 2A: exhaustive model check + exact SUT refinement for 700ms Click-Stan
         verify.Proof.Proved { stats: verify.ProofStats.Graph { states: s, edges: e, .. } } => (s, e)
         _ => (0u64, 0u64)
     }
-    assert states == 8752u64 && edges == 150144u64 && depth == 10u32
-    assert rs == 51264u64 && re == 883392u64
+    Sizes { states, edges, depth, rs, re }
+}
+
+test "Exp 2A: exhaustive model check + exact SUT refinement for 700ms Click-Standing Guard, pointer and accessibility" {
+    assert proved(StandSpec { fault: .None }) == Sizes { states: 13552, edges: 258192, depth: 11, rs: 78144, re: 1495168 }
+}
+
+test "Exp 2A: exhaustive model check + exact SUT refinement for 700ms Click-Standing Guard, keyboard" {
+    assert proved(StandSpec { fault: .None, is_keyboard: true }) == Sizes { states: 1248, edges: 15428, depth: 10, rs: 3132, re: 38702 }
 }
 
 test "Exp 2B: Antithesis ReachTracker campaign over full u64 timestamps, non-monotonic clicks, and stale presses" {
@@ -557,7 +680,11 @@ test "Exp 2B: Antithesis ReachTracker campaign over full u64 timestamps, non-mon
     rt.expect(.Sometimes, "valid_click_accepted")
     rt.expect(.Sometimes, "position_jump_blocked")
     rt.expect(.Sometimes, "press_before_jump_blocked")
-    rt.expect(.Sometimes, "stale_press_harmless")
+    rt.expect(.Always, "recorded_as_accessibility")
+    for name in [
+        "release_without_press_blocked", "release_on_another_key_blocked", "press_of_another_history_blocked"
+        "valid_key_accepted", "early_key_blocked", "valid_voice_accepted", "early_voice_blocked"
+    ] { rt.expect(.Sometimes, name) }
 
     for trial in 1u64..=256u64 {
         let t = std.tape.fresh(trial.wrapping_mul(0x9e3779b97f4a7c15u64) ^ 0x517cc1b727220a95u64)
@@ -573,9 +700,15 @@ test "Exp 2C: coverage-guided BIR VM fuzzer for Click-Standing Guard over u64 ex
     assert rt.immediate_failure() is .None
 }
 
-test "Exp 2D: fail-first mutation gates catch premature click mutant and skipped move-reset mutant" {
+test "Exp 2D: fail-first mutation gates catch each planted mutant" {
     let m_delay = verify.spec<StandSpec, StandState, StandAct>(StandSpec { fault: .IgnoreStandingDelay })
         .try_explore(.{ name: "standing_delay_mutant", deadlock: true }).verdict
+    let m_release = verify.spec<StandSpec, StandState, StandAct>(StandSpec { fault: .WeighReleaseByItself })
+        .try_explore(.{ name: "standing_release_mutant", deadlock: true }).verdict
+    let m_key = verify.spec<StandSpec, StandState, StandAct>(StandSpec { fault: .KeyNeverWaits, is_keyboard: true })
+        .try_explore(.{ name: "standing_key_mutant", deadlock: true }).verdict
+    let m_voice = verify.spec<StandSpec, StandState, StandAct>(StandSpec { fault: .VoiceNeverWaits })
+        .try_explore(.{ name: "standing_voice_mutant", deadlock: true }).verdict
 
     // Mutant model that skips resetting `since` on y-jump must fail refinement against real `ravine.state.reduce`!
     let m_move_sp = verify.spec<StandSpec, StandState, StandAct>(StandSpec { fault: .SkipUnsettleOnMove })
@@ -590,6 +723,9 @@ test "Exp 2D: fail-first mutation gates catch premature click mutant and skipped
 
     verify.assert_all_break([
         verify.breaks("ignore_standing_delay", m_delay, op: .Some("standing"), kind: .Some(.Custom("premature_click")))
+        verify.breaks("weigh_release_by_itself", m_release, op: .Some("standing"), kind: .Some(.Custom("premature_click")))
+        verify.breaks("key_never_waits", m_key, op: .Some("standing"), kind: .Some(.Custom("premature_click")))
+        verify.breaks("voice_never_waits", m_voice, op: .Some("standing"), kind: .Some(.Custom("premature_click")))
         verify.breaks("skip_unsettle_on_move", m_move_ref, op: .None, kind: .Some(.ConformDrift))
     ])
 }

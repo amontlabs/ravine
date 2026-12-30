@@ -106,9 +106,35 @@ pub struct AskRow { pub key: AskKey, pub y: f32 }
 @derive(Copy, Eq, Show)
 pub struct Standing { pub surface: AskSurface, pub key: AskKey, pub y: f32, pub since_ns: u64 }
 
-/// The button of the pointer went down on an answer of a row, at `at_ns`.
+/// What a key of an ask's row says.
 @derive(Copy, Eq, Show)
-priv struct Press { surface: AskSurface, key: AskKey, at_ns: u64 }
+pub enum AnswerKey { Deny, AlwaysDeny, AllowAndAdd, AllowOnce, SetAside }
+
+/// Whether no modifier is held: Return and Space press a key only then.
+pub fn is_plain(mods: ui.Mods) -> bool { !(mods.shift || mods.cmd || mods.ctrl || mods.opt) }
+
+/// One key that answers one ask, on the surface it is drawn on.
+@derive(Copy, Eq, Show)
+pub struct AnswerSpot { pub surface: AskSurface, pub ask: AskKey, pub key: AnswerKey }
+
+/// How an answer was given. A click tells no moment: it is weighed by the press that was told before it, and
+/// one whose press was not told has nothing to be weighed by.
+@derive(Copy, Eq, Show)
+pub enum AnswerBy {
+    Pointer
+    /// Return or Space, pressed at `at_ns`.
+    Keyboard { at_ns: u64 }
+    /// VoiceOver, or another program that presses keys through the Mac's Accessibility.
+    Accessibility
+}
+
+/// The button of the pointer went down on `on` at `at_ns`, while the ask's host was in the history `pin`.
+@derive(Eq, Show)
+priv struct Press { on: AnswerSpot, pin: Pin, at_ns: u64 }
+
+/// The keyboard is on `on`, and has been for as long as its ask has waited there or since `at_ns`.
+@derive(Copy, Eq, Show)
+priv struct KeysAt { on: AnswerSpot, at_ns: u64 }
 
 /// A history as a frame showed it: its 32 hex digits, held without owning text. What changes an engine's
 /// state carries the one it was drawn in, and asks nothing once its host is in another.
@@ -271,6 +297,10 @@ pub struct State {
     /// The strip lists more than its first asks.
     pub asks_all: bool = false
     priv pressed: Option<Press> = .None
+    /// The answer the keyboard is on, if it is on one.
+    priv keys_at: Option<KeysAt> = .None
+    /// How the last answer that was taken was given.
+    pub answered_by: Option<AnswerBy> = .None
     /// The hosts that are engines of this Mac, and those that are not reached.
     priv locals: Vec<u32> = []
     priv unreached: Vec<u32> = []
@@ -326,11 +356,17 @@ pub enum Msg {
     Fleet(Vec<HostSeen>)
     /// The rows of the asks that wait were drawn on `surface`, at `at_ns`.
     Asks { surface: AskSurface, rows: Vec<AskRow>, at_ns: u64 }
-    /// The button went down on an answer of the row of `ask`, at `at_ns`.
-    Pressed { surface: AskSurface, ask: AskKey, at_ns: u64 }
-    /// An answer to an ask, from its row on `surface`. A click gives the moment its button came up, and is
-    /// weighed at the moment it went down; the keyboard gives none.
-    Answer { surface: AskSurface, ask: AskKey, action: ravine.presenter.Action, clicked_ns: Option<u64> }
+    /// The button went down on an answer, at `at_ns`.
+    Pressed { on: AnswerSpot, at_ns: u64 }
+    /// The press gave no answer: the button came up off the key it went down on, or the press was called off.
+    PressEnded
+    /// The keyboard came to an answer at `at_ns`.
+    KeysOn { on: AnswerSpot, at_ns: u64 }
+    /// The keyboard left an answer.
+    KeysOff(AnswerSpot)
+    /// An answer to an ask, taken by the window at `now_ns`. An accessibility press tells no moment of its own and
+    /// is weighed at that one.
+    Answer { on: AnswerSpot, action: ravine.presenter.Action, by: AnswerBy, now_ns: u64 }
     /// Opens the row of an ask to read all of what it asks for, or shuts the one open.
     ReadAsk(Option<AskKey>)
     /// Lists every ask in the strip, or its first ones.
@@ -749,13 +785,17 @@ priv fn stood(was: Vec<Standing>, surface: AskSurface, row: AskRow) -> Option<u6
 
 /// Each ask of `surface` keeps its moment while its row is drawn where it was, and starts again at `at_ns`
 /// when it moved or may have. An ask listed twice stands once, where it is listed first. The rows of the
-/// other surfaces stand as they did.
+/// other surfaces stand as they did. The keyboard that is on an answer of an ask that comes starts its wait there.
 priv fn stand(mut s: State, surface: AskSurface, rows: Vec<AskRow>, at_ns: u64) {
     let was = std.mem.take(mut s.asks)
     for standing in was { if standing.surface != surface { s.asks.push(standing) } }
     for row in rows {
         if !(s.asks.any { standing => standing.surface == surface && standing.key == row.key }) {
             s.asks.push(Standing { surface, key: row.key, y: row.y, since_ns: stood(was, surface, row) ?? at_ns })
+            let waited = was.any { standing => standing.surface == surface && standing.key == row.key }
+            if !waited && s.keys_at is .Some(keys) && keys.on.surface == surface && keys.on.ask == row.key {
+                s.keys_at = .Some(KeysAt { on: keys.on, at_ns: std.num.max(keys.at_ns, at_ns) })
+            }
         }
     }
 }
@@ -776,10 +816,19 @@ pub fn State.takes_click(s: State, surface: AskSurface, ask: AskKey, at_ns: u64)
     false
 }
 
-/// The moment a click on an answer of `ask` is weighed at: when its button went down on that row, which
-/// is when the person aimed, and when it came up for a click whose press was not told.
-priv fn aimed(s: State, surface: AskSurface, ask: AskKey, up_ns: u64) -> u64 {
-    if s.pressed is .Some(press) && press.surface == surface && press.key == ask { press.at_ns } else { up_ns }
+/// Whether `on` takes the click that ends `press`: its button went down on that key, in the history its host is
+/// in now, once the row had stood. The moment the button came up says nothing of when the person aimed.
+priv fn takes_press(s: State, on: AnswerSpot, press: Option<Press>) -> bool {
+    let .Some(down) = press else { return false }
+    down.on == on && down.pin == Pin.of(s, on.ask.host) && s.takes_click(on.surface, on.ask, down.at_ns)
+}
+
+/// Whether `on` takes Return or Space at `at_ns`: its ask waits, and the keyboard has been on that key for
+/// `STANDING_NS` of it. The keyboard follows a row that moves, so where the row stands does not count.
+priv fn takes_key(s: State, on: AnswerSpot, at_ns: u64) -> bool {
+    let .Some(keys) = s.keys_at else { return false }
+    keys.on == on && at_ns >= keys.at_ns && at_ns - keys.at_ns >= STANDING_NS
+        && s.asks.any { standing => standing.surface == on.surface && standing.key == on.ask }
 }
 
 priv fn of_host(place: Place, host: u32) -> bool {
@@ -1283,15 +1332,21 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         .Act(action) => if holds(s, action) { return [.Act(action)] }
         .Fleet(hosts) => return follow(mut s, move hosts)
         .Asks { surface, rows, at_ns } => stand(mut s, surface, rows, at_ns)
-        .Pressed { surface, ask, at_ns } => s.pressed = .Some(Press { surface, key: ask, at_ns })
-        .Answer { surface, ask, action, clicked_ns } => {
-            // The keyboard answers the row it is on, wherever that row moved: only a click waits.
-            let taken = match clicked_ns {
-                .Some(up_ns) => s.takes_click(surface, ask, aimed(s, surface, ask, up_ns))
-                .None => s.asks.any { standing => standing.surface == surface && standing.key == ask }
+        .Pressed { on, at_ns } => s.pressed = .Some(Press { on, pin: Pin.of(s, on.ask.host), at_ns })
+        .PressEnded => s.pressed = .None
+        .KeysOn { on, at_ns } => s.keys_at = .Some(KeysAt { on, at_ns })
+        .KeysOff(on) => if s.keys_at is .Some(keys) && keys.on == on { s.keys_at = .None }
+        .Answer { on, action, by, now_ns } => {
+            let press = std.mem.take(mut s.pressed)
+            let taken = match by {
+                .Pointer => takes_press(s, on, press)
+                .Keyboard { at_ns } => takes_key(s, on, at_ns)
+                .Accessibility => s.takes_click(on.surface, on.ask, now_ns)
             }
-            s.pressed = .None
-            if taken && holds(s, action) { return [.Act(action)] }
+            if taken && holds(s, action) {
+                s.answered_by = .Some(by)
+                return [.Act(action)]
+            }
         }
         // A row that opens or shuts, and rows that come or go, move those under them.
         .ReadAsk(ask) => if s.ask_read != ask {
