@@ -542,17 +542,13 @@ pub fn draw_new_computer_panel<Msg: std.Clone>(
     let said_height: f32 = match said {
         .Nothing => 0.0
         .Image => IMAGE_CARD + GAP
-        .RecipeBusy | .NotConnected => 2.0 * NOTE_LINE + GAP
+        .RecipeBusy | .NotConnected => 2.0 * NOTE_LINE + 12.0 + GAP
         .Failure { text, .. } => text_height(mut v, text, small, PANEL_W - 60.0, FAILURE_MOST) + 2.0 * SAID_PAD + GAP
     }
     let room = ravine.parts.card_room(data.window_h, HEAD + GAP + said_height + KEYS + GAP)
     ravine.parts.floating(mut v, "new_computer", "New computer", PANEL_W, look, send(.Close)) { mut v =>
         v.landmark("ravine.panel.newComputer", "New computer")
-        v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0 }) { mut v =>
-            ravine.parts.heading(mut v, "title", "New computer", 2, ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face), p.ink, .End)
-            ravine.parts.close_button_id(mut v, "close", "Close", "ravine.panel.newComputer.close", send(.Close), look)
-            ravine.parts.tip(mut v, "close", "Close (esc)", look)
-        }
+        ravine.parts.modal_head(mut v, "New computer", "", send(.Close), "Close", "ravine.panel.newComputer.close", look)
         v.stack("form", ui.Box {}) { mut v =>
             v.scroll("scroll", ui.Box { max_h: room, gap: GAP }) { mut v =>
                 draw_form(mut v, data, if is_ready { .Some(send(.Submit { pin })) } else { .None }, look, send)
@@ -611,17 +607,24 @@ priv fn draw_said<Msg>(mut v: ui.View<Msg>, said: Said, data: NewComputerData, l
                 ravine.parts.text_line(mut v, "caption", data.image_caption ?? "", ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face), p.ink3, .End)
             }
         }
-        .RecipeBusy | .NotConnected => v.text_box(
-            "note", if said is .RecipeBusy { RECIPE_BUSY } else { NOT_CONNECTED }, .Fill, .Hug, v.style(ui.Style { color: .Some(p.ink2), font: small }),
+        .RecipeBusy | .NotConnected => ravine.parts.notice(
+            mut v, "note", if said is .RecipeBusy { RECIPE_BUSY } else { NOT_CONNECTED },
+            if said is .RecipeBusy { .Quiet } else { .Waiting }, .E2, "", look,
         )
-        .Failure { text, is_recipe } => v.stack("failure", ui.Box {
-            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-        }) { mut v =>
-            v.landmark(if is_recipe { "ravine.panel.newComputer.recipeFailure" } else { "ravine.panel.newComputer.failure" }, "Why it was not set up")
-            v.scroll("scroll", ui.Box { max_h: FAILURE_MOST + 2.0 * SAID_PAD, pad: ui.Insets.all(SAID_PAD) }) { mut v =>
-                ravine.parts.copyable(mut v, "text", text, small, p.ink, look, .Fill, .None)
+        .Failure { text, is_recipe } => {
+            let corner = ravine.theme.RADIUS_BADGE
+            v.stack("failure", ui.Box {
+                style: v.style(ui.Style {
+                    bg: .Some(p.carmine_wash_on_e2), radii: .Some(ui.CornerRadii.new(0.0, corner, corner, 0.0)), clip_children: true
+                })
+            }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, 10_000.0), fill: p.bad })
+                v.landmark(if is_recipe { "ravine.panel.newComputer.recipeFailure" } else { "ravine.panel.newComputer.failure" }, "Why it was not set up")
+                v.scroll("scroll", ui.Box { max_h: FAILURE_MOST + 2.0 * SAID_PAD, pad: ui.Insets { left: 12.0, top: SAID_PAD, right: SAID_PAD, bottom: SAID_PAD } }) { mut v =>
+                    ravine.parts.copyable(mut v, "text", text, small, p.ink, look, .Fill, .None)
+                }
+                ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
             }
-            ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
         }
     }
 }
@@ -640,7 +643,7 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
     if followed > 1 {
         v.col("server_pick", ui.Box { gap: 4.0 }) { mut v =>
             v.landmark("ravine.panel.newComputer.hostPicker", "Server")
-            ravine.parts.small_caps_label(mut v, "label", "Server", look)
+            ravine.parts.section_label(mut v, "label", "Server", look)
             v.col("choices", ui.Box { gap: 4.0 }) { mut v =>
                 let chip_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
                 let max_row_w = PANEL_W - 32.0
@@ -683,11 +686,11 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
         send(.Name(text))
     }
     if !data.recipes.is_empty() || !data.recipes_error.is_empty() || !data.earlier_recipes_notice.is_empty() {
-        v.col("recipes", ui.Box { gap: 6.0 }) { mut v =>
+        v.col("recipes", ui.Box { gap: 4.0 }) { mut v =>
             v.landmark("ravine.panel.newComputer.source", "Starts from")
-            ravine.parts.small_caps_label(mut v, "label", "Starts from", look)
+            ravine.parts.section_label(mut v, "label", "Starts from", look)
             if !data.recipes.is_empty() {
-                v.col("choices_wrap", ui.Box { gap: 6.0 }) { mut v =>
+                v.col("choices_wrap", ui.Box { gap: 4.0 }) { mut v =>
                     let chip_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
                     let max_row_w = PANEL_W - 32.0
                     let total_items = 1 + data.recipes.len()
@@ -751,20 +754,15 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
                 }
             }
             if !data.earlier_recipes_notice.is_empty() {
-                v.text_box("earlier", data.earlier_recipes_notice, .Fill, .Hug, quiet)
+                ravine.parts.notice(mut v, "earlier", data.earlier_recipes_notice, .Quiet, .E2, "", look)
             }
             if !data.recipes_error.is_empty() {
-                v.row("read_err", ui.Box {
-                    pad: ui.Insets.all(8.0)
-                    style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-                }) { mut v =>
-                    ravine.parts.copyable(mut v, "text", data.recipes_error, mono, p.ink, look, .Fill, .None)
-                }
+                ravine.parts.notice(mut v, "read_err", data.recipes_error, .Damaged, .E2, "", look)
             }
         }
     }
     v.col("network", ui.Box { gap: 4.0 }) { mut v =>
-        ravine.parts.small_caps_label(mut v, "label", "Network", look)
+        ravine.parts.section_label(mut v, "label", "Network", look)
         let on_ix: u64 = match data.drafts.mode { .Closed => 0, .Limited => 1, .Open => 2 }
         ravine.parts.optical_segments_with(mut v, "mode", ["Closed", "Limited", "Open"], on_ix, is_open, look) { i =>
             let next: ravine.presenter.NetworkMode = if i == 0 { .Closed } else if i == 1 { .Limited } else { .Open }
@@ -774,9 +772,9 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
     }
     // A computer made from a recipe takes no copy-in, and an engine copies only from its own disk.
     if data.drafts.recipe is .Some(_) { return }
-    v.col("copy_in", ui.Box { gap: 6.0 }) { mut v =>
+    v.col("copy_in", ui.Box { gap: 4.0 }) { mut v =>
         v.landmark("ravine.panel.newComputer.copyIn", ravine.copy.IMPORTS_COPY_IN)
-        ravine.parts.small_caps_label(mut v, "label", ravine.copy.IMPORTS_COPY_IN, look)
+        ravine.parts.section_label(mut v, "label", ravine.copy.IMPORTS_COPY_IN, look)
         if !is_local {
             v.text_box("remote", ravine.copy.IMPORTS_ON_SERVER, .Fill, .Hug, quiet)
         } else if data.drafts.copy_source.is_empty() {
@@ -785,7 +783,6 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
                     mut v, "choose", ravine.copy.IMPORTS_CHOOSE, .Raised, ready,
                     "ravine.panel.newComputer.copyIn.choose", send(.ChooseCopyIn), look,
                 )
-                ravine.parts.tip(mut v, "choose", ravine.copy.IMPORTS_CHOOSE_WHY, look)
                 v.text_box("why", ravine.copy.IMPORTS_CHOOSE_WHY, .Fill, .Hug, quiet)
             }
         } else {
@@ -796,9 +793,11 @@ priv fn draw_form<Msg: std.Clone>(mut v: ui.View<Msg>, data: NewComputerData, mo
                 ravine.parts.optical_button_id(mut v, "remove", ravine.copy.IMPORTS_REMOVE, .Raised, ready, "ravine.panel.newComputer.copyIn.remove", send(.ClearCopyIn), look)
                 ravine.parts.tip(mut v, "remove", ravine.copy.IMPORTS_REMOVE_WHY, look)
             }
-            ravine.parts.field_with(
-                mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.copy_dest, is_open, enter.clone(),
-                look, "ravine.panel.newComputer.copyIn.destField",
+            ravine.parts.section_label(mut v, "dest_label", ravine.copy.IMPORTS_TO, look)
+            ravine.parts.field(
+                mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.copy_dest,
+                ravine.parts.Typed { is_enabled: is_open, is_mono: true },
+                "ravine.panel.newComputer.copyIn.destField", enter.clone(), .None, look,
             ) { move text => send(.CopyDest(text)) }
             if !data.drafts.copy_dest_error.is_empty() {
                 v.text_box("dest_err", data.drafts.copy_dest_error, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face))

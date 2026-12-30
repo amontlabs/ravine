@@ -861,7 +861,7 @@ priv fn build_extensions_cache(mut app: App) {
 
     let target_name = if target is .Some((th, tc)) { app.s.computer_name(th, tc).to_owned() } else { "" }
     let target_full = if target is .Some((th, tc)) { app.s.full_name(th, tc).to_owned() } else { "" }
-    cache.target_changes_heading = if !target_full.is_empty() { "Changes on $target_full" } else { ravine.copy.EXTENSIONS_CHANGES.clone() }
+    cache.target_changes_heading = if !target_full.is_empty() { "Changes on $target_full" } else { "Changes" }
     cache.target_services_heading = if !target_full.is_empty() { "Services on $target_full" } else { ravine.copy.EXTENSIONS_SERVICES.clone() }
     let remote = remote_host_of(app.fleet, target_host)
     if kept_matches_host && app.ext_inspect_kept.value is .Some(insp) {
@@ -1511,7 +1511,7 @@ pub fn jump_items_from(
 
     // 1. GO TO
     if s.place is .Workspace { host, computer } {
-        offered.push(Candidate { item: ravine.panels.JumpItem { title: "Overview", detail: "", section: .GoTo, go: .Place(.Overview) } })
+        offered.push(Candidate { item: ravine.panels.JumpItem { title: "Overview", detail: "", shortcut: "⌘1", section: .GoTo, go: .Place(.Overview) } })
         let lenses: [(ravine.presenter.Lens, str, str); 4] = [
             (.Record, "Record", ravine.copy.SHORTCUTS_RECORD_LENS),
             (.Diff, "Diff", ravine.copy.SHORTCUTS_DIFF_LENS),
@@ -1554,7 +1554,7 @@ pub fn jump_items_from(
             }
         })
     } else {
-        offered.push(Candidate { item: ravine.panels.JumpItem { title: "Overview", detail: "Every computer", section: .GoTo, go: .Place(.Overview) } })
+        offered.push(Candidate { item: ravine.panels.JumpItem { title: "Overview", detail: "Every computer", shortcut: "⌘1", section: .GoTo, go: .Place(.Overview) } })
     }
     offered.push(Candidate {
         item: ravine.panels.JumpItem {

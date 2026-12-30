@@ -307,11 +307,12 @@ priv fn can_import(data: PanelsData) -> bool {
 /// nothing keeps what was typed in it. Call it after `Event.msgs` and `Event.asks`, which read the drafts as they were
 /// drawn, with whether the first gave any message and with what the second gave, then `settle`.
 pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool, move asks: Option<ravine.state.Confirm>) {
+    let import_busy = d.import_pending_id is .Some(_)
     match e {
-        .Dest(text) => { d.dest = text.clone(); d.dest_edited = !d.dest.is_empty(); d.import_problem = "" }
-        .Tick(.IncludeIgnored) => { d.include_ignored = !d.include_ignored; d.import_problem = "" }
-        .Tick(.IncludeEnv) => { d.include_env = !d.include_env; d.import_problem = "" }
-        .Tick(.HttpsRemotes) => { d.https_remotes = !d.https_remotes; d.import_problem = "" }
+        .Dest(text) => if !import_busy { d.dest = text.clone(); d.dest_edited = !d.dest.is_empty(); d.import_problem = "" }
+        .Tick(.IncludeIgnored) => if !import_busy { d.include_ignored = !d.include_ignored; d.import_problem = "" }
+        .Tick(.IncludeEnv) => if !import_busy { d.include_env = !d.include_env; d.import_problem = "" }
+        .Tick(.HttpsRemotes) => if !import_busy { d.https_remotes = !d.https_remotes; d.import_problem = "" }
         .Cursor(at) | .HoverCursor(at) => {
             d.cursor = at
             d.cursor_moved = true
@@ -328,9 +329,9 @@ pub fn Drafts.apply(mut d: Drafts, e: Event, sent: bool, move asks: Option<ravin
         .Go(_) | .GoPointer { .. } => if asks is .Some(_) { d.confirming = move asks } else { d.restart_jump() }
         .Confirmed => if sent { d.restart_jump() } else { d.confirming = .None }
         .Unasked => d.confirming = .None
-        .ClearSource => { forget_source(mut d); d.import_problem = "" }
+        .ClearSource => if !import_busy { forget_source(mut d); d.import_problem = "" }
         .Import { .. } => { d.import_problem = "" }
-        .ChooseSource => { d.import_problem = "" }
+        .ChooseSource => if !import_busy { d.import_problem = "" }
         .State(_) | .Bar(_) | .RowPressed { .. } | .OpenComputer { .. } => {}
     }
 }
@@ -420,7 +421,20 @@ priv const JUMP_INNER: f32 = JUMP_WIDTH - 32.0
 priv const ROW: f32 = 32.0
 priv const LIST: f32 = 320.0
 priv const JUMP_SECTION_H: f32 = 24.0
+priv const JUMP_SEARCH_H: f32 = 44.0
+/// Height inside Jump to's card above the scrolling list: search row + gap + 1pt rule + gap.
+priv const JUMP_AROUND: f32 = JUMP_SEARCH_H + 12.0 + 1.0 + 12.0
 priv const JUMP_LIST_MAX: f32 = 460.0
+priv const IMPORT_LABEL_W: f32 = 48.0
+
+/// Maximum list viewport height for Jump to in a window `window_h` high, anchored at `.Top`.
+pub fn jump_list_cap(window_h: f32) -> f32 {
+    if window_h > 0.0 {
+        std.num.min<f32>(JUMP_LIST_MAX, ravine.parts.card_room_at(window_h, JUMP_AROUND, .Top))
+    } else {
+        JUMP_LIST_MAX
+    }
+}
 
 /// Jump to, the switcher or Import, when the window's state says it is open. Escape and a click beside the card close it.
 pub fn draw_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: PanelsData, look: ravine.parts.Look, send: |move Event| -> Msg) {
@@ -428,7 +442,7 @@ pub fn draw_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
         .Some(.JumpTo) => {
             // Escape takes back what is asked before it closes the panel.
             let back: Event = if data.drafts.confirming is .Some(_) { .Unasked } else { .State(.Escape) }
-            ravine.parts.floating(mut v, "jump", "Jump to", JUMP_WIDTH, look, send(move back)) { mut v => draw_jump(mut v, s, data, look, send) }
+            ravine.parts.floating_anchored(mut v, "jump", "Jump to", JUMP_WIDTH, .Top, look, send(move back)) { mut v => draw_jump(mut v, s, data, look, send) }
         }
         .Some(.Switcher) => ravine.parts.floating(mut v, "switcher", "Computers", WIDTH, look, send(.State(.Escape))) { mut v => draw_switcher(mut v, s, data, look, send) }
         .Some(.Import) => ravine.parts.floating(mut v, "import", "Import files", WIDTH, look, send(.State(.Escape))) { mut v => draw_import(mut v, s, data, look, send) }
@@ -436,42 +450,28 @@ pub fn draw_overlay<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
     }
 }
 
-priv fn title<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts.Look) {
-    v.text("title", text, ravine.parts.ink(mut v, look.palette.ink, ravine.theme.FONT_SIZE_TITLE, look.label_face))
-}
-
-/// The title of a card, how many it lists when it lists any, and the button that closes it, which Return presses too
-/// while the keyboard is on it.
-priv fn modal_head<Msg: std.Clone>(mut v: ui.View<Msg>, text: str, count: Option<u64>, move close: Msg, look: ravine.parts.Look) {
-    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        if count is .Some(n) {
-            title(mut v, text, look)
-            v.text("count", "$n", ravine.parts.ink(mut v, look.palette.ink3, ravine.theme.FONT_SIZE_MICRO, look.mono_face))
-            v.spacer("room", .Fill, .Fixed(0.0))
-        } else {
-            ravine.parts.text_line(mut v, "title", text, ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face), look.palette.ink, .End)
-        }
-        ravine.parts.close_button_first(mut v, "close", "Close", "", move close, look)
-        ravine.parts.tip(mut v, "close", "Close (esc)", look)
-    }
-}
-
 /// The styles of the rows of a list that are pressed whole, made once for all of them: the one picked stands
-/// on a lighter surface. The words of a row are drawn over it, and VoiceOver reads its name.
+/// on `e4` with a crisp `line2_on_e4` hairline (constant 1pt border for 0pt shift). The words of a row are drawn
+/// over it, and VoiceOver reads its name.
 @derive(Copy)
 priv struct Items { plain: ui.StyleId, picked: ui.StyleId, disabled: ui.StyleId }
 
 priv fn items_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Items {
     let p = look.palette
     let plain = ui.Style {
-        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e2), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
-        font: ravine.parts.unseen_font()
+        border_w: 1.0, border: .Some(ui.Color.clear())
+        ..ravine.parts.row_style(false, look)
+    }
+    let picked = ui.Style {
+        border_w: 1.0, border: .Some(p.line2_on_e4)
+        ..ravine.parts.row_style(true, look)
     }
     let disabled = ui.Style {
-        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e2)
+        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(ui.Color.clear())
+        border_w: 1.0, border: .Some(ui.Color.clear())
         font: ravine.parts.unseen_font()
     }
-    Items { plain: v.style(plain), picked: v.style(ui.Style { bg: .Some(p.e4), ..plain }), disabled: v.style(disabled) }
+    Items { plain: v.style(plain), picked: v.style(picked), disabled: v.style(disabled) }
 }
 
 /// A row of a list: `label` names it, `detail` describes its state to VoiceOver, and a press anywhere on it
@@ -579,13 +579,15 @@ priv fn jump_prev(items: [JumpItem], cur: u64) -> u64 {
     cur
 }
 
-/// Layout metrics for Jump to's list: snapped viewport height `list_h`, total content height `total_h`,
-/// total direct children (section headings + rows) `children`, and how many rows fall below `JUMP_LIST_MAX`.
-priv fn jump_metrics(items: [JumpItem]) -> (f32, f32, u64, u64) {
-    if items.is_empty() { return (0.0, 0.0, 0, 0) }
+/// Layout metrics for Jump to's list: viewport height `list_h` capped by `jump_list_cap(window_h)`
+/// (clipping naturally on a partial row when overflowing so scrollability is visually obvious), total
+/// content height `total_h`, total direct children (section headings + rows) `children`, and whether
+/// the list overflows.
+priv fn jump_metrics(items: [JumpItem], window_h: f32) -> (f32, f32, u64, bool) {
+    if items.is_empty() { return (0.0, 0.0, 0, false) }
+    let cap = jump_list_cap(window_h)
     let total: f32 = 0.0
     let last_fit: f32 = 0.0
-    let visible: u64 = 0
     let children: u64 = 0
     let fits_all = true
     for i in 0..items.len() {
@@ -595,23 +597,23 @@ priv fn jump_metrics(items: [JumpItem]) -> (f32, f32, u64, u64) {
         }
         total += ROW
         children += 1
-        if fits_all && total <= JUMP_LIST_MAX {
+        if fits_all && total <= cap {
             last_fit = total
-            visible += 1
         } else {
             fits_all = false
         }
     }
-    let list_h = if fits_all { total } else if last_fit > 0.0 { last_fit } else { JUMP_LIST_MAX }
-    let hidden = if fits_all { 0 } else { items.len() - visible }
-    (list_h, total, children, hidden)
+    if fits_all { return (total, total, children, false) }
+    // If `cap` lands within a tiny sliver of a whole row boundary, trim half a row so the partial row reads clearly.
+    let list_h = if last_fit > ROW && cap - last_fit < 8.0 { last_fit - ROW * 0.5 } else { cap }
+    (list_h, total, children, true)
 }
 
 /// Scrolls `d.jump_scroll` so `items[at]` (including its section heading when stepping up to the first
 /// item of a section) stays inside the visible `[jump_scroll, jump_scroll + list_h]` window.
-pub fn Drafts.scroll_jump_to(mut d: Drafts, items: [JumpItem], at: u64) {
-    let (list_h, total_h, _, hidden) = jump_metrics(items)
-    if hidden == 0 || at >= items.len() {
+pub fn Drafts.scroll_jump_to(mut d: Drafts, items: [JumpItem], at: u64, window_h: f32 = 0.0) {
+    let (list_h, total_h, _, overflows) = jump_metrics(items, window_h)
+    if !overflows || at >= items.len() {
         d.jump_scroll = 0.0
         return
     }
@@ -642,7 +644,11 @@ pub fn Drafts.scroll_jump_to(mut d: Drafts, items: [JumpItem], at: u64) {
 }
 
 priv fn jump_badge_width<Msg>(mut v: ui.View<Msg>, text: str, look: ravine.parts.Look) -> f32 {
-    std.f32.ceil(v.measure_text(text, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face))) + 12.0
+    std.f32.ceil(v.measure_text(text, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face))) + 14.0
+}
+
+priv fn jump_keycap_width<Msg>(mut v: ui.View<Msg>, label: str, font: ui.Font) -> f32 {
+    std.num.max<f32>(18.0, std.f32.ceil(v.measure_text(label, font)) + 12.0)
 }
 
 /// The palette: what is typed lists what matches across Go to, Computers, Checkpoints and Actions (plus
@@ -651,21 +657,34 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
     v.identify("ravine.panel.jumpTo")
     let p = look.palette
     let cursor = jump_cursor(data.jump, s.search, data.drafts)
+    let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
+    // Borderless full-bleed Spotlight field on `e2`: vertical padding keeps inner height (26pt) under
+    // 15pt * 2.2 so Blood centers the single line vertically while preserving a full 44pt target.
     let search_style = v.style(ui.Style {
-        // Text stands in the middle of a field only while its room is one line high: one much higher starts it at the top.
-        pad: ui.Insets.xy(10.0, 3.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), border_w: 1.0
-        border: .Some(p.line_on_e0)
+        pad: ui.Insets.xy(2.0, 9.0), radius: 0.0, bg: .Some(p.e2), border_w: 0.0
         color: .Some(if s.search.is_empty() { p.ink3 } else { p.ink }), caret_ink: .Some(p.ink)
-        font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
+        font: ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.text_face)
     })
-    v.row("search", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.field("field", "Computer, checkpoint or #12 #15", s.search, ui.FieldSpec { w: .Fill, h: .Fixed(30.0), style: search_style }) { move text =>
+    v.row("search", ui.Box { h: .Fixed(JUMP_SEARCH_H), gap: 8.0, align: .Center }) { mut v =>
+        v.field("field", "Computer, checkpoint, or #from #to", s.search, ui.FieldSpec { w: .Fill, h: .Fill, style: search_style }) { move text =>
             send(.State(.Search(move text)))
         }
         v.identify("ravine.panel.jumpTo.field")
-        // It does what the key it names does: takes back what is asked, and only then closes the panel.
+        // Quiet clickable micro mono Esc keycap: takes back what is asked, and only then closes the panel.
         let back: Event = if data.drafts.confirming is .Some(_) { .Unasked } else { .State(.Escape) }
-        ravine.parts.optical_key_first(mut v, "esc", "esc", "Close Jump to", send(move back), look)
+        let esc_w = jump_keycap_width(mut v, "Esc", key_font)
+        v.stack("esc", ui.Box { w: .Fixed(esc_w), h: .Fixed(18.0) }) { mut v =>
+            v.button_box("action", "Close Jump to", .Fill, .Fill, v.style(ui.Style {
+                bg: .Some(p.e3), hover_bg: .Some(p.e4), pressed_bg: .Some(p.e2)
+                border_w: 1.0, border: .Some(p.line2_on_e3)
+                pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_BADGE, font: ravine.parts.unseen_font()
+            }), send(back.clone()))
+            v.on_key(.Enter, ui.Mods {}, send(move back))
+            v.row("shown", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.decorative()
+                v.text("text", "Esc", ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_MICRO, look.mono_face))
+            }
+        }
     }
     ravine.parts.rule(mut v, "sep", p.line_on_e2)
     if data.drafts.confirming is .Some(asked) {
@@ -680,7 +699,7 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
         v.text("none", "Nothing matches.", quiet)
         return
     }
-    let (list_h, total_h, children, hidden) = jump_metrics(data.jump)
+    let (list_h, total_h, children, overflows) = jump_metrics(data.jump, look.window_h)
     let max_scroll = ui.nonneg_f32(total_h - list_h)
     let scroll_y = std.num.clamp<f32>(data.drafts.jump_scroll, 0.0, max_scroll)
     let list_at = ui.ListAt { first: 0, end: children, anchor: 0, top: 0.0 - scroll_y, sticky: .None, count: children }
@@ -689,17 +708,15 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
         v.list("items", ui.Box { h: .Fill }, list_at) { mut v =>
             let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
             let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
-            let key_font = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
             let name_ink = v.style(ui.Style { color: .Some(p.ink), font: name_font })
             let muted_ink = v.style(ui.Style { color: .Some(p.ink2), font: name_font })
             let detail_ink = v.style(ui.Style { color: .Some(p.ink2), font: mono_font })
-            let key_ink = v.style(ui.Style { color: .Some(p.ink2), font: key_font })
             let damaged_w = jump_badge_width(mut v, "damaged", look)
             let waiting_w = jump_badge_width(mut v, "waiting", look)
             let items = items_of(mut v, look)
             let jump_plain = v.style(ui.Style {
-                pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e2), pressed_bg: .Some(p.e4)
-                font: ravine.parts.unseen_font()
+                hover_bg: .None, border_w: 1.0, border: .Some(ui.Color.clear())
+                ..ravine.parts.row_style(false, look)
             })
             let row_inner = JUMP_INNER - 20.0
             for i in 0..data.jump.len() {
@@ -717,7 +734,7 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
                 let has_damaged = it.computer is .Some(comp) && comp.is_damaged
                 let has_waiting = it.computer is .Some(comp) && comp.is_waiting
                 let dmg_w: f32 = (if has_damaged { damaged_w + 10.0 } else { 0.0f32 }) + (if has_waiting { waiting_w + 10.0 } else { 0.0f32 })
-                let key_w: f32 = if !it.shortcut.is_empty() { std.f32.ceil(v.measure_text(it.shortcut, key_font)) + 12.0 } else { 0.0 }
+                let key_w: f32 = if !it.shortcut.is_empty() { jump_keycap_width(mut v, it.shortcut, key_font) + 10.0 } else { 0.0 }
                 let raw_detail: f32 = if !it.detail.is_empty() { std.f32.ceil(v.measure_text(it.detail, mono_font)) + 2.0 } else { 0.0 }
                 let detail_w = std.num.min<f32>(raw_detail, 220.0)
                 let detail_slot: f32 = if detail_w > 0.0 { detail_w + 10.0 } else { 0.0 }
@@ -752,10 +769,10 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
                         }
                         ravine.parts.cut_text(mut v, "title", it.title, title_w, if it.is_disabled { muted_ink } else { name_ink })
                         v.spacer("room", .Fill, .Fixed(0.0))
-                        if has_waiting { ravine.parts.optical_badge(mut v, "waiting", "waiting", .Waiting, look) }
-                        if has_damaged { ravine.parts.optical_badge(mut v, "damaged", "damaged", .Damaged, look) }
+                        if has_waiting { ravine.parts.badge_on(mut v, "waiting", "waiting", .Waiting, .E2, look) }
+                        if has_damaged { ravine.parts.badge_on(mut v, "damaged", "damaged", .Damaged, .E2, look) }
                         if !it.detail.is_empty() { ravine.parts.cut_text(mut v, "detail", it.detail, detail_w, detail_ink) }
-                        if !it.shortcut.is_empty() { v.text("shortcut", it.shortcut, key_ink) }
+                        if !it.shortcut.is_empty() { ravine.parts.keycap(mut v, "shortcut", it.shortcut, look) }
                     }
                 }
             }
@@ -764,16 +781,8 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
             .Wheel { dy, .. } => .Send(send(.JumpScroll { dy, most: max_scroll, at_ns: now_ns }))
             _ => .Pass
         } }
-        if hidden > 0 {
+        if overflows {
             ravine.parts.scroller(mut v, "bar", data.drafts.jump_bar, scroll_y, list_h, total_h, now_ns, look) { did => send(.JumpBar(did)) }
-        }
-    }
-    if hidden > 0 {
-        ravine.parts.rule(mut v, "more_sep", p.line_on_e2)
-        let micro = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.text_face)
-        v.row("overflow", ui.Box { gap: 4.0, justify: .Center, align: .Center }) { mut v =>
-            v.text("count", "$hidden", micro)
-            v.text("label", "more — scroll or type to filter", micro)
         }
     }
 }
@@ -795,6 +804,35 @@ priv fn draw_question<Msg: std.Clone>(mut v: ui.View<Msg>, asked: ravine.state.C
 
 /// The part of the switcher that scrolls, in the window whose id is `window`.
 pub fn switcher_list(window: ui.Id) -> ui.Id { window.child("switcher").child("middle").child("card").child("list").child("scroll") }
+
+/// The first focusable control in the switcher (its first computer row in flagged-first order, or New computer).
+pub fn switcher_initial_focus(window: ui.Id, fleet: ravine.presenter.Fleet) -> ui.Id {
+    let card = window.child("switcher").child("middle").child("card")
+    for flagged in [true, false] {
+        for host in fleet.hosts {
+            if !host.is_followed { continue }
+            for c in host.computers {
+                if is_flagged(c) != flagged { continue }
+                let at = (host.index.to_u64() << 32) | c.id
+                return card.child("list").child("scroll").child("computer").index(at).child("pick")
+            }
+        }
+    }
+    card.child("new").child("pick")
+}
+
+/// The first interactive control in Import (destination field once a source is chosen and not busy,
+/// Close while busy, else Choose…).
+pub fn import_initial_focus(window: ui.Id, d: Drafts) -> ui.Id {
+    let card = window.child("import").child("middle").child("card")
+    if d.import_pending_id is .Some(_) {
+        card.child("head").child("close").child("action")
+    } else if !d.source.is_empty() {
+        card.child("to").child("dest").child("field")
+    } else {
+        card.child("from").child("choose").child("action")
+    }
+}
 
 /// How tall each row of the switcher is.
 pub const SWITCHER_ROW: f32 = ROW
@@ -877,7 +915,7 @@ priv fn draw_switcher<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State
     let p = look.palette
     let shown: Option<SwitcherCursor> = if s.place is .Workspace { host, computer } { .Some(.Computer { host, computer }) } else { .None }
     let rows = reach(data.fleet, if data.drafts.switcher_cursor is .Some(at) { .Some(at) } else { shown })
-    modal_head(mut v, "Computers", .Some(rows.computers), send(.State(.Escape)), look)
+    ravine.parts.modal_head(mut v, "Computers", "${rows.computers}", send(.State(.Escape)), "Close", "", look)
     v.key(.Down, ui.Mods {}, send(.SwitcherCursor(rows.down)))
     v.key(.Up, ui.Mods {}, send(.SwitcherCursor(rows.up)))
     match rows.at {
@@ -918,7 +956,7 @@ priv fn draw_switcher<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State
             v.system_symbol("plus", "plus", 18.0, 10.0, SYMBOL_MEDIUM, .Color(p.ink2))
             v.text("name", "New computer…", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.text_face))
             v.spacer("room", .Fill, .Fixed(0.0))
-            v.text("keys", "⌘N", ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.mono_face))
+            ravine.parts.keycap(mut v, "keys", "⌘N", look)
         }
     }
 }
@@ -962,7 +1000,7 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, drafts: Drafts, host: rav
         let marks: f32 = 0.0
         if waiting > 0 { marks += jump_badge_width(mut v, "$waiting", look) + 8.0 }
         if has_gap { marks += jump_badge_width(mut v, "gap", look) + 8.0 }
-        if is_damaged { marks += jump_badge_width(mut v, "!", look) + 8.0 }
+        if is_damaged { marks += jump_badge_width(mut v, "damaged", look) + 8.0 }
         let small = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
         let server: view str = if host.name is .Some(name) { name } else { "" }
         let server_w: f32 = if server.is_empty() { 0.0 } else { std.num.min<f32>(std.f32.ceil(v.measure_text(server, small)) + 2.0, PEER_SERVER) }
@@ -981,12 +1019,10 @@ priv fn draw_peer<Msg: std.Clone>(mut v: ui.View<Msg>, drafts: Drafts, host: rav
             }
         }
         v.spacer("room", .Fill, .Fixed(0.0))
-        if waiting > 0 { ravine.parts.optical_badge(mut v, "waiting", "$waiting", .Waiting, look) }
-        if has_gap { ravine.parts.optical_badge(mut v, "gap", "gap", .Waiting, look) }
-        if is_damaged { ravine.parts.optical_badge(mut v, "damaged", "!", .Damaged, look) }
+        if waiting > 0 { ravine.parts.badge_on(mut v, "waiting", "$waiting", .Waiting, .E2, look) }
+        if has_gap { ravine.parts.badge_on(mut v, "gap", "gap", .Waiting, .E2, look) }
+        if is_damaged { ravine.parts.badge_on(mut v, "damaged", "damaged", .Damaged, .E2, look) }
     }
-    let row = v.scope_id().child("computer").index(at)
-    if v.hover_within(row) { ravine.parts.tip_of(mut v, row, full, look) }
 }
 
 /// A computer that is not there yet: its outline is dashed until the engine has made it. A fork names what it is made from.
@@ -1031,9 +1067,9 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
     let is_ready = !is_busy && source_is_set && problem.is_empty() && can_import(data)
     let submit = Event.Import { pin: ravine.state.Pin.of(s, data.host) }
     let title: view str = if d.import_title.is_empty() { ravine.copy.IMPORTS_TITLE } else { d.import_title }
-    modal_head(mut v, title, .None, send(.State(.Escape)), look)
+    ravine.parts.modal_head(mut v, title, "", send(.State(.Escape)), "Close", "", look)
     v.row("from", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-        v.text("caption", ravine.copy.IMPORTS_FROM, quiet)
+        v.text_box("caption", ravine.copy.IMPORTS_FROM, .Fixed(IMPORT_LABEL_W), .Hug, quiet)
         let source: view str = if source_is_set { data.drafts.source } else { ravine.copy.IMPORTS_CHOOSE_WHY }
         let (ink, face) = if source_is_set { (p.ink, look.mono_face) } else { (p.ink3, look.text_face) }
         v.stack("source", ui.Box {}) { mut v =>
@@ -1041,38 +1077,71 @@ priv fn draw_import<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, 
             if source_is_set { ravine.parts.tip_area(mut v, "over", source, look) }
         }
         if source_is_set {
-            ravine.parts.close_button_id(mut v, "remove", ravine.copy.IMPORTS_REMOVE, "ravine.panel.import.remove", send(.ClearSource), look)
-            ravine.parts.tip(mut v, "remove", ravine.copy.IMPORTS_REMOVE_WHY, look)
+            if !is_busy {
+                ravine.parts.flat_button_id(mut v, "remove", "Clear", .Off, "ravine.panel.import.remove", send(.ClearSource), look)
+            } else {
+                let clear_w = ravine.parts.button_width(mut v, "Clear", look)
+                v.stack("remove", ui.Box { w: .Fixed(clear_w), h: .Fixed(26.0) }) { mut v =>
+                    v.button_box("action", "Clear", .Fill, .Fill, v.style(ui.Style {
+                        bg: .Some(ui.Color.clear()), color: .Some(p.ink3), radius: ravine.theme.RADIUS_CONTROL
+                        font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+                    }), send(.ClearSource))
+                    v.describe(ui.DISABLED, "")
+                    v.identify("ravine.panel.import.remove")
+                    ravine.parts.hover_over(mut v)
+                }
+            }
+            ravine.parts.tip(mut v, "remove", ravine.copy.IMPORTS_CLEAR_WHY, look)
         }
         let choose = if source_is_set { ravine.copy.IMPORTS_CHANGE } else { ravine.copy.IMPORTS_CHOOSE }
-        ravine.parts.optical_button_id(mut v, "choose", choose, .Raised, .Ready, "ravine.panel.import.choose", send(.ChooseSource), look)
+        ravine.parts.optical_button_id(mut v, "choose", choose, .Raised, key_state(!is_busy), "ravine.panel.import.choose", send(.ChooseSource), look)
         ravine.parts.tip(mut v, "choose", ravine.copy.IMPORTS_CHOOSE_WHY, look)
     }
+    let dest_enabled = source_is_set && !is_busy
     let enter: Option<Msg> = if is_ready { .Some(send(submit.clone())) } else { .None }
-    v.row("to", ui.Box { gap: 6.0, align: .End }) { mut v =>
-        v.text_box("home", ravine.copy.IMPORTS_HOME, .Hug, .Fixed(ravine.parts.FIELD_HEIGHT), v.style(ui.Style {
-            color: .Some(p.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face), pad: ui.Insets.xy(0.0, 5.0)
-        }))
-        v.decorative()
-        ravine.parts.field_with(mut v, "dest", ravine.copy.IMPORTS_TO, data.drafts.dest, source_is_set, move enter, look, "ravine.panel.import.destField") { move text => send(.Dest(text)) }
+    v.row("to", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text_box("caption", ravine.copy.IMPORTS_TO, .Fixed(IMPORT_LABEL_W), .Hug, quiet)
+        v.row("dest", ui.Box {
+            h: .Fixed(ravine.parts.FIELD_HEIGHT), align: .Center
+            pad: ui.Insets { left: 8.0 }
+            style: v.style(ui.Style {
+                bg: .Some(p.e0), border_w: 1.0, border: .Some(p.line_on_e0), radius: ravine.theme.RADIUS_CONTROL
+            })
+        }) { mut v =>
+            v.text("home", ravine.copy.IMPORTS_HOME, ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_BODY, look.mono_face))
+            v.decorative()
+            let inner_style = v.style(ui.Style {
+                bg: .Some(ui.Color.clear()), pad: ui.Insets { left: 0.0, right: 8.0, top: 0.0, bottom: 0.0 }
+                radius: ravine.theme.RADIUS_CONTROL
+                font: ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.mono_face)
+                color: .Some(if data.drafts.dest.is_empty() || !dest_enabled { p.ink3 } else { p.ink })
+                caret_ink: .Some(p.ink)
+            })
+            v.field("field", ravine.copy.IMPORTS_TO, data.drafts.dest, ui.FieldSpec { w: .Fill, h: .Fill, style: inner_style }) { move text => send(.Dest(text)) }
+            if !dest_enabled { v.describe(ui.DISABLED, "") }
+            v.identify("ravine.panel.import.destField")
+            if move enter is .Some(msg) { if dest_enabled { v.on_key(.Enter, ui.Mods {}, move msg) } }
+        }
     }
     if !problem.is_empty() { v.text_box("problem", problem, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face)) }
     if !data.drafts.import_problem.is_empty() {
-        let err_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
-        v.col("import_err", ui.Box {
-            pad: ui.Insets.all(8.0)
-            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-        }) { mut v =>
-            v.text_box("text", data.drafts.import_problem, .Fill, .Hug, err_ink)
-        }
+        ravine.parts.notice(mut v, "import_err", data.drafts.import_problem, .Damaged, .E2, "", look)
     }
     if source_is_set {
-        ravine.parts.optical_toggle_id(mut v, "ignored", ravine.copy.IMPORTS_IGNORED, "", INNER, ravine.parts.Setting { done: ignored, sent: ignored }, "ravine.panel.import.includeIgnored", send(.Tick(.IncludeIgnored)), look)
-        ravine.parts.tip(mut v, "ignored", ravine.copy.IMPORTS_IGNORED_WHY, look)
-        ravine.parts.optical_toggle_id(mut v, "env", ravine.copy.IMPORTS_ENV, "", INNER, ravine.parts.Setting { done: env, sent: env }, "ravine.panel.import.includeEnv", send(.Tick(.IncludeEnv)), look)
-        ravine.parts.tip(mut v, "env", ravine.copy.IMPORTS_ENV_WHY, look)
-        ravine.parts.optical_toggle_id(mut v, "https", ravine.copy.IMPORTS_HTTPS, "", INNER, ravine.parts.Setting { done: https, sent: https }, "ravine.panel.import.httpsRemotes", send(.Tick(.HttpsRemotes)), look)
-        ravine.parts.tip(mut v, "https", ravine.copy.IMPORTS_HTTPS_WHY, look)
+        v.col("opts", ui.Box { gap: 0.0 }) { mut v =>
+            v.row("ignored", ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center }) { mut v =>
+                ravine.parts.optical_check_with(mut v, "check", ravine.copy.IMPORTS_IGNORED, ravine.parts.Ticked { is_on: ignored, is_enabled: !is_busy }, "ravine.panel.import.includeIgnored", send(.Tick(.IncludeIgnored)), look)
+                ravine.parts.tip(mut v, "check", ravine.copy.IMPORTS_IGNORED_WHY, look)
+            }
+            v.row("env", ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center }) { mut v =>
+                ravine.parts.optical_check_with(mut v, "check", ravine.copy.IMPORTS_ENV, ravine.parts.Ticked { is_on: env, is_enabled: !is_busy }, "ravine.panel.import.includeEnv", send(.Tick(.IncludeEnv)), look)
+                ravine.parts.tip(mut v, "check", ravine.copy.IMPORTS_ENV_WHY, look)
+            }
+            v.row("https", ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT), align: .Center }) { mut v =>
+                ravine.parts.optical_check_with(mut v, "check", ravine.copy.IMPORTS_HTTPS, ravine.parts.Ticked { is_on: https, is_enabled: !is_busy }, "ravine.panel.import.httpsRemotes", send(.Tick(.HttpsRemotes)), look)
+                ravine.parts.tip(mut v, "check", ravine.copy.IMPORTS_HTTPS_WHY, look)
+            }
+        }
     }
     v.row("keys", keys()) { mut v =>
         ravine.parts.optical_button_id(mut v, "cancel", "Cancel", .Raised, .Ready, "ravine.panel.import.cancel", send(.State(.Escape)), look)

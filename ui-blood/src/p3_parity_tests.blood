@@ -1099,9 +1099,10 @@ test "servers 4-step wizard, UTF-8 POSIX shell quoting, size_token guard, error_
         let cancel_res = sh.drafts.apply(sh.model, .CancelWizard)
         assert cancel_res.command == .Some(.CancelActiveJob(42))
         assert !sh.drafts.finish_install_ready(42, 2, "build-box")
-        assert sh.drafts.step == .Address
+        assert sh.drafts.step == .Address && sh.drafts.page == .List
 
         // Step 4: Ready, then the server that was added is the one Overview shows.
+        let _ = sh.drafts.apply(sh.model, .OpenAdd)
         sh.drafts.begin_job(43)
         assert sh.drafts.finish_install_ready(43, 2, "build-box")
         assert sh.drafts.step == .Ready && sh.drafts.open_host_label == "Open build-box"
@@ -1131,7 +1132,7 @@ test "servers 4-step wizard, UTF-8 POSIX shell quoting, size_token guard, error_
         let _ = scene.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
         let card = ui.key("win").child("servers_panel").child("middle").child("card")
         let page = card.child("server").child("scroll")
-        assert spoken(scene, page.child("error_banner").child("text")) == "SSH uninstall refused"
+        assert spoken(scene, page.child("error_banner").child("words")) == "SSH uninstall refused"
         assert scene.rect_of(page.child("grow_section").child("actions").child("grow_toggle")) is .Some(_)
         assert scene.rect_of(page.child("confirm_remove").child("keys").child("uninstall")) is .Some(_)
         assert strict_findings(scene) == ""
@@ -1740,7 +1741,7 @@ test "Wave B2: ext0 Open network description, dock3 no pre-selected attach compu
         let shell_srv = ui.FakeShell {}
         let _ = srv_scene.step_with(sh, mut shell_srv, ui.OutlineText {}, draw_servers_harness)
         let add_scroll = ui.key("win").child("servers_panel").child("middle").child("card").child("add").child("scroll")
-        assert spoken(srv_scene, add_scroll.child("plan_warning").child("text")) == warn
+        assert spoken(srv_scene, add_scroll.child("plan_warning").child("words")) == warn
         assert strict_findings(srv_scene) == ""
 
         // `srv5`: PlanRoot with empty root_command omits root_cmd box, never says "Run as root", and CopyRootCommand emits nothing!
@@ -1758,5 +1759,562 @@ test "Wave B2: ext0 Open network description, dock3 no pre-selected attach compu
         assert sh.drafts.page == .List && sh.drafts.target == "ops@box.example"
         let _ = sh.drafts.apply(sh.model, .OpenAdd)
         assert sh.drafts.page == .Add && sh.drafts.target == "ops@box.example"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave 2D: Spotlight Jump To, Switcher, Import, New Computer, Servers Wizard & Focus/Tips Wiring
+// ---------------------------------------------------------------------------------------------
+
+priv fn spoken_value<Msg: std.Clone>(scene: ui.Scene<Msg>, node: ui.Id) -> str {
+    let d = scene.slab.v.decl
+    let .Some(ix) = d.find(node) else { return "" }
+    let value = ""
+    for m in d.marks {
+        if m.node == ix && m.value_len > 0 {
+            value = std.text.from_utf8_lossy(d.bytes[m.value_at.to_u64()..(m.value_at + m.value_len).to_u64()])
+        }
+    }
+    value
+}
+
+priv struct PanelsHarness {
+    s: ravine.state.State
+    fleet: ravine.presenter.Fleet
+    engines: Vec<ravine.presenter.Engine>
+    host: u32 = 0
+    computer: Option<u64> = .Some(7)
+    jump: Vec<ravine.panels.JumpItem> = []
+    drafts: ravine.panels.Drafts = ravine.panels.Drafts.new()
+    look: ravine.parts.Look = ravine.parts.Look.of(.Dark)
+    window_h: f32 = 800.0
+}
+
+priv fn PanelsHarness.data(h: PanelsHarness) -> ravine.panels.PanelsData {
+    ravine.panels.PanelsData {
+        fleet: h.fleet, engines: h.engines, host: h.host, computer: h.computer, jump: h.jump
+        drafts: h.drafts, now_ns: 1_000_000_000
+    }
+}
+
+priv fn draw_panels_harness(h: PanelsHarness, mut v: ui.View<ravine.panels.Event>) {
+    v.stack("win", ui.Box { w: .Fixed(1280.0), h: .Fixed(h.window_h) }) { mut v =>
+        ravine.parts.begin_tips(mut v, h.look)
+        ravine.panels.draw_overlay(mut v, h.s, h.data(), h.look) { move e => e }
+        ravine.parts.draw_tip(mut v, ui.Size { w: 1280.0, h: h.window_h }, h.look)
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_panels(mut scene: ui.Scene<ravine.panels.Event>, h: PanelsHarness, mut shell: ui.FakeShell) {
+    for _ in 0..4u64 {
+        scene.invalidate()
+        let _ = scene.step_with(h, mut shell, ui.OutlineText {}, draw_panels_harness)
+    }
+}
+
+test "Wave 2D: Spotlight Jump To top-anchored layout, 620pt cap, Overview ⌘1, Esc keycap, no em-dash footer, 4-appearance contrast & 0-alloc warm" {
+    let (s, fleet, engines) = sample_fleet_state()
+    let clock = ravine.presenter.Clock { now_ns: 100_000_000_000, utc_offset_s: 0 }
+
+    // 1. `reads.blood`: Overview row in Jump To has shortcut "⌘1" in BOTH Overview and Workspace!
+    let items_over = ravine.app.jump_items_from(s, fleet, engines, [], false, clock)
+    assert items_over.any { it => it.title == "Overview" && it.shortcut == "⌘1" }
+    let ws_s = s.clone()
+    let _ = ravine.state.reduce(mut ws_s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut ws_s, .Toggle(.JumpTo))
+    let items_ws = ravine.app.jump_items_from(ws_s, fleet, engines, [], false, clock)
+    assert items_ws.any { it => it.title == "Overview" && it.shortcut == "⌘1" }
+
+    // Build an 18-item Jump To list that overflows a 620pt window cleanly.
+    let many_items: Vec<ravine.panels.JumpItem> = items_ws.clone()
+    for i in 0..14u64 {
+        many_items.push(ravine.panels.JumpItem {
+            title: "worker-$i", detail: "running · limited", shortcut: if i == 0 { "⌘N" } else { "" }
+            section: .Computers, go: .Place(.Workspace { host: 0, computer: 100 + i })
+        })
+    }
+
+    // 2. Top-anchored Spotlight: input y NEVER drops vertically when results shrink from 18 rows to 1 row!
+    let h_many = PanelsHarness { s: ws_s.clone(), fleet: fleet.clone(), engines: engines.clone(), jump: many_items.clone(), window_h: 800.0 }
+    h_many.look.window_h = 800.0
+    let sc_many = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 800.0)
+    sc_many.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = sc_many.step_with(h_many, mut shell, ui.OutlineText {}, draw_panels_harness)
+    let card = ui.key("win").child("jump").child("middle").child("card")
+    let search_many = rect_of(sc_many, card.child("search").child("field"))
+    assert search_many.h == 44.0
+    assert spoken(sc_many, card.child("search").child("field")) == "Computer, checkpoint, or #from #to"
+    assert spoken(sc_many, card.child("search").child("esc").child("action")) == "Close Jump to"
+    assert spoken(sc_many, card.child("search").child("esc").child("shown").child("text")) == "Esc"
+    // No em-dash "N more — scroll or type to filter" footer!
+    assert sc_many.rect_of(card.child("more")) is .None
+    // Overview shortcut renders inside a decorative parts.keycap!
+    let first_keys = card.child("place").child("items").child("item").index(0).child("words").child("shortcut")
+    assert spoken(sc_many, first_keys.child("text")) == "⌘1" && sc_many.a11y.node(first_keys) is .None
+
+    let h_one = PanelsHarness { s: ws_s.clone(), fleet: fleet.clone(), engines: engines.clone(), jump: [items_ws[0].clone()], window_h: 800.0 }
+    h_one.look.window_h = 800.0
+    let sc_one = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 800.0)
+    sc_one.prefer(.Instant)
+    let _ = sc_one.step_with(h_one, mut shell, ui.OutlineText {}, draw_panels_harness)
+    let search_one = rect_of(sc_one, card.child("search").child("field"))
+    assert search_many.y == search_one.y
+
+    // 3. Dynamic height cap at 620pt min window height (never overflows 620pt!).
+    let h_short = PanelsHarness { s: ws_s.clone(), fleet: fleet.clone(), engines: engines.clone(), jump: many_items.clone(), window_h: 620.0 }
+    h_short.look.window_h = 620.0
+    let sc_short = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 620.0)
+    sc_short.prefer(.Instant)
+    let _ = sc_short.step_with(h_short, mut shell, ui.OutlineText {}, draw_panels_harness)
+    let card_short = rect_of(sc_short, card)
+    assert stands_in(card_short, 620.0) && strict_findings(sc_short) == ""
+    assert sc_short.rect_of(card.child("more")) is .None
+
+    // 4. All 4 appearances pass strict layout + WCAG contrast, and warm frames allocate 0!
+    for appearance in APPEARANCES {
+        let h = PanelsHarness { s: ws_s.clone(), fleet: fleet.clone(), engines: engines.clone(), jump: many_items.clone(), look: ravine.parts.Look.of(appearance), window_h: 800.0 }
+        h.look.window_h = 800.0
+        let sc = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 800.0)
+        sc.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+        assert strict_findings(sc) == ""
+        assert contrast_findings(sc, appearance) == ""
+        if appearance == .Dark {
+            for _ in 0..2u64 { sc.invalidate(); let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness) }
+            warm_panels(mut sc, h, mut sh)
+        }
+    }
+}
+
+test "Wave 2D: Switcher damaged badge (no '!'), 28pt modal_head, no row hover tooltip, VoiceOver describe, 4-appearance contrast & 0-alloc warm" {
+    let (s, fleet, engines) = sample_fleet_state()
+    // Mark computer 7 damaged + gap + waiting so all Switcher badges render.
+    fleet.hosts[0].computers[0].damaged_above = .Some(10)
+    fleet.hosts[0].computers[0].has_gap = .Some(true)
+    fleet.hosts[0].computers[0].waiting_asks = 2
+    let _ = ravine.state.reduce(mut s, .Toggle(.Switcher))
+
+    for appearance in APPEARANCES {
+        let h = PanelsHarness { s: s.clone(), fleet: fleet.clone(), engines: engines.clone(), look: ravine.parts.Look.of(appearance), window_h: 800.0 }
+        h.look.window_h = 800.0
+        h.drafts.settle(h.s, h.fleet, h.engines)
+        let sc = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 800.0)
+        sc.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+        let card = ui.key("win").child("switcher").child("middle").child("card")
+        assert rect_of(sc, card.child("head")).h == ravine.parts.MODAL_HEAD_HEIGHT
+        let row7 = card.child("list").child("scroll").child("computer").index(7)
+        let dmg_text = row7.child("words").child("damaged").child("text")
+        assert spoken(sc, dmg_text) == "damaged"
+        // Full summary remains on VoiceOver `v.describe`, NOT as a hover tooltip!
+        assert spoken_value(sc, row7.child("pick")).contains("Record damaged")
+        let row_at = rect_of(sc, row7.child("pick"))
+        let _ = h.look.tips.follow(row7.child("pick"), row_at, false, 1_000_000_000)
+        sc.invalidate()
+        let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+        let _ = h.look.tips.follow(row7.child("pick"), row_at, false, 2_000_000_000)
+        sc.invalidate()
+        let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+        assert !h.look.tips.is_open && sc.rect_of(ui.key("win").child("tip_place").child("tip")) is .None
+        // Keycap shortcut on New computer row.
+        assert spoken(sc, card.child("new").child("words").child("keys").child("text")) == "⌘N"
+        assert strict_findings(sc) == ""
+        assert contrast_findings(sc, appearance) == ""
+        if appearance == .Dark {
+            for _ in 0..2u64 { sc.invalidate(); let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness) }
+            warm_panels(mut sc, h, mut sh)
+        }
+    }
+}
+
+test "Wave 2D: Import checkboxes, aligned 48pt labels, inline ~/ well, Clear tooltip, busy disabling, 4-appearance contrast & 0-alloc warm" {
+    let (s, fleet, engines) = sample_fleet_state()
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+    let _ = ravine.state.reduce(mut s, .Toggle(.Import))
+
+    for appearance in APPEARANCES {
+        let h = PanelsHarness { s: s.clone(), fleet: fleet.clone(), engines: engines.clone(), look: ravine.parts.Look.of(appearance), window_h: 800.0 }
+        h.look.window_h = 800.0
+        h.drafts.source = "/Users/me/project"
+        h.drafts.dest = "project"
+        h.drafts.settle(h.s, h.fleet, h.engines)
+        let sc = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 800.0)
+        sc.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+        let card = ui.key("win").child("import").child("middle").child("card")
+        assert rect_of(sc, card.child("head")).h == ravine.parts.MODAL_HEAD_HEIGHT
+        assert rect_of(sc, card.child("from").child("caption")).w == 48.0
+        assert rect_of(sc, card.child("to").child("caption")).w == 48.0
+        let well = rect_of(sc, card.child("to").child("dest"))
+        let home = rect_of(sc, card.child("to").child("dest").child("home"))
+        assert spoken(sc, card.child("to").child("dest").child("home")) == "~/"
+        assert home.x >= well.x && home.right() <= well.right()
+        // Checkboxes (optical_check_with, 28pt rows) for env / ignored / https.
+        let opts = card.child("opts")
+        for key in ["ignored", "env", "https"] {
+            assert rect_of(sc, opts.child(key)).h == ravine.theme.LAYOUT_ROW_HEIGHT
+            let .Some(cb) = sc.a11y.node(opts.child(key).child("check").child("action")) else { assert false; return }
+            assert cb.role is .Switch && (cb.flags & ui.DISABLED) == 0
+        }
+        // Quiet flat "Clear" button with IMPORTS_CLEAR_WHY ("Clear chosen file") tooltip!
+        let clear_id = card.child("from").child("remove").child("action")
+        assert spoken(sc, clear_id) == "Clear"
+        if appearance == .Dark {
+            let clear_at = rect_of(sc, clear_id)
+            let _ = h.look.tips.follow_focus(clear_id, clear_at)
+            sc.invalidate()
+            let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+            let _ = h.look.tips.follow_focus(clear_id, clear_at)
+            sc.invalidate()
+            let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+            assert spoken(sc, ui.key("win").child("tip_place").child("tip").child("text")) == ravine.copy.IMPORTS_CLEAR_WHY
+            let _ = h.look.tips.follow_focus(ui.Id.none(), ui.Rect.zero())
+            sc.invalidate()
+            let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness)
+        }
+        assert strict_findings(sc) == ""
+        assert contrast_findings(sc, appearance) == ""
+        if appearance == .Dark {
+            for _ in 0..2u64 { sc.invalidate(); let _ = sc.step_with(h, mut sh, ui.OutlineText {}, draw_panels_harness) }
+            warm_panels(mut sc, h, mut sh)
+        }
+    }
+
+    // Busy locking: Choose…, Clear, destination input, and all 3 checkboxes disabled in a11y AND ignored by Drafts.apply!
+    let busy_h = PanelsHarness { s: s.clone(), fleet: fleet.clone(), engines: engines.clone(), look: ravine.parts.Look.of(.Dark), window_h: 800.0 }
+    busy_h.look.window_h = 800.0
+    busy_h.drafts.source = "/Users/me/project"
+    busy_h.drafts.dest = "project"
+    busy_h.drafts.import_pending_id = .Some(99)
+    busy_h.drafts.apply(.Dest("other"), false, .None)
+    busy_h.drafts.apply(.Tick(.IncludeEnv), false, .None)
+    busy_h.drafts.apply(.ClearSource, false, .None)
+    assert busy_h.drafts.source == "/Users/me/project" && busy_h.drafts.dest == "project" && !busy_h.drafts.include_env
+    let sc_busy = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 800.0)
+    sc_busy.prefer(.Instant)
+    let _ = sc_busy.step_with(busy_h, mut ui.FakeShell {}, ui.OutlineText {}, draw_panels_harness)
+    let card = ui.key("win").child("import").child("middle").child("card")
+    assert sc_busy.a11y.node(card.child("from").child("choose").child("action")) is .Some(ch) && (ch.flags & ui.DISABLED) != 0
+    assert sc_busy.a11y.node(card.child("from").child("remove").child("action")) is .Some(rm) && (rm.flags & ui.DISABLED) != 0
+    assert sc_busy.a11y.node(card.child("to").child("dest").child("field")) is .Some(df) && (df.flags & ui.DISABLED) != 0
+    for key in ["ignored", "env", "https"] {
+        assert sc_busy.a11y.node(card.child("opts").child(key).child("check").child("action")) is .Some(cb) && (cb.flags & ui.DISABLED) != 0
+    }
+    assert strict_findings(sc_busy) == ""
+}
+
+test "Wave 2D: Servers wizard Back vs Cancel, canonical placeholders, skeleton rows, Checked/Files disclosures, 104pt detail labels, progress bar describe" {
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let (s, _, _) = sample_fleet_state()
+        let _ = ravine.state.reduce(mut s, .Toggle(.Servers))
+        let srv = ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+            host: 1, name: "build-box", ssh_target: "ops@build-box", ravine_version: "0.9.0", computers_count: 2
+            is_live: true, is_linux: true
+        })
+        let model = ravine.servers_panel.ServersModel { servers: [srv], ssh_link: .On, cli_link: .On, local_version: "0.9.0" }
+        let sh = ServersHarness { s, model }
+        let card = ui.key("win").child("servers_panel").child("middle").child("card")
+        let shell = ui.FakeShell {}
+
+        // 1. GiB validation wording & Connecting… ellipsis.
+        let _ = sh.drafts.apply(sh.model, .OpenDetail(1))
+        let _ = sh.drafts.apply(sh.model, .GrowSize("0"))
+        assert sh.drafts.grow_error == "Enter a whole number from 1 to 1,048,576 GiB."
+        let conn = ravine.servers_panel.build_server_summary(ravine.servers_panel.ServerSpec {
+            host: 2, name: "starting-box", ssh_target: "ops@starting-box", is_live: false, is_connecting: true
+        })
+        assert conn.status_badge == "Connecting…"
+
+        // 2. Detail: fixed 104pt labels, OpenList suppressed during uninstall, no duplicate ← Servers on not-found!
+        let detail_sc = ui.Scene.open<ravine.servers_panel.Event>(1024, 1280.0, 800.0)
+        detail_sc.prefer(.Instant)
+        let _ = detail_sc.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+        let det_rows = card.child("server").child("scroll").child("rows")
+        for key in ["addr", "sys", "ver", "sec", "acc"] {
+            assert rect_of(detail_sc, det_rows.child(key).child("k")).w == 104.0
+        }
+        assert strict_findings(detail_sc) == ""
+        let _ = sh.drafts.apply(sh.model, .UninstallAndRemove(1))
+        assert sh.drafts.uninstalling_host == .Some(1)
+        let _ = sh.drafts.apply(sh.model, .OpenList)
+        assert sh.drafts.page == .Detail(1)
+        sh.drafts.finish_uninstall(1, true, "")
+        let _ = sh.drafts.apply(sh.model, .OpenDetail(99))
+        detail_sc.invalidate()
+        let _ = detail_sc.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+        assert detail_sc.rect_of(card.child("server").child("scroll").child("missing")) is .Some(_)
+        assert detail_sc.rect_of(card.child("server").child("scroll").child("back")) is .None
+
+        // 3. Add Step 1 (Address): NO redundant ← Servers in header, canonical placeholders wired!
+        let _ = sh.drafts.apply(sh.model, .OpenAdd)
+        let _ = sh.drafts.apply(sh.model, .ToggleOptions)
+        let add_sc = ui.Scene.open<ravine.servers_panel.Event>(1024, 1280.0, 800.0)
+        add_sc.prefer(.Instant)
+        let _ = add_sc.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+        assert add_sc.rect_of(card.child("head").child("back")) is .None
+        assert rect_of(add_sc, card.child("head")).h == ravine.parts.MODAL_HEAD_HEIGHT
+        let add_scroll = card.child("add").child("scroll")
+        assert spoken(add_sc, add_scroll.child("target_sec").child("target").child("field")) == ravine.copy.ONBOARDING_TARGET_PLACEHOLDER
+        assert spoken(add_sc, add_scroll.child("options_box").child("data_sec").child("data").child("field")) == ravine.copy.ONBOARDING_DATA_FOLDER_PLACEHOLDER
+        assert strict_findings(add_sc) == ""
+
+        // 4. Step 2 (Check Pending): skeleton rows render during "Checking…".
+        let _ = sh.drafts.apply(sh.model, .Target("ops@new-box"))
+        let _ = sh.drafts.apply(sh.model, .StartCheck)
+        sh.drafts.begin_job(60)
+        add_sc.invalidate()
+        let _ = add_sc.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+        assert add_sc.rect_of(add_scroll.child("loading").child("sk").index(0)) is .Some(_)
+        assert add_sc.rect_of(add_scroll.child("loading").child("sk").index(1)) is .Some(_)
+        assert add_sc.rect_of(add_scroll.child("loading").child("sk").index(2)) is .Some(_)
+        assert strict_findings(add_sc) == ""
+
+        // 5. Step 2 (Check PlanReady): Back far left (EditAddress -> .Address) vs Cancel (-> .List), Checked/Files disclosures with EXPANDED & decorative checkmarks!
+        assert sh.drafts.finish_check(60, .PlanReady {
+            local_version: "0.9.0", platform: "linux-x86_64", kvm_ok: true, cow_ok: true, linger_ok: true
+            lib_dir: "~/.local/lib/ravine", bin_link: "~/.local/bin/ravine", service_unit: "~/.config/systemd/user/ravine.service"
+        })
+        let _ = sh.drafts.apply(sh.model, .ToggleChecked)
+        let _ = sh.drafts.apply(sh.model, .ToggleFiles)
+        for appearance in APPEARANCES {
+            sh.appearance = appearance
+            add_sc.invalidate()
+            let _ = add_sc.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+            let keys = card.child("keys")
+            assert rect_of(add_sc, keys.child("back").child("action")).x < rect_of(add_sc, keys.child("cancel").child("action")).x
+            let checked_btn = add_scroll.child("toggles").child("checked").child("action")
+            let files_btn = add_scroll.child("toggles").child("files").child("action")
+            assert add_sc.a11y.node(checked_btn) is .Some(cb) && (cb.flags & ui.EXPANDED) != 0
+            assert add_sc.a11y.node(files_btn) is .Some(fb) && (fb.flags & ui.EXPANDED) != 0
+            assert spoken(add_sc, add_scroll.child("checked_box").child("caption")) == std.text.upper(ravine.copy.ONBOARDING_PLAN_CHECKED)
+            assert spoken(add_sc, add_scroll.child("files_box").child("caption")) == std.text.upper(ravine.copy.ONBOARDING_PLAN_ADDS)
+            assert add_sc.a11y.node(add_scroll.child("checked_box").child("checked_list").child("kvm").child("mark")) is .None
+            assert strict_findings(add_sc) == ""
+            assert contrast_findings(add_sc, appearance) == ""
+        }
+        sh.appearance = .Dark
+        // Back goes to Address; Cancel goes to List!
+        let _ = sh.drafts.apply(sh.model, .EditAddress)
+        assert sh.drafts.page == .Add && sh.drafts.step == .Address
+        let _ = sh.drafts.apply(sh.model, .StartCheck)
+        let _ = sh.drafts.apply(sh.model, .CancelWizard)
+        assert sh.drafts.page == .List && sh.drafts.step == .Address
+
+        // 6. Step 3 (Install): Progress bar has .Progress role + v.describe value, and phase glyphs are decorative!
+        let _ = sh.drafts.apply(sh.model, .OpenAdd)
+        let _ = sh.drafts.apply(sh.model, .StartInstall)
+        sh.drafts.begin_job(61)
+        sh.drafts.update_job_progress(ravine.presenter.JobRow {
+            id: 61, what: .Local, state: .UnderWay, code: 0, progress: .Some("runtime"), sent: .Some(5 * 1024 * 1024), total: .Some(10 * 1024 * 1024)
+        })
+        add_sc.invalidate()
+        let _ = add_sc.step_with(sh, mut shell, ui.OutlineText {}, draw_servers_harness)
+        let bar_id = add_scroll.child("progress")
+        assert add_sc.a11y.node(bar_id) is .Some(pb) && pb.role is .Progress
+        assert spoken_value(add_sc, bar_id).contains("%")
+        assert add_sc.a11y.node(add_scroll.child("phases").index(0).child("mark")) is .None
+        assert strict_findings(add_sc) == ""
+    }
+}
+
+priv fn app_tell(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, mut w: ravine.Windows, move msg: ravine.app.Msg) needs { ravine.Outside } {
+    assert r.send(mut w, .Main, move msg, { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+    assert ravine.turn(mut r, mut w)
+}
+
+priv fn main_focused(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>) -> ui.Id {
+    let .Some(ix) = r.find_slot(.Main) else { return ui.Id.none() }
+    let out = ui.Id.none()
+    if move r.take_slot(ix) is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        out = lw.session.scene.focused()
+    }
+    out
+}
+
+priv fn main_rect_of(mut r: ui.app.Runner<ravine.Win, ravine.app.Msg>, id: ui.Id) -> ui.Rect {
+    let .Some(ix) = r.find_slot(.Main) else { return ui.Rect.zero() }
+    let out = ui.Rect.zero()
+    if move r.take_slot(ix) is .Some(lw) {
+        defer r.restore_slot(ix, move lw)
+        out = lw.session.scene.rect_of(id) ?? ui.Rect.zero()
+    }
+    out
+}
+
+priv fn draw_app_overlay(app: ravine.app.App, mut v: ui.View<ravine.panels.Event>) {
+    v.stack("window", ui.Box { w: .Fixed(1280.0), h: .Fixed(800.0) }) { mut v =>
+        ravine.parts.begin_tips(mut v, app.look)
+        ravine.panels.draw_overlay(mut v, app.s, app.panels_data(), app.look) { move e => e }
+        ravine.parts.draw_tip(mut v, ui.Size { w: 1280.0, h: 800.0 }, app.look)
+    }
+}
+
+test "Wave 2D: focus restoration stack, initial focus on all 8 surfaces, keyboard-focus Tips.follow_focus/dismiss_focus, and reads/app copy fixes" {
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        let w = ravine.Windows.new()
+        ravine.open(mut r, mut w)?
+        for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+        let win = ui.key("window")
+
+        // 1. Copy fixes: reads.blood "Changes" fallback (no dangling "Changes on") & app.blood refusal 1011 ("restarted").
+        app_tell(mut r, mut w, .State(.Toggle(.Extensions)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        // Initial focus #3: Extensions overlay focuses filter field!
+        let ext_filter = ravine.app.extensions_panel_root().child("ext_body").child("left").child("filter")
+        assert main_focused(mut r) == ext_filter && w.app.any_text_focused() && w.app.focus_due is .None
+        // When no computer is targeted (Overview with empty fleet? check heading without target):
+        w.app.ext_draft.target_computer = .None
+        app_tell(mut r, mut w, .State(.Toggle(.Extensions)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+
+        // 2. Initial focus #4: Switcher -> first computer row.
+        app_tell(mut r, mut w, .State(.Toggle(.Switcher)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let sw_first = ravine.panels.switcher_initial_focus(win, w.app.fleet)
+        assert main_focused(mut r) == sw_first && w.app.focus_due is .None
+        app_tell(mut r, mut w, .State(.Toggle(.Switcher)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+
+        // 3. Initial focus #7: Servers List -> Add server primary CTA; Detail -> Close; Add -> targetField.
+        app_tell(mut r, mut w, .State(.Toggle(.Servers)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert main_focused(mut r) == ravine.servers_panel.initial_focus(win, w.app.servers_draft) && w.app.focus_due is .None
+        app_tell(mut r, mut w, .ServersPanel(.OpenDetail(1)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert main_focused(mut r) == ravine.servers_panel.initial_focus(win, w.app.servers_draft) && w.app.focus_due is .None
+        app_tell(mut r, mut w, .State(.Toggle(.Servers)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+
+        // 4. Initial focus #6: QuitConfirm -> primary "Keep running" button.
+        app_tell(mut r, mut w, .State(.Quit))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let quit_keep = win.child("quit").child("middle").child("card").child("keys").child("keep")
+        assert main_focused(mut r) == quit_keep && w.app.focus_due is .None
+        app_tell(mut r, mut w, .State(.QuitChoice(.Cancel)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+
+        // Navigate into Workspace computer 7 to test Docks, Import, Fork popover, Focus Stack & Keyboard Tips!
+        let ws = ravine.state.Place.Workspace { host: 0, computer: 7 }
+        app_tell(mut r, mut w, .State(.Open(ws)))
+        for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+
+        // Focus workspace filter field so we have a known baseline focus to restore!
+        app_tell(mut r, mut w, .Workspace(.Shortcut(.Filter)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let filter_id = ravine.workspace.filter_field(ravine.app.stage_id())
+        assert main_focused(mut r) == filter_id
+
+        // 5. Initial focus #8 + Nested Focus Restoration Stack:
+        //    Computer 7 has an in-flight network_mode action in Fake -> Boundary focuses Close button cleanly;
+        //    Import overlay -> Choose… -> Close Import (restores Boundary!) -> Close Boundary (restores filter!).
+        app_tell(mut r, mut w, .State(.ToggleBoundary))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let bd_close = ravine.app.boundary_dock_root().child("head").child("close").child("action")
+        let bd_focus = main_focused(mut r)
+        assert bd_focus == bd_close && w.app.focus_due is .None
+        assert w.app.focus_stack.len() == 1 && w.app.focus_stack[0].saved == filter_id
+
+        // Initial focus #5: Import overlay -> Choose… button!
+        app_tell(mut r, mut w, .State(.Toggle(.Import)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let imp_choose = ravine.panels.import_initial_focus(win, w.app.panel)
+        assert main_focused(mut r) == imp_choose && w.app.focus_due is .None
+        assert w.app.focus_stack.len() == 2 && w.app.focus_stack[1].saved == bd_focus
+
+        // Keyboard-focus Tips.follow_focus + Escape dismiss_focus() (dismisses tip FIRST without closing Import!).
+        let imp_at = main_rect_of(mut r, imp_choose)
+        // Pointer-only focus (focus_visible: false) passes Id.none() and must NOT open keyboard tip:
+        let _ = ravine.app.sync_scene_metrics(mut w.app, ravine.app.SceneMetrics { focused: imp_choose, focused_at: imp_at, focus_visible: false }, 10_000)
+        assert !w.app.look.tips.follow_focus(ui.Id.none(), ui.Rect.zero())
+        // Visible keyboard focus opens tip in 2 frames via sync_scene_metrics and returns redraw=true:
+        let tip_sc = ui.Scene.open<ravine.panels.Event>(1024, 1280.0, 800.0)
+        tip_sc.prefer(.Instant)
+        let tip_shell = ui.FakeShell {}
+        let _ = tip_sc.step_with(w.app, mut tip_shell, ui.OutlineText {}, draw_app_overlay)
+        let tip_at = rect_of(tip_sc, imp_choose)
+        // Frame 1: sync_scene_metrics arms follow_focus -> returns true (redraw needed to collect words).
+        assert ravine.app.sync_scene_metrics(mut w.app, ravine.app.SceneMetrics { focused: imp_choose, focused_at: tip_at, focus_visible: true }, 20_000)
+        tip_sc.invalidate()
+        let _ = tip_sc.step_with(w.app, mut tip_shell, ui.OutlineText {}, draw_app_overlay)
+        // Frame 2: sync_scene_metrics sees collected words and opens keyboard-focus tip -> returns true!
+        assert ravine.app.sync_scene_metrics(mut w.app, ravine.app.SceneMetrics { focused: imp_choose, focused_at: tip_at, focus_visible: true }, 30_000)
+        tip_sc.invalidate()
+        let _ = tip_sc.step_with(w.app, mut tip_shell, ui.OutlineText {}, draw_app_overlay)
+        assert spoken(tip_sc, ui.key("window").child("tip_place").child("tip").child("text")) == ravine.copy.IMPORTS_CHOOSE_WHY
+        // First Escape dismisses the open keyboard-focus tip WITHOUT closing Import!
+        assert r.send(mut w, .Main, .Escape, { mut w, move msg, mut cmds => ravine.app.update(mut w.app, move msg, mut cmds) })
+        assert w.app.s.overlay == .Some(.Import)
+        // Second Escape closes Import and restores focus back to Boundary dock!
+        app_tell(mut r, mut w, .Escape)
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overlay is .None && main_focused(mut r) == bd_focus && w.app.focus_stack.len() == 1
+
+        // Closing Boundary dock restores focus back to workspace filter field!
+        app_tell(mut r, mut w, .State(.ToggleBoundary))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.dock is .None && main_focused(mut r) == filter_id && w.app.focus_stack.is_empty()
+
+        // Also test Boundary dock on computer 8 (no in-flight network_mode) -> focuses Network Mode segment!
+        app_tell(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 8 })))
+        for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+        app_tell(mut r, mut w, .State(.ToggleBoundary))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let mode_row8 = ravine.app.boundary_dock_root().child("body_wrap").child("body").child("hosts_sec").child("mode_row")
+        assert main_focused(mut r) == mode_row8.child("Closed").child("action") && w.app.focus_due is .None
+        app_tell(mut r, mut w, .State(.ToggleBoundary))
+        app_tell(mut r, mut w, .State(.Open(ws)))
+        for _ in 0..4 { assert ravine.turn(mut r, mut w) }
+        app_tell(mut r, mut w, .Workspace(.Shortcut(.Filter)))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        assert main_focused(mut r) == filter_id
+
+        // 6. Initial focus #2: Secrets Add secret form -> nameField, and closing restores focus!
+        app_tell(mut r, mut w, .State(.ToggleSecrets))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        app_tell(mut r, mut w, .SecretsDock(.OpenAdd))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let sec_name = ui.key("window").child("page").child("body").child("dock").child("secrets").child("form").child("name").child("field")
+        assert main_focused(mut r) == sec_name && w.app.any_text_focused() && w.app.focus_due is .None
+        app_tell(mut r, mut w, .State(.Form(.None)))
+        app_tell(mut r, mut w, .State(.ToggleSecrets))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert main_focused(mut r) == filter_id && w.app.focus_stack.is_empty()
+
+        // 7. Initial focus #1: Spine Fork… popover -> fork name input, and closing restores focus!
+        app_tell(mut r, mut w, .State(.Popover(.Some(.Menu(ravine.spine.MENU_FORK)))))
+        for _ in 0..3 { assert ravine.turn(mut r, mut w) }
+        let fork_name = win.child("fork_popover").child("place").child("card").child("body").child("name").child("field")
+        assert main_focused(mut r) == fork_name && w.app.any_text_focused() && w.app.focus_due is .None
+        app_tell(mut r, mut w, .State(.Popover(.None)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert main_focused(mut r) == filter_id && w.app.focus_stack.is_empty()
+
+        // 8. Refusal 1011 wording ("restarted", not "rebuilt") & empty computer Extensions heading ("Changes", not "Changes on").
+        app_tell(mut r, mut w, .State(.Toggle(.NewComputer)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        w.app.new_comp.name = "stale-check"
+        ravine.presenter.PresenterApi.FakeControl.set_fail_act_code(.Some(1011))
+        app_tell(mut r, mut w, .NewComputerPanel(.Submit { pin: ravine.state.Pin.of(w.app.s, 0) }))
+        ravine.presenter.PresenterApi.FakeControl.set_fail_act_code(.None)
+        assert w.app.new_comp.error.contains("restarted") && !w.app.new_comp.error.contains("rebuilt")
+        app_tell(mut r, mut w, .State(.Toggle(.NewComputer)))
+
+        let empty_app = ravine.app.App.new()
+        let empty_cmds = ui.Cmds.new<ravine.app.Msg>()
+        ravine.app.update(mut empty_app, .State(.Toggle(.Extensions)), mut empty_cmds)
+        assert empty_app.ext_cache.target_changes_heading == "Changes"
+        // Verify no trace invariants were broken across the entire flow!
+        assert w.app.trace.broken().is_empty()
     }
 }

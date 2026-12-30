@@ -321,7 +321,7 @@ pub fn build_server_summary(spec: ServerSpec) -> ServerSummary {
     } else if spec.is_newer_than_mac {
         (ravine.copy.ONBOARDING_UPDATE_MAC_BADGE.clone(), .Waiting)
     } else if spec.is_connecting {
-        ("Connecting", .Quiet)
+        ("Connecting…", .Quiet)
     } else if !spec.is_live {
         ("Offline", .Quiet)
     } else {
@@ -691,6 +691,7 @@ pub fn Drafts.apply(
             Applied { msgs: [.Escape] }
         }
         .OpenList => {
+            if d.uninstalling_host is .Some(_) { return Applied {} }
             let cancel: Option<u64> = if d.page == .Add {
                 let job = std.mem.take(mut d.active_job_id)
                 if d.step == .Check && d.check_outcome == .Pending { d.step = .Address }
@@ -797,14 +798,10 @@ pub fn Drafts.apply(
         }
         .CancelWizard => {
             let cancel = std.mem.take(mut d.active_job_id)
-            if d.step == .Address {
-                d.page = .List
-            } else {
-                // Cancel mid-check/install returns to Step 1 keeping typed address/options (`srv12`).
-                d.step = .Address
-                d.check_outcome = .Pending
-                d.install_failure = .None
-            }
+            d.step = .Address
+            d.check_outcome = .Pending
+            d.install_failure = .None
+            d.page = .List
             Applied { command: if cancel is .Some(id) { .Some(.CancelActiveJob(id)) } else { .None } }
         }
         .CopyJournalCommand => {
@@ -881,7 +878,7 @@ priv fn refresh_grow_command(mut d: Drafts, servers: [ServerSummary], host: u32)
             d.grow_command = ravine.app.grow_command_for_gib(srv.ssh_target, srv.remote_ravine_path, srv.remote_data_dir, gib)
         }
         .None => {
-            d.grow_error = "Enter a whole number of GiB (1 or greater)."
+            d.grow_error = "Enter a whole number from 1 to 1,048,576 GiB."
             d.grow_command = ""
         }
     }
@@ -893,7 +890,18 @@ priv const PANEL_W: f32 = 540.0
 
 /// The field the address of a new server is typed in, in the dialog that floats in `floats`.
 pub fn target_field(floats: ui.Id) -> ui.Id {
-    floats.child("servers_panel").child("middle").child("card").child("add").child("scroll").child("target").child("field")
+    floats.child("servers_panel").child("middle").child("card").child("add").child("scroll").child("target_sec").child("target").child("field")
+}
+
+/// The first focusable control for the active Servers page (Add server CTA on List, Close on Detail,
+/// SSH address field on Add Step 1, or Close on later Add steps).
+pub fn initial_focus(floats: ui.Id, d: Drafts) -> ui.Id {
+    let card = floats.child("servers_panel").child("middle").child("card")
+    match d.page {
+        .List => card.child("head").child("add")
+        .Detail(_) => card.child("head").child("close").child("action")
+        .Add => if d.step == .Address { target_field(floats) } else { card.child("head").child("close").child("action") }
+    }
 }
 
 /// Draws the Servers overlay (List, Server Detail with Grow store, or 4-step Add Server Wizard).
@@ -938,28 +946,50 @@ priv const GAP: f32 = 12.0
 priv const HEAD: f32 = 28.0
 priv const STEPS: f32 = 18.0
 priv const KEYS: f32 = 28.0
+priv const DETAIL_KEY: f32 = 104.0
 
-/// The title of the page shown, the way back from it, and the way out.
-priv fn draw_head<Msg>(mut v: ui.View<Msg>, data: ServersData, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    let p = look.palette
-    let title_font = ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face)
+/// Static disclosure labels (zero heap allocation on warm frames).
+priv const OPTIONS_OPEN: str = "▾ Options"
+priv const OPTIONS_CLOSED: str = "▸ Options"
+priv const CHECKED_OPEN: str = "▾ Checked"
+priv const CHECKED_CLOSED: str = "▸ Checked"
+priv const FILES_OPEN: str = "▾ Files"
+priv const FILES_CLOSED: str = "▸ Files"
+
+/// The title of the page shown, the way back from Detail, and the way out.
+priv fn draw_head<Msg: std.Clone>(mut v: ui.View<Msg>, data: ServersData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let is_free = data.drafts.uninstalling_host is .None
-    v.row("head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 8.0 }) { mut v =>
-        let title: view str = match data.drafts.page {
-            .List => ravine.copy.ONBOARDING_HOSTS_TITLE
-            .Detail(host) => if server_of(data.model.servers, host) is .Some(srv) { srv.name } else { ravine.copy.ONBOARDING_HOSTS_TITLE }
-            .Add => ravine.copy.ONBOARDING_ADD_HOST
+    let close_msg = send(.Close)
+    match data.drafts.page {
+        .List => {
+            let add_msg = send(.OpenAdd)
+            ravine.parts.modal_head_with(mut v, ravine.copy.ONBOARDING_HOSTS_TITLE, "", move close_msg, "Close servers", "ravine.panel.hosts.close", look) { mut v =>
+                ravine.parts.optical_button_id(mut v, "add", ravine.copy.ONBOARDING_ADD_HOST, .Primary, .Ready, "ravine.panel.hosts.addServer", add_msg.clone(), look)
+            }
         }
-        if data.drafts.page != .List {
-            ravine.parts.flat_button_id(mut v, "back", BACK, .Off, "ravine.panel.hosts.back", send(.OpenList), look)
-            if !is_free { v.describe(ui.DISABLED, "") }
+        .Detail(host) => {
+            let title: view str = if server_of(data.model.servers, host) is .Some(srv) { srv.name } else { ravine.copy.ONBOARDING_HOSTS_TITLE }
+            let back_msg = send(.OpenList)
+            ravine.parts.modal_head_with(mut v, title, "", move close_msg, "Close servers", "ravine.panel.hosts.close", look) { mut v =>
+                if is_free {
+                    ravine.parts.flat_button_id(mut v, "back", BACK, .Off, "ravine.panel.hosts.back", back_msg.clone(), look)
+                } else {
+                    let back_w = ravine.parts.button_width(mut v, BACK, look)
+                    v.stack("back", ui.Box { w: .Fixed(back_w), h: .Fixed(26.0) }) { mut v =>
+                        v.button_box("action", BACK, .Fill, .Fill, v.style(ui.Style {
+                            bg: .Some(ui.Color.clear()), color: .Some(look.palette.ink3), radius: ravine.theme.RADIUS_CONTROL
+                            font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+                        }), back_msg.clone())
+                        v.describe(ui.DISABLED, "")
+                        v.identify("ravine.panel.hosts.back")
+                        ravine.parts.hover_over(mut v)
+                    }
+                }
+            }
         }
-        ravine.parts.heading(mut v, "title", title, 2, title_font, p.ink, .End)
-        if data.drafts.page == .List {
-            ravine.parts.optical_button_id(mut v, "add", ravine.copy.ONBOARDING_ADD_HOST, .Primary, .Ready, "ravine.panel.hosts.addServer", send(.OpenAdd), look)
+        .Add => {
+            ravine.parts.modal_head(mut v, ravine.copy.ONBOARDING_ADD_HOST, "", move close_msg, "Close servers", "ravine.panel.hosts.close", look)
         }
-        ravine.parts.close_button_id(mut v, "close", "Close servers", "ravine.panel.hosts.close", send(.Close), look)
-        ravine.parts.tip(mut v, "close", "Close (esc)", look)
     }
 }
 
@@ -1045,7 +1075,7 @@ priv fn draw_list<Msg>(mut v: ui.View<Msg>, data: ServersData, look: ravine.part
                 }) { mut v =>
                     ravine.parts.text_line(mut v, "name", srv.name, body_font, p.ink, .End)
                     if !srv.status_badge.is_empty() {
-                        ravine.parts.optical_badge(mut v, "status", srv.status_badge, srv.status_tone, look)
+                        ravine.parts.badge_on(mut v, "status", srv.status_badge, srv.status_tone, .E2, look)
                     }
                     if !srv.quick_action_label.is_empty() {
                         let qst: ravine.parts.ButtonState = if srv.is_updating { .InFlight } else { .Ready }
@@ -1066,10 +1096,7 @@ priv fn draw_detail<Msg>(mut v: ui.View<Msg>, data: ServersData, host: u32, look
     let label_ink = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_CAPTION, look.label_face)
     let mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let .Some(srv) = server_of(data.model.servers, host) else {
-        v.row("missing", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            ravine.parts.flat_button(mut v, "back", "← ${ravine.copy.ONBOARDING_BACK}", .Off, send(.OpenList), look)
-            v.text("msg", "Server not found.", quiet)
-        }
+        ravine.parts.notice(mut v, "missing", "Server not found.", .Quiet, .E2, "", look)
         return
     }
     v.col("rows", ui.Box {
@@ -1077,43 +1104,33 @@ priv fn draw_detail<Msg>(mut v: ui.View<Msg>, data: ServersData, host: u32, look
         style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
     }) { mut v =>
         v.row("addr", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("k", ravine.copy.ONBOARDING_ROW_ADDRESS, label_ink)
+            v.text_box("k", ravine.copy.ONBOARDING_ROW_ADDRESS, .Fixed(DETAIL_KEY), .Hug, label_ink)
             ravine.parts.copyable(mut v, "v", srv.ssh_target, mono, p.ink, look, .Fill, .End)
         }
         v.row("sys", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("k", ravine.copy.ONBOARDING_ROW_SYSTEM, label_ink)
+            v.text_box("k", ravine.copy.ONBOARDING_ROW_SYSTEM, .Fixed(DETAIL_KEY), .Hug, label_ink)
             v.text("v", srv.system_label, quiet)
         }
         if !srv.ravine_version.is_empty() {
             v.row("ver", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                v.text("k", ravine.copy.ONBOARDING_ROW_RAVINE, label_ink)
+                v.text_box("k", ravine.copy.ONBOARDING_ROW_RAVINE, .Fixed(DETAIL_KEY), .Hug, label_ink)
                 ravine.parts.copyable(mut v, "v", srv.ravine_version, mono, p.ink, look, .Fill, .End)
             }
         }
         v.row("sec", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("k", ravine.copy.ONBOARDING_ROW_SECRETS, label_ink)
+            v.text_box("k", ravine.copy.ONBOARDING_ROW_SECRETS, .Fixed(DETAIL_KEY), .Hug, label_ink)
             v.text_box("v", srv.secrets_note, .Fill, .Hug, quiet)
         }
         v.row("acc", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("k", ravine.copy.ONBOARDING_ROW_ACCESS, label_ink)
+            v.text_box("k", ravine.copy.ONBOARDING_ROW_ACCESS, .Fixed(DETAIL_KEY), .Hug, label_ink)
             v.text_box("v", srv.access_note, .Fill, .Hug, quiet)
         }
     }
     if !srv.is_live && !srv.is_connecting {
-        v.row("offline_hint", ui.Box {
-            pad: ui.Insets.all(8.0)
-            style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-        }) { mut v =>
-            ravine.parts.copyable(mut v, "hint", srv.unreachable_hint, mono, p.ink, look, .Fill, .None)
-        }
+        ravine.parts.notice(mut v, "offline_hint", srv.unreachable_hint, .Waiting, .E2, "", look)
     }
     if !srv.status_note.is_empty() {
-        v.row("status_note", ui.Box {
-            pad: ui.Insets.all(8.0)
-            style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-        }) { mut v =>
-            v.text_box("note", srv.status_note, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
-        }
+        ravine.parts.notice(mut v, "status_note", srv.status_note, .Waiting, .E2, "", look)
     }
     // Grow store section (Linux servers only) with numeric GiB input & live shell-safe command substitution.
     v.col("grow_section", ui.Box { gap: 6.0 }) { mut v =>
@@ -1140,10 +1157,13 @@ priv fn draw_detail<Msg>(mut v: ui.View<Msg>, data: ServersData, host: u32, look
                 gap: 6.0, pad: ui.Insets.all(10.0)
                 style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
             }) { mut v =>
-                ravine.parts.field_id(
-                    mut v, "grow_gib", ravine.copy.ONBOARDING_GROW_SIZE_LABEL, d.grow_size_gib,
-                    look, "ravine.panel.hosts.growSize",
-                ) { move text => send(.GrowSize(text)) }
+                v.col("grow_gib_sec", ui.Box { gap: 4.0 }) { mut v =>
+                    ravine.parts.section_label(mut v, "label", ravine.copy.ONBOARDING_GROW_SIZE_LABEL, look)
+                    ravine.parts.field(
+                        mut v, "grow_gib", ravine.copy.ONBOARDING_GROW_SIZE_PLACEHOLDER, d.grow_size_gib,
+                        ravine.parts.Typed { is_mono: true }, "ravine.panel.hosts.growSize", .None, .None, look,
+                    ) { move text => send(.GrowSize(text)) }
+                }
                 if !d.grow_error.is_empty() {
                     v.text_box("grow_err", d.grow_error, .Fill, .Hug, ravine.parts.ink(mut v, p.bad, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
                 } else if !d.grow_command.is_empty() {
@@ -1160,12 +1180,7 @@ priv fn draw_detail<Msg>(mut v: ui.View<Msg>, data: ServersData, host: u32, look
         }
     }
     if !d.error_banner.is_empty() {
-        v.col("error_banner", ui.Box {
-            gap: 4.0, pad: ui.Insets.all(8.0)
-            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-        }) { mut v =>
-            ravine.parts.copyable(mut v, "text", d.error_banner, mono, p.ink, look, .Fill, .None)
-        }
+        ravine.parts.notice(mut v, "error_banner", d.error_banner, .Damaged, .E2, "", look)
     }
     if d.uninstalling_host == .Some(srv.host) {
         v.text_box("uninstalling", srv.uninstalling_text, .Fill, .Hug, quiet)
@@ -1211,8 +1226,11 @@ priv fn draw_step_bar<Msg>(mut v: ui.View<Msg>, current: WizardStep, look: ravin
         for i in 0..4u64 {
             let color = if i == cur { p.ink } else if i < cur { p.ink2 } else { p.ink3 }
             let face = if i == cur { look.label_face } else { look.text_face }
-            v.row_ix(i, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                if i > 0 { v.text("sep", "›", ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_CAPTION, look.text_face)) }
+            v.row_ix(i, ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                if i > 0 {
+                    v.text("sep", "›", ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+                    v.decorative()
+                }
                 v.text("label", STEP_LABELS[i], ravine.parts.ink(mut v, color, ravine.theme.FONT_SIZE_CAPTION, face))
             }
         }
@@ -1222,8 +1240,13 @@ priv fn draw_step_bar<Msg>(mut v: ui.View<Msg>, current: WizardStep, look: ravin
 priv fn draw_step_address<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let p = look.palette
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
-    ravine.parts.field_with(mut v, "target", ravine.copy.ONBOARDING_TARGET_FIELD, d.target, true, enter_of(d, send), look, "ravine.panel.hosts.targetField") { move text =>
-        send(.Target(text))
+    v.col("target_sec", ui.Box { gap: 4.0 }) { mut v =>
+        ravine.parts.section_label(mut v, "label", ravine.copy.ONBOARDING_TARGET_FIELD, look)
+        ravine.parts.field(
+            mut v, "target", ravine.copy.ONBOARDING_TARGET_PLACEHOLDER, d.target,
+            ravine.parts.Typed { is_mono: true }, "ravine.panel.hosts.targetField",
+            enter_of(d, send), .None, look,
+        ) { move text => send(.Target(text)) }
     }
     if !d.inferred_name.is_empty() && d.label.trim().is_empty() {
         v.row("inferred", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -1233,7 +1256,8 @@ priv fn draw_step_address<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.part
     }
     v.row("options_row", ui.Box { align: .Center }) { mut v =>
         ravine.parts.flat_button_id(
-            mut v, "options", ravine.copy.ONBOARDING_OPTIONS, if d.show_options { .On } else { .Off },
+            mut v, "options", if d.show_options { OPTIONS_OPEN } else { OPTIONS_CLOSED },
+            if d.show_options { .Open } else { .Off },
             "ravine.panel.hosts.options", send(.ToggleOptions), look,
         )
     }
@@ -1242,26 +1266,47 @@ priv fn draw_step_address<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.part
             gap: 8.0, pad: ui.Insets.all(10.0)
             style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
         }) { mut v =>
-            ravine.parts.field_with(mut v, "name", ravine.copy.ONBOARDING_NAME_FIELD, d.label, true, enter_of(d, send), look, "ravine.panel.hosts.nameField") { move text =>
-                send(.Label(text))
+            v.col("name_sec", ui.Box { gap: 4.0 }) { mut v =>
+                ravine.parts.section_label(mut v, "label", ravine.copy.ONBOARDING_NAME_FIELD, look)
+                let name_ph: view str = if !d.inferred_name.is_empty() { d.inferred_name } else { ravine.copy.ONBOARDING_NAME_FIELD }
+                ravine.parts.field(
+                    mut v, "name", name_ph, d.label, ravine.parts.Typed {},
+                    "ravine.panel.hosts.nameField", enter_of(d, send), .None, look,
+                ) { move text => send(.Label(text)) }
             }
-            ravine.parts.field_with(mut v, "data", ravine.copy.ONBOARDING_DATA_FOLDER_FIELD, d.remote_data, true, enter_of(d, send), look, "ravine.panel.hosts.dataDirField") { move text =>
-                send(.RemoteData(text))
+            v.col("data_sec", ui.Box { gap: 4.0 }) { mut v =>
+                ravine.parts.section_label(mut v, "label", ravine.copy.ONBOARDING_DATA_FOLDER_FIELD, look)
+                ravine.parts.field(
+                    mut v, "data", ravine.copy.ONBOARDING_DATA_FOLDER_PLACEHOLDER, d.remote_data,
+                    ravine.parts.Typed { is_mono: true }, "ravine.panel.hosts.dataDirField",
+                    enter_of(d, send), .None, look,
+                ) { move text => send(.RemoteData(text)) }
             }
-            ravine.parts.field_with(mut v, "ravine", "Remote ravine path", d.remote_ravine, true, enter_of(d, send), look, "ravine.panel.hosts.ravineField") { move text =>
-                send(.RemoteRavine(text))
+            v.col("ravine_sec", ui.Box { gap: 4.0 }) { mut v =>
+                ravine.parts.section_label(mut v, "label", "Remote ravine path", look)
+                ravine.parts.field(
+                    mut v, "ravine", "~/.local/bin/ravine", d.remote_ravine,
+                    ravine.parts.Typed { is_mono: true }, "ravine.panel.hosts.ravineField",
+                    enter_of(d, send), .None, look,
+                ) { move text => send(.RemoteRavine(text)) }
             }
         }
     }
     if !d.address_error.is_empty() {
-        v.col("address_err", ui.Box {
-            pad: ui.Insets.all(8.0)
-            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-        }) { mut v =>
-            v.text_box("text", d.address_error, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
-        }
+        ravine.parts.notice(mut v, "address_err", d.address_error, .Damaged, .E2, "", look)
     }
     v.text_box("note", ravine.copy.ONBOARDING_CHECK_CHANGES_NOTHING, .Fill, .Hug, quiet)
+}
+
+priv fn draw_check_row<Msg>(mut v: ui.View<Msg>, key: str, ok: bool, label: str, look: ravine.parts.Look) {
+    let p = look.palette
+    let mark = if ok { "✓" } else { "×" }
+    let mark_color = if ok { p.emerald } else { p.bad }
+    v.row(key, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.text("mark", mark, ravine.parts.ink(mut v, mark_color, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
+        v.decorative()
+        v.text("text", label, ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
+    }
 }
 
 priv fn draw_step_check<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.Look, send: |move Event| -> Msg) {
@@ -1271,41 +1316,49 @@ priv fn draw_step_check<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.
     match d.check_outcome {
         .Pending => {
             v.text_box("checking", d.checking_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
+            v.col("loading", ui.Box { gap: 4.0 }) { mut v =>
+                for i in 0..3u64 { ravine.parts.skeleton_row(mut v, "sk", i, .E2, look) }
+            }
         }
         .PlanReady { platform, kvm_ok, cow_ok, linger_ok, lib_dir, bin_link, service_unit, .. } => {
             v.text_box("plan_title", d.plan_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
             if !d.plan_detail.is_empty() { v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet) }
             if !d.plan_warning.is_empty() {
-                v.col("plan_warning", ui.Box {
-                    pad: ui.Insets.all(8.0)
-                    style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-                }) { mut v =>
-                    v.text_box("text", d.plan_warning, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
-                }
+                ravine.parts.notice(mut v, "plan_warning", d.plan_warning, .Waiting, .E2, "", look)
             }
             v.row("toggles", ui.Box { gap: 8.0 }) { mut v =>
-                ravine.parts.flat_button(mut v, "checked", ravine.copy.ONBOARDING_PLAN_CHECKED, if d.show_checked { .On } else { .Off }, send(.ToggleChecked), look)
-                ravine.parts.flat_button(mut v, "files", ravine.copy.ONBOARDING_PLAN_ADDS, if d.show_files { .On } else { .Off }, send(.ToggleFiles), look)
+                ravine.parts.flat_button(mut v, "checked", if d.show_checked { CHECKED_OPEN } else { CHECKED_CLOSED }, if d.show_checked { .Open } else { .Off }, send(.ToggleChecked), look)
+                ravine.parts.flat_button(mut v, "files", if d.show_files { FILES_OPEN } else { FILES_CLOSED }, if d.show_files { .Open } else { .Off }, send(.ToggleFiles), look)
             }
             if d.show_checked {
-                v.col("checked_list", ui.Box {
-                    gap: 4.0, pad: ui.Insets.all(8.0)
-                    style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
-                }) { mut v =>
-                    ravine.parts.copyable(mut v, "plat", platform, mono, p.ink, look, .Fill, .End)
-                    v.text("kvm", if kvm_ok { "/dev/kvm ready" } else { "/dev/kvm missing" }, quiet)
-                    v.text("cow", if cow_ok { "CoW storage ready" } else { "CoW storage unavailable" }, quiet)
-                    v.text("linger", if linger_ok { "systemd linger enabled" } else { "systemd linger off" }, quiet)
+                v.col("checked_box", ui.Box { gap: 4.0 }) { mut v =>
+                    ravine.parts.section_label(mut v, "caption", ravine.copy.ONBOARDING_PLAN_CHECKED, look)
+                    v.col("checked_list", ui.Box {
+                        gap: 4.0, pad: ui.Insets.all(8.0)
+                        style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
+                    }) { mut v =>
+                        v.row("plat_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                            v.text("mark", "✓", ravine.parts.ink(mut v, p.emerald, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
+                            v.decorative()
+                            ravine.parts.copyable(mut v, "plat", platform, mono, p.ink, look, .Fill, .End)
+                        }
+                        draw_check_row(mut v, "kvm", kvm_ok, if kvm_ok { "/dev/kvm ready" } else { "/dev/kvm missing" }, look)
+                        draw_check_row(mut v, "cow", cow_ok, if cow_ok { "CoW storage ready" } else { "CoW storage unavailable" }, look)
+                        draw_check_row(mut v, "linger", linger_ok, if linger_ok { "systemd linger enabled" } else { "systemd linger off" }, look)
+                    }
                 }
             }
             if d.show_files {
-                v.col("files_list", ui.Box {
-                    gap: 4.0, pad: ui.Insets.all(8.0)
-                    style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
-                }) { mut v =>
-                    ravine.parts.copyable(mut v, "lib", lib_dir, mono, p.ink, look, .Fill, .None)
-                    ravine.parts.copyable(mut v, "bin", bin_link, mono, p.ink, look, .Fill, .None)
-                    ravine.parts.copyable(mut v, "svc", service_unit, mono, p.ink, look, .Fill, .None)
+                v.col("files_box", ui.Box { gap: 4.0 }) { mut v =>
+                    ravine.parts.section_label(mut v, "caption", ravine.copy.ONBOARDING_PLAN_ADDS, look)
+                    v.col("files_list", ui.Box {
+                        gap: 4.0, pad: ui.Insets.all(8.0)
+                        style: v.style(ui.Style { bg: .Some(p.e1), radius: ravine.theme.RADIUS_CONTROL, border_w: 1.0, border: .Some(p.line) })
+                    }) { mut v =>
+                        ravine.parts.copyable(mut v, "lib", lib_dir, mono, p.ink, look, .Fill, .None)
+                        ravine.parts.copyable(mut v, "bin", bin_link, mono, p.ink, look, .Fill, .None)
+                        ravine.parts.copyable(mut v, "svc", service_unit, mono, p.ink, look, .Fill, .None)
+                    }
                 }
             }
         }
@@ -1317,12 +1370,7 @@ priv fn draw_step_check<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.
             v.text_box("plan_title", d.plan_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
             if !d.plan_detail.is_empty() { v.text_box("plan_detail", d.plan_detail, .Fill, .Hug, quiet) }
             if !d.plan_warning.is_empty() {
-                v.col("plan_warning", ui.Box {
-                    pad: ui.Insets.all(8.0)
-                    style: v.style(ui.Style { bg: .Some(p.amber_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-                }) { mut v =>
-                    v.text_box("text", d.plan_warning, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_CAPTION, look.text_face))
-                }
+                ravine.parts.notice(mut v, "plan_warning", d.plan_warning, .Waiting, .E2, "", look)
             }
         }
         .PlanRoot { root_command, .. } => {
@@ -1339,10 +1387,14 @@ priv fn draw_step_check<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.
             }
         }
         .ServerNewer { .. } | .UnsupportedPlatform { .. } | .Unreachable { .. } => {
+            let corner = ravine.theme.RADIUS_BADGE
             v.col("err", ui.Box {
-                gap: 6.0, pad: ui.Insets.all(10.0)
-                style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+                gap: 6.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 10.0, bottom: 8.0 }
+                style: v.style(ui.Style {
+                    bg: .Some(p.carmine_wash_on_e2), radii: .Some(ui.CornerRadii.new(0.0, corner, corner, 0.0)), clip_children: true
+                })
             }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, 10_000.0), fill: p.bad })
                 v.text_box("title", d.plan_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
                 if !d.plan_detail.is_empty() {
                     ravine.parts.copyable(mut v, "detail", d.plan_detail, mono, p.ink, look, .Fill, .None)
@@ -1357,14 +1409,6 @@ priv fn draw_step_install<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.part
     let quiet = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.text_face)
     let mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     v.text_box("title", d.installing_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
-    // Progress bar with VoiceOver `.Progress` role.
-    let bar_w = PANEL_W - 32.0
-    let fill_w = std.num.max<f32>(bar_w * ui.clamp01(d.install_progress.fraction), 4.0)
-    v.stack("progress", ui.Box { h: .Fixed(8.0) }) { mut v =>
-        v.role(.Progress)
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 8.0), fill: p.e0, radius: 4.0 })
-        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, fill_w, 8.0), fill: p.clay, radius: 4.0 })
-    }
     // 3-phase InstallStep list: Programs / VM runtime / User service.
     let active_ix: u64 = match d.install_progress.step { .Programs => 0, .Runtime => 1, .Service => 2 }
     let phases: [str; 3] = [
@@ -1372,12 +1416,24 @@ priv fn draw_step_install<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.part
         ravine.copy.ONBOARDING_SENDING_RUNTIME
         ravine.copy.ONBOARDING_SENDING_START
     ]
+    // Progress bar with VoiceOver `.Progress` role and live phase/percent description.
+    let bar_w = PANEL_W - 32.0
+    let clamped = ui.clamp01(d.install_progress.fraction)
+    let fill_w = std.num.max<f32>(bar_w * clamped, 4.0)
+    let pct = (clamped * 100.0 + 0.5).to_u64()
+    v.stack("progress", ui.Box { h: .Fixed(8.0) }) { mut v =>
+        v.role(.Progress)
+        v.describe(0u8, "${phases[active_ix]} · $pct%")
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, bar_w, 8.0), fill: p.e0, radius: 4.0 })
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, fill_w, 8.0), fill: p.clay, radius: 4.0 })
+    }
     v.col("phases", ui.Box { gap: 4.0 }) { mut v =>
         for i in 0..3u64 {
             let color = if i == active_ix { p.ink } else if i < active_ix { p.ink2 } else { p.ink3 }
             let mark = if i < active_ix { "✓" } else if i == active_ix { "•" } else { "○" }
             v.row_ix(i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 v.text("mark", mark, ravine.parts.ink(mut v, color, ravine.theme.FONT_SIZE_CAPTION, look.mono_face))
+                v.decorative()
                 v.text("label", phases[i], ravine.parts.ink(mut v, color, ravine.theme.FONT_SIZE_SMALL, if i == active_ix { look.label_face } else { look.text_face }))
                 if i == 1 && !d.install_progress.runtime_detail.is_empty() {
                     v.text("bytes", d.install_progress.runtime_detail, quiet)
@@ -1386,10 +1442,14 @@ priv fn draw_step_install<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.part
         }
     }
     if d.install_failure is .Some(fail) {
+        let corner = ravine.theme.RADIUS_BADGE
         v.col("failure", ui.Box {
-            gap: 6.0, pad: ui.Insets.all(10.0)
-            style: v.style(ui.Style { bg: .Some(p.carmine_wash_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+            gap: 6.0, pad: ui.Insets { left: 12.0, top: 8.0, right: 10.0, bottom: 8.0 }
+            style: v.style(ui.Style {
+                bg: .Some(p.carmine_wash_on_e2), radii: .Some(ui.CornerRadii.new(0.0, corner, corner, 0.0)), clip_children: true
+            })
         }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, 10_000.0), fill: p.bad })
             v.text_box("title", d.failure_title, .Fill, .Hug, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_BODY, look.label_face))
             if !d.failure_detail.is_empty() {
                 ravine.parts.copyable(mut v, "detail", d.failure_detail, mono, p.ink, look, .Fill, .None)
@@ -1424,11 +1484,12 @@ priv fn enter_of<Msg>(d: Drafts, send: |move Event| -> Msg) -> Option<Msg> {
     if d.target.trim().is_empty() { .None } else { .Some(send(.StartCheck)) }
 }
 
-/// What the step offers: the way back, then the one thing to do from here.
+/// What the step offers: Back on the far left, Cancel to abort back to Servers, and the primary action on the right.
 priv fn draw_step_keys<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    v.row("keys", ui.Box { h: .Fixed(KEYS), gap: 8.0, justify: .End }) { mut v =>
+    v.row("keys", ui.Box { h: .Fixed(KEYS), gap: 8.0, align: .Center }) { mut v =>
         match d.step {
             .Address => {
+                v.spacer("room", .Fill, .Fixed(0.0))
                 ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                 let ready: ravine.parts.ButtonState = if d.target.trim().is_empty() { .Disabled } else { .Ready }
                 ravine.parts.optical_button_id(mut v, "check", ravine.copy.ONBOARDING_CHECK_HOST, .Primary, ready, "ravine.panel.hosts.add", send(.StartCheck), look)
@@ -1436,34 +1497,44 @@ priv fn draw_step_keys<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.L
             .Check => match d.check_outcome {
                 .Pending => {
                     ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.EditAddress), look)
+                    v.spacer("room", .Fill, .Fixed(0.0))
                     ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                 }
                 .PlanReady { .. } => {
                     ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.EditAddress), look)
+                    v.spacer("room", .Fill, .Fixed(0.0))
                     ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                     ravine.parts.optical_button_id(mut v, "install", ravine.copy.ONBOARDING_INSTALL_AND_ADD, .Primary, .Ready, "ravine.panel.hosts.installAndAdd", send(.StartInstall), look)
                 }
                 .PlanInstalled { .. } => {
                     ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.EditAddress), look)
+                    v.spacer("room", .Fill, .Fixed(0.0))
                     ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                     ravine.parts.optical_button_id(mut v, "add_only", ravine.copy.ONBOARDING_ADD_HOST_ONLY, .Primary, .Ready, "ravine.panel.hosts.installAndAdd", send(.StartInstall), look)
                 }
                 .VersionMismatch { .. } => {
                     ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.EditAddress), look)
+                    v.spacer("room", .Fill, .Fixed(0.0))
                     ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                     ravine.parts.optical_button_id(mut v, "update_add", ravine.copy.ONBOARDING_UPDATE_AND_ADD, .Primary, .Ready, "ravine.panel.hosts.installAndAdd", send(.StartInstall), look)
                 }
                 .PlanRoot { .. } => {
                     ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.EditAddress), look)
+                    v.spacer("room", .Fill, .Fixed(0.0))
+                    ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                     again_button(mut v, .Primary, look, send)
                 }
                 .ServerNewer { .. } | .UnsupportedPlatform { .. } | .Unreachable { .. } => {
                     ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.EditAddress), look)
+                    v.spacer("room", .Fill, .Fixed(0.0))
+                    ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                     again_button(mut v, if d.check_outcome is .Unreachable { .. } { .Primary } else { .Raised }, look, send)
                 }
             }
             .Install => if d.install_failure is .Some(why) {
                 ravine.parts.optical_button(mut v, "back", ravine.copy.ONBOARDING_EDIT_ADDRESS, .Raised, .Ready, send(.EditAddress), look)
+                v.spacer("room", .Fill, .Fixed(0.0))
+                ravine.parts.optical_button(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, send(.CancelWizard), look)
                 // A file that arrived damaged is sent again. After any other failure the server is looked at first.
                 if why is .HashMismatch { .. } {
                     ravine.parts.optical_button(mut v, "retry", ravine.copy.ONBOARDING_TRY_AGAIN, .Primary, .Ready, send(.RetryInstall), look)
@@ -1471,9 +1542,11 @@ priv fn draw_step_keys<Msg>(mut v: ui.View<Msg>, d: Drafts, look: ravine.parts.L
                     again_button(mut v, .Primary, look, send)
                 }
             } else {
+                v.spacer("room", .Fill, .Fixed(0.0))
                 ravine.parts.optical_button_id(mut v, "cancel", ravine.copy.ONBOARDING_CANCEL, .Raised, .Ready, "ravine.panel.hosts.cancelInstall", send(.CancelWizard), look)
             }
             .Ready => {
+                v.spacer("room", .Fill, .Fixed(0.0))
                 ravine.parts.optical_button(mut v, "done", ravine.copy.ONBOARDING_DONE, .Raised, .Ready, send(.FinishDone), look)
                 ravine.parts.optical_button_id(
                     mut v, "open", if d.open_host_label.is_empty() { ravine.copy.ONBOARDING_DONE } else { d.open_host_label },

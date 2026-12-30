@@ -29,6 +29,10 @@ pub enum Msg {
 /// Live scroll, focus, and native-pane geometry sampled from `Runner`'s `ui.Scene` after each frame.
 pub struct SceneMetrics {
     pub focused: ui.Id = ui.Id.none()
+    /// Bounds of `focused`, when keyboard focus is visible.
+    pub focused_at: ui.Rect = ui.Rect.zero()
+    /// Whether the window is currently showing keyboard focus (ring visible; not pointer-only focus).
+    pub focus_visible: bool = false
     /// Whether `Scene` currently focuses ANY text field (`v.field` / `v.text_field`) or selectable text (`v.selectable_text`).
     pub focused_is_text: bool = false
     /// How tall the list of the lens shown is, and which lens that is.
@@ -140,6 +144,10 @@ pub struct App {
     priv answer: Option<bool> = .None
     /// What takes the keyboard after the next frame.
     priv focus: Option<Wanted> = .None
+    /// Transient focus-return stack for overlays, popovers, and docks (not persisted across BUI1 hot-swap).
+    pub focus_stack: Vec<FocusReturn> = []
+    /// Best-effort focus target restored on surface close (applied once without setting `focus_due`).
+    priv restore_focus: Option<ui.Id> = .None
     /// The part asked for last while no frame has it yet, such as the field of a dialog that opens or a row that scrolls
     /// into view, and how many more frames may bring it: 0 once it did not come in time.
     pub focus_due: Option<(Wanted, u8)> = .None
@@ -177,6 +185,18 @@ pub struct App {
     pub trace: ravine.trace.Tracer = ravine.trace.Tracer {}
 }
 
+/// Which surface layer pushed an entry onto `App.focus_stack`.
+@derive(Copy, Eq, Show)
+pub enum FocusLayer { Dock, DockForm, Overlay, QuitOverlay, Popover }
+
+/// Saved keyboard focus to restore when an overlay, popover, dock, or dock form closes.
+@derive(Copy, Eq, Show)
+pub struct FocusReturn {
+    pub layer: FocusLayer
+    pub saved: ui.Id
+    pub place: ravine.state.Place
+}
+
 /// What a part that asked for the keyboard is drawn in. Once that is gone the part never comes, and nobody waits for it.
 @derive(Copy, Eq, Show)
 pub enum Within {
@@ -184,6 +204,10 @@ pub enum Within {
     Popover(ravine.state.Popover)
     /// The step of Servers where an address is typed.
     ServerAddress
+    /// The Boundary dock of the current computer.
+    BoundaryDock
+    /// The Secrets dock header while its Add Secret form is closed.
+    SecretsDockList
     /// The form of the dock that adds a secret.
     NewSecret
     /// The card of a computer on Overview, while its fork is named.
@@ -679,6 +703,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Outsi
     settle(mut app)
     app.has_moved = true
     let asked = std.mem.take(mut app.focus)
+    let restored = std.mem.take(mut app.restore_focus)
     if asked is .Some(wanted) && app.is_open(wanted.within) {
         if !(app.focus_due is .Some((due, _)) && due.id == wanted.id) { app.trace.focus_dropped() }
         cmds.focus(wanted.id)
@@ -686,6 +711,9 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { Outsi
     } else if app.focus_due is .Some((due, _)) && !app.is_open(due.within) {
         app.focus_due = .None
         app.trace.focus_dropped()
+    }
+    if asked is .None && app.focus_due is .None && app.s.window_visible {
+        if restored is .Some(saved) && !saved.is_none() { cmds.focus(saved) }
     }
 }
 
@@ -698,6 +726,8 @@ priv fn App.is_open(app: App, within: Within) -> bool {
         .Overlay(overlay) => app.s.overlay == .Some(overlay) && !(overlay == .NewComputer && app.new_comp.is_busy())
         .Popover(popover) => app.s.popover == .Some(popover) && app.is_place_drawn()
         .ServerAddress => app.s.overlay == .Some(.Servers) && app.servers_draft.page == .Add && app.servers_draft.step == .Address
+        .BoundaryDock => is_bare && app.s.dock == .Some(.Boundary) && app.row() is .Some(_)
+        .SecretsDockList => is_bare && app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form is .None
         .NewSecret => is_bare && app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form == .Some(.AddSecret)
         .Card { host, computer } => is_bare && app.s.place == .Overview && app.is_place_drawn() && app.overview.mode != .History
             && app.overview.naming is .Some(naming) && naming.host == host && naming.computer == computer
@@ -845,10 +875,15 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
         .ServersPanel(event) => {
             if event is .Bar(did) { app.look.bars.apply(did) }
             let types_address = event is .OpenAdd | .EditAddress
+            let changes_page = event is .OpenList | .OpenDetail(_) | .CancelWizard
             let applied = app.servers_draft.apply(app.servers_model, move event)
             for told in move applied.msgs { tell(mut app, move told) }
             if applied.command is .Some(cmd) { ask_servers_command(mut app, move cmd) }
-            if types_address { focus_address(mut app) }
+            if types_address {
+                focus_address(mut app)
+            } else if changes_page && app.s.overlay == .Some(.Servers) {
+                app.focus = .Some(servers_initial_wanted(app.servers_draft))
+            }
         }
         .NewComputerPanel(event) => {
             if event is .Bar(did) { app.look.bars.apply(did) }
@@ -904,7 +939,10 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                         let _ = app.servers_draft.apply(app.servers_model, .OpenAdd)
                         focus_address(mut app)
                     }
-                    .ThisMac => app.servers_draft.page = .List
+                    .ThisMac => {
+                        app.servers_draft.page = .List
+                        if app.s.overlay == .Some(.Servers) { app.focus = .Some(servers_initial_wanted(app.servers_draft)) }
+                    }
                     .EnableSsh => set_ssh_link(mut app, true)
                     .InstallCli => set_cli_link(mut app, true)
                 }
@@ -913,14 +951,19 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if event is .SwitcherCursor(to) && ravine.panels.switcher_row(app.fleet, to) is .Some(at) {
                 app.look.bars.reveal(ravine.panels.switcher_list(floats()), at.to_f32() * ravine.panels.SWITCHER_ROW, ravine.panels.SWITCHER_ROW)
             }
-            if event is .ChooseSource { choose_import_source(mut app) }
+            if event is .ChooseSource && app.panel.import_pending_id is .None {
+                choose_import_source(mut app)
+                if app.s.overlay == .Some(.Import) && !app.panel.source.is_empty() {
+                    app.focus = .Some(Wanted { id: ravine.panels.import_initial_focus(floats(), app.panel), within: .Overlay(.Import) })
+                }
+            }
             // A key pressed takes the keyboard: what is asked and what comes after it are answered in the field again.
             let refocuses = asks is .Some(_) || event is .Unasked
             app.panel.apply(event, sent, move asks)
             if refocuses { app.focus = .Some(jump_field()) }
             if cursor_to is .Some(at) {
                 app.panel.cursor_go = if at < app.jump.len() { .Some(app.jump[at].go) } else { .None }
-                app.panel.scroll_jump_to(app.jump, at)
+                app.panel.scroll_jump_to(app.jump, at, app.size.h)
                 app.panel.jump_bar.on_scroll(app.host_ns)
             } else if hover_to is .Some(at) {
                 app.panel.cursor_go = if at < app.jump.len() { .Some(app.jump[at].go) } else { .None }
@@ -972,8 +1015,9 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
 }
 
 /// Unified Escape priority across keyboard `.Escape`, scrim click, and native `.PaneKey(.Escape)` /
-/// `.SecretKey(.Escape)`: `popover -> overlay -> confirm -> dock_form -> dock`.
+/// `.SecretKey(.Escape)`: `focus tip -> popover -> overlay -> confirm -> dock_form -> dock`.
 priv fn handle_escape(mut app: App) needs { Outside } {
+    if app.look.tips.dismiss_focus() { return }
     if app.s.popover is .Some(_) {
         tell(mut app, .Escape)
         return
@@ -1043,6 +1087,89 @@ priv fn jump_field() -> Wanted {
 
 /// The field a new computer is named in.
 priv fn name_field() -> Wanted { Wanted { id: ravine.new_computer_panel.name_field(floats()), within: .Overlay(.NewComputer) } }
+
+priv fn fork_popover_field() -> ui.Id {
+    floats().child("fork_popover").child("place").child("card").child("body").child("name").child("field")
+}
+
+priv fn secrets_add_name_field() -> ui.Id {
+    dock().child("secrets").child("form").child("name").child("field")
+}
+
+priv fn secrets_add_button() -> ui.Id {
+    dock().child("secrets").child("head").child("add").child("action")
+}
+
+priv fn extensions_filter_field() -> ui.Id {
+    extensions_panel_root().child("ext_body").child("left").child("filter")
+}
+
+priv fn quit_confirm_focus(app: App) -> Wanted {
+    let keep = floats().child("quit").child("middle").child("card").child("keys").child("keep")
+    let id = if app.s.quit_phase == .Stopping { keep.child("action") } else { keep }
+    Wanted { id, within: .Overlay(.QuitConfirm) }
+}
+
+priv fn servers_initial_wanted(d: ravine.servers_panel.Drafts) -> Wanted {
+    let within: Within = if d.page == .Add && d.step == .Address { .ServerAddress } else { .Overlay(.Servers) }
+    Wanted { id: ravine.servers_panel.initial_focus(floats(), d), within }
+}
+
+priv fn boundary_initial_focus(app: App) -> Option<ui.Id> {
+    let .Some(c) = app.row() else { return .None }
+    let root = boundary_dock_root()
+    let mode_busy = app.actions().is_under_way(.NetworkMode, c.id, 0)
+    if !app.host_is_live(app.host()) || mode_busy {
+        return .Some(root.child("head").child("close").child("action"))
+    }
+    let closed = root.child("body_wrap").child("body").child("hosts_sec").child("mode_row").child("Closed")
+    .Some(if c.network_mode == .Closed { closed } else { closed.child("action") })
+}
+
+priv fn overlay_initial_focus(app: App, overlay: ravine.state.Overlay) -> Option<Wanted> {
+    match overlay {
+        .JumpTo => .Some(jump_field())
+        .NewComputer => if app.new_comp.is_busy() { .None } else { .Some(name_field()) }
+        .Switcher => .Some(Wanted { id: ravine.panels.switcher_initial_focus(floats(), app.fleet), within: .Overlay(.Switcher) })
+        .Import => .Some(Wanted { id: ravine.panels.import_initial_focus(floats(), app.panel), within: .Overlay(.Import) })
+        .Extensions => .Some(Wanted { id: extensions_filter_field(), within: .Overlay(.Extensions) })
+        .Servers => .Some(servers_initial_wanted(app.servers_draft))
+        .QuitConfirm => .Some(quit_confirm_focus(app))
+    }
+}
+
+priv fn push_focus_return(mut app: App, layer: FocusLayer, saved: ui.Id, place: ravine.state.Place) {
+    app.focus_stack.push(FocusReturn { layer, saved, place })
+}
+
+/// Pops the top entry matching `layer` and returns its saved `ui.Id` when still in the same place.
+priv fn pop_focus_return(mut app: App, layer: FocusLayer) -> Option<ui.Id> {
+    let idx = app.focus_stack.len()
+    while idx > 0 {
+        idx -= 1
+        if app.focus_stack[idx].layer == layer {
+            let .Some(entry) = (try app.focus_stack.remove(idx)).ok() else { return .None }
+            if !entry.saved.is_none() && entry.place == app.s.place { return .Some(entry.saved) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Drops all entries matching `layer` and returns the bottom-most saved `ui.Id` when still in the same place.
+priv fn pop_all_focus_returns(mut app: App, layer: FocusLayer) -> Option<ui.Id> {
+    let found: Option<ui.Id> = .None
+    let idx = app.focus_stack.len()
+    while idx > 0 {
+        idx -= 1
+        if app.focus_stack[idx].layer == layer {
+            if (try app.focus_stack.remove(idx)).ok() is .Some(entry) {
+                if !entry.saved.is_none() && entry.place == app.s.place { found = .Some(entry.saved) }
+            }
+        }
+    }
+    found
+}
 
 priv fn wanted(id: Option<ui.Id>, within: Within) -> Option<Wanted> { .Some(Wanted { id: id?, within }) }
 
@@ -1187,13 +1314,27 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
 /// Has the state take `msg`, and does what it leaves to do, in order.
 priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     record_msg(mut app, msg)
-    let was_asking = app.s.overlay == .Some(.QuitConfirm)
-    let was_new = app.s.overlay == .Some(.NewComputer)
+    let prev_place = app.s.place
+    let prev_dock = app.s.dock
+    let prev_dock_form = app.s.dock_form
+    let prev_overlay = app.s.overlay
+    let prev_popover = app.s.popover
+    let prev_focused = app.scene_focused
+    let was_asking = prev_overlay == .Some(.QuitConfirm)
+    let was_new = prev_overlay == .Some(.NewComputer)
     let prev_confirm = app.s.confirm.clone()
+    if msg is .Escape { let _ = app.look.tips.dismiss_focus() }
     if msg is .Mac(.Reopen) { app.comes_forward = true }
     for effect in move ravine.state.reduce(mut app.s, move msg) { carry_out(mut app, move effect) }
     if app.s.confirm != prev_confirm && app.s.confirm is .Some(_) {
         app.s.confirm_opened_ns = app.host_ns
+    }
+    if app.s.place != prev_place {
+        let kept: Vec<FocusReturn> = []
+        for entry in app.focus_stack {
+            if entry.place == app.s.place { kept.push(entry) }
+        }
+        app.focus_stack = move kept
     }
     let is_new = app.s.overlay == .Some(.NewComputer)
     if !was_new && is_new {
@@ -1210,6 +1351,124 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     }
     // The Mac may wait on the answer, and so may the person who asked for the quit from another app.
     if !was_asking && app.s.overlay == .Some(.QuitConfirm) { app.comes_forward = true }
+
+    // Maintain transient focus-return stack & initial focus across Dock, DockForm, Overlay, and Popover transitions.
+    if app.s.dock != prev_dock {
+        match (prev_dock, app.s.dock) {
+            (.None, .Some(d)) => {
+                push_focus_return(mut app, .Dock, prev_focused, prev_place)
+                if d == .Boundary && app.s.overlay is .None && app.s.popover is .None {
+                    if boundary_initial_focus(app) is .Some(id) { app.focus = .Some(Wanted { id, within: .BoundaryDock }) }
+                }
+            }
+            (.Some(.Boundary), .Some(.Secrets { over_boundary: true })) => {
+                push_focus_return(mut app, .Dock, prev_focused, prev_place)
+            }
+            (.Some(.Secrets { over_boundary: true }), .Some(.Boundary)) => {
+                let _ = pop_all_focus_returns(mut app, .DockForm)
+                let saved = pop_focus_return(mut app, .Dock)
+                if app.s.overlay is .None && app.s.popover is .None {
+                    if saved is .Some(id) {
+                        app.restore_focus = .Some(id)
+                    } else if boundary_initial_focus(app) is .Some(id) {
+                        app.focus = .Some(Wanted { id, within: .BoundaryDock })
+                    }
+                }
+            }
+            (.Some(_), .Some(d)) => {
+                let _ = pop_all_focus_returns(mut app, .DockForm)
+                if d == .Boundary && app.s.overlay is .None && app.s.popover is .None {
+                    if boundary_initial_focus(app) is .Some(id) { app.focus = .Some(Wanted { id, within: .BoundaryDock }) }
+                }
+            }
+            (.Some(_), .None) => {
+                let _ = pop_all_focus_returns(mut app, .DockForm)
+                let saved = pop_all_focus_returns(mut app, .Dock)
+                if app.s.overlay is .None && app.s.popover is .None && saved is .Some(id) {
+                    app.restore_focus = .Some(id)
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+
+    if app.s.dock is .Some(_) && app.s.dock_form != prev_dock_form {
+        match (prev_dock_form, app.s.dock_form) {
+            (.None, .Some(df)) => {
+                push_focus_return(mut app, .DockForm, prev_focused, prev_place)
+                if df == .AddSecret && app.s.overlay is .None && app.s.popover is .None {
+                    app.focus = .Some(Wanted { id: secrets_add_name_field(), within: .NewSecret })
+                }
+            }
+            (.Some(_), .Some(df)) => {
+                if df == .AddSecret && app.s.overlay is .None && app.s.popover is .None {
+                    app.focus = .Some(Wanted { id: secrets_add_name_field(), within: .NewSecret })
+                }
+            }
+            (.Some(prev_df), .None) => {
+                let saved = pop_focus_return(mut app, .DockForm)
+                if app.s.overlay is .None && app.s.popover is .None && saved is .Some(id) {
+                    if prev_df == .AddSecret && id == secrets_add_button() {
+                        app.focus = .Some(Wanted { id, within: .SecretsDockList })
+                    } else {
+                        app.restore_focus = .Some(id)
+                    }
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
+
+    if app.s.overlay != prev_overlay {
+        if app.s.overlay == .Some(.QuitConfirm) {
+            push_focus_return(mut app, .QuitOverlay, prev_focused, prev_place)
+            app.focus = .Some(quit_confirm_focus(app))
+        } else if prev_overlay == .Some(.QuitConfirm) && app.s.overlay is .Some(restored) {
+            let saved = pop_focus_return(mut app, .QuitOverlay)
+            if restored == .NewComputer {
+                // Handled above (`name_field` when idle; never restore text focus while busy).
+            } else if saved is .Some(id) {
+                app.restore_focus = .Some(id)
+            } else if overlay_initial_focus(app, restored) is .Some(w) {
+                app.focus = .Some(w)
+            }
+        } else if app.s.overlay is .Some(ov) {
+            if prev_overlay is .None { push_focus_return(mut app, .Overlay, prev_focused, prev_place) }
+            if ov != .NewComputer {
+                if overlay_initial_focus(app, ov) is .Some(w) { app.focus = .Some(w) }
+            }
+        } else {
+            let quit_saved = pop_focus_return(mut app, .QuitOverlay)
+            let ov_saved = pop_focus_return(mut app, .Overlay)
+            let target = if ov_saved is .Some(_) { ov_saved } else { quit_saved }
+            if app.s.popover is .None && target is .Some(id) {
+                app.restore_focus = .Some(id)
+            }
+        }
+    }
+
+    if app.s.popover != prev_popover {
+        match (prev_popover, app.s.popover) {
+            (.None, .Some(pop)) => {
+                push_focus_return(mut app, .Popover, prev_focused, prev_place)
+                if pop == .Menu(ravine.spine.MENU_FORK) {
+                    app.focus = .Some(Wanted { id: fork_popover_field(), within: .Popover(pop) })
+                }
+            }
+            (.Some(_), .Some(pop)) => {
+                if pop == .Menu(ravine.spine.MENU_FORK) {
+                    app.focus = .Some(Wanted { id: fork_popover_field(), within: .Popover(pop) })
+                }
+            }
+            (.Some(_), .None) => {
+                let saved = pop_focus_return(mut app, .Popover)
+                if app.s.overlay is .None && saved is .Some(id) {
+                    app.restore_focus = .Some(id)
+                }
+            }
+            (.None, .None) => {}
+        }
+    }
 }
 
 priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outside } {
@@ -2010,7 +2269,7 @@ priv fn settle(mut app: App) needs { Outside } {
         app.panel.jump_scroll = 0.0
         app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, mut app.trace, app.tz)
         let picked = ravine.panels.jump_cursor(app.jump, app.s.search, app.panel)
-        app.panel.scroll_jump_to(app.jump, picked)
+        app.panel.scroll_jump_to(app.jump, picked, app.size.h)
     }
     app.look.window_h = app.size.h
     app.look.reduce_motion = app.s.reduced_motion
@@ -2117,6 +2376,9 @@ pub fn sync_scene_metrics(mut app: App, metrics: SceneMetrics, at_ns: u64) -> bo
         if !app.look.bars.id(i).is_none() && app.look.bars.follow(i, metrics.extents[i], at_ns) { changed = true }
     }
     if app.look.tips.follow(metrics.hovered, metrics.hovered_at, metrics.is_pressed, at_ns) { changed = true }
+    let focus_id = if metrics.focus_visible { metrics.focused } else { ui.Id.none() }
+    let focus_at = if metrics.focus_visible { metrics.focused_at } else { ui.Rect.zero() }
+    if app.look.tips.follow_focus(focus_id, focus_at) { changed = true }
     changed
 }
 
@@ -2210,7 +2472,7 @@ priv fn refusal(code: i32) -> str {
         50 => "The computer's disk has too little room for the copy. Nothing was placed."
         51 => "What you chose is itself an env file or Git-ignored. Turn on Env files or Git-ignored files to send it."
         53 => "This computer can already reach that port on your Mac. Revoke it first to grant it again."
-        1011 => "Ravine's engine was rebuilt since this was shown. Check the current state, then try again."
+        1011 => "Ravine's engine was restarted since this was shown. Check the current state, then try again."
         _ => "Ravine could not do this. Check the current state, then try again."
     }
 }
