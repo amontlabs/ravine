@@ -887,6 +887,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             build_boundary_cache(mut app)
         }
         .SecretsDock(event) => {
+            let pills_cap = ravine.secrets_dock.pill_rows_cap(app.s, app.secrets_dock_data())
             let host = app.secrets_host()
             let engine = ravine.presenter.engine_of(app.engines, host)
             let comps: [ravine.presenter.ComputerRow] = if engine is .Some(e) { e.projection.computers } else { app.no_computers }
@@ -894,7 +895,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             let rules: [ravine.presenter.RuleRow] = if engine is .Some(e) { e.projection.rules } else { app.no_rules }
             if event is .Bar(did) { app.look.bars.apply(did) }
             let prev_pills = app.secrets_draft.host_pills.len()
-            let applied = app.secrets_draft.apply(app.s, host, app.secrets_model, comps, atts, rules, move event)
+            let applied = app.secrets_draft.apply(app.s, host, app.secrets_model, comps, atts, rules, move event, pills_cap)
             if app.secrets_draft.host_pills.len() != prev_pills { app.secrets_draft.host_pills_bar.on_scroll(app.host_ns) }
             if applied.focuses_hosts { app.focus = .Some(Wanted { id: ravine.secrets_dock.hosts_field(dock()), within: .NewSecret }) }
             for told in move applied.msgs { tell(mut app, move told) }
@@ -1548,6 +1549,11 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     if app.secrets_host() != prev_secrets_host {
         app.secrets_draft.clear_add()
         app.secrets_draft.clear_attach()
+        if app.natives.secret is .Some(_) {
+            ravine.presenter.MacShellApi.secret_hide(app.window)
+            app.natives.secret = .None
+            app.natives_moved = true
+        }
         read_sides(mut app)
     }
 }

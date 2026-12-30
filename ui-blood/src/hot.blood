@@ -966,6 +966,7 @@ priv fn reset_to_overview(mut app: ravine.app.App) {
 /// ensuring deleted computers or unfollowed servers never leave a blank stage, stale filter, or orphaned popover.
 priv fn reconcile_restored_against_fleet(mut app: ravine.app.App) {
     if !app.fleet.hosts.is_empty() {
+        let prev_sec = app.s.secrets_target()
         let followed_count: u64 = 0
         let first_followed: Option<u32> = .None
         for h in app.fleet.hosts {
@@ -985,6 +986,11 @@ priv fn reconcile_restored_against_fleet(mut app: ravine.app.App) {
         }
         if !has_followed_host(app, app.s.overview_host) {
             app.s.overview_host = first_followed ?? 0u32
+        }
+        if app.s.secrets_target() != prev_sec && app.s.dock is .Some(.Secrets { .. }) {
+            app.s.dock_form = .None
+            app.s.confirm = .None
+            app.s.popover = .None
         }
         if (followed_count < 2 || app.s.place != .Overview) && app.s.popover == .Some(.Menu(ravine.state.MENU_OVERVIEW_SERVERS)) {
             app.s.popover = .None

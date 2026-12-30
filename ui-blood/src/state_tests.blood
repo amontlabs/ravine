@@ -3041,6 +3041,15 @@ test "Secrets host target resets on Escape, boundary shortcut, and dock close; p
     let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
     let _ = ravine.state.reduce(mut s, .Open(.Overview))
     assert s.overview_host_filter == .Some(1) && s.host() == 1 && s.secrets_target() == 1
+    // Unfollowing host 1 while AddSecret is open via overview_host_filter (with secrets_host == .None and overview_host == 0)
+    // MUST clear dock_form, confirm, and popover so typed secret bytes cannot retarget host 0.
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .Form(.Some(.AddSecret)))
+    assert s.secrets_host is .None && s.secrets_target() == 1 && s.dock_form == .Some(.AddSecret)
+    let _ = ravine.state.reduce(mut s, .Fleet([two_hosts[0].clone()]))
+    assert s.overview_host_filter is .None && s.secrets_target() == 0 && s.dock_form is .None
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .Fleet(two_hosts.clone()))
     let _ = ravine.state.reduce(mut s, .FilterOverviewHost(.Some(0)))
     let _ = ravine.state.reduce(mut s, .Popover(.Some(.Menu(ravine.state.MENU_OVERVIEW_SERVERS))))
     let _ = ravine.state.reduce(mut s, .Fleet([two_hosts[0].clone()]))

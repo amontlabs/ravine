@@ -2757,10 +2757,13 @@ pub fn scroller<Msg>(
     on_event: |ui.kit.ScrollerEvent| -> Msg,
 ) {
     let theme: ui.tokens.Theme = if look.appearance.is_dark() { .Dark } else { .Light }
+    let track_h = ui.nonneg_f32(viewport_height - 2.0 * ui.kit.SCROLLER_TRACK_INSET)
+    let min_thumb_h = std.num.min<f32>(ui.kit.SCROLLER_MIN_THUMB_H, std.num.max<f32>(track_h * 0.45, 8.0))
     let spec = ui.kit.ScrollerSpec {
         offset
         viewport_height
         content_height
+        min_thumb_h
         reduce_motion: look.reduce_motion
     }
     ui.kit.scroller_with(mut v, key, state, spec, theme, now_ns, on_event)

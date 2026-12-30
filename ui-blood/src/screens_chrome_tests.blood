@@ -3845,6 +3845,22 @@ test "a Mac that is not reached is said once: by the first page of Overview, or 
     // Under extreme strip stacking where even 1 row cannot fit, secret_slot returns .None rather than protruding outside the window.
     let cramped_data = ravine.secrets_dock.SecretsData { viewport_height: 200.0, ..tight_data }
     assert ravine.secrets_dock.secret_slot(sd.s, cramped_data) is .None
+    // Tight 1-row pill tray (`pills_cap == 1`): CommitHostInput scrolls to row 2 (32pt), RemoveHostPill preserves scroll,
+    // resize-up PillsScroll has no dead wheel zone, and compact scroller thumb retains positive drag travel (> 0pt).
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let cap = ravine.secrets_dock.pill_rows_cap(sd.s, tight_data)
+        assert cap == 1
+        let d = ravine.secrets_dock.Drafts { host_pills: ["api.github.com", "uploads.github.com"] }
+        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .HostInput("a.example.com b.example.com "), cap)
+        assert d.host_pills_scroll == 32.0
+        // Removing one of two pills on row 2 keeps 2 rows and preserves scroll at 32pt (never snapping to 0pt!).
+        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .RemoveHostPill(2), cap)
+        assert d.host_pills_scroll == 32.0
+        let _ = d.apply(sd.s, 0, sd.secrets_model, [], [], [], .PillsScroll { dy: -4.0, most: 10.0, at_ns: 1_000_000 }, cap)
+        assert d.host_pills_scroll == 6.0
+        let geom = ui.kit.scroller_geometry(ui.kit.ScrollerSpec { offset: 0.0, viewport_height: 26.0, content_height: 58.0, min_thumb_h: 9.0 }, 26.0)
+        assert geom.scrollable && geom.track_h > geom.thumb_h
+    }
     // Verify host_bar has no opaque background painting over the dock's left vertical hairline.
     let sb = open(sd)
     let hb = dock("secrets").child("host_bar")

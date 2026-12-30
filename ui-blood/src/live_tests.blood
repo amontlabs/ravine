@@ -3402,15 +3402,26 @@ test "Overview filter prunes cross-host History filters, Escape/b never poison B
         assert w.app.s.dock == .Some(.Boundary) && w.app.s.secrets_host is .None && w.app.secrets_host() == 0
         assert w.app.secrets.len() == 2
 
-        // 4. Unfollowing host 1 while History is filtered to a host-1 computer MUST prune the stale pill
-        //    and refresh TOPIC_HISTORY so host 0's History rows immediately repopulate instead of staying blank.
+        // 4. Unfollowing host 1 while AddSecret is open via overview_host_filter (with secrets_host == .None)
+        //    MUST close AddSecret and call secret_hide so host 1's typed bytes never rebind to host 0!
         send(mut r, mut w, .State(.Open(.Overview)))
+        send(mut r, mut w, .State(.FilterOverviewHost(.Some(1))))
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.Open(.Overview)))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .SecretsDock(.OpenAdd))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.secrets_host is .None && w.app.secrets_host() == 1 && w.app.natives.secret is .Some(_)
+        let hides_unfollow = times_called("secret_hide")
+
+        // Also filter History to host 1 computer 3 before unfollowing host 1 -> proves BOTH secret_hide AND History pruning/refresh!
         send(mut r, mut w, .Overview(.FilterComputer(ravine.overview.HistoryComputer { host: 1, id: 3 })))
         for _ in 0..2 { assert ravine.turn(mut r, mut w) }
         assert w.app.overview.history_computers.len() == 1 && w.app.entries.is_empty()
         ravine.presenter.PresenterApi.FakeControl.set_server_left(true)
         send(mut r, mut w, .Woken)
         for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.dock_form is .None && w.app.natives.secret is .None && times_called("secret_hide") > hides_unfollow
         assert w.app.overview.history_computers.is_empty()
         assert !w.app.entries.is_empty() && w.app.entries.all({ e => w.app.engines[e.host].host == 0 })
     }

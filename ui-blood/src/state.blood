@@ -854,6 +854,7 @@ priv fn name_active(mut s: State) {
 
 /// Takes what the fleet says now: the history of each host, its computers, and what a quit waits for.
 priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
+    let prev_sec = s.secrets_target()
     let followed: Vec<u32> = [host.host for host in hosts]
     let (extension_host, _) = s.extension_target()
     for host in s.histories.keys() {
@@ -882,6 +883,11 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
         }
     }
     if !followed.contains(s.overview_host) { look_at(mut s, 0) }
+    if s.secrets_target() != prev_sec && s.dock is .Some(.Secrets { .. }) {
+        s.dock_form = .None
+        s.confirm = .None
+        s.popover = .None
+    }
     if s.ask_read is .Some(read) && !followed.contains(read.host) { s.ask_read = .None }
     let was = std.mem.take(mut s.computers)
     let active: u32 = 0

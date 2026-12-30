@@ -1656,6 +1656,33 @@ test "cold-start restore syncs filtered Overview lanes/entries immediately and r
         }
     }
 
+    // 2b. Cold-start restore with secrets_host == .None and unfollowed overview_host_filter == .Some(99)
+    //     retargets secrets_target 99 -> 0 and MUST clear dock_form so AddSecret never binds to host 0.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let src = ravine.app.App.new()
+            src.s.place = .Overview
+            src.s.dock = .Some(.Secrets { over_boundary: false })
+            src.s.dock_form = .Some(.AddSecret)
+            src.s.overview_host = 0
+            src.s.overview_host_filter = .Some(99)
+            src.s.secrets_host = .None
+            let buf = ravine.hot.encode_handoff(src)
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert sess.w.app.s.overview_host_filter is .None
+            assert sess.w.app.s.secrets_target() == 0
+            assert sess.w.app.s.dock_form is .None
+        }
+    }
+
     // 3. Deferred PendingRestore clears Overview popovers/confirms, sets overview_host, and clears dock_form if secrets_host was unfollowed.
     provide {
         ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
