@@ -239,7 +239,7 @@ bool rv_secret_field_is_focused(void) {
 // `ink3` of theme.blood, the ink of the words that stand in an empty field, as Increase Contrast has it.
 static NSColor *faint_ink(void) {
     bool more = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
-    return more ? rv_color(0x3f4654, 0xb4bbc8) : rv_color(0x616976, 0x848c9b);
+    return more ? rv_color(0x3f4654, 0xb4bbc8) : rv_color(0x5c6472, 0x848c9b);
 }
 
 // What a text cell keeps free on each side of its text.

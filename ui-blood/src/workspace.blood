@@ -2038,6 +2038,8 @@ pub struct WorkspaceData {
     pub hosts: [HostTotal]
     pub exchanges: [Exchange]
     pub panels: [Panel]
+    /// Whether any text field or selectable text pane across the window holds keyboard focus.
+    pub any_text_focused: bool = false
     /// The command that reaches the computer, such as `ssh atlas`.
     pub ssh: view str
     pub screen: view Screen
@@ -3050,27 +3052,25 @@ priv fn selected_fold_anchor_of(s: ravine.state.State, data: WorkspaceData) -> O
     .None
 }
 
-/// Workspace-level keyboard bindings (`shor1`): work even when the picked row does not hold focus,
-/// while staying strictly inactive inside docks, overlays, popovers, dialogs, and live text/copyable fields.
+/// Workspace-level keyboard bindings (`shor1`): work even when the picked row does not hold focus
+/// (including while a side dock is open, matching Swift), while staying strictly inactive inside
+/// overlays, popovers, dialogs, dock forms, and live text/copyable fields.
 priv fn draw_lens_keys<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, send: |move Event| -> Msg) {
-    if s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None && !has_live_text_focus_data(s, data) {
-        // A dock beside the list has rows and scrolls of its own: the arrows are for it while it is open.
-        if s.dock is .None {
-            v.key(.Down, ui.Mods {}, send(.Step(1)))
-            v.key(.Up, ui.Mods {}, send(.Step(-1)))
-            v.key(.PageDown, ui.Mods {}, send(.Move(.PageDown)))
-            v.key(.PageUp, ui.Mods {}, send(.Move(.PageUp)))
-            v.key(.Home, ui.Mods {}, send(.Move(.First)))
-            v.key(.End, ui.Mods {}, send(.Move(.Last)))
-            v.key(.Left, ui.Mods {}, send(.Shortcut(.SpanPrev)))
-            v.key(.Right, ui.Mods {}, send(.Shortcut(.SpanNext)))
-            v.key(.Left, ui.Mods { shift: true }, send(.Shortcut(.SpanTrimPrev)))
-            v.key(.Right, ui.Mods { shift: true }, send(.Shortcut(.SpanTrimNext)))
-            v.key(.Up, ui.Mods { opt: true }, send(.Shortcut(.PeerPrev)))
-            v.key(.Down, ui.Mods { opt: true }, send(.Shortcut(.PeerNext)))
-            let copy_chs: [u32; 2] = ['c', 'C']
-            for ch in copy_chs { v.key(.Char { ch }, ui.Mods { cmd: true }, send(.App(.CopySelection))) }
-        }
+    if s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None && !data.any_text_focused && !has_live_text_focus_data(s, data) {
+        v.key(.Down, ui.Mods {}, send(.Step(1)))
+        v.key(.Up, ui.Mods {}, send(.Step(-1)))
+        v.key(.PageDown, ui.Mods {}, send(.Move(.PageDown)))
+        v.key(.PageUp, ui.Mods {}, send(.Move(.PageUp)))
+        v.key(.Home, ui.Mods {}, send(.Move(.First)))
+        v.key(.End, ui.Mods {}, send(.Move(.Last)))
+        v.key(.Left, ui.Mods {}, send(.Shortcut(.SpanPrev)))
+        v.key(.Right, ui.Mods {}, send(.Shortcut(.SpanNext)))
+        v.key(.Left, ui.Mods { shift: true }, send(.Shortcut(.SpanTrimPrev)))
+        v.key(.Right, ui.Mods { shift: true }, send(.Shortcut(.SpanTrimNext)))
+        v.key(.Up, ui.Mods { opt: true }, send(.Shortcut(.PeerPrev)))
+        v.key(.Down, ui.Mods { opt: true }, send(.Shortcut(.PeerNext)))
+        let copy_chs: [u32; 2] = ['c', 'C']
+        for ch in copy_chs { v.key(.Char { ch }, ui.Mods { cmd: true }, send(.App(.CopySelection))) }
         if !s.shows_inspector() && s.rows[lens_index(s.lens)].selected is .Some(_) {
             v.key(.Enter, ui.Mods {}, send(.OpenInspector))
         }

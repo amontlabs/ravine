@@ -3851,26 +3851,47 @@ test "Escape in the deck takes back the stop it asks about, and closes the deck 
     }
 }
 
-test "while a dock is open the letters of the workspace do nothing, and B still closes the boundary" {
+test "while a dock is open workspace shortcuts stay active (unless a dock form or text field has focus), B toggles Boundary, and T/Escape leaves zero orphan focus-stack entries" {
     provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
         let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
         defer r.close()
         let w = windows(mut r)?
         tell(mut r, mut w, .Open(.Workspace { host: 0, computer: 7 }))
-        // The keyboard of the stand-in is a French one: these are its keys for the second lens and the first.
-        let lenses: [(u32, ravine.presenter.Lens); 2] = [(w.app.lens_keys[1], .Diff), (w.app.lens_keys[0], .Record)]
-        for (key, lens) in lenses {
-            type_key(mut r, mut w, key)
-            assert w.app.s.lens == lens
-        }
+        // Judge 2 M1: With Boundary open (and no text field focused), workspace lens keys, J/K, R, and B stay active (matching Swift).
         tell(mut r, mut w, .ToggleBoundary)
-        let keys: [u32; 9] = [w.app.lens_keys[1], 'r', 't', 'f', 'g', 'j', 'k', 'h', 'l']
-        for key in keys {
-            type_key(mut r, mut w, key)
-            assert w.app.s.lens == .Record && w.app.s.span == .Live && w.app.s.popover is .None && w.app.s.dock == .Some(.Boundary)
-        }
+        assert w.app.s.dock == .Some(.Boundary)
+        type_key(mut r, mut w, w.app.lens_keys[1])
+        assert w.app.s.lens == .Diff && w.app.s.dock == .Some(.Boundary)
+        type_key(mut r, mut w, w.app.lens_keys[0])
+        assert w.app.s.lens == .Record && w.app.s.dock == .Some(.Boundary)
+        type_key(mut r, mut w, 'r')
+        assert w.app.s.span is .Receipt { .. }
+        type_key(mut r, mut w, 'r')
+        assert w.app.s.span == .Live
         type_key(mut r, mut w, 'b')
         assert w.app.s.dock is .None
+
+        // Judge 2 M3: Repeating T (recursive `.Shortcut` -> `tell`) then Escape 5 times leaves 0 orphan focus-stack entries.
+        for _ in 0..5u64 {
+            type_key(mut r, mut w, 't')
+            assert w.app.s.popover == .Some(.Menu(ravine.workspace.MENU_NAMING))
+            press_escape(mut r, mut w, .Main)
+            assert w.app.s.popover is .None
+        }
+        assert w.app.focus_stack.is_empty()
+
+        // Judge 2 L2: Opening Jump To over Fork popover (dismissing Fork) and pressing Escape restores the original field behind Fork.
+        let filter_field = ravine.workspace.filter_field(ravine.app.stage_id())
+        type_key(mut r, mut w, 'f')
+        assert w.app.scene_focused == filter_field
+        w.app.spine_draft.fork_checkpoint = 1
+        tell(mut r, mut w, .Popover(.Some(.Menu(ravine.spine.MENU_FORK))))
+        let fork_field = ui.key("window").child("fork_popover").child("place").child("card").child("body").child("name").child("field")
+        assert w.app.scene_focused == fork_field
+        tell(mut r, mut w, .Toggle(.JumpTo))
+        assert w.app.s.overlay == .Some(.JumpTo) && w.app.s.popover is .None && w.app.scene_focused != fork_field
+        press_escape(mut r, mut w, .Main)
+        assert w.app.s.overlay is .None && w.app.scene_focused == filter_field && w.app.focus_stack.is_empty()
     }
 }
 

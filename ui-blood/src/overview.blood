@@ -1491,6 +1491,7 @@ priv fn draw_computer_filter_pills<Msg>(mut v: ui.View<Msg>, data: OverviewData,
             }) { mut v =>
                 v.text("name", cname, v.style(ui.Style { color: .Some(p.ink), font: pill_font }))
                 ravine.parts.icon_dismiss_button(mut v, "remove", "Clear filter", "", move rm_msg, look)
+                ravine.boundary_dock.say_name(mut v, "remove", "Clear filter", cname)
                 ravine.parts.tip(mut v, "remove", "Clear this filter", look)
             }
         }

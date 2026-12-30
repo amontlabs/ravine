@@ -1667,7 +1667,7 @@ test "the hosts and presets of a new secret stay in the form, and the Mac's fiel
                 // Every host is in a row, whole or cut, and none leaves the form.
                 let (row, at) = (0u64, 0u64)
                 while at < hosts.len() {
-                    let pill = form.child("hosts").child("pills_wrap").index(row).index(at)
+                    let pill = form.child("hosts").child("pills_box").child("pills_wrap").index(row).index(at)
                     let .Some(r) = w.rect_of(pill) else {
                         row += 1
                         assert row <= hosts.len()

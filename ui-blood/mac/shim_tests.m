@@ -1170,7 +1170,7 @@ static void test_secret_placeholder(void) {
         float part = (float)(i / 2) * 0.25f;
         // Both put a baseline on a pixel of their own window. This one draws at two pixels a point.
         if (part > 0 && window().backingScaleFactor != 2) break;
-        uint32_t ink3 = dark ? (hc ? 0xb4bbc8 : 0x848c9b) : (hc ? 0x3f4654 : 0x616976);
+        uint32_t ink3 = dark ? (hc ? 0xb4bbc8 : 0x848c9b) : (hc ? 0x3f4654 : 0x5c6472);
         int ground = dark ? 0x0c : 0xeb;
         QuadInst well = quad(0, 0, SHOT_W, SHOT_H, 0, 0, 0, linear((float)ground), 0);
         TextRun run = {.rect = {X, Y + part, WIDE, TALL}, .byte_len = (uint32_t)strlen(words), .size_milli = 13 * 16, .face = FACE,

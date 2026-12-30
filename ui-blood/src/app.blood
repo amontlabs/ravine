@@ -389,6 +389,7 @@ pub fn App.workspace_data(app: App) -> Option<ravine.workspace.WorkspaceData> {
                 diff: app.shown.diff, diff_gaps: app.shown.diff_gaps
                 since: if app.shown.since is .Some(since) { .Some(since) } else { .None }
                 hosts: app.shown.totals, exchanges: app.shown.exchanges, panels: app.shown.panels
+                any_text_focused: app.any_text_focused()
                 hosts_read: app.shown.totals_read, exchanges_read: app.shown.exchanges_read
                 ssh: app.shown.ssh_command, screen: app.workspace
                 diff_lines: .Some(app.shown.diff_lines), diff_has_gap: app.shown.diff_has_gap
@@ -684,6 +685,11 @@ pub fn App.due_ns(app: App) -> u64 {
     if app.s.overlay == .Some(.JumpTo) {
         if app.panel.jump_bar.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(jump_due) { due = std.num.min(due, jump_due) }
     }
+    if app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form == .Some(.AddSecret) {
+        if app.secrets_draft.host_pills_bar.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(pills_due) {
+            due = std.num.min(due, pills_due)
+        }
+    }
     if app.look.bars.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(bar_due) { due = std.num.min(due, bar_due) }
     if app.look.tips.next_wake_ns() is .Some(tip_due) { due = std.num.min(due, tip_due) }
     due
@@ -857,7 +863,9 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             let atts: [ravine.presenter.AttachmentRow] = if engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
             let rules: [ravine.presenter.RuleRow] = if engine is .Some(e) { e.projection.rules } else { app.no_rules }
             if event is .Bar(did) { app.look.bars.apply(did) }
+            let prev_pills = app.secrets_draft.host_pills.len()
             let applied = app.secrets_draft.apply(app.s, host, app.secrets_model, comps, atts, rules, move event)
+            if app.secrets_draft.host_pills.len() != prev_pills { app.secrets_draft.host_pills_bar.on_scroll(app.host_ns) }
             if applied.focuses_hosts { app.focus = .Some(Wanted { id: ravine.secrets_dock.hosts_field(dock()), within: .NewSecret }) }
             for told in move applied.msgs { tell(mut app, move told) }
             if applied.add_secret is .Some(action) { add_secret_action(mut app, action) }
@@ -984,6 +992,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                         || app.ext_draft.detail_scroller.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_)
                 ))
                 || (app.s.overlay == .Some(.JumpTo) && app.panel.jump_bar.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_))
+                || (app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form == .Some(.AddSecret) && app.secrets_draft.host_pills_bar.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_))
                 || app.look.bars.next_wake_ns(app.host_ns, app.s.reduced_motion) is .Some(_)
                 || app.look.tips.next_wake_ns() is .Some(_)
             if app.s.place == .Overview {
@@ -1326,7 +1335,7 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     let prev_confirm = app.s.confirm.clone()
     if msg is .Escape { let _ = app.look.tips.dismiss_focus() }
     if msg is .Mac(.Reopen) { app.comes_forward = true }
-    for effect in move ravine.state.reduce(mut app.s, move msg) { carry_out(mut app, move effect) }
+    let effects = ravine.state.reduce(mut app.s, move msg)
     if app.s.confirm != prev_confirm && app.s.confirm is .Some(_) {
         app.s.confirm_opened_ns = app.host_ns
     }
@@ -1420,9 +1429,15 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
         }
     }
 
+    let replaced_popover_saved: Option<ui.Id> = if prev_popover is .Some(_) && app.s.popover is .None && prev_overlay is .None && app.s.overlay is .Some(_) {
+        pop_focus_return(mut app, .Popover)
+    } else {
+        .None
+    }
+
     if app.s.overlay != prev_overlay {
         if app.s.overlay == .Some(.QuitConfirm) {
-            push_focus_return(mut app, .QuitOverlay, prev_focused, prev_place)
+            push_focus_return(mut app, .QuitOverlay, replaced_popover_saved ?? prev_focused, prev_place)
             app.focus = .Some(quit_confirm_focus(app))
         } else if prev_overlay == .Some(.QuitConfirm) && app.s.overlay is .Some(restored) {
             let saved = pop_focus_return(mut app, .QuitOverlay)
@@ -1434,7 +1449,7 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
                 app.focus = .Some(w)
             }
         } else if app.s.overlay is .Some(ov) {
-            if prev_overlay is .None { push_focus_return(mut app, .Overlay, prev_focused, prev_place) }
+            if prev_overlay is .None { push_focus_return(mut app, .Overlay, replaced_popover_saved ?? prev_focused, prev_place) }
             if ov != .NewComputer {
                 if overlay_initial_focus(app, ov) is .Some(w) { app.focus = .Some(w) }
             }
@@ -1442,7 +1457,7 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
             let quit_saved = pop_focus_return(mut app, .QuitOverlay)
             let ov_saved = pop_focus_return(mut app, .Overlay)
             let target = if ov_saved is .Some(_) { ov_saved } else { quit_saved }
-            if app.s.popover is .None && target is .Some(id) {
+            if target is .Some(id) {
                 app.restore_focus = .Some(id)
             }
         }
@@ -1462,14 +1477,19 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
                 }
             }
             (.Some(_), .None) => {
-                let saved = pop_focus_return(mut app, .Popover)
-                if app.s.overlay is .None && saved is .Some(id) {
-                    app.restore_focus = .Some(id)
+                if replaced_popover_saved is .None {
+                    let saved = pop_focus_return(mut app, .Popover)
+                    if app.s.overlay is .None && saved is .Some(id) {
+                        app.restore_focus = .Some(id)
+                    }
                 }
             }
             (.None, .None) => {}
         }
     }
+    // Carry out effects after this reduce's focus-stack bookkeeping so recursive `.Shortcut` -> `tell`
+    // transitions record once on the inner frame instead of duplicating entries on the outer frame.
+    for effect in move effects { carry_out(mut app, move effect) }
 }
 
 priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outside } {

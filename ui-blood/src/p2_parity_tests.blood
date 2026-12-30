@@ -2582,7 +2582,7 @@ test "the panels of Traffic are part of the page: their words start with the cal
     }
 }
 
-test "the arrows step through the list only while no dock is open beside it" {
+test "the arrows keep stepping through the list while a dock is open, and pause while a dock form is open" {
     let h = P2Harness.base(.Dark, troubled())
     let (w, shell) = step_scene(h)
     play_p2(mut w, mut h, mut shell, [.Key { key: .Down }])
@@ -2590,9 +2590,13 @@ test "the arrows step through the list only while no dock is open beside it" {
     let _ = ravine.state.reduce(mut h.s, .ToggleBoundary)
     assert h.s.dock is .Some(_)
     redraw(mut w, h, mut shell)
+    play_p2(mut w, mut h, mut shell, [.Key { key: .Down }])
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(141))
+    let _ = ravine.state.reduce(mut h.s, .Form(.Some(.AddSecret)))
+    redraw(mut w, h, mut shell)
     for key in [ui.KeyIn.Down, .Up, .PageDown, .PageUp, .Home, .End] {
         play_p2(mut w, mut h, mut shell, [.Key { key }])
-        assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(142)) && h.s.rows[0].top == 0
+        assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(141)) && h.s.rows[0].top == 0
     }
 }
 
