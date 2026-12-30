@@ -621,7 +621,6 @@ if [[ $nocache -eq 1 ]]; then
 fi
 
 # Ignored signals survive exec. Protect startup until the shim installs its dump source.
-# Disable macOS persistent window restoration dialog ("reopen windows?") after any prior crash.
 env "${app_env[@]}" /usr/bin/perl -MPOSIX=setsid -e '
   $SIG{USR1} = "IGNORE";
   if (!shift) {
@@ -629,7 +628,7 @@ env "${app_env[@]}" /usr/bin/perl -MPOSIX=setsid -e '
     $SIG{HUP} = "IGNORE";
   }
   exec { $ARGV[0] } @ARGV or die "exec $ARGV[0]: $!\n";
-' -- "$wait_app" "$app_exe" -ApplePersistenceIgnoreState YES </dev/null >"$app_log" 2>&1 &
+' -- "$wait_app" "$app_exe" </dev/null >"$app_log" 2>&1 &
 app_pid=$!
 
 sleep 0.5
