@@ -1,9 +1,9 @@
 // Ravine custom material fragment shaders for Linux wgpu Vulkan (ui-blood/linux/materials.wgsl).
 //
 // Pixel-exact WGSL port of ui-blood/mac/shell_shim.m's Metal material shaders:
-//   - slot 1: rv_raised  (raised plate with 1pt ring in second_ink and top highlight of strength border.x)
-//   - slot 2: rv_recess  (recessed plate with 1pt ring in second_ink and inner shadow of strength border.x)
-//   - slot 3: rv_ridge   (timeline ridge column with 8 contours over 0.09 fill, sRGB surface blend or linear)
+//   - slot 1: rv_raised  (raised plate with 1pt ring, satin shading, and inner top lip of strength border.x)
+//   - slot 2: rv_recess  (recessed plate with 1pt ring and 2pt inner top shadow of strength border.x)
+//   - slot 3: rv_ridge   (timeline ridge column with fixed-elevation contours, height-scaled fill, crisp crest)
 //
 // Struct layouts, packed f16x4 storage encoding (vec2<u32> via unpack2x16float), QuadVOut interface,
 // and @group(0) bindings match blood-fork/pkg/ui/linux/shaders.wgsl.inc byte for byte:
@@ -225,27 +225,44 @@ fn rv_ringed(s: RvSlab, c: vec4<f32>, ink: vec4<f32>) -> vec4<f32> {
     return (k + c * max(s.cov - k.a, 0.0)) * s.clip;
 }
 
-// Slot 1: Raised plate with 1pt hairline ring (second_ink) and curved top lip highlight (border.x).
+// How much of its light a raised face keeps `t` of the way down: the foot of a dark face is 9% darker on screen
+// than its top, that of a light one 5.5%.
+fn rv_satin(c: vec4<f32>, t: f32) -> f32 {
+    let luma = dot(c.rgb / max(c.a, 0.0005), vec3<f32>(0.2126, 0.7152, 0.0722));
+    return pow(1.0 - mix(0.09, 0.055, smoothstep(0.05, 0.5, luma)) * t, 2.2);
+}
+
+// Slot 1: Raised plate with 1pt hairline ring (second_ink), satin shading, and inner top lip (border.x).
 @fragment
 fn rv_raised(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
     let s = rv_slab_of(in.pos, q);
     if (s.cov * s.clip <= 0.0005) { discard; }
-    let edge = f16x4(q.border).x;
-    let lip = rv_cover(-rv_sdf_rrect(s.p - vec2<f32>(0.0, 1.0), s.h, s.r, false), s.aa) * edge;
-    let c = f16x4(q.fill);
-    let lit = vec4<f32>(c.rgb * (1.0 - lip) + vec3<f32>(lip * c.a), c.a);
-    return rv_ringed(s, lit, f16x4(q.second_ink));
+    var c = f16x4(q.fill);
+    let lit = f16x4(q.border).x;
+    if (lit > 0.0) {
+        let t = clamp((s.p.y + s.h.y) / max(2.0 * s.h.y, 1.0), 0.0, 1.0);
+        var rgb = c.rgb * rv_satin(c, t);
+        let ih = max(s.h - vec2<f32>(1.0), vec2<f32>(0.0));
+        let ir = max(s.r - 1.0, 0.0);
+        let below = rv_cover(rv_sdf_rrect(s.p - vec2<f32>(0.0, 1.0), ih, ir, false), s.aa);
+        let lip = rv_cover(s.d + 1.0, s.aa) * (1.0 - below) * lit;
+        rgb = rgb * (1.0 - lip) + vec3<f32>(lip * c.a);
+        c = vec4<f32>(rgb, c.a);
+    }
+    return rv_ringed(s, c, f16x4(q.second_ink));
 }
 
-// Slot 2: Recessed plate with 1pt hairline ring (second_ink) and top inner shadow (border.x).
+// Slot 2: Recessed plate with 1pt hairline ring (second_ink) and 2pt inner top shadow (border.x).
 @fragment
 fn rv_recess(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
     let s = rv_slab_of(in.pos, q);
     if (s.cov * s.clip <= 0.0005) { discard; }
     let edge = f16x4(q.border).x;
-    let dim = (1.0 - rv_shadow_rounded_box(s.p - vec2<f32>(0.0, 1.0), s.h, s.r, 1.0, s.r <= 0.01)) * edge;
+    let ih = max(s.h - vec2<f32>(1.0), vec2<f32>(0.0));
+    let ir = max(s.r - 1.0, 0.0);
+    let dim = (1.0 - rv_shadow_rounded_box(s.p - vec2<f32>(0.0, 1.0), ih, ir, 2.0, ir <= 0.01)) * edge;
     let c = f16x4(q.fill);
     return rv_ringed(s, vec4<f32>(c.rgb * (1.0 - dim), c.a), f16x4(q.second_ink));
 }
@@ -265,7 +282,7 @@ fn rv_srgb_to_lin(c: vec3<f32>) -> vec3<f32> {
 }
 
 // Slot 3: Timeline ridge column, crest interpolating radii.x -> border.x points above the bottom,
-// rendered as 8 contours over a 0.09 fill. Blends in sRGB over second_ink when opaque, else linear.
+// rendered with fixed-elevation contour steps, height-scaled fill, and a crisp crest. Blends in sRGB over second_ink when opaque, else linear.
 @fragment
 fn rv_ridge(in: QuadVOut) -> @location(0) vec4<f32> {
     let q = quads[in.iid];
@@ -282,14 +299,14 @@ fn rv_ridge(in: QuadVOut) -> @location(0) vec4<f32> {
     let h = mix(h0, h1, (pt.x - q.rect.x) / w);
     let m = (h1 - h0) / w;
     if (clip <= 0.0005 || h < 0.05) { discard; }
-    var a = 0.09 * rv_cover(y - h, aa) * step(0.0, y);
-    for (var k: i32 = 1; k <= 8; k = k + 1) {
-        let f = f32(k) / 8.0;
-        let away = abs(y - h * f) / sqrt(1.0 + m * m * f * f);
-        let weight = select(0.32 + 0.056 * f32(8 - k), 0.96, k == 8);
-        let c = rv_cover(away - 0.46, aa) * weight;
-        a = c + a * (1.0 - c);
-    }
+    var a = mix(0.05, 0.24, clamp(h / max(q.rect.w, 1.0), 0.0, 1.0)) * rv_cover(y - h, aa) * step(0.0, y);
+    let gap = max(q.rect.w / 8.0, 2.0);
+    let k = clamp(round(y / gap), 1.0, 7.0);
+    let deep = (h - y) / sqrt(1.0 + m * m);
+    let line = rv_cover(abs(y - k * gap) - 0.46, aa) * smoothstep(0.8, 2.0, deep) * (0.32 + 0.056 * (8.0 - k));
+    a = line + a * (1.0 - line);
+    let crest = rv_cover(abs(deep) - 0.46, aa) * 0.96;
+    a = crest + a * (1.0 - crest);
     let ink = f16x4(q.fill);
     let under = f16x4(q.second_ink);
     if (under.a <= 0.0005) {
