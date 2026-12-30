@@ -349,6 +349,38 @@ test "secrets dock: never silently truncates entered host pills or consent hosts
     let newest_r = rect_of(scene, pills.index(2).index(5))
     assert newest_r.y >= box_r.y - 0.5 && newest_r.bottom() <= box_r.bottom() + 0.5
     assert scene.rect_of(pills_box.child("bar").child("track")) is .Some(tr) && tr.h > 0.0
+
+    // Judge 2b regression: clicking the center of `×` on a full-width long host pill while the scrollbar
+    // track is visibly mounted MUST hit RemoveHostPill (never swallowed by the scrollbar), and removing a
+    // host while scrolled to the top preserves the scroll position instead of jumping to the end.
+    h.drafts.host_pills = [
+        "123456789012.dkr.ecr.us-east-1.amazonaws.com"
+        "234567890123.dkr.ecr.us-west-2.amazonaws.com"
+        "345678901234.dkr.ecr.eu-west-1.amazonaws.com"
+        "456789012345.dkr.ecr.ap-south-1.amazonaws.com"
+        "567890123456.dkr.ecr.eu-central-1.amazonaws.com"
+    ]
+    h.drafts.host_pills_scroll = 0.0
+    h.drafts.host_pills_bar.on_scroll(0)
+    h.events = []
+    scene.invalidate()
+    let _ = scene.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+    let bar_tr = rect_of(scene, pills_box.child("bar").child("track"))
+    let rm_r = rect_of(scene, pills.index(0).index(0).child("remove").child("action"))
+    assert bar_tr.h > 0.0 && rm_r.right() <= bar_tr.x + 0.01
+    let (rx, ry) = (rm_r.x + rm_r.w * 0.5, rm_r.y + rm_r.h * 0.5)
+    let _ = ui.Tape { steps: [.Move { x: rx, y: ry }, .Down { x: rx, y: ry }, .Up { x: rx, y: ry }] }.run_with(
+        mut scene, mut h, mut shell, ui.OutlineText {}, draw_secrets_harness,
+    ) { mut st, move ev, move cmds =>
+        st.events.push(move ev)
+        cmds
+    }
+    assert h.events.any({ e => e is .RemoveHostPill(0) })
+    provide { ravine.presenter.MacShellApi.Fake } {
+        let _ = h.drafts.apply(h.s, h.host, h.model, h.computers, h.attachments, h.rules, .RemoveHostPill(0))
+    }
+    assert h.drafts.host_pills.len() == 4 && h.drafts.host_pills[0] == "234567890123.dkr.ecr.us-west-2.amazonaws.com"
+    assert h.drafts.host_pills_scroll == 0.0
 }
 
 // 2. Chrome WaitingStrip + HealthStrip + HostSidebar tests
