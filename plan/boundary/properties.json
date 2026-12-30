@@ -112,5 +112,13 @@
     "check": [
       "hostile test"
     ]
+  },
+  {
+    "id": "stop-and-revoke-never-wait",
+    "says": "Stopping a computer, detaching a secret or closing a network never waits for an ask or a confirmation.",
+    "kind": "safety",
+    "check": [
+      "simulator"
+    ]
   }
 ]
