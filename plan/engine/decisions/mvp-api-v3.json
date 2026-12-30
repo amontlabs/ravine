@@ -14,5 +14,6 @@
   "replaces": [
     "mvp-api-v2"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "mvp-api-v4"
 }
