@@ -3,7 +3,7 @@
 /// Colors, sizes and motion. Lengths are in points. Nothing generates this file: change a value here and in
 /// `app/Sources/RavineAppUI/DesignSystem/DesignConstants.swift` together.
 ///
-/// Every color is opaque. Blood blends alpha in linear light, which renders a translucent token
+/// Every color of a palette is opaque. Blood blends alpha in linear light, which renders a translucent token
 /// lighter than the browser and AppKit do, so each one is already blended in encoded sRGB over the
 /// surface it is drawn on. Use the `_on_<surface>` color on any surface other than `e1`.
 namespace ravine.theme
@@ -119,12 +119,12 @@ pub const LIGHT: Palette = Palette {
     stage_sel: ui.Color { r: 0.5711249, g: 0.5840785, b: 0.56471163, a: 1.0 }, // #c7c9c6
     e0: ui.Color { r: 0.82278585, g: 0.83076996, b: 0.80695236, a: 1.0 }, // #eaebe8
     e1: ui.Color { r: 0.9130987, g: 0.9130987, b: 0.8962694, a: 1.0 }, // #f5f5f3
-    e2: ui.Color { r: 0.9559735, g: 0.9559735, b: 0.9386859, a: 1.0 }, // #fafaf8
-    e3: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, // #ffffff
-    e4: ui.Color { r: 0.8549927, g: 0.8713672, b: 0.8962694, a: 1.0 }, // #eef0f3
+    e2: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, // #ffffff
+    e3: ui.Color { r: 0.8387991, g: 0.8549927, b: 0.87962234, a: 1.0 }, // #eceef1
+    e4: ui.Color { r: 0.77582234, g: 0.79910284, b: 0.8468733, a: 1.0 }, // #e4e7ed
     ink: ui.Color { r: 0.0056053917, g: 0.006512091, b: 0.009134057, a: 1.0 }, // #111318
-    ink2: ui.Color { r: 0.084376216, g: 0.09989874, b: 0.13013649, a: 1.0 }, // #525965
-    ink3: ui.Color { r: 0.119538434, g: 0.1412633, b: 0.18116423, a: 1.0 }, // #616976
+    ink2: ui.Color { r: 0.056128494, g: 0.06847818, b: 0.09305898, a: 1.0 }, // #434a56
+    ink3: ui.Color { r: 0.10702311, g: 0.1274377, b: 0.1682694, a: 1.0 }, // #5c6472
     line: ui.Color { r: 0.7304609, g: 0.7304609, b: 0.72305524, a: 1.0 }, // #dededd: #111318 at 0.1 over e1
     line2: ui.Color { r: 0.6038274, g: 0.6038274, b: 0.6038274, a: 1.0 }, // #cccccc: #111318 at 0.18 over e1
     clay: ui.Color { r: 0.5775805, g: 0.07818743, b: 0.015996292, a: 1.0 }, // #c84f22
@@ -139,19 +139,19 @@ pub const LIGHT: Palette = Palette {
     inv: ui.Color { r: 0.0056053917, g: 0.006512091, b: 0.009134057, a: 1.0 }, // #111318
     inv_ink: ui.Color { r: 0.9559735, g: 0.9559735, b: 0.9386859, a: 1.0 }, // #fafaf8
     line_on_e0: ui.Color { r: 0.65837485, g: 0.66538733, b: 0.6514057, a: 1.0 }, // #d4d5d3: #111318 at 0.1 over e0
-    line_on_e2: ui.Color { r: 0.7681513, g: 0.7681513, b: 0.76052463, a: 1.0 }, // #e3e3e2: #111318 at 0.1 over e2
-    line_on_e3: ui.Color { r: 0.79910284, g: 0.79910284, b: 0.80695236, a: 1.0 }, // #e7e7e8: #111318 at 0.1 over e3
-    line2_on_e2: ui.Color { r: 0.6307572, g: 0.6307572, b: 0.6307572, a: 1.0 }, // #d0d0d0: #111318 at 0.18 over e2
-    line2_on_e3: ui.Color { r: 0.65837485, g: 0.66538733, b: 0.66538733, a: 1.0 }, // #d4d5d5: #111318 at 0.18 over e3
-    line2_on_e4: ui.Color { r: 0.56471163, g: 0.5775805, b: 0.6038274, a: 1.0 }, // #c6c8cc: #111318 at 0.18 over e4
-    clay_wash_on_e2: ui.Color { r: 0.90466136, g: 0.7835379, b: 0.7304609, a: 1.0 }, // #f4e5de: #c84f22 at 0.12 over e2
-    amber_wash_on_e2: ui.Color { r: 0.8631573, g: 0.82278585, b: 0.73791057, a: 1.0 }, // #efeadf: #8f5e00 at 0.1 over e2
-    amber_wash_on_e3: ui.Color { r: 0.90466136, g: 0.8631573, b: 0.79129803, a: 1.0 }, // #f4efe6: #8f5e00 at 0.1 over e3
-    carmine_wash_on_e2: ui.Color { r: 0.9130987, g: 0.8148467, b: 0.8148467, a: 1.0 }, // #f5e9e9: #b8253a at 0.08 over e2
+    line_on_e2: ui.Color { r: 0.79910284, g: 0.79910284, b: 0.80695236, a: 1.0 }, // #e7e7e8: #111318 at 0.1 over e2
+    line_on_e3: ui.Color { r: 0.6724432, g: 0.68668544, b: 0.70837593, a: 1.0 }, // #d6d8db: #111318 at 0.1 over e3
+    line2_on_e2: ui.Color { r: 0.65837485, g: 0.66538733, b: 0.66538733, a: 1.0 }, // #d4d5d5: #111318 at 0.18 over e2
+    line2_on_e3: ui.Color { r: 0.5583405, g: 0.5711249, b: 0.5906189, a: 1.0 }, // #c5c7ca: #111318 at 0.18 over e3
+    line2_on_e4: ui.Color { r: 0.5149178, g: 0.5332765, b: 0.5711249, a: 1.0 }, // #bec1c7: #111318 at 0.18 over e4
+    clay_wash_on_e2: ui.Color { r: 0.9386859, g: 0.82278585, b: 0.77582234, a: 1.0 }, // #f8eae4: #c84f22 at 0.12 over e2
+    amber_wash_on_e2: ui.Color { r: 0.90466136, g: 0.8631573, b: 0.79129803, a: 1.0 }, // #f4efe6: #8f5e00 at 0.1 over e2
+    amber_wash_on_e3: ui.Color { r: 0.7681513, g: 0.74540436, b: 0.6938719, a: 1.0 }, // #e3e0d9: #8f5e00 at 0.1 over e3
+    carmine_wash_on_e2: ui.Color { r: 0.9473066, g: 0.8549927, b: 0.8631573, a: 1.0 }, // #f9eeef: #b8253a at 0.08 over e2
     spec_on_e2: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, // #ffffff
     spec_on_e3: ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, // #ffffff
     lip_on_e1: ui.Color { r: 0.7304609, g: 0.7304609, b: 0.72305524, a: 1.0 }, // #dededd: #111318 at 0.1 over e1
-    lip_on_e2: ui.Color { r: 0.7681513, g: 0.7681513, b: 0.76052463, a: 1.0 }, // #e3e3e2: #111318 at 0.1 over e2
+    lip_on_e2: ui.Color { r: 0.79910284, g: 0.79910284, b: 0.80695236, a: 1.0 }, // #e7e7e8: #111318 at 0.1 over e2
 }
 
 /// How the Mac asks windows to look: dark or light, and whether Increase Contrast is on.
@@ -167,6 +167,17 @@ pub fn Appearance.palette(a: Appearance) -> Palette {
         .DarkHighContrast => high_contrast(move DARK, 0xffffff, 0xb4bbc8, 0xffc861)
         .LightHighContrast => high_contrast(move LIGHT, 0x111318, 0x3f4654, 0x6b4500)
     }
+}
+
+/// `line2` over `e0`: the edge of what is cut into the page and has to be found, such as the track of a switch that is off.
+pub fn Appearance.line2_on_e0(a: Appearance) -> ui.Color {
+    let (base, line, step) = match a {
+        .Dark => (DARK.e0, 0xffffffu32, LINE2_DARK)
+        .Light => (LIGHT.e0, 0x111318u32, LINE2_LIGHT)
+        .DarkHighContrast => (DARK.e0, 0xffffffu32, LINE2_HIGH_CONTRAST)
+        .LightHighContrast => (LIGHT.e0, 0x111318u32, LINE2_HIGH_CONTRAST)
+    }
+    ui.Color.over_srgb(base, ui.Color.from_rgb(line, 1.0), step)
 }
 
 /// `base` with stronger lines, drawn in `line`, and secondary text and amber further from its surfaces.
@@ -190,6 +201,9 @@ priv fn high_contrast(move base: Palette, line: u32, ink2: u32, amber: u32) -> P
 
 priv const LINE_HIGH_CONTRAST: f32 = 0.24
 priv const LINE2_HIGH_CONTRAST: f32 = 0.36
+/// How strong `line2` is without Increase Contrast.
+priv const LINE2_DARK: f32 = 0.14
+priv const LINE2_LIGHT: f32 = 0.18
 
 pub const LAYOUT_TITLEBAR_HEIGHT: f32 = 40.0
 pub const LAYOUT_SPINE_HEIGHT: f32 = 58.0
@@ -226,10 +240,23 @@ pub const SANS_FAMILIES: [str; 5] = ["Ravine Sans", "IBM Plex Sans", "system", "
 
 pub const MONO_FAMILIES: [str; 6] = ["Ravine Mono", "IBM Plex Mono", "system", "SF Mono", "Menlo", "Consolas"]
 
-pub const MOTION_HOVER_MS: u64 = 120
-pub const MOTION_SELECT_MS: u64 = 180
-pub const MOTION_DOCK_MS: u64 = 240
-pub const MOTION_EASE_CUBIC: [f32; 4] = [0.22, 1.0, 0.36, 1.0]
+/// How what is under the pointer moves. Durations are in seconds, and none bounces: what moves stops where it goes.
+pub const MOTION_HOVER: ui.motion.Spring = ui.motion.Spring { duration: 0.12, bounce: 0.0 }
+/// What was picked, and what opens over the window.
+pub const MOTION_SELECT: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 0.18, bounce: 0.0 }
+    exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 }
+}
+/// What travels across a part: the thumb of a control, the knob of a switch, a dock.
+pub const MOTION_DOCK: ui.motion.Token = ui.motion.Token {
+    enter: ui.motion.Spring { duration: 0.24, bounce: 0.0 }
+    exit: ui.motion.Spring { duration: 0.24, bounce: 0.0 }
+}
+
+/// What dims the window behind a card that takes all input. Unlike the palette it is translucent: the window shows through.
+pub const SCRIM_DARK: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.56 }
+/// `SCRIM_DARK` over a light window.
+pub const SCRIM_LIGHT: ui.Color = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.36 }
 
 /// Shared optical geometry. Lengths are in points.
 namespace ravine.geometry
@@ -315,8 +342,8 @@ pub const FORK_CLOSED: str = "The fork starts in closed mode with no hosts, rule
 pub const PROGRESS_SET_UP: str = "Setting up computer"
 pub const PROGRESS_START: str = "Starting"
 pub const PROGRESS_STOP: str = "Stopping"
-pub const PROGRESS_PAUSE: str = "Pausing"
-pub const PROGRESS_RESUME: str = "Resuming"
+pub const PROGRESS_PAUSE: str = "Pausing…"
+pub const PROGRESS_RESUME: str = "Resuming…"
 pub const PROGRESS_DROP: str = "Dropping"
 pub const PROGRESS_MODE: str = "Changing network mode"
 pub const PROGRESS_REVOKE: str = "Revoking host"
@@ -394,7 +421,7 @@ pub const HOSTS_SERVICE_GRANT: str = "Grant"
 pub const HOSTS_SERVICE_CANCEL: str = "Cancel"
 pub const HOSTS_SERVICE_CONFIRM: str = "Let {computer} reach port {port} on this Mac"
 pub const HOSTS_SERVICE_REVOKE: str = "Revoke"
-pub const HOSTS_SERVICE_REVOKE_WHY: str = "The computer stops reaching this port on your Mac, and calls in flight are cut."
+pub const HOSTS_SERVICE_REVOKE_WHY: str = "Revoke port and cut active calls"
 pub const HOSTS_SERVICE_MORE: str = "More"
 pub const HOSTS_SERVICE_RULES_ONE: str = "1 rule"
 pub const HOSTS_SERVICE_RULES_MANY: str = "{n} rules"
@@ -432,15 +459,15 @@ pub const ASKS_CONNECTION: str = "connection"
 pub const ASKS_ALLOW_ONCE: str = "Allow once"
 pub const ASKS_ALLOW_ONCE_WHY: str = "Lets this request through, once."
 pub const ASKS_ALLOW_AND_ADD: str = "Allow & add"
-pub const ASKS_ALLOW_AND_ADD_WHY: str = "Lets it through and adds the host to the list."
+pub const ASKS_ALLOW_AND_ADD_WHY: str = "Allow now and add host"
 pub const ASKS_DENY: str = "Deny"
 pub const ASKS_DENY_WHY: str = "Refuses this request."
 pub const ASKS_ALWAYS_DENY: str = "Always deny"
-pub const ASKS_ALWAYS_DENY_WHY: str = "Refuses it and every later request to the host."
+pub const ASKS_ALWAYS_DENY_WHY: str = "Always deny this host"
 pub const ASKS_EXPIRED: str = "The ask changed since you read it: read it again and answer."
 pub const ASKS_DISMISS: str = "Set aside"
-pub const ASKS_DISMISS_WHY: str = "Closes this line. The same request sent again asks again."
-pub const ASKS_TOOL_ALWAYS_DENY_WHY: str = "Refuses it and every later call that turns on this tool."
+pub const ASKS_DISMISS_WHY: str = "Hide; asks again if retried"
+pub const ASKS_TOOL_ALWAYS_DENY_WHY: str = "Always deny this tool"
 pub const ASKS_ANY_TOOL_ALWAYS_DENY_WHY: str = "Deny every tool on this host."
 pub const ASKS_TOOL: str = "tool"
 pub const ASKS_RULE: str = "held by rule"
@@ -482,8 +509,8 @@ pub const EXTENSIONS_ENABLE: str = "Enable"
 pub const EXTENSIONS_DISABLE: str = "Disable"
 pub const EXTENSIONS_REMOVE: str = "Remove"
 pub const EXTENSIONS_INSTALL_WHY: str = "Adds its hosts and rules here"
-pub const EXTENSIONS_ENABLE_WHY: str = "Puts its rules back on this computer"
-pub const EXTENSIONS_DISABLE_WHY: str = "Takes its rules off this computer; its hosts stay"
+pub const EXTENSIONS_ENABLE_WHY: str = "Re-enable rules here"
+pub const EXTENSIONS_DISABLE_WHY: str = "Disable rules; hosts stay"
 pub const EXTENSIONS_REMOVE_WHY: str = "Deletes the imported extension"
 pub const EXTENSIONS_NO_COMPUTER: str = "Makes no computer"
 pub const EXTENSIONS_ON: str = "On"
@@ -503,7 +530,7 @@ pub const EXTENSIONS_EMPTY: str = "No extensions"
 pub const EXTENSIONS_LOADING: str = "Reading extensions"
 pub const EXTENSIONS_NOT_READ: str = "Extensions were not read"
 pub const EXTENSIONS_STORE_REFUSED: str = "Imported extensions were not read"
-pub const EXTENSIONS_MISSING_WHY: str = "Its manifest left Ravine; computers still have it"
+pub const EXTENSIONS_MISSING_WHY: str = "Manifest removed; still installed"
 pub const EXTENSIONS_CHANGED_SINCE_SHOWN: str = "It changed since you read it. Read it again, then confirm."
 pub const EXTENSIONS_PICK_COMPUTER: str = "Pick a computer to install on"
 pub const EXTENSIONS_OPEN_ALL: str = "All extensions"
@@ -526,7 +553,8 @@ pub const IMPORTS_REMOVE_WHY: str = "Set up with nothing copied"
 pub const IMPORTS_IGNORED: str = "Git-ignored files"
 pub const IMPORTS_IGNORED_WHY: str = "Send what .gitignore leaves out"
 pub const IMPORTS_ENV: str = "Env files"
-pub const IMPORTS_ENV_WHY: str = "Send .env, .env.* and .envrc"
+pub const IMPORTS_ENV_WHY: str = "Include environment files"
+pub const IMPORTS_CLEAR_WHY: str = "Clear chosen file"
 pub const IMPORTS_HTTPS: str = "SSH remotes to HTTPS"
 pub const IMPORTS_HTTPS_WHY: str = "The computer holds no SSH key"
 pub const IMPORTS_OPEN: str = "Import…"
@@ -565,7 +593,7 @@ pub const IMPORTS_LEFT_LINKS_MANY: str = "links to outside"
 pub const IMPORTS_LEFT_LINKS_WHY: str = "Targets outside the copied folder"
 pub const IMPORTS_LEFT_SPECIAL_ONE: str = "special file"
 pub const IMPORTS_LEFT_SPECIAL_MANY: str = "special files"
-pub const IMPORTS_LEFT_SPECIAL_WHY: str = "Pipes, sockets, devices, other disks"
+pub const IMPORTS_LEFT_SPECIAL_WHY: str = "Unsupported special files"
 pub const IMPORTS_LEFT_UNREADABLE_ONE: str = "unreadable"
 pub const IMPORTS_LEFT_UNREADABLE_MANY: str = "unreadable"
 pub const IMPORTS_LEFT_UNREADABLE_WHY: str = "Your Mac could not read them"
@@ -628,7 +656,7 @@ pub const PORTS_PAUSED: str = "Paused: connections refused"
 pub const PORTS_OPEN: str = "Open"
 pub const PORTS_OPEN_WHY: str = "Open to your Mac"
 pub const PORTS_ON_SERVER: str = "Open on {host}, port {port}"
-pub const PORTS_ON_SERVER_WHY: str = "This port is open on {host}, not on your Mac"
+pub const PORTS_ON_SERVER_WHY: str = "Open on {host}, not this Mac"
 pub const PORTS_OPEN_ON_SERVER_WHY: str = "Open on {host}"
 pub const PORTS_CLOSE: str = "Close port"
 pub const PORTS_COPY: str = "Copy address"

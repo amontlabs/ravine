@@ -292,8 +292,9 @@ test "a warm frame of every part allocates nothing on the heap" {
 test "a surface is a palette fill in a one-point hairline until the window holds Ravine's materials" {
     let page = Page.new(.Dark, false)
     let p = ravine.theme.DARK
-    let flat = marks(open(page), id("rails", "plates"))
-    let made = marks(open(Page.new(.Dark, true)), id("rails", "plates"))
+    // A shadow is no surface.
+    let flat = [m for m in marks(open(page), id("rails", "plates")) if m.fill.a == 1.0]
+    let made = [m for m in marks(open(Page.new(.Dark, true)), id("rails", "plates")) if m.fill.a == 1.0]
     assert flat.len() == 3 && made.len() == 3
     for m in flat { assert m.material == 0 && m.border_w == 1.0 }
     assert flat[0].fill == p.e3 && flat[0].border_color == p.line_on_e3
@@ -303,13 +304,17 @@ test "a surface is a palette fill in a one-point hairline until the window holds
     for i in 0..3u64 { assert made[i].fill == flat[i].fill && made[i].border_color == flat[i].border_color }
 }
 
-test "a raised surface stands on a shadow in the light only" {
+test "a raised surface stands on a shadow that fades out over two points, and nothing else has one" {
     for appearance in APPEARANCES {
         let plates = marks(open(Page.new(appearance, true)), id("rails", "plates"))
-        assert plates.len() == (if appearance.is_dark() { 3 } else { 4 })
-        if !appearance.is_dark() {
-            assert plates[0].material == 0 && plates[0].fill.a < 0.2 && plates[0].at.y == plates[1].at.y + 1.0
+        assert plates.len() == 5
+        let key = plates[2]
+        for step in 0..2u64 {
+            let shadow = plates[step]
+            assert shadow.material == 0 && shadow.at == ui.Rect { y: key.at.y + (step + 1).to_f32(), ..key.at } && shadow.radius == key.radius
         }
+        assert plates[0].fill.a > plates[1].fill.a && plates[1].fill.a > 0.0
+        assert appearance.is_dark() || plates[0].fill.a < 0.1
     }
 }
 
@@ -399,7 +404,7 @@ test "the solid knob waits for the engine while a dashed one shows what was aske
     let outline = ghost.child("outline")
     assert strokes(w, outline) == 8 && are_dashed(w, outline)
     let row = rect(w, ui.key("page").child("reads"))
-    assert rect(w, outline) == ui.Rect.new(row.x + off.x + 16.0, row.y + off.y, 16.0, 16.0)
+    assert rect(w, outline) == ui.Rect.new(row.x + off.x + 16.0, row.y + off.y, ravine.parts.SWITCH_KNOB, ravine.parts.SWITCH_KNOB)
     play(mut w, mut page, click(rect(w, id("reads", "action"))))
     assert page.heard == 1
 
@@ -447,7 +452,8 @@ test "a pressed button turns into a dashed outline that cannot be pressed again"
     let page = Page.new(.Dark, false)
     let w = open(page)
     let save = id("controls", "save")
-    assert marks(w, save).len() == 1
+    // The key, on its shadow.
+    assert marks(w, save).len() == 3
 
     play(mut w, mut page, click(rect(w, save)))
     assert page.save is .InFlight && page.heard == 1
@@ -526,7 +532,11 @@ test "the words of a tooltip are six at most" {
         ravine.copy.EXTENSIONS_OPEN_WHY, ravine.copy.EXTENSIONS_IMPORT_WHY, ravine.copy.PRESETS_PICK_WHY,
         ravine.copy.IMPORTS_CHOOSE_WHY, ravine.copy.IMPORTS_REMOVE_WHY, ravine.copy.IMPORTS_DISMISS_WHY,
         ravine.copy.IMPORTS_IN_PLACE_WHY, ravine.copy.IMPORTS_SENT_WHY, ravine.copy.PANELS_MORE_WHY,
-        ravine.copy.PORTS_UNVERIFIED_WHY,
+        ravine.copy.PORTS_UNVERIFIED_WHY, ravine.copy.PORTS_ON_SERVER_WHY, ravine.copy.IMPORTS_CLEAR_WHY,
+        ravine.copy.IMPORTS_LEFT_SPECIAL_WHY, ravine.copy.IMPORTS_ENV_WHY, ravine.copy.HOSTS_SERVICE_REVOKE_WHY,
+        ravine.copy.ASKS_DISMISS_WHY, ravine.copy.ASKS_ALLOW_AND_ADD_WHY, ravine.copy.ASKS_ALWAYS_DENY_WHY,
+        ravine.copy.ASKS_TOOL_ALWAYS_DENY_WHY, ravine.copy.EXTENSIONS_ENABLE_WHY, ravine.copy.EXTENSIONS_DISABLE_WHY,
+        ravine.copy.EXTENSIONS_MISSING_WHY,
     ]
     for hint in hints { assert hint.split(" ").len() <= 6 }
 }
@@ -534,7 +544,7 @@ test "the words of a tooltip are six at most" {
 test "a disabled button gives up the color of its tone, so its dimmed label can be read" {
     let page = Page.new(.Dark, false)
     let drop = marks(open(page), id("controls", "drop"))
-    assert drop.len() == 1 && drop[0].fill == page.look.palette.e3
+    assert drop.len() == 3 && drop[2].fill == page.look.palette.e3
 }
 
 test "a pill sends its message from the pointer and from the keyboard" {
@@ -1078,17 +1088,21 @@ test "with Reduce Motion a changing computer does not turn" {
     assert [d for d in open(page).slab.v.decl.drift if d is .Spin { .. }].len() == 0
 }
 
-test "a pointed or pressed button keeps its surface, and a dangerous one darkens" {
+test "a pointed button keeps its surface, a pressed one goes down into the page, and a dangerous one darkens" {
     let page = Page.new(.Dark, true)
     let w = open(page)
     let save = id("controls", "save")
     play(mut w, mut page, [.Move { x: rect(w, save).x + 5.0, y: rect(w, save).y + 5.0 }])
-    assert marks(w, save).len() == 1 && marks(w, save)[0].material == 1
+    assert marks(w, save).len() == 3 && marks(w, save)[2].material == 1
     for appearance in APPEARANCES {
         let w = open(Page.new(appearance, true))
         let styles = w.slab.v.decl.styles
-        for s in [s for s in styles if s.hover_border == .Some(appearance.palette().line2_on_e4)] {
-            for film in [s.hover_bg, s.pressed_bg] { if film is .Some(film) { assert film.a < 0.4 } }
+        let keys = [s for s in styles if s.hover_border == .Some(appearance.palette().line2_on_e4)]
+        assert !keys.is_empty()
+        for s in keys {
+            assert s.hover_bg is .Some(film) && film.a > 0.0 && film.a < 0.4
+            // What covers the key takes its light and its shadow with it.
+            assert s.pressed_bg == .Some(appearance.palette().e2) && s.pressed_border == .Some(appearance.palette().line_on_e0)
         }
         let danger = [s for s in styles if s.bg == .Some(appearance.palette().danger_bg)]
         assert danger.len() == 1
@@ -1318,13 +1332,13 @@ test "a field gives Return and Escape to what it is for, while it has the keyboa
     assert kit_rect(w, kit_id("name")).w == 200.0 && kit_rect(w, kit_id("host").child("field")).h == ravine.parts.FIELD_HEIGHT
 }
 
-test "the knob of a switch that puts something outside Ravine in control is Clay, and no other is" {
+test "the track of a switch that puts something outside Ravine in control is Clay, and no other is" {
     let w = open_kit(Kit {})
     let clay = ravine.theme.DARK.clay
     let d = w.slab.v.decl
     let outside = [p.mark for p in d.paints if d.id[p.node.to_u64()] == kit_id("outside") && p.mark.fill == clay]
     let own = [p.mark for p in d.paints if d.id[p.node.to_u64()] == kit_id("own") && p.mark.fill == clay]
-    assert outside.len() == 1 && outside[0].at.w == 16.0 && own.is_empty()
+    assert outside.len() == 1 && outside[0].at.w == ravine.parts.SWITCH_WIDTH && own.is_empty()
     assert [p.mark for p in d.paints if d.id[p.node.to_u64()] == kit_id("own") && p.mark.fill == ravine.theme.DARK.inv].len() == 1
 }
 
@@ -1858,4 +1872,553 @@ test "own-A: TzMap.build, local_datetime, and clock resolve historical DST offse
     assert dt.date.year == 2026 && dt.date.month == 1 && dt.date.day == 15
     assert ravine.parts.clock(near_midnight_ns, -14400, tz) == "23:30:00"
     assert ravine.workspace.format_day(near_midnight_ns, summer_ns, -14400, tz) == "15 Jan"
+}
+
+// The frames, heads, notices and other fittings every screen is built from
+
+test "the light palette keeps its surfaces and its inks apart, and high contrast is never the weaker" {
+    let p = ravine.theme.LIGHT
+    // What stands on the page: a card, and a row that is picked. On a card: a key, and a row that is picked.
+    assert contrast(p.e2, p.e1) >= 1.09 && contrast(p.e4, p.e1) >= 1.13 && contrast(p.e3, p.e2) >= 1.15 && contrast(p.e4, p.e2) >= 1.2
+    // A row that is pointed at is not taken for one that is picked.
+    assert contrast(p.e4, p.e3) >= 1.06
+    assert contrast(p.ink2, p.e1) >= 7.0 && contrast(p.ink3, p.e1) >= 4.5 && contrast(p.ink3, p.ink2) >= 1.4
+    for (appearance, stronger) in [(ravine.theme.Appearance.Light, ravine.theme.Appearance.LightHighContrast), (.Dark, .DarkHighContrast)] {
+        let (plain, high) = (appearance.palette(), stronger.palette())
+        for (below, below_high) in [(plain.e0, high.e0), (plain.e1, high.e1), (plain.e2, high.e2), (plain.e3, high.e3), (plain.e4, high.e4)] {
+            // The faintest ink of the dark is 3.96:1 on `e4`, where it is a hint beside words in a stronger one.
+            assert contrast(plain.ink2, below) >= 4.5 && (contrast(plain.ink3, below) >= 4.5 || (below == plain.e4 && appearance is .Dark))
+            assert contrast(high.ink, below_high) >= contrast(plain.ink, below) - 0.01
+            assert contrast(high.ink2, below_high) >= contrast(plain.ink2, below) - 0.01
+            assert contrast(high.ink3, below_high) >= contrast(plain.ink3, below) - 0.01
+        }
+    }
+    // A scrim takes more from a dark window, where less light is left to take.
+    assert ravine.theme.SCRIM_DARK.a == 0.56 && ravine.theme.SCRIM_LIGHT.a == 0.36
+    assert ravine.parts.scrim(ravine.parts.Look.of(.Dark)) == ravine.theme.SCRIM_DARK && ravine.parts.scrim(ravine.parts.Look.of(.LightHighContrast)) == ravine.theme.SCRIM_LIGHT
+}
+
+test "nothing that moves bounces, and what goes farther takes longer" {
+    let (select, dock) = (ravine.theme.MOTION_SELECT, ravine.theme.MOTION_DOCK)
+    for spring in [ravine.theme.MOTION_HOVER, select.enter, select.exit, dock.enter, dock.exit] { assert spring.bounce == 0.0 }
+    assert ravine.theme.MOTION_HOVER.duration < select.enter.duration && select.enter.duration < dock.enter.duration
+    assert select.enter == select.exit && dock.enter == dock.exit
+}
+
+priv struct Fittings {
+    look: ravine.parts.Look
+    lens: u64 = 0
+    reads: ravine.parts.Setting = ravine.parts.Setting {}
+    boundary: ravine.parts.Boundary = .Closed
+    card: Option<ravine.parts.FloatAnchor> = Option.None
+    heard: Vec<KitMsg> = []
+}
+
+priv const FITTINGS: ui.Size = ui.Size { w: 1000.0, h: 700.0 }
+
+priv const TONES: [ravine.parts.BadgeTone; 4] = [.Quiet, .Waiting, .Damaged, .Outside]
+
+priv fn Fittings.new(appearance: ravine.theme.Appearance) -> Fittings {
+    Fittings { look: ravine.parts.Look { window_h: FITTINGS.h, ..ravine.parts.Look.of(appearance) } }
+}
+
+priv fn draw_fittings(page: Fittings, mut v: ui.View<KitMsg>) { fit(mut v, page, page.look) }
+
+priv fn fit(mut v: ui.View<KitMsg>, page: Fittings, look: ravine.parts.Look) {
+    let p = look.palette
+    ravine.parts.begin_tips(mut v, look)
+    v.stack("room", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
+        v.row("page", ui.Box { h: .Fill }) { mut v =>
+            v.col("plain", ui.Box { w: .Fixed(380.0), h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+                fit_surface(mut v, .E1, look)
+                ravine.parts.optical_segments_keys(mut v, "lenses", ["Record", "Diff", "Network"], ["", "2"], [], page.lens, .None, look) { i => KitMsg.Pick(i) }
+                ravine.parts.switch(mut v, "reads", "Read traffic", ravine.copy.PROGRESS_READ, page.reads, true, "read-traffic", .Tick, look)
+                ravine.parts.switch(mut v, "locked", "Read traffic", "", ravine.parts.Setting { done: true, sent: true }, false, "", .Tick, look)
+                ravine.parts.aperture_glyph_18(mut v, "glyph", ravine.parts.Aperture { boundary: page.boundary, counts: [0, 0, 0] }, look)
+                ravine.parts.badge_with_tip(mut v, "told", "in place", .Quiet, "Runs from where it is", look)
+                ravine.parts.optical_button(mut v, "main", "Install", .Primary, .Ready, .Enter, look)
+            }
+            v.col("raised", ui.Box { w: .Fixed(320.0), h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: v.style(ui.Style { bg: .Some(p.e2) }) }) { mut v =>
+                fit_surface(mut v, .E2, look)
+                v.col("titled", ui.Box {}) { mut v => ravine.parts.modal_head(mut v, "Add server", "", .Close, "Close Add server", "", look) }
+                v.col("detailed", ui.Box {}) { mut v => ravine.parts.modal_head(mut v, "New computer", "on build-box", .Close, "Close New computer", "", look) }
+                ravine.parts.field(mut v, "host", "Host", "api.github.com", ravine.parts.Typed { is_mono: true }, "", .Some(.Enter), .Some(.Escape), look) { move _text => KitMsg.Typed }
+                ravine.parts.field(mut v, "off", "Port", "", ravine.parts.Typed { width: .Fixed(80.0), is_enabled: false }, "", .None, .None, look) { move _text => KitMsg.Typed }
+                ravine.parts.optical_check(mut v, "ticked", "Include environment files", true, .Tick, look)
+                ravine.parts.optical_check(mut v, "empty", "Include environment files", false, .Tick, look)
+                ravine.parts.icon_dismiss_button(mut v, "clear", ravine.copy.IMPORTS_CLEAR_WHY, "", .Pick(4), look)
+                ravine.parts.close_button_with_keys(mut v, "close", "Close Preview", "", .Close, look)
+            }
+            v.stack("side", ui.Box { h: .Fill }) { mut v =>
+                ravine.parts.dock_frame(mut v, "dock", look) { mut v =>
+                    ravine.parts.dock_head(mut v, "Boundary", .Close, "Close Boundary", "Close (B)", "", look) { mut v =>
+                        v.text("name", "atlas", ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.mono_face))
+                    }
+                    for i in 0..3u64 {
+                        v.stack_ix(i, ui.Box { h: .Fixed(30.0) }) { mut v => ravine.parts.pick_area(mut v, "Line $i", "", if i == 1 { .On } else { .Off }, .Pick(i), look) }
+                    }
+                }
+            }
+        }
+        if page.card is .Some(anchor) {
+            ravine.parts.floating_anchored(mut v, "jump", "Jump to", 400.0, anchor, look, .Close) { mut v =>
+                ravine.parts.modal_head(mut v, "Jump to", "", .Close, "Close Jump to", "", look)
+                ravine.parts.field(mut v, "query", "Computer or checkpoint", "", ravine.parts.Typed {}, "", .Some(.Enter), .None, look) { move _text => KitMsg.Typed }
+            }
+        }
+        ravine.parts.draw_tip(mut v, FITTINGS, look)
+    }
+}
+
+/// What stands on the page and on a card alike.
+priv fn fit_surface(mut v: ui.View<KitMsg>, surface: ravine.parts.Surface, look: ravine.parts.Look) {
+    ravine.parts.section_label(mut v, "section", "Reach", look)
+    v.row("badges", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for i in 0..TONES.len() {
+            v.stack_ix(i, ui.Box { w: .Hug }) { mut v => ravine.parts.badge_on(mut v, "badge", "waiting", TONES[i], surface, look) }
+        }
+        ravine.parts.keycap(mut v, "cap", "⌘K", look)
+    }
+    for i in 0..TONES.len() {
+        v.stack_ix(i, ui.Box {}) { mut v => ravine.parts.notice(mut v, "notice", "The record is damaged at line 141.", TONES[i], surface, "", look) }
+    }
+    ravine.parts.skeleton_row(mut v, "waits", 0, surface, look)
+}
+
+priv fn on_fittings(mut page: Fittings, move msg: KitMsg, move cmds: ui.Cmds<KitMsg>) -> ui.Cmds<KitMsg> {
+    match msg {
+        .Tick => { page.reads.sent = !page.reads.done }
+        .Pick(i) => if i < 3 { page.lens = i }
+        .Close => { page.card = .None }
+        .Typed | .Enter | .Escape => {}
+    }
+    page.heard.push(msg)
+    cmds
+}
+
+priv fn open_fittings(page: Fittings, motion: ui.MotionPref) -> ui.Scene<KitMsg> {
+    let w = ui.Scene.open<KitMsg>(512, FITTINGS.w, FITTINGS.h)
+    w.prefer(motion)
+    show_fittings(mut w, page)
+    w
+}
+
+priv fn show_fittings(mut w: ui.Scene<KitMsg>, page: Fittings) {
+    w.invalidate()
+    let _ = w.step_with(page, mut ui.FakeShell {}, ui.OutlineText {}, draw_fittings)
+}
+
+priv fn play_fittings(mut w: ui.Scene<KitMsg>, mut page: Fittings, move steps: Vec<ui.Input>) {
+    let _ = ui.Tape { steps: move steps }.run_with(mut w, mut page, mut ui.FakeShell {}, ui.OutlineText {}, draw_fittings, on_fittings)
+}
+
+/// A press in the middle of `at`.
+priv fn press(at: ui.Rect) -> Vec<ui.Input> { click(at) }
+
+/// Lets `ms` go by from the start of the scene.
+priv fn at_ms(mut w: ui.Scene<KitMsg>, mut page: Fittings, ms: u64) {
+    play_fittings(mut w, mut page, [.Tick { now_ns: 1_000_000_000 + ms * 1_000_000 }])
+    show_fittings(mut w, page)
+}
+
+priv fn plain(name: str) -> ui.Id { ui.key("room").child("page").child("plain").child(name) }
+priv fn raised(name: str) -> ui.Id { ui.key("room").child("page").child("raised").child(name) }
+priv fn dock(name: str) -> ui.Id { ui.key("room").child("page").child("side").child("dock").child(name) }
+
+/// Where the knob of the switch that reads traffic is, from the left of its track.
+priv fn knob_x(w: ui.Scene<KitMsg>) -> f32 { painted(w, plain("reads"))[1].at.x }
+
+/// Where the thumb of the lenses is. It is the last mark: the recess and the shadows are under it.
+priv fn thumb_at(w: ui.Scene<KitMsg>) -> ui.Rect {
+    let all = painted(w, plain("lenses"))
+    all[all.len() - 1].at
+}
+
+/// How far round the gate of the aperture is closed, in radians.
+priv fn ring_sweep(w: ui.Scene<KitMsg>) -> f32 {
+    let .Some(ix) = w.slab.v.decl.find(plain("glyph").child("ring")) else { return 0.0 }
+    for c in w.slab.v.decl.canvases {
+        if c.node == ix {
+            let arc = std.simd.f32x4.to_array(w.slab.v.decl.strokes[c.from.to_u64()].ctrl)
+            return arc[3] - arc[2]
+        }
+    }
+    0.0
+}
+
+priv fn painted(w: ui.Scene<KitMsg>, node: ui.Id) -> Vec<ui.PaintRect> {
+    let .Some(ix) = w.slab.v.decl.find(node) else { return [] }
+    [p.mark for p in w.slab.v.decl.paints if p.node == ix]
+}
+
+priv fn styled(w: ui.Scene<KitMsg>, node: ui.Id) -> ui.Style {
+    let .Some(ix) = w.slab.v.decl.find(node) else { return ui.Style {} }
+    w.slab.v.decl.styles[w.slab.v.decl.style[ix.to_u64()].to_u64()]
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warm_fittings(mut w: ui.Scene<KitMsg>, page: Fittings, mut shell: ui.FakeShell) {
+    for _ in 0..8u64 {
+        w.invalidate()
+        let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_fittings)
+    }
+}
+
+test "the fittings pass the strict lints in every appearance, and a warm frame of them allocates nothing" {
+    let cards: [Option<ravine.parts.FloatAnchor>; 3] = [.None, .Some(.Center), .Some(.Top)]
+    for appearance in APPEARANCES {
+        for card in cards {
+            let page = Fittings { card, reads: ravine.parts.Setting { sent: card is .Some(_) }, ..Fittings.new(appearance) }
+            let w = open_fittings(page, .Instant)
+            let found = ui.lint_layout(w, ui.LayoutLintConfig.strict())
+            ui.lint_contrast(w, ui.ContrastConfig { theme: if appearance.is_dark() { .Dark } else { .Light } }, mut found)
+            let out = ""
+            for f in found { out.push("$appearance ${f.rule.slug()}: ${kit_spoken(w, w.slab.v.decl.id[f.node.to_u64()]).0} ${f.detail} ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}\n") }
+            assert out == ""
+            let shell = ui.FakeShell {}
+            for _ in 0..3u64 {
+                w.invalidate()
+                let _ = w.step_with(page, mut shell, ui.OutlineText {}, draw_fittings)
+            }
+            warm_fittings(mut w, page, mut shell)
+            assert shell.presented == 11
+        }
+    }
+}
+
+test "a dock has one line, at its left, and a head as tall as the bar of the lenses whose cross ends where its text does" {
+    let page = Fittings.new(.Light)
+    let w = open_fittings(page, .Instant)
+    let p = page.look.palette
+    let frame = ui.key("room").child("page").child("side").child("dock")
+    let lines = painted(w, frame)
+    assert lines.len() == 1 && lines[0].at.x == 0.0 && lines[0].at.w == 1.0 && lines[0].fill == p.line
+    assert styled(w, frame).border_w == 0.0 && styled(w, frame).clip_children && styled(w, frame).bg == .Some(p.e1)
+    let (all, head) = (kit_rect(w, frame), kit_rect(w, dock("head")))
+    assert all.h == FITTINGS.h && head.y == all.y && head.h == 36.0 && head.h == ravine.theme.LAYOUT_LENSBAR_HEIGHT
+    let under = painted(w, dock("head"))
+    assert under.len() == 1 && under[0].at.y == 35.0 && under[0].at.h == 1.0 && under[0].fill == p.line
+    assert w.a11y.node(dock("head").child("title")) is .Some(title) && title.role is .Heading
+    let close = kit_rect(w, dock("head").child("close"))
+    assert close.w == 24.0 && close.h == 24.0
+    assert kit_rect(w, dock("head").child("title")).x == all.x + 12.0
+    assert all.right() - kit_rect(w, dock("head").child("close").child("shown").child("cross")).right() == 12.0
+}
+
+test "the head of a card is as tall with a few words after its title as without" {
+    let page = Fittings.new(.Dark)
+    let w = open_fittings(page, .Instant)
+    for name in ["titled", "detailed"] {
+        let head = raised(name).child("head")
+        assert kit_rect(w, head).h == 28.0 && kit_rect(w, head).h == ravine.parts.MODAL_HEAD_HEIGHT
+        assert w.a11y.node(head.child("title")) is .Some(title) && title.role is .Heading
+        assert kit_rect(w, head.child("close")).right() == kit_rect(w, head).right()
+    }
+    assert kit_spoken(w, raised("detailed").child("head").child("detail")).0 == "on build-box"
+    // Return presses the button while the keyboard is on it.
+    play_fittings(mut w, mut page, [.Focus { id: raised("titled").child("head").child("close").child("action") }, .Key { key: .Enter }])
+    assert page.heard == [KitMsg.Close]
+}
+
+test "a cross that closes or removes has a target of 24 points, and the one with keys takes Return and Space" {
+    let page = Fittings.new(.Dark)
+    let w = open_fittings(page, .Instant)
+    for name in ["clear", "close"] { assert kit_rect(w, raised(name)).w == 24.0 && kit_rect(w, raised(name)).h == 24.0 }
+    assert kit_spoken(w, raised("clear").child("action")).0 == ravine.copy.IMPORTS_CLEAR_WHY
+    assert styled(w, raised("clear").child("action")).bg == .Some(ui.Color.clear())
+    play_fittings(mut w, mut page, press(kit_rect(w, raised("clear"))))
+    play_fittings(mut w, mut page, [.Focus { id: raised("close").child("action") }, .Key { key: .Enter }, .Key { key: .Space }])
+    assert page.heard == [KitMsg.Pick(4), .Close, .Close]
+}
+
+test "a switch shows whether it is on by its track and where its knob is, and waits for the engine to move it" {
+    for appearance in APPEARANCES {
+        let page = Fittings.new(appearance)
+        let p = page.look.palette
+        let w = open_fittings(page, .Instant)
+        let reads = plain("reads")
+        assert kit_rect(w, reads).w == 34.0 && kit_rect(w, reads).h == 18.0
+        let off = painted(w, reads)
+        assert off.len() == 2 && off[0].fill == p.e0 && off[1].at == ui.Rect.new(2.0, 2.0, 14.0, 14.0) && off[1].fill == p.ink3
+        assert contrast(off[1].fill, off[0].fill) >= 3.0
+
+        play_fittings(mut w, mut page, press(kit_rect(w, reads)))
+        assert page.reads.in_flight() && painted(w, reads)[1].at == off[1].at
+        let ghost = kit_rect(w, reads.child("sent").child("outline"))
+        assert ghost == ui.Rect.new(kit_rect(w, reads).x + 18.0, kit_rect(w, reads).y + 2.0, 14.0, 14.0)
+        let .Some(waits) = w.a11y.node(reads.child("action")) else { assert false; return }
+        assert (waits.flags & ui.DISABLED) != 0 && kit_spoken(w, reads.child("action")) == ("Read traffic", ravine.copy.PROGRESS_READ)
+
+        page.reads.done = true
+        show_fittings(mut w, page)
+        let on = painted(w, reads)
+        assert on[0].fill == p.inv && on[1].fill == p.inv_ink && on[1].at.x == 18.0 && w.rect_of(reads.child("sent")) is .None
+        page.reads.is_outside = true
+        show_fittings(mut w, page)
+        assert painted(w, reads)[0].fill == p.clay && contrast(painted(w, reads)[1].fill, p.clay) >= 2.5
+        assert w.a11y.node(plain("locked").child("action")) is .Some(locked) && (locked.flags & ui.DISABLED) != 0
+    }
+}
+
+test "a knob, a thumb and a gate glide to where they are sent, and with Reduce Motion are there at once" {
+    for (motion, reduce_motion) in [(ui.MotionPref.Full, false), (.Reduced, true), (.Instant, false)] {
+        let page = Fittings.new(.Dark)
+        page.look.reduce_motion = reduce_motion
+        let w = open_fittings(page, motion)
+        at_ms(mut w, mut page, 0)
+        let (from, start, shut) = (knob_x(w), thumb_at(w), ring_sweep(w))
+        page.reads = ravine.parts.Setting { done: true, sent: true }
+        page.lens = 2
+        page.boundary = .Open
+        show_fittings(mut w, page)
+        if motion is .Full {
+            assert knob_x(w) == from && thumb_at(w) == start && ring_sweep(w) == shut
+            let (last, gate) = (from, shut)
+            for ms in [60u64, 120, 180] {
+                at_ms(mut w, mut page, ms)
+                assert knob_x(w) > last && knob_x(w) <= 18.0 && ring_sweep(w) < gate
+                last = knob_x(w)
+                gate = ring_sweep(w)
+            }
+            assert last < 18.0 && thumb_at(w).x > start.x
+            at_ms(mut w, mut page, 2_000)
+        }
+        assert knob_x(w) == 18.0 && (shut - ring_sweep(w) - 84.0 * std.f32.TAU / 360.0).abs() < 0.001
+        let names = plain("lenses").child("names")
+        let track = kit_rect(w, plain("lenses"))
+        let picked = kit_rect(w, names.index(2))
+        assert thumb_at(w).x == picked.x - track.x + 2.0 && thumb_at(w).w == picked.w - 4.0
+    }
+}
+
+test "every segment answers the pointer alike, and the thumb is the one ring in the track" {
+    let page = Fittings.new(.Light)
+    let w = open_fittings(page, .Instant)
+    let names = plain("lenses").child("names")
+    let (second, third) = (styled(w, names.index(1).child("segment")), styled(w, names.index(2).child("segment")))
+    assert second.hover_bg == third.hover_bg && second.pressed_bg == third.pressed_bg && second.hover_bg is .Some(film) && film.a > 0.0
+    assert styled(w, names.index(0).child("segment")).hover_bg is .None
+    let marks = painted(w, plain("lenses"))
+    let thumb = marks[marks.len() - 1]
+    assert thumb.radius == ravine.theme.RADIUS_CONTROL - 2.0 && thumb.border_color.a < 0.05
+}
+
+test "a badge and a notice are drawn for what they stand on, and a notice has a bar in place of a box" {
+    for appearance in APPEARANCES {
+        let page = Fittings.new(appearance)
+        let p = page.look.palette
+        let w = open_fittings(page, .Instant)
+        let clear = ui.Color.clear()
+        let quiet = if appearance.is_dark() { (p.e2, p.line_on_e2) } else { (p.e0, p.line) }
+        let on_page = [quiet, (p.amber_wash, clear), (p.carmine_wash, clear), (p.clay_wash, clear)]
+        let on_card = [(clear, p.line2_on_e2), (p.amber_wash_on_e2, clear), (p.carmine_wash_on_e2, clear), (p.clay_wash_on_e2, clear)]
+        let bars = [p.ink3, p.amber, p.bad, p.clay]
+        for i in 0..TONES.len() {
+            for (group, looks) in [(plain("badges"), on_page), (raised("badges"), on_card)] {
+                let badge = styled(w, group.index(i).child("badge"))
+                assert (badge.bg ?? p.bad, badge.border ?? p.bad) == looks[i]
+            }
+            for (column, looks) in [(ui.key("room").child("page").child("plain"), on_page), (ui.key("room").child("page").child("raised"), on_card)] {
+                let notice = column.index(i).child("notice")
+                let style = styled(w, notice)
+                assert style.border_w == 0.0 && style.border is .None && style.clip_children
+                assert i == 0 || style.bg == .Some(looks[i].0)
+                let bar = painted(w, notice)
+                assert bar.len() == 1 && bar[0].at.x == 0.0 && bar[0].at.w == 2.0 && bar[0].fill == bars[i]
+            }
+        }
+    }
+}
+
+test "VoiceOver finds a section by its title, reads what a badge means, and passes over keys and rows that are not read yet" {
+    let page = Fittings.new(.Dark)
+    let w = open_fittings(page, .Instant)
+    assert w.a11y.node(plain("section")) is .Some(section) && section.role is .Heading && kit_spoken(w, plain("section")).0 == "REACH"
+    let words = plain("told").child("badge").child("text")
+    assert w.a11y.node(words) is .Some(_) && kit_spoken(w, words) == ("in place", "Runs from where it is")
+    for hidden in [plain("badges").child("cap").child("text"), plain("waits").index(0).child("first"), plain("told").child("over")] {
+        assert w.slab.v.decl.find(hidden) is .Some(_) && w.a11y.node(hidden) is .None
+    }
+}
+
+test "a row that waits shows on the surface it is on, and stands still" {
+    for appearance in APPEARANCES {
+        let page = Fittings.new(appearance)
+        let w = open_fittings(page, .Full)
+        for (row, below) in [(plain("waits").index(0), page.look.palette.e1), (raised("waits").index(0), page.look.palette.e2)] {
+            for bar in ["first", "second", "rest"] { assert w.rect_of(row.child(bar)) is .Some(_) && (styled(w, row.child(bar)).bg ?? below) != below }
+        }
+        for drift in w.slab.v.decl.drift { assert drift is .Still }
+    }
+}
+
+test "a picked row has a line above it and one under it and none at its sides, and is not taken for one that is pointed at" {
+    for appearance in APPEARANCES {
+        let page = Fittings.new(appearance)
+        let p = page.look.palette
+        let w = open_fittings(page, .Instant)
+        let frame = ui.key("room").child("page").child("side").child("dock")
+        let (idle, picked) = (frame.index(0).child("pick"), frame.index(1).child("pick"))
+        let lines = painted(w, picked)
+        assert lines.len() == 2 && painted(w, idle).is_empty() && styled(w, picked).border_w == 0.0 && styled(w, picked).clip_children
+        for line in lines { assert line.at.h == 1.0 && line.at.w > FITTINGS.w }
+        assert lines[0].pin_y is .Start && lines[1].pin_y is .End
+        assert styled(w, picked).bg == .Some(if appearance.is_dark() { p.e3 } else { p.e4 })
+        assert styled(w, idle).hover_bg != styled(w, picked).bg && styled(w, idle).pressed_bg == styled(w, picked).bg
+        assert ravine.parts.row_style(true, page.look).bg == .Some(p.e4) && ravine.parts.row_style(false, page.look).hover_bg == .Some(p.e3)
+    }
+}
+
+test "no control turns clear while it is pressed" {
+    for appearance in APPEARANCES {
+        let page = Fittings { card: .Some(.Top), ..Fittings.new(appearance) }
+        let (fittings, kit) = (open_fittings(page, .Instant), open_kit(Kit { appearance, menu: true }))
+        let styles: Vec<ui.Style> = [s for s in fittings.slab.v.decl.styles]
+        for s in kit.slab.v.decl.styles { styles.push(s) }
+        for s in open(Page.new(appearance, true)).slab.v.decl.styles { styles.push(s) }
+        let n: u64 = 0
+        for s in styles {
+            if s.hover_bg is .Some(hover) && hover.a > 0.0 {
+                n += 1
+                assert s.pressed_bg is .Some(pressed) && pressed.a > 0.0 && pressed != hover
+            }
+        }
+        assert n >= 8
+    }
+}
+
+test "a main button has a lit top edge, and is still what a caller attaches to" {
+    for appearance in APPEARANCES {
+        let page = Fittings.new(appearance)
+        let w = open_fittings(page, .Instant)
+        let main = plain("main")
+        let lip = painted(w, main)
+        assert lip.len() == 1 && lip[0].at.y == 0.0 && lip[0].at.h == 1.0
+        let solid = page.look.palette.inv
+        assert lip[0].fill.g > solid.g && lip[0].at.x > 0.0 && lip[0].at.right() < kit_rect(w, main).w
+        assert w.a11y.node(main) is .Some(button) && button.role is .Button
+    }
+}
+
+test "a card stands in the middle of the window or near its top, over a scrim of its own, and clips what it holds but not its shadow" {
+    for appearance in APPEARANCES {
+        for (anchor, window_h) in [(ravine.parts.FloatAnchor.Center, 700.0f32), (.Top, 700.0), (.Top, 100.0)] {
+            let page = Fittings { card: .Some(anchor), ..Fittings.new(appearance) }
+            page.look.window_h = window_h
+            let w = open_fittings(page, .Instant)
+            let jump = ui.key("room").child("jump")
+            let (behind, middle) = (ui.key("room").child("jump").index(1), jump.child("middle"))
+            let card = middle.child("card")
+            let at = kit_rect(w, card)
+            assert at.w == 400.0 && at.x == 300.0
+            match anchor {
+                .Center => assert (at.y - (FITTINGS.h - at.h) / 2.0).abs() <= 0.5
+                .Top => assert (at.y - std.num.max<f32>(24.0, 0.14 * window_h)).abs() <= 0.5
+            }
+            let (outer, inner) = (styled(w, middle), styled(w, card))
+            assert outer.shadow_blur == 24.0 && outer.shadow_dy == 8.0 && !outer.clip_children && outer.radius == 10.0
+            assert inner.clip_children && inner.shadow_blur == 0.0 && inner.border_w == 1.0 && inner.radius == 10.0
+            assert painted(w, card).len() == 1 && painted(w, card)[0].fill == page.look.palette.spec_on_e2
+            let dim = styled(w, behind)
+            assert dim.bg == .Some(ravine.parts.scrim(page.look)) && dim.enter_dy == 0.0 && dim.blocks_input
+            assert kit_rect(w, behind) == ui.Rect.new(0.0, 0.0, FITTINGS.w, FITTINGS.h)
+        }
+    }
+    // What scrolls in a card at the top has the rest of the window, less what the card keeps.
+    assert ravine.parts.card_room_at(700.0, 100.0, .Center) == ravine.parts.card_room(700.0, 100.0)
+    assert ravine.parts.card_room_at(700.0, 100.0, .Top) == 700.0 - 98.0 - 24.0 - 2.0 * ravine.parts.CARD_PAD - 100.0
+}
+
+test "what opens over the window fades in, and takes the keyboard, a press and Escape from its first frame" {
+    for (motion, reduce_motion) in [(ui.MotionPref.Full, false), (.Reduced, true)] {
+        let page = Fittings.new(.Dark)
+        page.look.reduce_motion = reduce_motion
+        let w = open_fittings(page, motion)
+        at_ms(mut w, mut page, 0)
+        page.card = .Some(.Top)
+        show_fittings(mut w, page)
+        let middle = ui.key("room").child("jump").child("middle")
+        let query = middle.child("card").child("query").child("field")
+        if motion is .Full {
+            assert styled(w, middle).opacity > 0.02 && styled(w, middle).opacity < 0.1
+            assert w.control(query) is .Some(_)
+            let last = styled(w, middle).opacity
+            for ms in [40u64, 80, 120] {
+                at_ms(mut w, mut page, ms)
+                assert styled(w, middle).opacity > last
+                last = styled(w, middle).opacity
+            }
+            at_ms(mut w, mut page, 2_000)
+        }
+        assert styled(w, middle).opacity == 1.0
+        page.card = .None
+        show_fittings(mut w, page)
+        page.card = .Some(.Top)
+        show_fittings(mut w, page)
+        play_fittings(mut w, mut page, [.Key { key: .Escape }])
+        assert page.card is .None && page.heard == [KitMsg.Close]
+    }
+}
+
+test "a tip shows at once for the control the keyboard is on, and goes when the keyboard does or at Escape" {
+    let page = Fittings.new(.Dark)
+    let w = open_fittings(page, .Instant)
+    let tip = ui.key("room").child("tip_place").child("tip")
+    let close = dock("head").child("close").child("action")
+    let at = kit_rect(w, close)
+    // The first frame after the keyboard moved finds the words, and the next one shows them. No time goes by.
+    assert page.look.tips.follow_focus(close, at)
+    show_fittings(mut w, page)
+    assert w.rect_of(tip) is .None && page.look.tips.follow_focus(close, at)
+    show_fittings(mut w, page)
+    assert kit_spoken(w, tip.child("text")).0 == "Close (B)" && kit_rect(w, tip).right() <= FITTINGS.w && kit_rect(w, tip).y >= at.bottom()
+    assert !page.look.tips.follow_focus(close, at) && page.look.tips.next_wake_ns() is .None
+
+    // Escape puts it away for as long as the keyboard stays.
+    assert page.look.tips.dismiss_focus() && !page.look.tips.dismiss_focus()
+    for _ in 0..2u64 {
+        show_fittings(mut w, page)
+        assert w.rect_of(tip) is .None && !page.look.tips.follow_focus(close, at)
+    }
+    // On another control there is another, and with the keyboard gone there is none.
+    let other = raised("titled").child("head").child("close").child("action")
+    assert page.look.tips.follow_focus(other, kit_rect(w, other))
+    show_fittings(mut w, page)
+    assert page.look.tips.follow_focus(other, kit_rect(w, other))
+    show_fittings(mut w, page)
+    assert kit_spoken(w, tip.child("text")).0 == "Close (esc)"
+    assert page.look.tips.follow_focus(ui.Id.none(), ui.Rect.zero())
+    show_fittings(mut w, page)
+    assert w.rect_of(tip) is .None && !page.look.tips.follow_focus(ui.Id.none(), ui.Rect.zero())
+}
+
+test "the pointer still waits for a tip while the keyboard is on another control, and its own is the one that shows" {
+    let page = Fittings.new(.Dark)
+    let w = open_fittings(page, .Instant)
+    let tip = ui.key("room").child("tip_place").child("tip")
+    let (close, other) = (dock("head").child("close").child("action"), raised("titled").child("head").child("close").child("action"))
+    let (at, other_at) = (kit_rect(w, close), kit_rect(w, other))
+    for _ in 0..2u64 {
+        let _ = page.look.tips.follow_focus(close, at)
+        show_fittings(mut w, page)
+    }
+    play_fittings(mut w, mut page, [.Move { x: other_at.x + 5.0, y: other_at.y + 5.0 }])
+    assert w.hovered() == other
+    assert !page.look.tips.follow(other, other_at, false, 1_000_000_000) && page.look.tips.next_wake_ns() == .Some(1_450_000_000)
+    show_fittings(mut w, page)
+    assert kit_spoken(w, tip.child("text")).0 == "Close (B)"
+    assert page.look.tips.follow(other, other_at, false, 1_450_000_000)
+    show_fittings(mut w, page)
+    assert kit_spoken(w, tip.child("text")).0 == "Close (esc)"
+}
+
+test "the unified field is as tall as every other, and takes no keys while it is off" {
+    let page = Fittings.new(.Light)
+    let w = open_fittings(page, .Instant)
+    let host = raised("host").child("field")
+    assert kit_rect(w, raised("host")).h == ravine.parts.FIELD_HEIGHT && kit_rect(w, raised("off")).w == 80.0
+    assert w.a11y.node(host) is .Some(field) && field.role is .TextField
+    play_fittings(mut w, mut page, [.Focus { id: host }, .Key { key: .Enter }, .Key { key: .Escape }])
+    assert page.heard == [KitMsg.Enter, .Escape]
+    assert w.a11y.node(raised("off").child("field")) is .Some(off) && (off.flags & ui.DISABLED) != 0
 }
