@@ -40,7 +40,14 @@ const State = state_mod.State;
 /// otherwise, byte for byte as the build before wrote it: that build then opens the directory.
 pub const state_format_version: u16 = 13;
 pub const state_format_uncaused: u16 = 12;
-pub const state_formats_read = [_]u16{ 11, 12, 13 };
+/// Each format this build reads has a decoder of its own in `decodeState`, which names them all.
+const StateFormat = enum(u16) { v11 = 11, v12 = 12, v13 = 13 };
+pub const state_formats_read = formats: {
+    const values = std.enums.values(StateFormat);
+    var read: [values.len]u16 = undefined;
+    for (values, &read) |value, *format| format.* = @backingInt(value);
+    break :formats read;
+};
 /// The newest format of a slot of the log this build writes, and the ones it reads. An input that
 /// needs nothing of version 9 is written in version 8.
 /// Version 9: the observation of a computer its helper holds paused, a driver that says the
@@ -533,25 +540,22 @@ pub fn decodeState(bytes: []const u8, out: *State) StateError!Saved {
     const sum = stateChecksum(header, body);
     if (!std.mem.eql(u8, &sum, header[s_checksum..][0..32])) return error.StateDamaged;
     if (!std.mem.eql(u8, header[0..8], &state_magic)) return error.StateDamaged;
-    const format = std.mem.readInt(u16, header[s_format..][0..2], .little);
-    if (std.mem.indexOfScalar(u16, &state_formats_read, format) == null) return error.VersionUnsupported;
+    const format = std.enums.fromInt(StateFormat, std.mem.readInt(u16, header[s_format..][0..2], .little)) orelse return error.VersionUnsupported;
     if (!allZero(header[s_format + 2 .. s_checksum]) or !allZero(header[s_body_size + 8 ..])) return error.StateDamaged;
-    if (format == state_format_version) {
-        api.decodeAll(State, body, out) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
-        };
-    } else {
-        (if (format == 12) decodeStateBodyV12(body, out) else decodeStateBodyV11(body, out)) catch |err| switch (err) {
-            error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
-        };
-    }
+    (switch (format) {
+        .v11 => decodeStateBodyV11(body, out),
+        .v12 => decodeStateBodyV12(body, out),
+        .v13 => api.decodeAll(State, body, out),
+    }) catch |err| switch (err) {
+        error.Truncated, error.TrailingBytes, error.InvalidTag, error.TooLong, error.InvalidBool => return error.StateDamaged,
+    };
     out.ring.setClientsFrom();
     const saved: Saved = .{
         .history = ids.make(ids.HistoryId, std.mem.readInt(u128, header[s_history..][0..16], .little)),
         .save = std.mem.readInt(u64, header[s_save..][0..8], .little),
         .last_input = std.mem.readInt(u64, header[s_last_input..][0..8], .little),
         .last_event = std.mem.readInt(u64, header[s_last_event..][0..8], .little),
-        .format_version = format,
+        .format_version = @backingInt(format),
     };
     if (saved.history != out.history or saved.last_input != out.last_input or saved.last_event != out.ring.last) {
         return error.StateDamaged;
@@ -758,10 +762,11 @@ fn decodeSlotBody(bytes: []const u8, slot: Slot, body: *input.Body) SlotError!vo
     if (slot.format_version == 7 and !slotBodyIsV7(body)) return error.LogDamaged;
 }
 
-/// Whether the build before does not read `slot`, which holds `body`: for its format, or for what is
-/// new in version 9 written in version 8.
+/// Whether the build before version 9 does not read `slot`, which holds `body`: for its format, or for
+/// what is new in version 9 written in version 8. It reads no format from 9 on, so the 9 is written
+/// out: a slot of version 9 is one it does not read whatever this build's newest format is.
 fn needsNewest(slot: Slot, body: *const input.Body) bool {
-    return slot.format_version == slot_format_version or !olderReads(body);
+    return slot.format_version >= 9 or !olderReads(body);
 }
 
 /// Reads a slot of the log; its input goes into `body`.
@@ -979,11 +984,12 @@ fn setPortFinished(state: *State, op: ids.OperationId, finished: bool) void {
 /// The rules of the engine that wrote a slot of `format`. The slots after it rest on what that engine
 /// made of it: the operations and the effects a driver answers are numbered after it, and a call was
 /// taken or refused by it. Formats 6 and 7 are read as the log of an engine whose fork of an open
-/// computer is open.
+/// computer is open. The rules that came with version 9 hold from it on, so the 9 is written out: a slot
+/// of version 9 keeps them whatever this build's newest format is.
 fn rulesOf(format: u16) core.Rules {
     return .{
         .forks = if (format < 8) .as_source else .never_open,
-        .since_v9 = format >= slot_format_version,
+        .since_v9 = format >= 9,
     };
 }
 
@@ -1413,4 +1419,135 @@ test "a saved state naming a host with an underscore is written in the newest fo
     try hosts.append(host);
     try st.secrets.append(.{ .id = ids.make(ids.SecretId, 1), .name = try api.SecretName.init("s"), .hosts = hosts });
     try testing.expectEqual(state_format_version, formatOf(st));
+}
+
+/// An input that version 9 decides otherwise than the versions before: a rule decided the request the
+/// ask line of `invariants.fixture` holds. Since version 9 that closes the line; before, it stays held.
+/// Every format from 6 on has the input itself.
+const ruled_hold: input.Body = .{ .observation = .{ .hold_ended = .{ .computer = @fromBackingInt(1), .helper_gen = 1, .fingerprint = @splat(7), .how = .rule } } };
+
+/// The slot after the state of `invariants.fixture`, saved as number 3.
+fn slotAfterFixture(state: *const State) Slot {
+    return .{ .input = state.last_input + 1, .save = 3, .history = state.history, .wall_ns = 1, .awake_ns = 1 };
+}
+
+test "a slot of formats 6 to 9 is played by the rules of its own version" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    try testing.expectEqual(.held, st.ask_lines.items[0].status);
+    const saved = try encodeState(st, 3, buf);
+    var slot_buf: [limits.log_slot_size]u8 = undefined;
+    const cases = [_]struct { format: u16, rules: core.Rules, lines: u16, migrated: bool }{
+        .{ .format = 6, .rules = .{ .forks = .as_source, .since_v9 = false }, .lines = 1, .migrated = true },
+        .{ .format = 7, .rules = .{ .forks = .as_source, .since_v9 = false }, .lines = 1, .migrated = true },
+        .{ .format = 8, .rules = .{ .forks = .never_open, .since_v9 = false }, .lines = 1, .migrated = false },
+        .{ .format = 9, .rules = .{ .forks = .never_open, .since_v9 = true }, .lines = 0, .migrated = false },
+    };
+    for (&cases) |*case| {
+        errdefer std.debug.print("a slot of format {d}\n", .{case.format});
+        const r = try replay(.none, back, saved, &.{try encodeSlotVersion(slotAfterFixture(st), &ruled_hold, &slot_buf, case.format)});
+        try testing.expectEqual(@as(usize, 1), r.applied);
+        try testing.expectEqual(case.migrated, r.migrated);
+        try testing.expectEqual(case.lines, back.ask_lines.len);
+        if (case.lines == 1) try testing.expectEqual(.held, back.ask_lines.items[0].status);
+        try testing.expectEqual(case.rules, rulesOf(case.format));
+    }
+}
+
+test "a slot of format 9 is played as it was decided, also by a build whose newest slot format is 10" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    var outputs: core.Outputs = undefined;
+    var slot_buf: [limits.log_slot_size]u8 = undefined;
+    invariants.fixture(st);
+    const saved = try encodeState(st, 3, buf);
+    const slot = try encodeSlotVersion(slotAfterFixture(st), &ruled_hold, &slot_buf, 9);
+    const in = try input.fromLog(&ruled_hold);
+
+    try core.applyLogged(.{ .forks = .never_open, .since_v9 = true }, st, &in, &outputs);
+    try testing.expect(outputs.by_new_rule);
+    const decided = api.digest(State, st);
+    _ = try replay(.none, back, saved, &.{slot});
+    try testing.expectEqualSlices(u8, &decided, &api.digest(State, back));
+
+    // Were the rules of version 9 those of the newest format alone, such a build would make another
+    // state of the slot: the comparison above tells the two apart.
+    const later_newest = 10;
+    invariants.fixture(st);
+    try core.applyLogged(.{ .forks = .never_open, .since_v9 = 9 >= later_newest }, st, &in, &outputs);
+    try testing.expect(!std.mem.eql(u8, &decided, &api.digest(State, st)));
+}
+
+test "a log that holds a slot of format 9 is one the build before does not read, whatever the slot says" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    const saved = try encodeState(st, 3, buf);
+    // The input is one the build before reads: only the format of the slot tells.
+    try testing.expect(olderReads(&ruled_hold));
+    var now_buf: [limits.log_slot_size]u8 = undefined;
+    var left_buf: [limits.log_slot_size]u8 = undefined;
+    var left = slotAfterFixture(st);
+    left.save = 2;
+    for ([_]u16{ 6, 7, 8, 9 }) |format| {
+        errdefer std.debug.print("a slot of format {d}\n", .{format});
+        const alone = try replay(.none, back, saved, &.{try encodeSlotVersion(slotAfterFixture(st), &ruled_hold, &now_buf, format)});
+        try testing.expectEqual(format == 9, alone.newest_slots);
+        // The same of a slot left there by the save before.
+        const plain = try encodeSlotVersion(slotAfterFixture(st), &ruled_hold, &now_buf, 8);
+        const over = try replay(.none, back, saved, &.{ plain, try encodeSlotVersion(left, &ruled_hold, &left_buf, format) });
+        try testing.expectEqual(@as(usize, 1), over.applied);
+        try testing.expectEqual(format == 9, over.newest_slots);
+    }
+}
+
+test "a state of formats 11 to 13 is read in its own layout, and a slot of format 9 is played on each" {
+    const st = try testing.allocator.create(State);
+    defer testing.allocator.destroy(st);
+    const back = try testing.allocator.create(State);
+    defer testing.allocator.destroy(back);
+    const buf = try testing.allocator.alloc(u8, state_size_max);
+    defer testing.allocator.free(buf);
+    invariants.fixture(st);
+    // What each layout holds more than the one before: the cause of a pause, in 13 alone, and the
+    // listeners, in 12 and 13.
+    st.computers.items[2].state = .paused;
+    st.computers.items[2].pause_cause = .disk_full;
+    try st.check();
+    var slot_buf: [limits.log_slot_size]u8 = undefined;
+    const slot = try encodeSlotVersion(slotAfterFixture(st), &ruled_hold, &slot_buf, 9);
+    for ([_]u16{ 11, 12, 13 }) |format| {
+        errdefer std.debug.print("a state of format {d}\n", .{format});
+        const saved = switch (format) {
+            11 => try encodeStateV11(st, 3, buf),
+            12 => try encodeStateV12(st, 3, buf),
+            else => writeStateHeader(st, 3, 13, buf, (try api.encodeToBuffer(State, st, buf[state_header_size..])).len),
+        };
+        const read = try decodeState(saved, back);
+        try testing.expectEqual(format, read.format_version);
+        try testing.expectEqual(@as(u64, 3), read.save);
+        try testing.expectEqual(if (format == 13) api.PauseCause.disk_full else null, back.computers.items[2].pause_cause);
+        try testing.expectEqual(if (format == 11) 0 else st.listeners.len, back.listeners.len);
+        if (format == 13) try testing.expectEqualSlices(u8, &api.digest(State, st), &api.digest(State, back));
+        try back.check();
+
+        const r = try replay(.none, back, saved, &.{slot});
+        try testing.expectEqual(@as(usize, 1), r.applied);
+        try testing.expectEqual(format == 11, r.migrated);
+        try testing.expect(r.newest_slots);
+        try testing.expectEqual(@as(usize, 0), back.ask_lines.len);
+    }
 }

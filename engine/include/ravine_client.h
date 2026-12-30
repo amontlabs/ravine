@@ -1,5 +1,5 @@
 /*
- * ravine_client.h: the C interface of Ravine's engine client, protocol v9.
+ * ravine_client.h: the C interface of Ravine's engine client, protocol v10.
  *
  * The app links libravine_client and calls these functions; the engine runs as its own program
  * and the client speaks to it on its Unix socket.

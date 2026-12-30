@@ -1,4 +1,4 @@
-//! The engine's protocol, version 2: the one definition of every message, call, reply, event and
+//! The engine's protocol, version 10: the one definition of every message, call, reply, event and
 //! named failure between the engine and its clients (`mvp-api`). The C interface and the `ravine`
 //! command are derived from it.
 //!
