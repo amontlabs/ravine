@@ -6,5 +6,6 @@
   ],
   "replaces": [
     "mvp-scope"
-  ]
+  ],
+  "verdict": "take"
 }

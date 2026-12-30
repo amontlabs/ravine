@@ -7,5 +7,6 @@
   "replaces": [
     "first-build-shows-the-outside"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "mvp-scope-v2"
 }
