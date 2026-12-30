@@ -1092,6 +1092,9 @@ priv struct ExtHarness {
     rules: Vec<ravine.presenter.RuleRow>
     actions: ravine.presenter.Actions
     draft: ravine.extensions_panel.Draft
+    changes_heading: Option<str> = .None
+    problem: str = ""
+    is_listed: bool = true
 }
 
 priv enum HarnessMsg { Ext(ravine.extensions_panel.Event), Dock(ravine.boundary_dock.Event) }
@@ -1123,22 +1126,27 @@ priv fn build_ext_harness(appearance: ravine.theme.Appearance, bp: ravine.state.
     }
 }
 
-priv fn draw_ext_harness(h: ExtHarness, mut v: ui.View<HarnessMsg>) {
-    let data = ravine.extensions_panel.Data {
+priv fn ext_data(h: ExtHarness) -> ravine.extensions_panel.Data {
+    ravine.extensions_panel.Data {
         host: 0, is_live: true, remote_host: .None
         computers: h.computers, active_computer: .Some((0, 7))
-        list_loaded: true, list_error: "", store_loaded: true, store_refused: ""
+        list_loaded: h.is_listed, list_error: "", store_loaded: true, store_refused: ""
         counts_text: "1 shipped · 1 imported"
         rows: h.rows, inspect: .Some(h.inspect), inspect_loading: false, inspect_error: ""
         target_row: .Some(h.target_row)
         target_status_line: "Installed on api-refactor"
+        target_changes_heading: if h.changes_heading is .Some(words) { .Some(words) } else { .None }
         rules: h.rules, actions: h.actions
-        action_problem: "", service_grant_problem: "", changed_since_shown: false
+        action_problem: h.problem, service_grant_problem: "", changed_since_shown: false
         granting_kept_text: "", granting_kept_all_calls: false
         list_scroll_metrics: ravine.extensions_panel.ScrollMetrics { offset: 0.0, viewport_h: 400.0, content_h: 800.0 }
         detail_scroll_metrics: ravine.extensions_panel.ScrollMetrics { offset: 0.0, viewport_h: 440.0, content_h: 900.0 }
         now_ns: 1_000_000_000u64
     }
+}
+
+priv fn draw_ext_harness(h: ExtHarness, mut v: ui.View<HarnessMsg>) {
+    let data = ext_data(h)
     v.col("host", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(h.look.palette.e0) }) }) { mut v =>
         let _ = ravine.extensions_panel.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Ext(move ev) }
     }
@@ -1205,6 +1213,19 @@ priv struct DockHarness {
     remote: Option<str> = .None
     /// The forms that were sent, in words.
     sent: Vec<str> = []
+}
+
+/// How much of the window shows left of the dock. In the app a dock is never all there is of the window.
+priv const BESIDE: f32 = 8.0
+
+priv fn dock_root() -> ui.Id { ui.key("window").child("boundary_dock") }
+
+/// The boundary at the right of the window.
+priv fn dock_beside(mut v: ui.View<HarnessMsg>, h: DockHarness, data: ravine.boundary_dock.Data) {
+    v.row("window", ui.Box { h: .Fill }) { mut v =>
+        v.spacer("beside", .Fixed(BESIDE), .Fill)
+        ravine.boundary_dock.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Dock(move ev) }
+    }
 }
 
 priv fn build_dock_harness(appearance: ravine.theme.Appearance, vw: f32) -> DockHarness {
@@ -1304,7 +1325,7 @@ priv fn draw_dock_harness(h: DockHarness, mut v: ui.View<HarnessMsg>) {
         scroll_metrics: ravine.extensions_panel.ScrollMetrics { offset: 0.0, viewport_h: 800.0, content_h: 1600.0 }
         now_ns: 1_000_000_000u64
     }
-    ravine.boundary_dock.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Dock(move ev) }
+    dock_beside(mut v, h, data)
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -1320,7 +1341,7 @@ test "boundary_dock passes strict layout & contrast lint across all 4 appearance
     for appearance in APPEARANCES {
         for vw in widths {
             let h = build_dock_harness(appearance, vw)
-            let w = ui.Scene.open<HarnessMsg>(1024, vw, 840.0)
+            let w = ui.Scene.open<HarnessMsg>(1024, vw + BESIDE, 840.0)
             w.prefer(.Instant)
             let shell = ui.FakeShell {}
             let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_dock_harness)
@@ -1350,29 +1371,29 @@ priv fn note_dock(mut h: DockHarness, move msg: HarnessMsg, move cmds: ui.Cmds<H
 
 priv fn dock_scene(h: DockHarness) -> ui.Scene<HarnessMsg> {
     // As tall as all of the dock, so that no part of it is scrolled away.
-    let w = ui.Scene.open<HarnessMsg>(1024, 420.0, 2600.0)
+    let w = ui.Scene.open<HarnessMsg>(1024, 420.0 + BESIDE, 2600.0)
     w.prefer(.Instant)
     let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
     w
 }
 
 priv fn dock_part(path: [str]) -> ui.Id {
-    let id = ui.key("boundary_dock").child("body_wrap").child("body")
+    let id = dock_root().child("body_wrap").child("body")
     for part in path { id = if part.len() == 1 && part.byte(0) >= '0' && part.byte(0) <= '9' { id.index((part.byte(0) - '0').to_u64()) } else { id.child(part) } }
     id
 }
 
 test "Return in each field of the boundary sends its form once, and nothing while the form is empty, sent already or asks first" {
     let fields: [(Vec<str>, str); 9] = [
-        (["hosts_sec", "add_host", "host_field"], "host read=false confirmed=false")
-        (["ports_sec", "grant_form", "range"], "range")
-        (["secrets_sec", "env_row", "env_field"], "attach")
-        (["services_sec", "svc_form", "port_col", "port"], "service")
-        (["services_sec", "svc_form", "name"], "service")
-        (["services_sec", "svc", "0", "detail", "rule_form", "mp_row", "m_col", "method"], "rule 11434")
-        (["services_sec", "svc", "0", "detail", "rule_form", "mp_row", "path"], "rule 11434")
-        (["services_sec", "svc", "0", "detail", "rule_form", "fkey"], "rule 11434")
-        (["services_sec", "svc", "0", "detail", "rule_form", "fvals"], "rule 11434")
+        (["hosts_sec", "add_host", "host_field", "field"], "host read=false confirmed=false")
+        (["ports_sec", "grant_form", "range", "field"], "range")
+        (["secrets_sec", "env_row", "env_field", "field"], "attach")
+        (["services_sec", "svc_form", "port_col", "port", "field"], "service")
+        (["services_sec", "svc_form", "name", "field"], "service")
+        (["services_sec", "svc", "0", "detail", "rule_form", "mp_row", "m_col", "method", "field"], "rule 11434")
+        (["services_sec", "svc", "0", "detail", "rule_form", "mp_row", "path", "field"], "rule 11434")
+        (["services_sec", "svc", "0", "detail", "rule_form", "fkey", "field"], "rule 11434")
+        (["services_sec", "svc", "0", "detail", "rule_form", "fvals", "field"], "rule 11434")
     ]
     for (path, said) in fields {
         let full = build_dock_harness(.Dark, 420.0)
@@ -1404,7 +1425,7 @@ test "Return in each field of the boundary sends its form once, and nothing whil
         id: 9, key: ravine.presenter.ActionKey { what: .Host, computer: 7, name: "docs.rs" }, call: "{}", phase: .Sending
     })
     let s = dock_scene(asked)
-    let _ = ui.Tape { steps: [.Focus { id: dock_part(["hosts_sec", "add_host", "host_field"]) }, .Key { key: .Enter }] }
+    let _ = ui.Tape { steps: [.Focus { id: dock_part(["hosts_sec", "add_host", "host_field", "field"]) }, .Key { key: .Enter }] }
         .run_with(mut s, mut asked, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
     assert asked.sent.is_empty()
 
@@ -1413,7 +1434,7 @@ test "Return in each field of the boundary sends its form once, and nothing whil
     open.computer.network_mode = .Open
     open.draft.host_input = "docs.rs"
     let w = dock_scene(open)
-    let field = dock_part(["hosts_sec", "add_host", "host_field"])
+    let field = dock_part(["hosts_sec", "add_host", "host_field", "field"])
     let _ = ui.Tape { steps: [.Focus { id: field }, .Key { key: .Enter }] }
         .run_with(mut w, mut open, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness, note_dock)
     assert open.sent == ["host read=true confirmed=false"]
@@ -1453,17 +1474,19 @@ test "the column of switches that read traffic is named over them, while a host 
 test "the controls of the boundary say what they do, and why they do nothing" {
     let h = build_dock_harness(.Dark, 420.0)
     let w = dock_scene(h)
-    let tips: [(Vec<str>, str); 17] = [
-        (["hosts_sec", "mode_row", "Limited"], "Only listed hosts; no LAN; 1 Mac service granted")
+    let tips: [(Vec<str>, str); 19] = [
+        (["hosts_sec", "mode_row", "Limited"], "Listed hosts; no LAN; 1 service")
+        (["hosts_sec", "mode_row", "Open"], "Internet; no LAN; 1 service")
+        (["hosts_sec", "mode_row", "Closed"], "No internet; 1 service")
         (["hosts_sec", "hosts_head_row", "presets_btn"], "Fill the form from an extension")
         (["hosts_sec", "host", "0", "line", "read"], "Read traffic")
-        (["hosts_sec", "host", "0", "line", "revoke"], "Revoke")
         (["hosts_sec", "hrule", "0", "rem"], "Remove rule")
-        (["ports_sec", "port", "0", "top", "kind"], "Opened by your pre-grant")
-        (["ports_sec", "port", "1", "top", "kind"], "Opened by a sign-in link")
-        (["ports_sec", "port", "1", "top", "gone"], "Nothing listens now; still open")
-        (["ports_sec", "port", "0", "top", "close"], "Close port")
-        (["ports_sec", "port", "0", "acts", "preview"], "Preview in Ravine")
+        (["seen_sec", "seen", "0", "top", "net"], "Show in Network")
+        (["ports_sec", "port", "0", "acts", "kind"], "Opened by your pre-grant")
+        (["ports_sec", "port", "1", "acts", "kind"], "Opened by a sign-in link")
+        (["ports_sec", "port", "1", "acts", "gone"], "Nothing listens now; still open")
+        (["ports_sec", "port", "0", "acts", "close"], "Close port")
+        (["ports_sec", "port", "0", "top", "preview"], "Preview in Ravine")
         (["ports_sec", "port", "0", "acts", "browser"], "Open in browser")
         (["ports_sec", "port", "0", "acts", "copy"], "Copy address")
         (["ports_sec", "list_head", "unver"], "Told by the computer")
@@ -1474,10 +1497,10 @@ test "the controls of the boundary say what they do, and why they do nothing" {
     ]
     for (path, words) in tips { assert dock_tip(mut w, mut h, dock_part(path)) == words }
     assert dock_tip(mut w, mut h, dock_part(["ports_sec", "grant_form", "pre_grant"])) == "Opens a listener with no click"
-    assert dock_tip(mut w, mut h, dock_part(["ports_sec", "port", "0", "addr"])) == "http://3000.c7.localhost:49152"
-    assert dock_tip(mut w, mut h, dock_part(["services_sec", "svc", "0", "row", "rev"])) == "The computer stops reaching this port on your Mac, and calls in flight are cut."
+    assert dock_tip(mut w, mut h, dock_part(["ports_sec", "port", "0", "top", "addr"])) == "http://3000.c7.localhost:49152"
+    assert dock_tip(mut w, mut h, dock_part(["services_sec", "svc", "0", "row", "rev"])) == ravine.copy.HOSTS_SERVICE_REVOKE_WHY
     assert dock_tip(mut w, mut h, dock_part(["ext_sec", "head_row", "open_all"])) == "See every extension Ravine holds"
-    assert dock_tip(mut w, mut h, ui.key("boundary_dock").child("head").child("close")) == "Close (B)"
+    assert dock_tip(mut w, mut h, dock_root().child("head").child("close")) == "Close (B)"
 
     // Paused, closed, and on a server.
     let paused = build_dock_harness(.Dark, 420.0)
@@ -1485,11 +1508,227 @@ test "the controls of the boundary say what they do, and why they do nothing" {
     paused.computer.network_mode = .Closed
     paused.remote = .Some("studio")
     let p = dock_scene(paused)
-    assert dock_tip(mut p, mut paused, dock_part(["hosts_sec", "mode_row", "Closed"])) == "No internet; 1 studio service granted"
+    assert dock_tip(mut p, mut paused, dock_part(["hosts_sec", "mode_row", "Closed"])) == "No internet; 1 service"
     assert dock_tip(mut p, mut paused, dock_part(["hosts_sec", "host", "0", "line", "read"])) == "Closed: no traffic to read"
-    assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "port", "0", "acts", "preview"])) == "Paused: connections refused"
-    assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "port", "0", "addr"])) == "This port is open on studio, not on your Mac"
+    assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "port", "0", "top", "preview"])) == "Paused: connections refused"
+    assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "port", "0", "top", "addr"])) == "Open on studio, not this Mac"
     assert dock_tip(mut p, mut paused, dock_part(["ports_sec", "listener", "0", "open"])) == "Open on studio"
+}
+
+/// The words the part `id` shows.
+priv fn spoken<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> str {
+    let d = w.slab.v.decl
+    let .Some(node) = d.find(id) else { return "" }
+    let at = d.text_at[node.to_u64()].to_u64()
+    std.text.from_utf8_lossy(d.bytes[at..at + d.text_len[node.to_u64()].to_u64()])
+}
+
+test "each mode of the network says what it lets through, whichever of them is on" {
+    let modes: [(ravine.presenter.NetworkMode, u64, str, str); 3] = [
+        (.Limited, 1, "Only listed hosts; no LAN", "Listed hosts; no LAN; 2 services")
+        (.Open, 0, "Public internet; no LAN or Mac", "Internet; no LAN; 2 services")
+        (.Closed, 2, "No network access", "No internet; 2 services")
+    ]
+    for (is_on, _, _, _) in modes {
+        for (_, at, alone, with_services) in modes {
+            let h = build_dock_harness(.Dark, 420.0)
+            h.computer.network_mode = is_on
+            h.computer.services = []
+            let w = dock_scene(h)
+            let option = dock_part(["hosts_sec", "mode_row"]).child(["Open", "Limited", "Closed"][at])
+            assert dock_tip(mut w, mut h, option) == alone
+            h.computer.services = [ravine.presenter.ServiceRow { port: 1, name: "a" }, ravine.presenter.ServiceRow { port: 2, name: "b" }]
+            let s = dock_scene(h)
+            assert dock_tip(mut s, mut h, option) == with_services
+        }
+    }
+}
+
+test "a switch that reads traffic is read with its host, in the list and in the form of an extension" {
+    let h = build_dock_harness(.Dark, 420.0)
+    h.draft.preset_picker_open = true
+    h.draft.host_preset = .Some(ravine.presets.HostPresetDraft.of(h.host_presets[0], h.computer))
+    let w = dock_scene(h)
+    let listed = dock_part(["hosts_sec", "host", "0", "line", "read", "action"])
+    assert w.a11y.speak(listed).starts_with("Read traffic for api.github.com") && w.a11y.speak(listed).contains("checked")
+    h.computer.network_mode = .Closed
+    let closed = dock_scene(h).a11y.speak(listed)
+    assert closed.starts_with("Read traffic for api.github.com") && closed.contains("dimmed") && !closed.contains("checked")
+    h.computer.network_mode = .Limited
+    let .Some(form) = h.draft.host_preset else { assert false; return }
+    assert !form.rows.is_empty()
+    for i in 0..form.rows.len() {
+        let switch = dock_part(["hosts_sec", "preset_form", "prow"]).index(i).child("read").child("action")
+        assert w.a11y.speak(switch).starts_with("Read traffic for ${form.rows[i].host}")
+    }
+}
+
+test "the keys at the right of the hosts and of the ports end on one line" {
+    let h = build_dock_harness(.Dark, 360.0)
+    h.host_rows.push(ravine.boundary_reads.BoundaryHostRow { host: "blocked.example", deny_rules: ["deny-1"] })
+    let w = dock_scene(h)
+    let edge = (w.rect_of(dock_part(["hosts_sec", "host", "0", "line", "revoke"])) ?? ui.Rect.zero()).right()
+    assert edge > 0.0
+    let paths: [Vec<str>; 6] = [
+        ["hosts_sec", "host", "1", "line", "revoke"], ["hosts_sec", "hrule", "0", "rem"], ["ports_sec", "port", "0", "top", "preview"]
+        ["ports_sec", "port", "0", "acts", "close"], ["ports_sec", "pgrant", "0", "rev"], ["services_sec", "svc", "0", "row", "rev"]
+    ]
+    for path in paths {
+        let at = w.rect_of(dock_part(path)) ?? ui.Rect.zero()
+        assert at.w > 0.0 && std.f32.abs(at.right() - edge) <= 0.5
+    }
+}
+
+// The dock of the secrets
+
+priv struct SecretsHarness {
+    state: ravine.state.State
+    model: ravine.secrets_dock.SecretsModel
+    computers: Vec<ravine.presenter.ComputerRow>
+    attachments: Vec<ravine.presenter.AttachmentRow> = []
+    rules: Vec<ravine.presenter.RuleRow> = []
+    drafts: ravine.secrets_dock.Drafts = ravine.secrets_dock.Drafts {}
+    is_live: bool = true
+    is_read: bool = true
+    actions: ravine.presenter.Actions
+    appearance: ravine.theme.Appearance = .Dark
+}
+
+/// Seven extensions that offer a secret each.
+priv fn offering_extensions() -> Vec<ravine.presenter.ExtensionSummary> {
+    let out: Vec<ravine.presenter.ExtensionSummary> = []
+    for name in ["Anthropic", "OpenAI", "Google Gemini", "GitHub", "npm", "PyPI", "WWW MMM Archive"] {
+        let tpl = ravine.presenter.ExtensionSecretTemplate { template: "$name key", env_var: "API_KEY", hosts: ["api.example.com"], known_prefix: "sk-" }
+        out.push(ravine.presenter.ExtensionSummary {
+            id: name.clone(), origin: .Shipped, name: .Some(name.clone())
+            grants: .Some(ravine.presenter.ExtensionGrants { id: name.clone(), name: name.clone(), secret_templates: [tpl] })
+        })
+    }
+    out
+}
+
+priv fn a_secret(move allowed_hosts: Vec<str>) -> ravine.presenter.SecretSummary {
+    ravine.presenter.SecretSummary { id: 1, name: "KEY", allowed_hosts, attached_computers: [] }
+}
+
+/// The dock with `secret` in it, whose form `form` is open. `presets` are the extensions that offer a secret.
+priv fn build_secrets_harness(secret: ravine.presenter.SecretSummary, presets: [ravine.presenter.ExtensionSummary], move form: ravine.state.DockForm) -> SecretsHarness {
+    let state = sample_state(0, 7)
+    state.overlay = .None
+    state.dock = .Some(.Secrets { over_boundary: false })
+    state.dock_form = .Some(move form)
+    let computers: Vec<ravine.presenter.ComputerRow> = [sample_computer(7, "api-refactor", .Limited)]
+    let model = ravine.secrets_dock.build_model([secret.clone()], [], computers, presets, .None, "")
+    SecretsHarness { state, model, computers, actions: empty_actions() }
+}
+
+priv fn SecretsHarness.data(h: SecretsHarness) -> ravine.secrets_dock.SecretsData {
+    ravine.secrets_dock.SecretsData {
+        host: 0, is_host_live: h.is_live, is_host_read: h.is_read, model: h.model, computers: h.computers, attachments: h.attachments, rules: h.rules
+        actions: h.actions, drafts: h.drafts, now_ns: 1_000_000_000, viewport_height: SECRETS_HEIGHT
+    }
+}
+
+priv const SECRETS_HEIGHT: f32 = 900.0
+
+priv fn draw_secrets_harness(h: SecretsHarness, mut v: ui.View<ravine.secrets_dock.Event>) {
+    let look = ravine.parts.Look.of(h.appearance)
+    let _ = ravine.secrets_dock.draw_secrets_dock(mut v, h.state, h.data(), look) { move e => e }
+}
+
+priv fn secrets_scene(h: SecretsHarness) -> ui.Scene<ravine.secrets_dock.Event> {
+    let w = ui.Scene.open<ravine.secrets_dock.Event>(1024, ravine.theme.LAYOUT_DOCK_WIDTH, SECRETS_HEIGHT)
+    w.prefer(.Instant)
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_secrets_harness)
+    w
+}
+
+test "the hosts and presets of a new secret stay in the form, and the Mac's field stands where the dock leaves it room" {
+    let long = "a-very-long-host-name-that-is-wider-than-the-dock.internal.eu-west-1.example-corporation.com"
+    let pills: [Vec<str>; 5] = [
+        [], ["api.example.com"], [long.clone()]
+        ["a.example.com", "registry.npmjs.org", long.clone(), "b.example.com", "cloudcode-pa.googleapis.com", "c.io"]
+        ["a.io", "b.io", "c.io", "d.io", "e.io", "f.io", "g.io"]
+    ]
+    let form = ui.key("secrets").child("form")
+    let (left, right) = (14.0f32, ravine.theme.LAYOUT_DOCK_WIDTH - 14.0)
+    for appearance in APPEARANCES {
+        for hosts in pills {
+            for with_presets in [false, true] {
+                let h = build_secrets_harness(a_secret([]), if with_presets { offering_extensions() } else { Vec.new<ravine.presenter.ExtensionSummary>() }, .AddSecret)
+                h.appearance = appearance
+                h.drafts.host_pills = hosts.clone()
+                h.drafts.preset_index = if with_presets { .Some(1) } else { .None }
+                let w = secrets_scene(h)
+                assert lint_all(w, appearance) == ""
+                let room = w.rect_of(form.child("value").child("well").child("slot")) ?? ui.Rect.zero()
+                assert room.w > 0.0 && ravine.secrets_dock.secret_slot(h.state, h.data()) == .Some(room)
+
+                // Every host is in a row, whole or cut, and none leaves the form.
+                let (row, at) = (0u64, 0u64)
+                while at < hosts.len() {
+                    let pill = form.child("hosts").child("pills_wrap").index(row).index(at)
+                    let .Some(r) = w.rect_of(pill) else {
+                        row += 1
+                        assert row <= hosts.len()
+                        continue
+                    }
+                    assert r.x >= left && r.right() <= right && r.w <= right - left
+                    assert spoken(w, pill.child("host")) == hosts[at] && w.a11y.speak(pill.child("remove").child("action")).starts_with("Remove ${hosts[at]}")
+                    at += 1
+                }
+            }
+        }
+    }
+}
+
+test "a secret says why it cannot be attached, and lists its hosts within its card" {
+    let hosts: Vec<str> = ["api.example.com", "a-very-long-host-name-that-is-wider-than-the-card.internal.eu-west-1.example-corporation.com", "b.example.com"
+        "c.example.com", "d.example.com", "e.example.com", "f.example.com"]
+    let h = build_secrets_harness(a_secret(hosts.clone()), [], .AttachToComputer { secret: 1 })
+    h.computers = []
+    let card = ui.key("secrets").child("list").child("scroll").child("secret").index(1)
+    let w = secrets_scene(h)
+    assert spoken(w, card.child("attach_form").child("no_computers")) == "No computers yet."
+    assert lint_all(w, .Dark) == ""
+
+    // The first rows of the hosts stand there, and a button for the others.
+    let list = card.child("hosts")
+    let more = list.child("rest").child("more")
+    let shown: u64 = 0
+    for row in 0..hosts.len() {
+        for i in 0..hosts.len() {
+            let .Some(at) = w.rect_of(list.index(row).index(i).child("h")) else { continue }
+            assert at.w <= 296.0 && at.right() <= ravine.theme.LAYOUT_DOCK_WIDTH - 24.0
+            shown += 1
+        }
+    }
+    assert shown > 0 && shown < hosts.len() && spoken(w, more.child("action")).starts_with("+${hosts.len() - shown} more")
+    h.drafts.open_hosts = [1]
+    let all = secrets_scene(h)
+    for i in 0..hosts.len() {
+        let is_shown = for row in 0..hosts.len() {
+            if all.rect_of(list.index(row).index(i).child("h")) is .Some(_) { break true }
+        } else { false }
+        assert is_shown
+    }
+    assert spoken(all, more.child("action")).starts_with("Show fewer")
+    assert lint_all(all, .Dark) == ""
+}
+
+test "the secrets that are not read say whether they will be" {
+    let h = build_secrets_harness(a_secret([]), [], .AddSecret)
+    h.state.dock_form = .None
+    h.model.items = []
+    h.is_read = false
+    let list = ui.key("secrets").child("list").child("scroll")
+    let reading = secrets_scene(h)
+    assert spoken(reading, list.child("none")) == "Reading secrets…" && reading.rect_of(list.child("waiting").index(2)) is .Some(_)
+    h.is_live = false
+    let away = secrets_scene(h)
+    assert spoken(away, list.child("none")) == "Not connected. Secrets could not be read." && away.rect_of(list.child("waiting").index(0)) is .None
+    h.is_read = true
+    assert spoken(secrets_scene(h), list.child("none")) == ravine.copy.SECRETS_NONE
 }
 
 test "extensions_panel and boundary_dock expose semantic Role.Heading and selectable copyable hostnames" {
@@ -1499,7 +1738,7 @@ test "extensions_panel and boundary_dock expose semantic Role.Heading and select
     ew.prefer(.Instant)
     let _ = ew.step_with(eh, mut ui.FakeShell {}, ui.OutlineText {}, draw_ext_harness)
     let panel_root = ui.key("host").child("extensions_inspector")
-    let title_id = panel_root.child("head").child("title_col").child("title")
+    let title_id = ravine.extensions_panel.card_id(panel_root).child("top").child("head").child("title")
     let .Some(title_node) = ew.a11y.node(title_id) else { assert false; return }
     assert title_node.role is .Heading && title_node.pos_in_set == 2u32
     let pane_id = ravine.extensions_panel.file_pane_id(panel_root)
@@ -1508,15 +1747,14 @@ test "extensions_panel and boundary_dock expose semantic Role.Heading and select
 
     // Boundary dock heading + copyable hostname Cmd+A selection
     let dh = build_dock_harness(.Dark, 360.0)
-    let dw = ui.Scene.open<HarnessMsg>(1024, 360.0, 840.0)
+    let dw = ui.Scene.open<HarnessMsg>(1024, 360.0 + BESIDE, 840.0)
     dw.prefer(.Instant)
     let _ = dw.step_with(dh, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
-    let dock_root = ui.key("boundary_dock")
-    let dock_title = dock_root.child("head").child("title_col").child("title")
+    let dock_title = dock_root().child("head").child("title")
     let .Some(dnode) = dw.a11y.node(dock_title) else { assert false; return }
     assert dnode.role is .Heading && dnode.pos_in_set == 2u32
 
-    let host_copy_id = dock_root.child("body_wrap").child("body").child("hosts_sec").child("host").index(0u64).child("line").child("name")
+    let host_copy_id = dock_root().child("body_wrap").child("body").child("hosts_sec").child("host").index(0u64).child("line").child("name")
     let .Some(hnode) = dw.a11y.node(host_copy_id) else { assert false; return }
     assert hnode.role is .Label
     let r = dw.rect_of(host_copy_id) ?? ui.Rect.zero()
@@ -1526,6 +1764,101 @@ test "extensions_panel and boundary_dock expose semantic Role.Heading and select
         .Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } }
     ] }.run_with(mut dw, mut dh, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness) { _, move _, move c => c }
     assert dw.selected_text() == .Some("api.github.com")
+}
+
+priv fn ext_scene(h: ExtHarness) -> ui.Scene<HarnessMsg> {
+    let w = ui.Scene.open<HarnessMsg>(1024, 960.0, 640.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_ext_harness)
+    w
+}
+
+/// Picks the extension the panel asks for.
+priv fn on_ext(mut h: ExtHarness, move msg: HarnessMsg, move cmds: ui.Cmds<HarnessMsg>) -> ui.Cmds<HarnessMsg> {
+    if msg is .Ext(.SelectExtension(at)) { h.draft.selected_id = .Some(h.rows[at].id.clone()) }
+    cmds
+}
+
+test "the card of the extensions clips what it holds to its corners, and not its shadow, and says what it is" {
+    let root = ui.key("host").child("extensions_inspector")
+    for appearance in APPEARANCES {
+        let h = build_ext_harness(appearance, .Wide)
+        let w = ext_scene(h)
+        let card = ravine.extensions_panel.card_id(root)
+        let d = w.slab.v.decl
+        let (Option.Some(around), Option.Some(inside)) = (d.find(root), d.find(card)) else { assert false; return }
+        let (shadow, face) = (d.style_of(around.to_u64()), d.style_of(inside.to_u64()))
+        assert shadow.shadow_blur == 24.0 && shadow.shadow_dy == 8.0 && shadow.shadow_alpha > 0.0 && !shadow.clip_children && shadow.radius == 10.0
+        assert face.clip_children && face.radius == 10.0 && face.border_w == 1.0 && face.border == .Some(h.look.palette.line2_on_e2)
+        assert w.rect_of(root) == w.rect_of(card)
+        assert w.a11y.speak(card).contains(ravine.copy.EXTENSIONS_TITLE)
+    }
+}
+
+test "the arrows walk the extensions the filter lists, also while it is typed in" {
+    let h = build_ext_harness(.Dark, .Wide)
+    let third = ravine.presenter.ExtensionSummary { id: "org.team.other", origin: .Imported, name: .Some("Other") }
+    let list = sample_extension_list()
+    list.extensions.push(third)
+    h.rows = ravine.boundary_reads.extension_catalog_rows(.Some(list), .None, .Some(7))
+    let ids = [row.id.clone() for row in h.rows]
+    assert ids.len() == 3
+    h.draft.selected_id = .Some(ids[0].clone())
+    let w = ext_scene(h)
+    let filter = ravine.extensions_panel.card_id(ui.key("host").child("extensions_inspector")).child("ext_body").child("left").child("filter").child("field")
+    assert w.rect_of(filter) is .Some(_)
+    let presses: [(bool, u64); 6] = [(true, 1), (true, 2), (true, 2), (false, 1), (false, 0), (false, 0)]
+    for (is_down, at) in presses {
+        let _ = ui.Tape { steps: [.Focus { id: filter }, .Key { key: if is_down { .Down } else { .Up } }] }
+            .run_with(mut w, mut h, mut ui.FakeShell {}, ui.OutlineText {}, draw_ext_harness, on_ext)
+        assert h.draft.selected_id == .Some(ids[at].clone())
+    }
+    // The one picked is not listed: the arrows go to the ends of what is.
+    assert ravine.extensions_panel.neighbours(h.rows, "team", .Some(0)) == (.Some(2), .Some(1))
+    assert ravine.extensions_panel.neighbours(h.rows, "", .None) == (.Some(2), .Some(0))
+    assert ravine.extensions_panel.neighbours(h.rows, "no such", .Some(0)) == (.None, .None)
+}
+
+test "the changes of an extension are named with their computer, or alone while there is none" {
+    let heading = ravine.extensions_panel.detail_scroll_id(ui.key("host").child("extensions_inspector")).child("plan_head")
+    let cases: [(Option<str>, str); 4] = [
+        (.None, "CHANGES"), (.Some(ravine.copy.EXTENSIONS_CHANGES.clone()), "CHANGES"), (.Some(""), "CHANGES")
+        (.Some("Changes on api on build-box.example.com"), "Changes on api on build-box.example.com")
+    ]
+    for (told, shown) in cases {
+        let h = build_ext_harness(.Dark, .Wide)
+        h.changes_heading = told.clone()
+        let w = ext_scene(h)
+        assert spoken(w, heading) == shown
+        assert lint_all(w, .Dark) == ""
+    }
+}
+
+test "a refusal over the footer is whole, and removing an extension says what it does before it is confirmed" {
+    let right = ravine.extensions_panel.card_id(ui.key("host").child("extensions_inspector")).child("ext_body").child("right")
+    let h = build_ext_harness(.Light, .Wide)
+    h.problem = "Refused: the manifest of this extension changed after it was shown here, so nothing was installed. Read it again, then confirm, and the computer gets what you read."
+    let w = ext_scene(h)
+    let words = right.child("problem_row").child("problem").child("words")
+    let at = w.rect_of(words) ?? ui.Rect.zero()
+    let foot = w.rect_of(right.child("foot")) ?? ui.Rect.zero()
+    // Two lines at least, over the footer and not in it.
+    assert spoken(w, words) == h.problem && at.h >= 28.0 && at.bottom() <= foot.y
+    assert lint_all(w, .Light) == ""
+    let consequence = right.child("foot").child("status_col").child("consequence")
+    assert w.rect_of(consequence) is .None
+    h.draft.confirming_remove = .Some("com.ravine.ollama")
+    assert spoken(ext_scene(h), consequence) == ravine.copy.EXTENSIONS_REMOVE_WHY
+}
+
+test "the extensions being read show rows that wait" {
+    let h = build_ext_harness(.Dark, .Wide)
+    h.is_listed = false
+    h.rows = []
+    let w = ext_scene(h)
+    let list = ravine.extensions_panel.list_scroll_id(ui.key("host").child("extensions_inspector"))
+    assert spoken(w, list.child("loading")) == ravine.copy.EXTENSIONS_LOADING && w.rect_of(list.child("waiting").index(3)) is .Some(_)
+    assert lint_all(w, .Dark) == ""
 }
 
 priv fn draw_ext_modal_states(h: ExtHarness, mut v: ui.View<HarnessMsg>) {
@@ -1568,7 +1901,7 @@ priv fn draw_dock_modal_states(h: DockHarness, mut v: ui.View<HarnessMsg>) {
         preset_grant_kept_text: "1 rule applies.", preset_grant_kept_all_calls: true, extensions_problem: ""
         actions: h.actions, now_ns: 1_000_000_000u64
     }
-    ravine.boundary_dock.draw(mut v, h.state, data, h.draft, h.look) { move ev => .Dock(move ev) }
+    dock_beside(mut v, h, data)
 }
 
 test "interactive confirmation, warning, error, preset states, and 45-line scrollable manifest pass strict layout & contrast lint across all 4 appearances" {
@@ -1609,7 +1942,7 @@ test "interactive confirmation, warning, error, preset states, and 45-line scrol
         dh.draft.confirming_all_calls = .Some((7, 11434))
         dh.draft.attach_secret = .Some(2)
         dh.draft.attach_env_var = "OPENAI_KEY"
-        let dw = ui.Scene.open<HarnessMsg>(1024, 340.0, 900.0)
+        let dw = ui.Scene.open<HarnessMsg>(1024, 340.0 + BESIDE, 900.0)
         dw.prefer(.Instant)
         let _ = dw.step_with(dh, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_modal_states)
         assert lint_all(dw, appearance) == ""
@@ -1633,7 +1966,7 @@ test "each port and each program that listens is a group of its own, by its port
         ],
         [], 7, .None,
     )
-    let w = ui.Scene.open<HarnessMsg>(1024, 360.0, 2400.0)
+    let w = ui.Scene.open<HarnessMsg>(1024, 360.0 + BESIDE, 2400.0)
     w.prefer(.Instant)
     let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
     let ids = ax_ids(w)
@@ -1714,7 +2047,7 @@ test "Wave B2: Boundary dock1 preset wrapping, dock8 typing prefix preserved, do
     h.host_rows.push(ravine.boundary_reads.BoundaryHostRow {
         host: "blocked.example", deny_rules: ["deny-1"]
     })
-    let w = ui.Scene.open<HarnessMsg>(1024, 340.0, 840.0)
+    let w = ui.Scene.open<HarnessMsg>(1024, 340.0 + BESIDE, 840.0)
     w.prefer(.Instant)
     let _ = w.step_with(h, mut ui.FakeShell {}, ui.OutlineText {}, draw_dock_harness)
     assert lint_all(w, .Dark) == ""

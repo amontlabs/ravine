@@ -190,14 +190,17 @@ pub fn resolved_file_index(inspect: ravine.boundary_reads.InspectDisplay, select
     .Some(0)
 }
 
+/// The card of the panel, which holds all it shows. `panel_root` around it only casts its shadow.
+pub fn card_id(panel_root: ui.Id) -> ui.Id { panel_root.child("card") }
+
 /// Returns the node `ui.Id` of the left extension list scroll container inside `panel_root`.
 pub fn list_scroll_id(panel_root: ui.Id) -> ui.Id {
-    panel_root.child("ext_body").child("left").child("list_wrap").child("list_scroll")
+    card_id(panel_root).child("ext_body").child("left").child("list_wrap").child("list_scroll")
 }
 
 /// Returns the node `ui.Id` of the right extension detail scroll container inside `panel_root`.
 pub fn detail_scroll_id(panel_root: ui.Id) -> ui.Id {
-    panel_root.child("ext_body").child("right").child("detail_wrap").child("detail_scroll")
+    card_id(panel_root).child("ext_body").child("right").child("detail_wrap").child("detail_scroll")
 }
 
 /// Returns the node `ui.Id` of the tabbed file viewer pane inside `panel_root`, for exact layout
@@ -558,8 +561,19 @@ pub fn prepare_import_file(path: str) -> Result<str, ImportStatus> needs { std.s
 // Drawing (responsive, zero-alloc warm frames, full contrast & layout lint parity)
 // ---------------------------------------------------------------------------------------------
 
-priv const HEAD_H: f32 = 40.0
+/// The room left and right of what stands in the card.
+priv const PAD: f32 = 16.0
+/// The room over and under the head of the card.
+priv const HEAD_ROOM: f32 = 8.0
+priv const CHIP_GAP: f32 = 6.0
+/// The shadow under the card, as that of the other cards that float over the window.
+priv const SHADOW_DARK: f32 = 0.5
+priv const SHADOW_LIGHT: f32 = 0.2
+/// The title of what an extension changes, while no computer is picked to name in it.
+priv const CHANGES: str = "Changes"
 priv const FOOT_H: f32 = 44.0
+/// The room around the list and the filter over it.
+priv const LIST_PAD: f32 = 8.0
 priv const LIST_ROW_H: f32 = 34.0
 priv const GRANT_LABEL_W: f32 = 112.0
 
@@ -581,22 +595,48 @@ priv fn rule_action_badge(action: ravine.presenter.RuleAction) -> (str, ravine.p
 
 priv fn key_state(ready: bool) -> ravine.parts.ButtonState { if ready { .Ready } else { .Disabled } }
 
-priv fn draw_notice_box<Msg>(mut v: ui.View<Msg>, key: str, text: view str, is_danger: bool, ax_id: str, look: ravine.parts.Look) {
+/// What was refused, in words that can be selected and copied, drawn as `ravine.parts.notice` draws a refusal.
+priv fn draw_refusal<Msg>(mut v: ui.View<Msg>, key: str, text: str, ax_id: str, look: ravine.parts.Look) {
     let p = look.palette
-    let (bg, border, accent) = if is_danger {
-        (p.carmine_wash, p.bad, p.bad)
-    } else {
-        (p.amber_wash, p.amber, p.amber)
-    }
-    let body_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+    let corner = ravine.theme.RADIUS_BADGE
     v.row(key, ui.Box {
-        gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 6.0)
-        style: v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(border), radius: ravine.theme.RADIUS_CONTROL })
+        pad: ui.Insets { left: 12.0, top: 6.0, right: 10.0, bottom: 6.0 }
+        style: v.style(ui.Style { bg: .Some(p.carmine_wash), radii: .Some(ui.CornerRadii.new(0.0, corner, corner, 0.0)), clip_children: true })
     }) { mut v =>
         if !ax_id.is_empty() { v.identify(ax_id) }
-        v.rect("accent", ui.Box { w: .Fixed(2.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: .Some(accent), radius: 1.0 }) })
-        v.text_box("words", text, .Fill, .Hug, v.style(ui.Style { color: .Some(p.ink), font: body_font }))
+        v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, PANEL_HEIGHT), fill: p.bad })
+        ravine.parts.copyable(mut v, "text", text, ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face), p.ink, look, .Fill, .None)
     }
+}
+
+/// The title of a section. `named` says it with the name of a computer in it, which stands as it is written; without a
+/// name it is `plain`.
+priv fn section_title<Msg>(mut v: ui.View<Msg>, key: str, named: Option<view str>, plain: str, look: ravine.parts.Look) {
+    if named is .Some(words) && !words.is_empty() && words != plain {
+        ravine.parts.heading(mut v, key, words, 3u32, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), look.palette.ink3)
+    } else {
+        ravine.parts.section_label(mut v, key, plain, look)
+    }
+}
+
+/// Whether the list shows `row` for what is typed in the filter.
+priv fn is_listed(row: ravine.boundary_reads.ExtensionCatalogItem, filter: str) -> bool {
+    !ravine.workspace.has_search(filter) || ravine.workspace.contains_ci(row.name, filter) || ravine.workspace.contains_ci(row.id, filter)
+}
+
+/// The extensions that the up and down arrows go to from the one picked, among those listed. When the one picked is not
+/// listed, they go to the last and to the first. At an end of the list there is none.
+pub fn neighbours(rows: [ravine.boundary_reads.ExtensionCatalogItem], filter: str, picked: Option<u64>) -> (Option<u64>, Option<u64>) {
+    let (first, last): (Option<u64>, Option<u64>) = (.None, .None)
+    let (before, after): (Option<u64>, Option<u64>) = (.None, .None)
+    let is_past = false
+    for i in 0..rows.len() {
+        if !is_listed(rows[i], filter) { continue }
+        if picked == .Some(i) { is_past = true } else if !is_past { before = .Some(i) } else if after is .None { after = .Some(i) }
+        if first is .None { first = .Some(i) }
+        last = .Some(i)
+    }
+    if is_past { (before, after) } else { (last, first) }
 }
 
 priv fn draw_grant_pair<Msg>(
@@ -619,7 +659,13 @@ priv fn draw_grant_pair<Msg>(
     }
 }
 
-priv fn draw_header<Msg>(
+/// Which of `computers` is `target`.
+priv fn target_index(computers: [ComputerChoice], target: Option<(u32, u64)>) -> Option<u64> {
+    for i in 0..computers.len() { if target == .Some((computers[i].host, computers[i].id)) { return .Some(i) } }
+    .None
+}
+
+priv fn draw_header<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     data: Data,
     draft: Draft,
@@ -628,82 +674,50 @@ priv fn draw_header<Msg>(
     send: |move Event| -> Msg,
 ) {
     let p = look.palette
-    let title_font = ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face)
-    let count_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.mono_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    let is_importing = draft.import_status is .Importing
-    let import_state: ravine.parts.ButtonState = if is_importing { .InFlight } else { key_state(data.is_live) }
-    let comp_label: view str = if target is .Some((h, c)) {
-        let found: view str = ""
-        for ch in data.computers { if ch.host == h && ch.id == c { found = choice_label(ch); break } }
-        if found.is_empty() { ravine.copy.EXTENSIONS_PICK_COMPUTER } else { found }
-    } else {
-        ravine.copy.EXTENSIONS_PICK_COMPUTER
-    }
-    v.row("head", ui.Box { h: .Fixed(HEAD_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-        v.col("title_col", ui.Box { w: .Hug }) { mut v =>
-            ravine.parts.heading(mut v, "title", ravine.copy.EXTENSIONS_TITLE, 2u32, title_font, p.ink)
-        }
-        if !data.counts_text.is_empty() {
-            v.text("counts", data.counts_text, count_ink)
-        }
-        v.spacer("room", .Fill, .Fixed(0.0))
-        if !data.computers.is_empty() {
-            v.text("on_lbl", ravine.copy.EXTENSIONS_ON, quiet_ink)
-            let held: ravine.parts.Held = if draft.computer_picker_open { .Open } else { .Off }
-            ravine.parts.flat_button_id(
-                mut v, "comp_pick", comp_label, held, "ravine.panel.extensions.computerPicker",
-                send(.ToggleComputerPicker), look,
+    let import_state: ravine.parts.ButtonState = if draft.import_status is .Importing { .InFlight } else { key_state(data.is_live) }
+    v.row("top", ui.Box { pad: ui.Insets.xy(PAD, HEAD_ROOM) }) { mut v =>
+        let close = send(.State(.Escape))
+        ravine.parts.modal_head_with(
+            mut v, ravine.copy.EXTENSIONS_TITLE, data.counts_text, move close, "Close", "ravine.panel.extensions.close", look,
+        ) { mut v =>
+            if !data.computers.is_empty() {
+                v.text("on_lbl", ravine.copy.EXTENSIONS_ON, quiet_ink)
+                let held: ravine.parts.Held = if draft.computer_picker_open { .Open } else { .Off }
+                let comp_label: view str = if target_index(data.computers, target) is .Some(i) { choice_label(data.computers[i]) } else { ravine.copy.EXTENSIONS_PICK_COMPUTER }
+                ravine.parts.flat_button_id(
+                    mut v, "comp_pick", comp_label, held, "ravine.panel.extensions.computerPicker",
+                    send(.ToggleComputerPicker), look,
+                )
+            }
+            ravine.parts.optical_button_id(
+                mut v, "import", ravine.copy.EXTENSIONS_IMPORT_FILE, .Raised, import_state,
+                "ravine.panel.extensions.import", send(.ImportFile), look,
             )
+            ravine.parts.tip(mut v, "import", ravine.copy.EXTENSIONS_IMPORT_WHY, look)
         }
-        ravine.parts.optical_button_id(
-            mut v, "import", ravine.copy.EXTENSIONS_IMPORT_FILE, .Raised, import_state,
-            "ravine.panel.extensions.import", send(.ImportFile), look,
-        )
-        ravine.parts.tip(mut v, "import", ravine.copy.EXTENSIONS_IMPORT_WHY, look)
-        ravine.parts.close_button_id(
-            mut v, "close", "Close", "ravine.panel.extensions.close", send(.State(.Escape)), look,
-        )
-        ravine.parts.tip(mut v, "close", "Close (esc)", look)
     }
     if draft.computer_picker_open && !data.computers.is_empty() {
-        let chip_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
-        let label_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
-        let label_w = std.f32.ceil(v.measure_text(ravine.copy.EXTENSIONS_PICK_COMPUTER, label_font))
-        let max_row_w = PANEL_WIDTH - 28.0
         v.col("comp_bar", ui.Box {
-            gap: 4.0, pad: ui.Insets.xy(14.0, 6.0)
+            gap: CHIP_GAP, pad: ui.Insets { left: PAD, right: PAD, top: 10.0, bottom: 10.0 }
             style: v.style(ui.Style { bg: .Some(p.e1) })
         }) { mut v =>
-            let cursor: u64 = 0
-            let row_ix: u64 = 0
-            while cursor < data.computers.len() {
-                let row_start = cursor
-                let used: f32 = if row_ix == 0 { label_w } else { 0.0 }
-                let count_in_row: u64 = 0
-                while cursor < data.computers.len() {
-                    let lbl = choice_label(data.computers[cursor])
-                    let w = std.f32.ceil(v.measure_text(lbl, chip_font)) + 24.0
-                    let next_used = if row_ix == 0 && count_in_row == 0 { used + 6.0 + w } else if count_in_row == 0 { w } else { used + 6.0 + w }
-                    if count_in_row > 0 && next_used > max_row_w { break }
-                    used = next_used
-                    count_in_row += 1
-                    cursor += 1
+            ravine.parts.section_label(mut v, "pick_lbl", "Computers", look)
+            let (row, at) = (0u64, 0u64)
+            while at < data.computers.len() {
+                let end = ravine.boundary_dock.row_end(mut v, at, data.computers.len(), PANEL_WIDTH - 2.0 * PAD, CHIP_GAP) { mut v, i =>
+                    .Some(ravine.parts.button_width(mut v, choice_label(data.computers[i]), look))
                 }
-                let row_end = cursor
-                v.row_ix(row_ix, ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                    if row_ix == 0 {
-                        v.text("pick_lbl", ravine.copy.EXTENSIONS_PICK_COMPUTER, quiet_ink)
-                    }
-                    for i in row_start..row_end {
+                v.row_ix(row, ui.Box { gap: CHIP_GAP, align: .Center }) { mut v =>
+                    for i in at..end {
                         let ch = data.computers[i]
-                        let picked = target == .Some((ch.host, ch.id))
                         v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
-                            ravine.parts.optical_choice(mut v, "c", choice_label(ch), picked, .Ready, send(.SelectComputer(i)), look)
+                            ravine.parts.optical_choice(mut v, "c", choice_label(ch), target == .Some((ch.host, ch.id)), .Ready, send(.SelectComputer(i)), look)
                         }
                     }
                 }
-                row_ix += 1
+                at = end
+                row += 1
             }
         }
         ravine.parts.rule(mut v, "comp_bar_edge", p.line_on_e2)
@@ -723,89 +737,50 @@ priv fn draw_left_column<Msg>(
     let small_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let caption_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    let err_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
-    let filter_style = v.style(ui.Style {
-        pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0)
-        border_w: 1.0, border: .Some(p.line_on_e0)
-        color: .Some(if draft.filter.is_empty() { p.ink2 } else { p.ink })
-        caret_ink: .Some(p.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    })
-    let row_plain = v.style(ui.Style {
-        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e1)
-        hover_bg: .Some(p.e2), pressed_bg: .Some(p.e3), font: ravine.parts.unseen_font()
-    })
-    let row_picked = v.style(ui.Style {
-        pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e3)
-        hover_bg: .Some(p.e3), pressed_bg: .Some(p.e3), font: ravine.parts.unseen_font()
-    })
+    let (up, down) = neighbours(data.rows, draft.filter, selected_idx)
 
     v.col("left", ui.Box {
-        w: .Fixed(left_w), h: .Fill, gap: 6.0, pad: ui.Insets.all(8.0)
+        w: .Fixed(left_w), h: .Fill, gap: LIST_PAD, pad: ui.Insets.all(LIST_PAD)
         style: v.style(ui.Style { bg: .Some(p.e1) })
     }) { mut v =>
-        v.field("filter", "Filter extensions", draft.filter, ui.FieldSpec {
-            w: .Fill, h: .Fixed(26.0), style: filter_style
-        }) { move text => send(.Filter(move text)) }
-        v.identify("ravine.panel.extensions.filter")
+        ravine.parts.field(
+            mut v, "filter", "Filter extensions", draft.filter, ravine.parts.Typed { width: .Fixed(left_w - 2.0 * LIST_PAD) }
+            "ravine.panel.extensions.filter", .None, .None, look,
+        ) { move text => send(.Filter(move text)) }
+        // The arrows walk the list while the keyboard is in the filter too, since a line of text has no use for them.
+        if up is .Some(i) { v.key(.Up, ui.Mods {}, send(.SelectExtension(i))) }
+        if down is .Some(i) { v.key(.Down, ui.Mods {}, send(.SelectExtension(i))) }
 
         match draft.import_status {
             .Idle | .Importing => {}
-            .Imported { .. } => {
-                v.text_box("imp_ok", ravine.copy.EXTENSIONS_IMPORTED, .Fill, .Hug, quiet_ink)
-            }
-            .Refused { text } => {
-                v.col("imp_refused", ui.Box {
-                    gap: 4.0, pad: ui.Insets.all(6.0)
-                    style: v.style(ui.Style { bg: .Some(p.carmine_wash), border_w: 1.0, border: .Some(p.bad), radius: ravine.theme.RADIUS_CONTROL })
-                }) { mut v =>
-                    v.identify("ravine.panel.extensions.importRefusal")
-                    ravine.parts.copyable(mut v, "text", text, err_font, p.ink, look, .Fill, .None)
-                }
-            }
-            .Failed { message } => {
-                draw_notice_box(mut v, "imp_fail", message, true, "", look)
-            }
-            .Unreadable { text } => {
-                v.col("imp_unread", ui.Box {
-                    gap: 4.0, pad: ui.Insets.all(6.0)
-                    style: v.style(ui.Style { bg: .Some(p.carmine_wash), border_w: 1.0, border: .Some(p.bad), radius: ravine.theme.RADIUS_CONTROL })
-                }) { mut v =>
-                    ravine.parts.copyable(mut v, "text", text, err_font, p.ink, look, .Fill, .None)
-                }
-            }
+            .Imported { .. } => ravine.parts.notice(mut v, "imp_ok", ravine.copy.EXTENSIONS_IMPORTED, .Quiet, .E1, "", look)
+            .Refused { text } => draw_refusal(mut v, "imp_refused", text, "ravine.panel.extensions.importRefusal", look)
+            .Failed { message } => ravine.parts.notice(mut v, "imp_fail", message, .Damaged, .E1, "", look)
+            .Unreadable { text } => draw_refusal(mut v, "imp_unread", text, "", look)
         }
 
         if !data.store_loaded {
             let msg: view str = if !data.store_refused.is_empty() { data.store_refused } else { ravine.copy.EXTENSIONS_STORE_REFUSED }
-            draw_notice_box(mut v, "store_err", msg, false, "", look)
+            ravine.parts.notice(mut v, "store_err", msg, .Waiting, .E1, "", look)
         }
 
-        let visible_count: u64 = 0
-        for row in data.rows {
-            let matches = !ravine.workspace.has_search(draft.filter)
-                || ravine.workspace.contains_ci(row.name, draft.filter)
-                || ravine.workspace.contains_ci(row.id, draft.filter)
-            if matches { visible_count += 1 }
-        }
         let lm = data.list_scroll_metrics
 
         v.stack("list_wrap", ui.Box { h: .Fill }) { mut v =>
-            v.scroll("list_scroll", ui.Box { h: .Fill, gap: 2.0, pad: ui.Insets { right: 10.0 } }) { mut v =>
+            v.scroll("list_scroll", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
                 if !data.list_loaded && !data.list_error.is_empty() {
                     v.text_box("list_err", ravine.copy.EXTENSIONS_NOT_READ, .Fill, .Hug, quiet_ink)
                 } else if !data.list_loaded {
                     v.text_box("loading", ravine.copy.EXTENSIONS_LOADING, .Fill, .Hug, quiet_ink)
+                    for i in 0..4u64 { ravine.parts.skeleton_row(mut v, "waiting", i, .E1, look) }
                 } else if data.rows.is_empty() {
                     v.text_box("empty", ravine.copy.EXTENSIONS_EMPTY, .Fill, .Hug, quiet_ink)
-                } else if visible_count == 0 {
+                } else if !(data.rows.any { row => is_listed(row, draft.filter) }) {
                     v.text_box("no_match", "No matching extensions.", .Fill, .Hug, quiet_ink)
                 } else {
                     for i in 0..data.rows.len() {
                         let row = data.rows[i]
-                        let matches = !ravine.workspace.has_search(draft.filter)
-                            || ravine.workspace.contains_ci(row.name, draft.filter)
-                            || ravine.workspace.contains_ci(row.id, draft.filter)
-                        if !matches { continue }
+                        if !is_listed(row, draft.filter) { continue }
                         let is_picked = selected_idx == .Some(i)
                         let dot_color = match row.status {
                             .Some(.Installed) => p.emerald
@@ -813,18 +788,15 @@ priv fn draw_left_column<Msg>(
                             .Some(.NotInstalled) | .None => p.ink3
                         }
                         v.stack_at("ext", i, ui.Box { h: .Fixed(LIST_ROW_H) }) { mut v =>
-                            v.button_box("pick", row.name, .Fill, .Fill, if is_picked { row_picked } else { row_plain }, send(.SelectExtension(i)))
+                            v.button_box("pick", row.name, .Fill, .Fill, v.style(ravine.parts.row_style(is_picked, look)), send(.SelectExtension(i)))
                             v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, row.status_word)
                             v.row("words", ui.Box { h: .Fill, gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
                                 v.decorative()
-                                if is_picked {
-                                    v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(p.clay), radius: 1.0 }) })
-                                }
                                 v.rect("dot", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: v.style(ui.Style { bg: .Some(dot_color), radius: 3.0 }) })
                                 ravine.parts.text_line(mut v, "name", row.name, small_font, p.ink, .End)
                                 if row.origin != .Shipped {
                                     let tone: ravine.parts.BadgeTone = if row.origin == .Missing { .Waiting } else { .Quiet }
-                                    ravine.parts.optical_badge(mut v, "origin", origin_badge_word(row.origin), tone, look)
+                                    ravine.parts.badge_on(mut v, "origin", origin_badge_word(row.origin), tone, .E2, look)
                                 }
                                 if !row.status_word.is_empty() {
                                     v.text("status", row.status_word, v.style(ui.Style { color: .Some(p.ink2), font: caption_font }))
@@ -855,14 +827,12 @@ priv fn draw_service_presets<Msg>(
     send: |move Event| -> Msg,
 ) {
     let p = look.palette
-    let sec_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let body_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let mono_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let is_enabled = row.status == .Some(.Installed)
 
-    let svc_head: view str = data.target_services_heading ?? ravine.copy.EXTENSIONS_SERVICES
-    ravine.parts.heading(mut v, "svc_head", svc_head, 4u32, sec_font, p.ink2)
+    section_title(mut v, "svc_head", data.target_services_heading, ravine.copy.EXTENSIONS_SERVICES, look)
     for i in 0..inspect.service_presets.len() {
         let preset = inspect.service_presets[i]
         let port = preset.port
@@ -885,7 +855,7 @@ priv fn draw_service_presets<Msg>(
                     if !data.granting_kept_text.is_empty() {
                         v.text_box("kept", data.granting_kept_text, .Fill, .Hug, body_ink)
                         if data.granting_kept_all_calls {
-                            draw_notice_box(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, false, "", look)
+                            ravine.parts.notice(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, .Waiting, .E1, "", look)
                         }
                     }
                     v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
@@ -903,7 +873,7 @@ priv fn draw_service_presets<Msg>(
         }
     }
     if !data.service_grant_problem.is_empty() {
-        draw_notice_box(mut v, "svc_prob", data.service_grant_problem, true, "", look)
+        ravine.parts.notice(mut v, "svc_prob", data.service_grant_problem, .Damaged, .E2, "", look)
     }
 }
 
@@ -930,7 +900,6 @@ priv fn draw_detail_right<Msg>(
 ) -> Option<TextPaneSlot> {
     let p = look.palette
     let h3_font = ui.Font.sized(ravine.theme.FONT_SIZE_TITLE, look.label_face)
-    let h4_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let body_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
@@ -962,7 +931,7 @@ priv fn draw_detail_right<Msg>(
         let dm = data.detail_scroll_metrics
 
         v.stack("detail_wrap", ui.Box { h: .Fill }) { mut v =>
-            v.scroll("detail_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 16.0, right: 18.0, top: 12.0, bottom: 16.0 } }) { mut v =>
+            v.scroll("detail_scroll", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.all(PAD) }) { mut v =>
                 // Extension header: name, copyable id, origin badge, "Makes no computer" badge.
                 v.row("ext_head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                     v.col("name_col", ui.Box { w: .Hug }) { mut v =>
@@ -970,20 +939,20 @@ priv fn draw_detail_right<Msg>(
                     }
                     ravine.parts.copyable(mut v, "id", row.id, mono_font, p.ink2, look, .Fill, .End)
                     let origin_tone: ravine.parts.BadgeTone = if is_missing { .Waiting } else { .Quiet }
-                    ravine.parts.badge_with_tip(mut v, "origin", origin_badge_word(row.origin), origin_tone, if is_missing { ravine.copy.EXTENSIONS_MISSING_WHY } else { "" }, look)
+                    ravine.parts.badge_with_tip_on(mut v, "origin", origin_badge_word(row.origin), origin_tone, if is_missing { ravine.copy.EXTENSIONS_MISSING_WHY } else { "" }, .E2, look)
                     if row.makes_no_computer {
-                        ravine.parts.optical_badge(mut v, "no_comp", ravine.copy.EXTENSIONS_NO_COMPUTER, .Quiet, look)
+                        ravine.parts.badge_on(mut v, "no_comp", ravine.copy.EXTENSIONS_NO_COMPUTER, .Quiet, .E2, look)
                     }
                 }
                 if !row.about.is_empty() {
                     v.text_box("about", row.about, .Fill, .Hug, quiet_ink)
                 }
                 if is_missing {
-                    draw_notice_box(mut v, "missing_why", ravine.copy.EXTENSIONS_MISSING_WHY, false, "", look)
+                    ravine.parts.notice(mut v, "missing_why", ravine.copy.EXTENSIONS_MISSING_WHY, .Waiting, .E2, "", look)
                 } else {
                     if row_is_stale {
                         v.col("stale_box", ui.Box { gap: 6.0 }) { mut v =>
-                            draw_notice_box(mut v, "stale_msg", ravine.copy.EXTENSIONS_CHANGED_SINCE_SHOWN, false, "ravine.panel.extensions.changedSinceShown", look)
+                            ravine.parts.notice(mut v, "stale_msg", ravine.copy.EXTENSIONS_CHANGED_SINCE_SHOWN, .Waiting, .E2, "ravine.panel.extensions.changedSinceShown", look)
                             v.row("stale_btn", ui.Box { justify: .End }) { mut v =>
                                 ravine.parts.optical_button(mut v, "refresh", ravine.copy.EXTENSIONS_READ_AGAIN, .Raised, .Ready, send(.ReadAgain), look)
                             }
@@ -998,7 +967,7 @@ priv fn draw_detail_right<Msg>(
                         }
 
                         // 7-row Grants table.
-                        ravine.parts.heading(mut v, "grants_head", ravine.copy.EXTENSIONS_GRANTS, 4u32, h4_font, p.ink2)
+                        ravine.parts.section_label(mut v, "grants_head", ravine.copy.EXTENSIONS_GRANTS, look)
                         v.col("grants_table", ui.Box {
                             gap: 6.0, pad: ui.Insets.all(10.0)
                             style: v.style(ui.Style { bg: .Some(p.e1), border_w: 1.0, border: .Some(p.line), radius: ravine.theme.RADIUS_CONTROL })
@@ -1034,10 +1003,10 @@ priv fn draw_detail_right<Msg>(
                                             let (act_lbl, act_tone) = rule_action_badge(r.action)
                                             v.col_at("rule", ri, ui.Box { gap: 2.0 }) { mut v =>
                                                 v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                                                    ravine.parts.optical_badge(mut v, "act", act_lbl, act_tone, look)
+                                                    ravine.parts.badge_on(mut v, "act", act_lbl, act_tone, .E2, look)
                                                     ravine.parts.copyable(mut v, "what", r.what_where, mono_font, p.ink, look, .Fill, .None)
                                                     if !r.ask.is_empty() {
-                                                        ravine.parts.optical_badge(mut v, "ask_tag", "ASK", .Waiting, look)
+                                                        ravine.parts.badge_on(mut v, "ask_tag", "ASK", .Waiting, .E2, look)
                                                     }
                                                 }
                                                 if !r.ask.is_empty() {
@@ -1056,8 +1025,9 @@ priv fn draw_detail_right<Msg>(
                         }
 
                         // Computed Change Plan + SubscriptionSignIn OAuth MITM warning
-                        let plan_head: view str = data.target_changes_heading ?? ravine.copy.EXTENSIONS_CHANGES
-                        ravine.parts.heading(mut v, "plan_head", plan_head, 4u32, h4_font, p.ink2)
+                        // `ravine.copy.EXTENSIONS_CHANGES` alone is a title that lacks its computer.
+                        let named: Option<view str> = if data.target_changes_heading == .Some(ravine.copy.EXTENSIONS_CHANGES) { .None } else { data.target_changes_heading }
+                        section_title(mut v, "plan_head", named, CHANGES, look)
                         v.col("plan_box", ui.Box { gap: 4.0 }) { mut v =>
                             if target_comp is .None {
                                 v.text_box("pick_c", ravine.copy.EXTENSIONS_PICK_COMPUTER, .Fill, .Hug, quiet_ink)
@@ -1072,10 +1042,10 @@ priv fn draw_detail_right<Msg>(
                                     }
                                 }
                                 if !insp.sign_in_warning.is_empty() {
-                                    draw_notice_box(mut v, "signin_warn", insp.sign_in_warning, false, "ravine.panel.extensions.signInWarning", look)
+                                    ravine.parts.notice(mut v, "signin_warn", insp.sign_in_warning, .Waiting, .E2, "ravine.panel.extensions.signInWarning", look)
                                 }
                             } else if !data.inspect_error.is_empty() {
-                                draw_notice_box(mut v, "plan_err", data.inspect_error, true, "", look)
+                                ravine.parts.notice(mut v, "plan_err", data.inspect_error, .Damaged, .E2, "", look)
                             } else {
                                 v.text("loading", ravine.copy.EXTENSIONS_LOADING, quiet_ink)
                             }
@@ -1088,9 +1058,7 @@ priv fn draw_detail_right<Msg>(
 
                         // Tabbed .rvn / manifest.json viewer (240pt tall scrollable pane)
                         v.row("files_head_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                            v.col("fh", ui.Box { w: .Hug }) { mut v =>
-                                ravine.parts.heading(mut v, "files_head", ravine.copy.EXTENSIONS_FILES, 4u32, h4_font, p.ink2)
-                            }
+                            ravine.parts.section_label(mut v, "files_head", ravine.copy.EXTENSIONS_FILES, look)
                             if !insp.files_count_text.is_empty() {
                                 v.text("fcount", insp.files_count_text, v.style(ui.Style { color: .Some(p.ink2), font: caption_mono }))
                             }
@@ -1128,7 +1096,7 @@ priv fn draw_detail_right<Msg>(
                             }
                         }
                     } else if !data.inspect_error.is_empty() {
-                        draw_notice_box(mut v, "insp_err", data.inspect_error, true, "", look)
+                        ravine.parts.notice(mut v, "insp_err", data.inspect_error, .Damaged, .E2, "", look)
                         v.row("insp_again", ui.Box {}) { mut v =>
                             ravine.parts.optical_button(mut v, "again", ravine.copy.EXTENSIONS_READ_AGAIN, .Raised, .Ready, send(.ReadAgain), look)
                         }
@@ -1143,22 +1111,25 @@ priv fn draw_detail_right<Msg>(
             ) { ev => send(.DetailScroll(ev)) }
         }
 
+        if !data.action_problem.is_empty() {
+            v.row("problem_row", ui.Box { pad: ui.Insets { left: PAD, right: PAD, top: 8.0, bottom: 8.0 } }) { mut v =>
+                ravine.parts.notice(mut v, "problem", data.action_problem, .Damaged, .E2, "", look)
+            }
+        }
         // Pinned footer: Install / Enable / Disable / Remove (with confirmation for Remove)
         ravine.parts.rule(mut v, "foot_edge", p.line_on_e2)
         let is_busy = is_ext_busy(data.actions, target_comp, data.rows[row_idx].id)
         let is_confirming_remove = draft.confirming_remove is .Some(cid) && cid == data.rows[row_idx].id
         let foot_bg = v.style(ui.Style { bg: .Some(p.e2) })
-        let prob_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.text_face)
         v.row("foot", ui.Box {
-            h: .Fixed(FOOT_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: foot_bg
+            h: .Fixed(FOOT_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0), style: foot_bg
         }) { mut v =>
             let foot_row = data.rows[row_idx]
-            v.col("status_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                if !data.target_status_line.is_empty() {
+            v.col("status_col", ui.Box { w: .Fill }) { mut v =>
+                if is_confirming_remove {
+                    ravine.parts.text_line(mut v, "consequence", ravine.copy.EXTENSIONS_REMOVE_WHY, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), p.ink, .End)
+                } else if !data.target_status_line.is_empty() {
                     ravine.parts.text_line(mut v, "status", data.target_status_line, caption_mono, p.ink2, .End)
-                }
-                if !data.action_problem.is_empty() {
-                    ravine.parts.text_line(mut v, "problem", data.action_problem, prob_font, p.bad, .End)
                 }
             }
             if is_confirming_remove {
@@ -1169,7 +1140,6 @@ priv fn draw_detail_right<Msg>(
                     "ravine.panel.extensions.remove.confirm", ravine.parts.identity_hash(foot_row.id),
                     send(.ConfirmRemove { pin, index: row_idx }), look,
                 )
-                ravine.parts.tip(mut v, "confirm_rem", ravine.copy.EXTENSIONS_REMOVE_WHY, look)
             } else {
                 if foot_row.can_remove {
                     ravine.parts.optical_button_id(
@@ -1210,7 +1180,7 @@ priv fn draw_detail_right<Msg>(
 
 /// Draws the Master-Detail Extensions Inspector card into the open parent container (fills
 /// available width up to `PANEL_WIDTH` × `PANEL_HEIGHT` cleanly at narrow and wide viewports).
-pub fn draw<Msg>(
+pub fn draw<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
     data: Data,
@@ -1224,22 +1194,33 @@ pub fn draw<Msg>(
     let left_w: f32 = if s.breakpoint <= .Narrow { 216.0 } else { LEFT_WIDTH }
     let pane_slot: Option<TextPaneSlot> = .None
 
+    // The card clips what it holds to its corners, which would clip its own shadow with it: what casts it stands around it.
     v.col("extensions_inspector", ui.Box {
         w: .Fill, max_w: PANEL_WIDTH, h: .Fill, max_h: PANEL_HEIGHT
-        // Over what is behind it, so that a click on an empty place of the card stays in the card.
         style: v.style(ui.Style {
-            overlay: true, bg: .Some(p.e2), radius: ravine.theme.RADIUS_POPOVER
-            border_w: 1.0, border: .Some(p.line2_on_e2)
+            overlay: true, blocks_input: false, radius: ravine.theme.RADIUS_POPOVER
+            shadow_blur: 24.0, shadow_dy: 8.0, shadow_alpha: if look.appearance.is_dark() { SHADOW_DARK } else { SHADOW_LIGHT }
         })
     }) { mut v =>
-        v.identify("ravine.panel.extensions")
-        v.describe_dialog()
-        draw_header(mut v, data, draft, target, look, send)
-        ravine.parts.rule(mut v, "head_edge", p.line_on_e2)
-        v.row("ext_body", ui.Box { h: .Fill }) { mut v =>
-            draw_left_column(mut v, data, draft, selected_idx, left_w, look, send)
-            v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line_on_e2) }) })
-            pane_slot = draw_detail_right(mut v, s, data, draft, selected_idx, target, look, send)
+        v.col("card", ui.Box {
+            h: .Fill
+            // Over what is behind it, so that a click on an empty place of the card stays in the card.
+            style: v.style(ui.Style {
+                overlay: true, clip_children: true, bg: .Some(p.e2), radius: ravine.theme.RADIUS_POPOVER
+                border_w: 1.0, border: .Some(p.line2_on_e2)
+            })
+        }) { mut v =>
+            v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, 1.0, PANEL_WIDTH - 2.0, 1.0), fill: p.spec_on_e2 })
+            v.identify("ravine.panel.extensions")
+            v.describe_dialog()
+            v.describe(0u8, ravine.copy.EXTENSIONS_TITLE)
+            draw_header(mut v, data, draft, target, look, send)
+            ravine.parts.rule(mut v, "head_edge", p.line_on_e2)
+            v.row("ext_body", ui.Box { h: .Fill }) { mut v =>
+                draw_left_column(mut v, data, draft, selected_idx, left_w, look, send)
+                v.rect("split", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line_on_e2) }) })
+                pane_slot = draw_detail_right(mut v, s, data, draft, selected_idx, target, look, send)
+            }
         }
     }
     pane_slot

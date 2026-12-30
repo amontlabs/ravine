@@ -813,10 +813,119 @@ pub fn Draft.settle(mut d: Draft, s: ravine.state.State, host: u32, computer: Op
 // ---------------------------------------------------------------------------------------------
 
 priv const PAD: f32 = 12.0
-priv const HEAD_H: f32 = 40.0
-priv const SWITCH_W: f32 = 34.0
-priv const SWITCH_H: f32 = 18.0
-priv const KNOB_D: f32 = 14.0
+/// The room between two lines of a group, and what is added to it on both sides between two groups, which makes 16 points.
+priv const LINE_GAP: f32 = 6.0
+priv const GROUP_ROOM: f32 = 4.0
+/// The room in a card of the dock, such as the form of a preset.
+priv const CARD_PAD: f32 = 8.0
+priv const KEY_HEIGHT: f32 = 26.0
+/// How wide the lines of the dock are.
+priv const ROOM: f32 = ravine.theme.LAYOUT_DOCK_WIDTH - 2.0 * PAD
+/// The longest title that is put in capitals without an allocation, in bytes.
+priv const TITLE_MOST: u64 = 23
+
+/// Where a row that starts with thing `from` of `count` ends: after as many as stand side by side in `room`, `gap` apart,
+/// and after one at least. `width` measures one, or says that it is not shown.
+@inline
+pub fn row_end<Msg>(mut v: ui.View<Msg>, from: u64, count: u64, room: f32, gap: f32, width: |mut ui.View<Msg>, u64| -> Option<f32>) -> u64 {
+    let (at, used, is_first) = (from, 0.0f32, true)
+    while at < count {
+        if width(mut v, at) is .Some(w) {
+            let next = if is_first { w } else { used + gap + w }
+            if !is_first && next > room { break }
+            used = next
+            is_first = false
+        }
+        at += 1
+    }
+    at
+}
+
+/// Which part of this frame is `id`. It looks back from the last one drawn, so it is for a part just drawn.
+priv fn node_of<Msg>(v: ui.View<Msg>, id: ui.Id) -> Option<u64> {
+    for back in 1..v.decl.len() + 1 {
+        if v.decl.id[v.decl.len() - back] == id { return .Some(v.decl.len() - back) }
+    }
+    .None
+}
+
+/// What VoiceOver reads of the control just drawn as `key`: `words`, then `name` when there is one. They are put together
+/// where the frame keeps its text, so that a name as long as a host's costs no allocation.
+pub fn say_name<Msg>(mut v: ui.View<Msg>, key: str, words: str, name: str) {
+    let .Some(node) = node_of(v, v.scope_id().child(key).child("action")) else { return }
+    let at = v.decl.bytes.len()
+    std.buf.push_str(mut v.decl.bytes.items, words)
+    if !name.is_empty() {
+        std.buf.push_str(mut v.decl.bytes.items, " ")
+        std.buf.push_str(mut v.decl.bytes.items, name)
+    }
+    ui.engine.insert_mark_sorted(mut v.decl, ui.engine.Mark {
+        node: node.to_u32(), flags: 0u8, value_at: 0u32, value_len: 0u32
+        a11y_label_at: at.to_u32(), a11y_label_len: (v.decl.bytes.len() - at).to_u32()
+    })
+}
+
+/// A button that takes something away, in words alone beside the one main key of its row. `value` is what it acts on, and
+/// `owner` who it is, so that the second press of a double click on what stood there before it does nothing.
+pub fn quiet_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: ravine.parts.ButtonState, value: str, owner: u64, move msg: Msg, look: ravine.parts.Look) {
+    let width = ravine.parts.button_width(mut v, label, look)
+    quiet_button_in(mut v, key, label, width, state, value, owner, move msg, look)
+}
+
+/// Like `quiet_button`, `width` wide, for one that stands in a column.
+priv fn quiet_button_in<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: f32, state: ravine.parts.ButtonState, value: str, owner: u64, move msg: Msg, look: ravine.parts.Look) {
+    let still = ui.Style {
+        bg: .Some(ui.Color.clear()), color: .Some(look.palette.ink3), radius: ravine.theme.RADIUS_CONTROL
+        font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
+    }
+    v.stack(key, ui.Box { w: .Fixed(width), h: .Fixed(KEY_HEIGHT) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, v.style(if state is .Ready { ravine.parts.flat_style(.Off, look) } else { still }), move msg)
+        match state {
+            .Ready => {
+                if !value.is_empty() { v.describe(0u8, value) }
+                ravine.parts.guard_double_click(mut v, owner, look)
+            }
+            .Disabled => {
+                v.describe(ui.DISABLED, value)
+                ravine.parts.hover_over(mut v)
+            }
+            .InFlight => {
+                v.describe(ui.DISABLED, "In progress")
+                ravine.parts.ghost_knob(mut v, "sent", ui.Rect.new(0.0, 0.0, width, KEY_HEIGHT), ravine.theme.RADIUS_CONTROL, look)
+                ravine.parts.hover_over(mut v)
+            }
+        }
+    }
+}
+
+/// The title of a section or of a part of one. One that names a server can be long: it is cut at the end of its line, and
+/// stands as it is written.
+priv fn section_title<Msg>(mut v: ui.View<Msg>, key: str, text: str, look: ravine.parts.Look) {
+    if text.len() <= TITLE_MOST { ravine.parts.section_label(mut v, key, text, look) } else {
+        ravine.parts.heading(mut v, key, text, 3u32, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), look.palette.ink3)
+    }
+}
+
+/// The room between two groups of a section.
+priv fn group_room<Msg>(mut v: ui.View<Msg>, key: str) { v.spacer(key, .Fill, .Fixed(GROUP_ROOM)) }
+
+/// The box a section stands in, and that of a card in it.
+priv fn section_box() -> ui.Box { ui.Box { gap: LINE_GAP, pad: ui.Insets.xy(PAD, 16.0) } }
+
+priv fn card_box<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> ui.Box {
+    let p = look.palette
+    ui.Box {
+        gap: LINE_GAP, pad: ui.Insets.all(CARD_PAD)
+        style: v.style(ui.Style { bg: .Some(p.e2), border_w: 1.0, border: .Some(p.line_on_e2), radius: ravine.theme.RADIUS_CONTROL })
+    }
+}
+
+/// Something wrong, or something to know before one goes on.
+priv fn problem<Msg>(mut v: ui.View<Msg>, key: str, words: str, look: ravine.parts.Look) { ravine.parts.notice(mut v, key, words, .Damaged, .E1, "", look) }
+priv fn warning<Msg>(mut v: ui.View<Msg>, key: str, words: str, surface: ravine.parts.Surface, look: ravine.parts.Look) { ravine.parts.notice(mut v, key, words, .Waiting, surface, "", look) }
+
+/// A setting the engine says is `is_on`, and that was asked to turn the other way while `is_busy`.
+priv fn setting_of(is_on: bool, is_busy: bool) -> ravine.parts.Setting { ravine.parts.Setting { done: is_on, sent: is_on != is_busy } }
 
 priv fn key_state(ready: bool) -> ravine.parts.ButtonState { if ready { .Ready } else { .Disabled } }
 
@@ -824,47 +933,14 @@ priv fn ask_state(is_busy: bool, ready: bool) -> ravine.parts.ButtonState {
     if is_busy { .InFlight } else if ready { .Ready } else { .Disabled }
 }
 
-priv struct TextFieldSpec {
-    key: str
-    placeholder: str
-    value: view str
-    ax_id: str = ""
-    mono: bool = true
-}
-
-/// Responsive recessed input field filling available width. Return in it tells `enter`, or nothing when its form cannot
-/// be sent.
-@inline
-priv fn responsive_field<Msg>(
-    mut v: ui.View<Msg>,
-    spec: TextFieldSpec,
-    move enter: Option<Msg>,
-    look: ravine.parts.Look,
-    send: |move str| -> Msg,
-) {
-    let p = look.palette
-    let face = if spec.mono { look.mono_face } else { look.text_face }
-    let style = v.style(ui.Style {
-        pad: ui.Insets.xy(8.0, 0.0), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0)
-        border_w: 1.0, border: .Some(p.line_on_e0)
-        color: .Some(if spec.value.is_empty() { p.ink2 } else { p.ink })
-        caret_ink: .Some(p.ink), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, face)
-    })
-    v.field(spec.key, spec.placeholder, spec.value, ui.FieldSpec { w: .Fill, h: .Fixed(26.0), style }) { move text => send(move text) }
-    if move enter is .Some(msg) { v.on_key(.Enter, ui.Mods {}, move msg) }
-    if !spec.ax_id.is_empty() { v.identify(spec.ax_id) }
-}
-
 /// What the network of a computer lets through in `mode`, with the services it is granted, as a tip says it.
 priv fn mode_meaning(mode: ravine.presenter.NetworkMode, services: u64, remote: Option<view str>) -> str {
-    let granted = if services == 1 { ravine.copy.HOSTS_MODE_SERVICES_ONE } else { ravine.copy.HOSTS_MODE_SERVICES_MANY }
-    let tail = std.text.replace(granted, "{n}", "$services")
-    let words = match mode {
-        .Open => if services == 0 { "Public internet; no LAN or Mac" } else { "Public internet; no LAN; $tail" }
-        .Limited => if services == 0 { "Only listed hosts; no LAN" } else { "Only listed hosts; no LAN; $tail" }
-        .Closed => if services == 0 { "No network access" } else { "No internet; $tail" }
+    let granted = if services == 1 { "1 service" } else { "$services services" }
+    match mode {
+        .Open => if services == 0 { ravine.presets.service_copy_on_host(remote, "Public internet; no LAN or Mac") } else { "Internet; no LAN; $granted" }
+        .Limited => if services == 0 { "Only listed hosts; no LAN" } else { "Listed hosts; no LAN; $granted" }
+        .Closed => if services == 0 { "No network access" } else { "No internet; $granted" }
     }
-    ravine.presets.service_copy_on_host(remote, words)
 }
 
 /// Whether the pointer is on the part just drawn as `key`: only then is a tip put together for it.
@@ -883,46 +959,6 @@ priv fn port_kind_why(port: ravine.presenter.PortRow) -> str {
     }
 }
 
-/// Fixed-size compact optical switch (`34×18pt`) usable inside any `.Fill` responsive row.
-priv fn compact_switch<Msg>(
-    mut v: ui.View<Msg>,
-    key: str,
-    label: view str,
-    is_on: bool,
-    is_busy: bool,
-    disabled: bool,
-    is_outside: bool,
-    move msg: Msg,
-    look: ravine.parts.Look,
-) {
-    let p = look.palette
-    let radius = SWITCH_H / 2.0
-    let knob_r = KNOB_D / 2.0
-    let knob_x: f32 = if is_on { SWITCH_W - KNOB_D - 2.0 } else { 2.0 }
-    let knob_at = ui.Rect.new(knob_x, 2.0, KNOB_D, KNOB_D)
-    v.stack(key, ui.Box { w: .Fixed(SWITCH_W), h: .Fixed(SWITCH_H) }) { mut v =>
-        ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, SWITCH_W, SWITCH_H), radius, look)
-        if is_on {
-            let fill_c = if disabled { p.ink3 } else if is_outside { p.clay } else { p.inv }
-            let _ = v.paint_rect(ui.PaintRect { at: knob_at, fill: fill_c, radius: knob_r })
-        } else {
-            ravine.parts.plate_raised(mut v, knob_at, knob_r, look)
-        }
-        let unseen = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ravine.parts.unseen_font() })
-        v.button_box("action", label, .Fill, .Fill, unseen, move msg)
-        if disabled || is_busy {
-            v.describe(if is_on { ui.DISABLED | ui.CHECKED } else { ui.DISABLED }, if is_busy { "In progress" } else { "" })
-            ravine.parts.hover_over(mut v)
-        } else {
-            v.describe_switch(is_on)
-        }
-        if is_busy {
-            let sent_x: f32 = if is_on { 2.0 } else { SWITCH_W - KNOB_D - 2.0 }
-            ravine.parts.ghost_knob(mut v, "sent", ui.Rect.new(sent_x, 2.0, KNOB_D, KNOB_D), knob_r, look)
-        }
-    }
-}
-
 /// Responsive ghost row filling available width.
 priv fn draw_ghost_line<Msg>(mut v: ui.View<Msg>, key: str, idx: u64, progress: view str, subject: view str, look: ravine.parts.Look) {
     let p = look.palette
@@ -936,20 +972,6 @@ priv fn draw_ghost_line<Msg>(mut v: ui.View<Msg>, key: str, idx: u64, progress: 
         if !subject.is_empty() {
             ravine.parts.text_line(mut v, "subj", subject, mono_font, p.ink, .Middle)
         }
-    }
-}
-
-/// High-contrast notice box (amber or carmine) with full wrapping and zero allocation.
-priv fn draw_notice<Msg>(mut v: ui.View<Msg>, key: str, text: view str, is_danger: bool, look: ravine.parts.Look) {
-    let p = look.palette
-    let (bg, border, bar) = if is_danger { (p.carmine_wash, p.bad, p.bad) } else { (p.amber_wash, p.amber, p.amber) }
-    let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    v.row(key, ui.Box {
-        gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0)
-        style: v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(border), radius: ravine.theme.RADIUS_CONTROL })
-    }) { mut v =>
-        v.rect("bar", ui.Box { w: .Fixed(2.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: .Some(bar), radius: 1.0 }) })
-        v.text_box("words", text, .Fill, .Hug, v.style(ui.Style { color: .Some(p.ink), font }))
     }
 }
 
@@ -981,17 +1003,64 @@ priv fn host_changes(actions: ravine.presenter.Actions, computer: u64, host: str
     (revoking, reading)
 }
 
-priv const MODES: [(ravine.presenter.NetworkMode, str, str); 3] = [
-    (.Closed, "Closed", "ravine.dock.boundary.mode.offline"),
-    (.Limited, "Limited", "ravine.dock.boundary.mode.limited"),
-    (.Open, "Open", "ravine.dock.boundary.mode.unrestricted"),
+priv const MODES: [ravine.presenter.NetworkMode; 3] = [.Closed, .Limited, .Open]
+priv const MODE_NAMES: [str; 3] = ["Closed", "Limited", "Open"]
+priv const MODE_IDS: [str; 3] = [
+    "ravine.dock.boundary.mode.offline", "ravine.dock.boundary.mode.limited", "ravine.dock.boundary.mode.unrestricted"
 ]
+/// How every field of the dock stands: as wide as the room beside its button, for a host, a port or another piece of code.
+priv const CODE: ravine.parts.Typed = ravine.parts.Typed { is_mono: true }
 priv const RULE_ACTIONS: [ravine.presenter.RuleAction; 3] = [.Allow, .Hold, .Deny]
 priv const FIELD_OPS: [ravine.presenter.FieldOp; 3] = [.Equals, .Prefix, .Suffix]
 
 // ---------------------------------------------------------------------------------------------
 // Section 1: Mode & Hosts & Host Presets & Seen, not on the list
 // ---------------------------------------------------------------------------------------------
+
+/// The three modes of the network in one recess, drawn as `ravine.parts.optical_segments`, where each says what it lets
+/// through. While the engine is asked for another, a dashed outline stands where it was asked to go, and none takes a
+/// press; nor does any while the engine is not there.
+priv fn draw_modes<Msg>(mut v: ui.View<Msg>, data: Data, c: ravine.presenter.ComputerRow, pin: ravine.state.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let p = look.palette
+    let radius = ravine.theme.RADIUS_CONTROL
+    let asked = mode_asked(data.actions, c.id)
+    let takes_press = data.is_live && !data.actions.is_under_way(.NetworkMode, c.id, 0)
+    let (track, start, picked) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..MODES.len() {
+        let width = ravine.parts.button_width(mut v, MODE_NAMES[i], look)
+        if MODES[i] == c.network_mode { start = track; picked = width }
+        track += width
+    }
+    let still = ui.Style { bg: .Some(ui.Color.clear()), radius, font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center) }
+    v.row("mode_row", ui.Box { w: .Fixed(track), h: .Fixed(KEY_HEIGHT) }) { mut v =>
+        ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, track, KEY_HEIGHT), radius, look)
+        let (x, w) = if look.reduce_motion { (start, picked) } else {
+            (v.spring("mode_x", start, ravine.theme.MOTION_DOCK), v.spring("mode_w", picked, ravine.theme.MOTION_DOCK))
+        }
+        ravine.parts.plate_thumb(mut v, ui.Rect.new(x + 2.0, 2.0, ui.nonneg_f32(w - 4.0), KEY_HEIGHT - 4.0), radius - 2.0, look)
+        for i in 0..MODES.len() {
+            let mode = MODES[i]
+            let width = ravine.parts.button_width(mut v, MODE_NAMES[i], look)
+            let (is_on, is_asked) = (mode == c.network_mode, asked == .Some(mode))
+            let style = if !takes_press {
+                ui.Style { color: .Some(if is_on { p.ink2 } else { p.ink3 }), ..still }
+            } else if is_on {
+                ui.Style { color: .Some(p.ink), ..still }
+            } else {
+                ui.Style { color: .Some(p.ink2), hover_color: .Some(p.ink), hover_bg: .Some(p.ink.with_alpha(0.06)), pressed_bg: .Some(p.ink.with_alpha(0.03)), ..still }
+            }
+            v.stack(MODE_NAMES[i], ui.Box { w: .Fixed(width), h: .Fill }) { mut v =>
+                v.button_box("segment", MODE_NAMES[i], .Fill, .Fill, v.style(style), send(.SetMode { pin, mode }))
+                let flags = if is_on { ui.SELECTABLE | ui.SELECTED | ui.CHECKED } else { ui.SELECTABLE }
+                v.describe(if takes_press { flags } else { flags | ui.DISABLED }, if is_asked { "In progress" } else { "" })
+                v.identify(MODE_IDS[i])
+                if is_asked { ravine.parts.ghost_knob(mut v, "sent", ui.Rect.new(2.0, 2.0, width - 4.0, KEY_HEIGHT - 4.0), radius - 2.0, look) }
+                if !takes_press { ravine.parts.hover_over(mut v) }
+            }
+            if is_over(mut v, MODE_NAMES[i]) { ravine.parts.tip(mut v, MODE_NAMES[i], mode_meaning(mode, c.services.len(), data.remote_host), look) }
+        }
+    }
+}
 
 priv fn draw_mode_and_hosts<Msg>(
     mut v: ui.View<Msg>,
@@ -1009,48 +1078,39 @@ priv fn draw_mode_and_hosts<Msg>(
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let is_closed = c.network_mode == .Closed
 
-    v.col("hosts_sec", ui.Box { gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
-        ravine.parts.heading(mut v, "mode_head", "Network mode", 3u32, h3_font, p.ink2)
-        let mode_busy = data.actions.is_under_way(.NetworkMode, c.id, 0)
-        let asked_mode = mode_asked(data.actions, c.id)
-        v.row("mode_row", ui.Box { gap: 6.0 }) { mut v =>
-            for (mode, label, ax_id) in MODES {
-                let st: ravine.parts.ButtonState = if asked_mode == .Some(mode) { .InFlight }
-                    else if mode_busy && c.network_mode != mode { .Disabled }
-                    else { key_state(data.is_live) }
-                ravine.parts.optical_choice_id(mut v, label, label, c.network_mode == mode, st, ax_id, send(.SetMode { pin, mode }), look)
-            }
-        }
-        if is_over(mut v, "mode_row") {
-            ravine.parts.tip(mut v, "mode_row", mode_meaning(c.network_mode, c.services.len(), data.remote_host), look)
-        }
+    v.col("hosts_sec", section_box()) { mut v =>
+        section_title(mut v, "mode_head", "Network mode", look)
+        draw_modes(mut v, data, c, pin, look, send)
 
         if c.network_mode == .Limited {
             let ask_busy = data.actions.is_under_way(.AskUnlisted, c.id, 0)
+            group_room(mut v, "ask_room")
             v.row("ask_unlisted", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.col("words", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                     ravine.parts.text_line(mut v, "lbl", ravine.copy.ASKS_TOGGLE, small_font, p.ink, .End)
                     v.text_box("why", ravine.copy.ASKS_TOGGLE_WHY, .Fill, .Hug, quiet_ink)
                 }
-                compact_switch(
-                    mut v, "sw", ravine.copy.ASKS_TOGGLE, c.ask_unlisted, ask_busy, !data.is_live, false,
-                    send(.SetAskUnlisted { pin, on: !c.ask_unlisted }), look,
+                ravine.parts.switch(
+                    mut v, "sw", ravine.copy.ASKS_TOGGLE, "In progress", setting_of(c.ask_unlisted, ask_busy), data.is_live,
+                    "", send(.SetAskUnlisted { pin, on: !c.ask_unlisted }), look,
                 )
             }
         }
 
-        // Hosts heading + Presets picker toggle
-        v.row("hosts_head_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            ravine.parts.heading(mut v, "hosts_head", ravine.copy.HOSTS_TITLE, 3u32, h3_font, p.ink2)
+        // The keys that take a host off end on one line at the right, in a column as wide as the wider of them, so that the
+        // switches before them stand in a column too, under its title.
+        let keys_w = std.num.max<f32>(ravine.parts.button_width(mut v, "Revoke", look), ravine.parts.button_width(mut v, "Remove", look))
+        group_room(mut v, "hosts_room")
+        v.row("hosts_head_row", ui.Box { h: .Fixed(KEY_HEIGHT), gap: LINE_GAP, align: .Center }) { mut v =>
+            section_title(mut v, "hosts_head", ravine.copy.HOSTS_TITLE, look)
+            v.spacer("title_room", .Fill, .Fixed(0.0))
             if !data.host_presets.is_empty() {
                 let held: ravine.parts.Held = if draft.preset_picker_open || draft.host_preset is .Some(_) { .Open } else { .Off }
                 ravine.parts.flat_button_id(mut v, "presets_btn", ravine.copy.PRESETS_PICK, held, "ravine.dock.boundary.presets", send(.TogglePresetPicker), look)
                 ravine.parts.tip(mut v, "presets_btn", ravine.copy.PRESETS_PICK_WHY, look)
             }
             if !data.host_rows.is_empty() {
-                // It ends where the switches do: a row has its edge and the key that revokes the host after them.
-                let keys = ravine.parts.control_width(mut v, "Revoke", ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center))
-                v.row("read_column", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: keys + 6.0 + 4.0, bottom: 0.0 } }) { mut v =>
+                v.row("read_column", ui.Box { w: .Hug, pad: ui.Insets { right: keys_w + LINE_GAP } }) { mut v =>
                     v.decorative()
                     ravine.parts.small_caps_label(mut v, "text", ravine.copy.HOSTS_READ_COLUMN, look)
                 }
@@ -1059,28 +1119,22 @@ priv fn draw_mode_and_hosts<Msg>(
 
         // Host Presets picker list (wrapped by measured width so presets never overlap or clip)
         if draft.preset_picker_open && !data.host_presets.is_empty() {
-            let max_row_w = ravine.theme.LAYOUT_DOCK_WIDTH - 2.0 * PAD - 8.0
-            let choice_font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
-            v.col("preset_list", ui.Box { gap: 4.0 }) { mut v =>
-                let idx: u64 = 0
-                let row_i: u64 = 0
-                while idx < data.host_presets.len() {
-                    v.row_ix(row_i, ui.Box { gap: 6.0 }) { mut v =>
-                        let used: f32 = 0.0
-                        while idx < data.host_presets.len() {
-                            let opt = data.host_presets[idx]
-                            let w = ravine.parts.control_width(mut v, opt.name, choice_font)
-                            if used > 0.0 && used + 6.0 + w > max_row_w { break }
-                            let is_picked = if draft.host_preset is .Some(pd) { pd.preset_id == opt.id } else { false }
-                            let cur = idx
-                            v.row_ix(cur, ui.Box { w: .Hug }) { mut v =>
-                                ravine.parts.optical_choice(mut v, "opt", opt.name, is_picked, key_state(data.is_live), send(.SelectHostPreset(cur)), look)
+            let count = data.host_presets.len()
+            v.col("preset_list", ui.Box { gap: LINE_GAP }) { mut v =>
+                let (row, at) = (0u64, 0u64)
+                while at < count {
+                    let end = row_end(mut v, at, count, ROOM, LINE_GAP) { mut v, i => .Some(ravine.parts.button_width(mut v, data.host_presets[i].name, look)) }
+                    v.row_ix(row, ui.Box { gap: LINE_GAP }) { mut v =>
+                        for i in at..end {
+                            let opt = data.host_presets[i]
+                            let is_picked = draft.host_preset is .Some(pd) && pd.preset_id == opt.id
+                            v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                                ravine.parts.optical_choice(mut v, "opt", opt.name, is_picked, key_state(data.is_live), send(.SelectHostPreset(i)), look)
                             }
-                            used += (if used > 0.0 { 6.0 } else { 0.0 }) + w
-                            idx += 1
                         }
                     }
-                    row_i += 1
+                    at = end
+                    row += 1
                 }
             }
         }
@@ -1097,7 +1151,7 @@ priv fn draw_mode_and_hosts<Msg>(
             let is_confirming_sign_in = draft.confirming_read_host is .Some((cid, ch)) && cid == c.id && ch == row.host && !row.is_read
             let is_lit = data.highlighted_host is .Some(hl) && hl == row.host
             v.col_at("host", i, ui.Box {
-                gap: 4.0, pad: ui.Insets.xy(4.0, 2.0)
+                gap: LINE_GAP, pad: ui.Insets.xy(0.0, 1.0)
                 style: v.style(ui.Style { bg: .Some(if is_lit { p.e2 } else { p.e1 }), radius: ravine.theme.RADIUS_CONTROL })
             }) { mut v =>
                 v.row("line", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -1111,26 +1165,26 @@ priv fn draw_mode_and_hosts<Msg>(
                             0u8, row.host, send(.AllowHostRow { pin, index: i }), look,
                         )
                     }
-                    compact_switch(
-                        mut v, "read", row.host, (row.is_read || is_confirming_sign_in) && !is_closed,
-                        is_reading, !data.is_live || is_closed, false,
-                        send(.ToggleReadHost { pin, index: i }), look,
+                    ravine.parts.switch(
+                        mut v, "read", ravine.copy.HOSTS_READ_TOGGLE, "In progress", setting_of((row.is_read || is_confirming_sign_in) && !is_closed, is_reading),
+                        data.is_live && !is_closed, "", send(.ToggleReadHost { pin, index: i }), look,
                     )
+                    say_name(mut v, "read", ravine.copy.HOSTS_READ_TOGGLE, row.host)
                     ravine.parts.tip(mut v, "read", if is_closed { ravine.copy.HOSTS_READ_CLOSED } else { ravine.copy.HOSTS_READ_COLUMN }, look)
-                    let can_revoke = row.is_denied() || row.is_allowed()
-                    if can_revoke {
-                        let rev_lbl = if row.is_denied() { "Remove always-deny" } else { "Revoke" }
+                    if row.is_denied() || row.is_allowed() {
                         let rev_owner = ravine.parts.identity_hash("bd_revoke_host") ^ ravine.parts.identity_hash(row.host)
-                        ravine.parts.optical_button_guarded(
-                            mut v, "revoke", rev_lbl, .Raised, ask_state(is_revoking, data.is_live && !is_reading),
-                            0u8, row.host, rev_owner, send(.RevokeHostRow { pin, index: i }), look,
+                        quiet_button_in(
+                            mut v, "revoke", if row.is_denied() { "Remove" } else { "Revoke" }, keys_w, ask_state(is_revoking, data.is_live && !is_reading),
+                            row.host, rev_owner, send(.RevokeHostRow { pin, index: i }), look,
                         )
-                        ravine.parts.tip(mut v, "revoke", rev_lbl, look)
+                        if row.is_denied() { ravine.parts.tip(mut v, "revoke", "Remove always-deny", look) }
+                    } else {
+                        v.spacer("no_key", .Fixed(keys_w), .Fixed(KEY_HEIGHT))
                     }
                 }
                 if is_confirming_sign_in {
-                    v.col("signin", ui.Box { gap: 4.0 }) { mut v =>
-                        draw_notice(mut v, "warn", ravine.copy.PRESETS_SIGN_IN_WARNING, false, look)
+                    v.col("signin", ui.Box { gap: LINE_GAP }) { mut v =>
+                        warning(mut v, "warn", ravine.copy.PRESETS_SIGN_IN_WARNING, .E1, look)
                         v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
                             ravine.parts.optical_button(mut v, "keep", ravine.copy.PRESETS_KEEP_UNREAD, .Raised, .Ready, send(.CancelReadSignIn), look)
                             ravine.parts.optical_button(mut v, "anyway", ravine.copy.PRESETS_READ_ANYWAY, .Primary, key_state(data.is_live), send(.ConfirmReadSignIn { pin, index: i }), look)
@@ -1149,9 +1203,9 @@ priv fn draw_mode_and_hosts<Msg>(
                 ravine.parts.optical_badge(mut v, "act", lbl, tone, look)
                 ravine.parts.copyable(mut v, "disp", r.display, mono_font, p.ink2, look, .Fill, .End)
                 let rem_owner = ravine.parts.identity_hash("bd_rem_rule") ^ ravine.parts.identity_hash(r.id)
-                ravine.parts.optical_button_guarded(
-                    mut v, "rem", "Remove", .Raised, ask_state(is_busy, data.is_live),
-                    0u8, r.display, rem_owner, send(.RemoveRuleRow { pin, index: i }), look,
+                quiet_button_in(
+                    mut v, "rem", "Remove", keys_w, ask_state(is_busy, data.is_live),
+                    r.display, rem_owner, send(.RemoveRuleRow { pin, index: i }), look,
                 )
                 ravine.parts.tip(mut v, "disp", r.display, look)
                 ravine.parts.tip(mut v, "rem", ravine.copy.HOSTS_SERVICE_REMOVE_RULE, look)
@@ -1170,10 +1224,11 @@ priv fn draw_mode_and_hosts<Msg>(
         let host_is_empty = typed.is_empty()
         let open_warns = ravine.presets.warns_before_reading(typed, is_open_mode)
         let is_asked = !host_is_empty && data.actions.is_named_under_way(.Host, c.id, typed)
-        v.row("add_host", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        group_room(mut v, "add_room")
+        v.row("add_host", ui.Box { gap: LINE_GAP, align: .Center }) { mut v =>
             let can_submit = data.is_live && !host_is_empty && !open_warns && !is_asked
             let enter: Option<Msg> = if can_submit { .Some(send(.SubmitHost { pin, read: is_open_mode, confirmed: false })) } else { .None }
-            responsive_field(mut v, TextFieldSpec { key: "host_field", placeholder: "host.example.com", value: draft.host_input, ax_id: "ravine.dock.boundary.hostField" }, move enter, look) { move text =>
+            ravine.parts.field(mut v, "host_field", "host.example.com", draft.host_input, CODE, "ravine.dock.boundary.hostField", move enter, .None, look) { move text =>
                 send(.Text { field: .HostInput, text })
             }
             let btn_lbl = if is_open_mode { ravine.copy.HOSTS_READ_HOST } else { ravine.copy.HOSTS_ALLOW_HOST }
@@ -1184,8 +1239,8 @@ priv fn draw_mode_and_hosts<Msg>(
             )
         }
         if open_warns {
-            v.col("open_signin", ui.Box { gap: 4.0 }) { mut v =>
-                draw_notice(mut v, "warn", ravine.copy.PRESETS_SIGN_IN_WARNING, false, look)
+            v.col("open_signin", ui.Box { gap: LINE_GAP }) { mut v =>
+                warning(mut v, "warn", ravine.copy.PRESETS_SIGN_IN_WARNING, .E1, look)
                 v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
                     ravine.parts.optical_button(mut v, "unread", ravine.copy.PRESETS_ADD_UNREAD, .Raised, key_state(data.is_live), send(.SubmitHost { pin, read: false, confirmed: true }), look)
                     ravine.parts.optical_button(mut v, "read", ravine.copy.PRESETS_READ_ANYWAY, .Primary, key_state(data.is_live), send(.SubmitHost { pin, read: true, confirmed: true }), look)
@@ -1195,10 +1250,7 @@ priv fn draw_mode_and_hosts<Msg>(
 
         // HostPresetForm batch picker
         if draft.host_preset is .Some(pd) {
-            v.col("preset_form", ui.Box {
-                gap: 6.0, pad: ui.Insets.all(8.0)
-                style: v.style(ui.Style { bg: .Some(p.e2), border_w: 1.0, border: .Some(p.line_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-            }) { mut v =>
+            v.col("preset_form", card_box(mut v, look)) { mut v =>
                 ravine.parts.text_line(mut v, "pname", pd.preset_name, h3_font, p.ink, .End)
                 for i in 0..pd.rows.len() {
                     let prow = pd.rows[i]
@@ -1206,22 +1258,20 @@ priv fn draw_mode_and_hosts<Msg>(
                     v.row_at("prow", i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                         ravine.parts.copyable(mut v, "h", prow.host, mono_font, p.ink, look, .Fill, .Middle)
                         if already {
-                            ravine.parts.optical_badge(mut v, "listed", ravine.copy.PRESETS_LISTED, .Quiet, look)
+                            ravine.parts.badge_on(mut v, "listed", ravine.copy.PRESETS_LISTED, .Quiet, .E2, look)
                         }
-                        compact_switch(
-                            mut v, "read", ravine.copy.HOSTS_READ_COLUMN, prow.read && !is_closed,
-                            false, is_closed, false, send(.TogglePresetHostRead(i)), look,
+                        ravine.parts.switch(
+                            mut v, "read", ravine.copy.HOSTS_READ_TOGGLE, "", setting_of(prow.read && !is_closed, false), !is_closed,
+                            "", send(.TogglePresetHostRead(i)), look,
                         )
+                        say_name(mut v, "read", ravine.copy.HOSTS_READ_TOGGLE, prow.host)
                         ravine.parts.tip(mut v, "read", if is_closed { ravine.copy.HOSTS_READ_CLOSED } else { ravine.copy.HOSTS_READ_COLUMN }, look)
-                        ravine.parts.optical_button_described(
-                            mut v, "out", ravine.copy.HOSTS_LEAVE_OUT, .Raised, .Ready,
-                            0u8, prow.host, send(.LeaveOutPresetHost(i)), look,
-                        )
-                        ravine.parts.tip(mut v, "out", ravine.copy.HOSTS_LEAVE_OUT, look)
+                        let out_owner = ravine.parts.identity_hash("bd_leave_out") ^ ravine.parts.identity_hash(prow.host)
+                        quiet_button(mut v, "out", ravine.copy.HOSTS_LEAVE_OUT, .Ready, prow.host, out_owner, send(.LeaveOutPresetHost(i)), look)
                     }
                 }
                 if pd.warns() {
-                    draw_notice(mut v, "pwarn", ravine.copy.PRESETS_SIGN_IN_WARNING, false, look)
+                    warning(mut v, "pwarn", ravine.copy.PRESETS_SIGN_IN_WARNING, .E2, look)
                 }
                 v.row("pkeys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
                     ravine.parts.optical_button(mut v, "clear", ravine.copy.PRESETS_CLEAR, .Raised, .Ready, send(.ClearHostPreset), look)
@@ -1231,10 +1281,13 @@ priv fn draw_mode_and_hosts<Msg>(
             }
         }
         if !data.hosts_problem.is_empty() {
-            draw_notice(mut v, "hosts_prob", data.hosts_problem, true, look)
+            problem(mut v, "hosts_prob", data.hosts_problem, look)
         }
     }
 }
+
+/// What the key that opens the Network lens at a host does.
+priv const SHOW_IN_NETWORK: str = "Show in Network"
 
 priv fn draw_seen_section<Msg>(
     mut v: ui.View<Msg>,
@@ -1246,14 +1299,13 @@ priv fn draw_seen_section<Msg>(
     send: |move Event| -> Msg,
 ) {
     let p = look.palette
-    let h3_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
     let caption_mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    v.col("seen_sec", ui.Box { gap: 6.0, pad: ui.Insets.all(PAD) }) { mut v =>
-        ravine.parts.heading(mut v, "seen_head", ravine.copy.HOSTS_SEEN_TITLE, 3u32, h3_font, p.ink2)
+    v.col("seen_sec", section_box()) { mut v =>
+        section_title(mut v, "seen_head", ravine.copy.HOSTS_SEEN_TITLE, look)
         if !data.seen.error.is_empty() {
-            draw_notice(mut v, "err", data.seen.error, true, look)
+            problem(mut v, "err", data.seen.error, look)
             v.row("again_row", ui.Box {}) { mut v =>
                 ravine.parts.optical_button(mut v, "again", ravine.copy.HEALTH_TRY_AGAIN, .Raised, key_state(data.is_live && !data.seen.is_loading), send(.ReadSeenAgain), look)
             }
@@ -1273,10 +1325,12 @@ priv fn draw_seen_section<Msg>(
                 let is_busy = data.actions.is_named_under_way(.Host, c.id, data.seen.hosts[i].host)
                 let is_lit = data.highlighted_host is .Some(hl) && hl == data.seen.hosts[i].host
                 let bg = v.style(ui.Style { bg: .Some(if is_lit { p.e2 } else { p.e1 }), radius: ravine.theme.RADIUS_CONTROL })
-                v.col_at("seen", i, ui.Box { gap: 3.0, pad: ui.Insets.xy(4.0, 3.0), style: bg }) { mut v =>
+                v.col_at("seen", i, ui.Box { gap: 2.0, pad: ui.Insets.xy(0.0, 1.0), style: bg }) { mut v =>
                     v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                         ravine.parts.copyable(mut v, "host", data.seen.hosts[i].host, mono_font, p.ink, look, .Fill, .Middle)
-                        ravine.parts.flat_button(mut v, "net", "Network", .Off, send(.JumpToNetworkHost(i)), look)
+                        ravine.parts.flat_button_described(mut v, "net", "Network", .Off, data.seen.hosts[i].host, send(.JumpToNetworkHost(i)), look)
+                        say_name(mut v, "net", SHOW_IN_NETWORK, "")
+                        ravine.parts.tip(mut v, "net", SHOW_IN_NETWORK, look)
                         ravine.parts.optical_button_described(
                             mut v, "allow", ravine.copy.HOSTS_ALLOW, .Raised, ask_state(is_busy, data.is_live),
                             0u8, data.seen.hosts[i].host, send(.AllowSeenHost { pin, index: i }), look,
@@ -1319,6 +1373,71 @@ priv fn preview_tip(is_paused: bool, is_busy: bool, is_open: bool) -> str {
     if is_paused { ravine.copy.PORTS_PAUSED } else if is_busy { ravine.copy.PORTS_PREVIEW_BUSY } else if is_open { ravine.copy.PORTS_PREVIEW } else { ravine.copy.PORTS_PREVIEW_WHY }
 }
 
+/// The badges of an open port: how it came to be open, and that nothing listens on it.
+priv fn draw_port_badges<Msg>(mut v: ui.View<Msg>, pd: ravine.boundary_reads.PortDisplay, look: ravine.parts.Look) {
+    if !pd.kind_badge.is_empty() { ravine.parts.badge_with_tip(mut v, "kind", pd.kind_badge, .Quiet, port_kind_why(pd.row), look) }
+    if pd.listener_gone { ravine.parts.badge_with_tip(mut v, "gone", ravine.copy.PORTS_GONE, .Waiting, ravine.copy.PORTS_GONE_WHY, look) }
+}
+
+/// An open port: its number, its address and the key that previews it on one line, and under it the quiet keys. A port with
+/// no address, such as that of the previews, is one line.
+priv fn draw_port<Msg>(
+    mut v: ui.View<Msg>, data: Data, c: ravine.presenter.ComputerRow, i: u64, pin: ravine.state.Pin,
+    look: ravine.parts.Look, send: |move Event| -> Msg,
+) {
+    let p = look.palette
+    let pd = data.ports[i]
+    let is_running = c.state == .Running
+    let is_one_line = pd.short_address.is_empty()
+    v.col_at("port", i, ui.Box { gap: 2.0, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
+        v.landmark(pd.ax_id, pd.guest_text)
+        v.row("top", ui.Box { h: .Fixed(KEY_HEIGHT), gap: LINE_GAP, align: .Center }) { mut v =>
+            if pd.row.kind != .Preview {
+                v.text("num", pd.guest_text, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.mono_face))
+            }
+            if is_one_line {
+                draw_port_badges(mut v, pd, look)
+                v.spacer("room", .Fill, .Fixed(0.0))
+                draw_close_port(mut v, data, pd, pin, look, send)
+                return
+            }
+            ravine.parts.copyable(mut v, "addr", pd.short_address, ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face), p.ink2, look, .Fill, .Middle)
+            if is_over(mut v, "addr") {
+                ravine.parts.tip(mut v, "addr", address_tip(data.remote_host, pd.url), look)
+            }
+            if pd.can_preview {
+                let is_busy = preview_is_busy(data, c.id, pd.row.guest_port)
+                ravine.parts.optical_button_described(
+                    mut v, "preview", "Preview", .Raised, ask_state(is_busy, data.is_live && is_running),
+                    0u8, pd.guest_text, send(.PreviewPort { pin, guest_port: pd.row.guest_port }), look,
+                )
+                ravine.parts.tip(mut v, "preview", preview_tip(c.state == .Paused, is_busy, true), look)
+            }
+        }
+        if is_one_line { return }
+        v.row("acts", ui.Box { h: .Fixed(KEY_HEIGHT), gap: 2.0, align: .Center }) { mut v =>
+            draw_port_badges(mut v, pd, look)
+            v.spacer("room", .Fill, .Fixed(0.0))
+            if pd.can_browser {
+                let owner = ravine.parts.identity_hash("bd_browse_port") ^ pd.row.id
+                quiet_button(mut v, "browser", ravine.copy.PORTS_OPEN, key_state(is_running), pd.guest_text, owner, send(.OpenInBrowser(i)), look)
+                ravine.parts.tip(mut v, "browser", ravine.copy.PORTS_BROWSER, look)
+            }
+            if pd.can_copy {
+                ravine.parts.flat_button_described(mut v, "copy", ravine.copy.ONBOARDING_COPY, .Off, pd.guest_text, send(.CopyPort(i)), look)
+                ravine.parts.tip(mut v, "copy", ravine.copy.PORTS_COPY, look)
+            }
+            draw_close_port(mut v, data, pd, pin, look, send)
+        }
+    }
+}
+
+priv fn draw_close_port<Msg>(mut v: ui.View<Msg>, data: Data, pd: ravine.boundary_reads.PortDisplay, pin: ravine.state.Pin, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let owner = ravine.parts.identity_hash("bd_close_port") ^ pd.row.id
+    quiet_button(mut v, "close", "Close", key_state(data.is_live), pd.guest_text, owner, send(.ClosePort { pin, port_id: pd.row.id }), look)
+    ravine.parts.tip(mut v, "close", ravine.copy.PORTS_CLOSE, look)
+}
+
 priv fn draw_ports_section<Msg>(
     mut v: ui.View<Msg>,
     data: Data,
@@ -1329,7 +1448,6 @@ priv fn draw_ports_section<Msg>(
     send: |move Event| -> Msg,
 ) {
     let p = look.palette
-    let h3_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
     let caption_mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
@@ -1337,13 +1455,13 @@ priv fn draw_ports_section<Msg>(
     let is_paused = c.state == .Paused
     let is_running = c.state == .Running
 
-    v.col("ports_sec", ui.Box { gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
-        ravine.parts.heading(mut v, "ports_head", ravine.copy.PORTS_TITLE, 3u32, h3_font, p.ink2)
+    v.col("ports_sec", section_box()) { mut v =>
+        section_title(mut v, "ports_head", ravine.copy.PORTS_TITLE, look)
 
         if is_stopped {
             v.text("stopped", ravine.copy.PORTS_STOPPED, quiet_ink)
         } else if is_paused {
-            draw_notice(mut v, "paused", ravine.copy.PORTS_PAUSED, false, look)
+            warning(mut v, "paused", ravine.copy.PORTS_PAUSED, .E1, look)
         }
 
         if !is_stopped {
@@ -1361,60 +1479,7 @@ priv fn draw_ports_section<Msg>(
                     v.landmark(pd.ax_id, pd.guest_text)
                     continue
                 }
-                v.col_at("port", i, ui.Box { gap: 4.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
-                    v.landmark(pd.ax_id, pd.guest_text)
-                    v.row("top", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                        if port.kind != .Preview {
-                            v.text("num", pd.guest_text, v.style(ui.Style { color: .Some(p.ink), font: mono_font }))
-                        }
-                        if !pd.kind_badge.is_empty() {
-                            let why = port_kind_why(port)
-                            ravine.parts.badge_with_tip(mut v, "kind", pd.kind_badge, .Quiet, why, look)
-                        }
-                        if pd.listener_gone {
-                            ravine.parts.badge_with_tip(mut v, "gone", ravine.copy.PORTS_GONE, .Waiting, ravine.copy.PORTS_GONE_WHY, look)
-                        }
-                        v.spacer("room", .Fill, .Fixed(0.0))
-                        let close_owner = ravine.parts.identity_hash("bd_close_port") ^ port.id
-                        ravine.parts.optical_button_guarded(
-                            mut v, "close", "Close", .Raised, key_state(data.is_live),
-                            0u8, pd.guest_text, close_owner, send(.ClosePort { pin, port_id: port.id }), look,
-                        )
-                        ravine.parts.tip(mut v, "close", ravine.copy.PORTS_CLOSE, look)
-                    }
-                    if !pd.short_address.is_empty() {
-                        ravine.parts.copyable(mut v, "addr", pd.short_address, caption_mono, p.ink2, look, .Fill, .Middle)
-                        if is_over(mut v, "addr") {
-                            ravine.parts.tip(mut v, "addr", address_tip(data.remote_host, pd.url), look)
-                        }
-                    }
-                    if pd.can_copy || pd.can_browser || pd.can_preview {
-                        v.row("acts", ui.Box { gap: 6.0, justify: .End }) { mut v =>
-                            if pd.can_preview {
-                                let p_busy = preview_is_busy(data, c.id, port.guest_port)
-                                ravine.parts.optical_button_described(
-                                    mut v, "preview", "Preview", .Raised, ask_state(p_busy, data.is_live && is_running),
-                                    0u8, pd.guest_text, send(.PreviewPort { pin, guest_port: port.guest_port }), look,
-                                )
-                                ravine.parts.tip(mut v, "preview", preview_tip(is_paused, p_busy, true), look)
-                            }
-                            if pd.can_browser {
-                                ravine.parts.optical_button_described(
-                                    mut v, "browser", ravine.copy.PORTS_BROWSER, .Raised, key_state(is_running),
-                                    0u8, pd.guest_text, send(.OpenInBrowser(i)), look,
-                                )
-                                ravine.parts.tip(mut v, "browser", ravine.copy.PORTS_BROWSER, look)
-                            }
-                            if pd.can_copy {
-                                ravine.parts.optical_button_described(
-                                    mut v, "copy", ravine.copy.ONBOARDING_COPY, .Raised, .Ready,
-                                    0u8, pd.guest_text, send(.CopyPort(i)), look,
-                                )
-                                ravine.parts.tip(mut v, "copy", ravine.copy.PORTS_COPY, look)
-                            }
-                        }
-                    }
-                }
+                draw_port(mut v, data, c, i, pin, look, send)
             }
             for i in 0..data.opening_port_ghosts.len() {
                 let g = data.opening_port_ghosts[i]
@@ -1422,10 +1487,10 @@ priv fn draw_ports_section<Msg>(
             }
 
             // Unopened Listeners (UNVERIFIED badge + dotted epistemic rail + 5-row cap)
-            v.row("list_head", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                v.col("lh", ui.Box { w: .Hug }) { mut v =>
-                    ravine.parts.heading(mut v, "ltitle", ravine.copy.PORTS_LISTENING, 4u32, h3_font, p.ink2)
-                }
+            group_room(mut v, "listen_room")
+            v.row("list_head", ui.Box { gap: LINE_GAP, align: .Center }) { mut v =>
+                section_title(mut v, "ltitle", ravine.copy.PORTS_LISTENING, look)
+                v.heading(4u32)
                 ravine.parts.badge_with_tip(mut v, "unver", ravine.copy.PORTS_UNVERIFIED, .Quiet, ravine.copy.PORTS_UNVERIFIED_WHY, look)
             }
             if data.listeners.is_empty() {
@@ -1477,16 +1542,18 @@ priv fn draw_ports_section<Msg>(
         }
 
         // Pre-granted ranges & form
-        ravine.parts.heading(mut v, "grant_head", ravine.copy.PORTS_PRE_GRANTED, 4u32, h3_font, p.ink2)
+        group_room(mut v, "grant_room")
+        section_title(mut v, "grant_head", ravine.copy.PORTS_PRE_GRANTED, look)
+        v.heading(4u32)
         for i in 0..data.port_grants.len() {
             let gd = data.port_grants[i]
             let is_busy = data.actions.is_under_way(.PortGrant, c.id, ravine.boundary_reads.port_grant_key(gd.range.first, gd.range.last))
             v.row_at("pgrant", i, ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 ravine.parts.copyable(mut v, "range", gd.range_text, mono_font, p.ink, look, .Fill, .End)
                 let pgrant_owner = ravine.parts.identity_hash("bd_rev_pgrant") ^ ravine.boundary_reads.port_grant_key(gd.range.first, gd.range.last)
-                ravine.parts.optical_button_guarded(
-                    mut v, "rev", "Remove", .Raised, ask_state(is_busy, data.is_live),
-                    0u8, gd.range_text, pgrant_owner, send(.RevokePortGrant { pin, index: i }), look,
+                quiet_button(
+                    mut v, "rev", "Remove", ask_state(is_busy, data.is_live),
+                    gd.range_text, pgrant_owner, send(.RevokePortGrant { pin, index: i }), look,
                 )
                 ravine.parts.tip(mut v, "rev", ravine.copy.PORTS_PRE_GRANT_REMOVE, look)
             }
@@ -1494,17 +1561,17 @@ priv fn draw_ports_section<Msg>(
         v.row("grant_form", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             let can_grant = data.is_live && !std.text.trim_view(draft.port_input).is_empty()
             let enter: Option<Msg> = if can_grant { .Some(send(.SubmitPortGrant { pin })) } else { .None }
-            responsive_field(mut v, TextFieldSpec { key: "range", placeholder: ravine.copy.PORTS_RANGE_PLACEHOLDER, value: draft.port_input, ax_id: "ravine.dock.boundary.ports.grantField" }, move enter, look) { move text =>
+            ravine.parts.field(mut v, "range", ravine.copy.PORTS_RANGE_PLACEHOLDER, draft.port_input, CODE, "ravine.dock.boundary.ports.grantField", move enter, .None, look) { move text =>
                 send(.Text { field: .PortInput, text })
             }
             ravine.parts.optical_button_id(mut v, "pre_grant", ravine.copy.PORTS_PRE_GRANT, .Raised, key_state(can_grant), "ravine.dock.boundary.ports.preGrant", send(.SubmitPortGrant { pin }), look)
             ravine.parts.tip(mut v, "pre_grant", ravine.copy.PORTS_PRE_GRANT_WHY, look)
         }
         if !draft.port_problem.is_empty() {
-            draw_notice(mut v, "port_err", draft.port_problem, true, look)
+            problem(mut v, "port_err", draft.port_problem, look)
         }
         if !data.ports_problem.is_empty() {
-            draw_notice(mut v, "ports_prob", data.ports_problem, true, look)
+            problem(mut v, "ports_prob", data.ports_problem, look)
         }
     }
 }
@@ -1523,18 +1590,18 @@ priv fn draw_secrets_section<Msg>(
     send: |move Event| -> Msg,
 ) {
     let p = look.palette
-    let h3_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
 
-    v.col("secrets_sec", ui.Box { gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
+    v.col("secrets_sec", section_box()) { mut v =>
         v.row("head_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            ravine.parts.heading(mut v, "sec_head", ravine.copy.SECRETS_ATTACHED_TITLE, 3u32, h3_font, p.ink2)
+            section_title(mut v, "sec_head", ravine.copy.SECRETS_ATTACHED_TITLE, look)
+            v.spacer("title_room", .Fill, .Fixed(0.0))
             ravine.parts.flat_button_id(
                 mut v, "all_secrets", ravine.copy.SECRETS_ALL_LINK, .Off,
                 "ravine.dock.boundary.allSecrets", send(.State(.ToggleSecrets)), look,
             )
-            v.text("kbd", ravine.copy.SHORTCUTS_SECRETS, v.style(ui.Style { color: .Some(p.ink2), font: ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face) }))
+            ravine.parts.keycap(mut v, "kbd", ravine.copy.SHORTCUTS_SECRETS, look)
         }
 
         if data.attachments.is_empty() && data.attachment_ghosts.is_empty() {
@@ -1551,9 +1618,9 @@ priv fn draw_secrets_section<Msg>(
                 v.text("arrow", "→", quiet_ink)
                 ravine.parts.copyable(mut v, "env", a.env_var, mono_font, p.ink, look, .Fill, .Middle)
                 let det_owner = ravine.parts.identity_hash("bd_detach") ^ a.secret
-                ravine.parts.optical_button_guarded(
-                    mut v, "detach", "Detach", .Raised, key_state(data.is_live),
-                    0u8, a.secret_name, det_owner, send(.DetachSecret { pin, secret_id: a.secret }), look,
+                quiet_button(
+                    mut v, "detach", "Detach", key_state(data.is_live),
+                    a.secret_name, det_owner, send(.DetachSecret { pin, secret_id: a.secret }), look,
                 )
             }
         }
@@ -1565,43 +1632,37 @@ priv fn draw_secrets_section<Msg>(
         // Unattached secret attach form (wrapped by measured width so secrets never overlap)
         let has_free = data.secrets.any { sec => !sec.attached_computers.contains(c.id) }
         if has_free {
-            let max_row_w = ravine.theme.LAYOUT_DOCK_WIDTH - 2.0 * PAD - 8.0
-            let choice_font = ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.label_face, .Center)
-            v.col("pick_sec", ui.Box { gap: 4.0 }) { mut v =>
-                let idx: u64 = 0
-                let row_i: u64 = 0
-                while idx < data.secrets.len() {
-                    while idx < data.secrets.len() && data.secrets[idx].attached_computers.contains(c.id) { idx += 1 }
-                    if idx >= data.secrets.len() { break }
-                    v.row_ix(row_i, ui.Box { gap: 6.0 }) { mut v =>
-                        let used: f32 = 0.0
-                        while idx < data.secrets.len() {
-                            let sec = data.secrets[idx]
-                            if sec.attached_computers.contains(c.id) { idx += 1; continue }
-                            let w = ravine.parts.control_width(mut v, sec.name, choice_font)
-                            if used > 0.0 && used + 6.0 + w > max_row_w { break }
-                            let picked = draft.attach_secret == .Some(sec.id)
-                            let cur = idx
-                            v.row_ix(cur, ui.Box { w: .Hug }) { mut v =>
-                                ravine.parts.optical_choice(mut v, "s", sec.name, picked, key_state(data.is_live), send(.PickAttachSecret(sec.id)), look)
+            let count = data.secrets.len()
+            group_room(mut v, "pick_room")
+            v.col("pick_sec", ui.Box { gap: LINE_GAP }) { mut v =>
+                let (row, at) = (0u64, 0u64)
+                while at < count {
+                    let end = row_end(mut v, at, count, ROOM, LINE_GAP) { mut v, i =>
+                        if data.secrets[i].attached_computers.contains(c.id) { .None } else { .Some(ravine.parts.button_width(mut v, data.secrets[i].name, look)) }
+                    }
+                    v.row_ix(row, ui.Box { gap: LINE_GAP }) { mut v =>
+                        for i in at..end {
+                            let sec = data.secrets[i]
+                            if sec.attached_computers.contains(c.id) { continue }
+                            v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                                ravine.parts.optical_choice(mut v, "s", sec.name, draft.attach_secret == .Some(sec.id), key_state(data.is_live), send(.PickAttachSecret(sec.id)), look)
                             }
-                            used += (if used > 0.0 { 6.0 } else { 0.0 }) + w
-                            idx += 1
                         }
                     }
-                    row_i += 1
+                    at = end
+                    row += 1
                 }
             }
             v.row("env_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 let can_attach = data.is_live && draft.attach_secret is .Some(_) && !std.text.trim_view(draft.attach_env_var).is_empty()
                 let enter: Option<Msg> = if can_attach { .Some(send(.SubmitAttach { pin })) } else { .None }
-                responsive_field(mut v, TextFieldSpec { key: "env_field", placeholder: "ENV_VAR", value: draft.attach_env_var }, move enter, look) { move text =>
+                ravine.parts.field(mut v, "env_field", ravine.copy.PRESETS_ENV_VAR, draft.attach_env_var, CODE, "", move enter, .None, look) { move text =>
                     send(.Text { field: .AttachEnvVar, text })
                 }
                 ravine.parts.optical_button_id(mut v, "attach", "Attach", .Primary, key_state(can_attach), "ravine.dock.boundary.secret.attach", send(.SubmitAttach { pin }), look)
             }
             if !draft.attach_problem.is_empty() {
-                draw_notice(mut v, "aerr", draft.attach_problem, true, look)
+                problem(mut v, "aerr", draft.attach_problem, look)
             }
             if data.attach_needs is .Some(needs) && !needs.is_empty() {
                 if !needs.allow.is_empty() {
@@ -1609,7 +1670,7 @@ priv fn draw_secrets_section<Msg>(
                         v.row("row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                             let lbl: view str = if !data.attach_allow_label.is_empty() { data.attach_allow_label } else { ravine.copy.HOSTS_ATTACH_ALLOW }
                             ravine.parts.text_line(mut v, "lbl", lbl, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), p.ink, .End)
-                            compact_switch(mut v, "sw", ravine.copy.HOSTS_ATTACH_ALLOW, draft.attach_allows, false, false, false, send(.ToggleAttachAllow), look)
+                            ravine.parts.switch(mut v, "sw", ravine.copy.HOSTS_ATTACH_ALLOW, "", setting_of(draft.attach_allows, false), true, "", send(.ToggleAttachAllow), look)
                         }
                         v.text_box("why", ravine.copy.HOSTS_ATTACH_ALLOW_WHY, .Fill, .Hug, quiet_ink)
                     }
@@ -1619,18 +1680,18 @@ priv fn draw_secrets_section<Msg>(
                         v.row("row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                             let lbl: view str = if !data.attach_read_label.is_empty() { data.attach_read_label } else { ravine.copy.HOSTS_ATTACH_READ }
                             ravine.parts.text_line(mut v, "lbl", lbl, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), p.ink, .End)
-                            compact_switch(mut v, "sw", ravine.copy.HOSTS_ATTACH_READ, draft.attach_reads, false, false, false, send(.ToggleAttachRead), look)
+                            ravine.parts.switch(mut v, "sw", ravine.copy.HOSTS_ATTACH_READ, "", setting_of(draft.attach_reads, false), true, "", send(.ToggleAttachRead), look)
                         }
                         v.text_box("why", ravine.copy.HOSTS_ATTACH_READ_WHY, .Fill, .Hug, quiet_ink)
                     }
                 }
                 if needs.closed {
-                    draw_notice(mut v, "closed_warn", ravine.copy.HOSTS_ATTACH_CLOSED, false, look)
+                    warning(mut v, "closed_warn", ravine.copy.HOSTS_ATTACH_CLOSED, .E1, look)
                 }
             }
         }
         if !data.secrets_problem.is_empty() {
-            draw_notice(mut v, "secrets_prob", data.secrets_problem, true, look)
+            problem(mut v, "secrets_prob", data.secrets_problem, look)
         }
     }
 }
@@ -1660,10 +1721,7 @@ priv fn draw_service_detail<Msg>(
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let is_asking_all = draft.confirming_all_calls == .Some((c.id, svc.port))
 
-    v.col("detail", ui.Box {
-        gap: 8.0, pad: ui.Insets.all(8.0)
-        style: v.style(ui.Style { bg: .Some(p.e2), border_w: 1.0, border: .Some(p.line_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-    }) { mut v =>
+    v.col("detail", card_box(mut v, look)) { mut v =>
         // "All calls" vs "Only the calls its rules allow" (stacked vertically matching BoundaryServices.swift)
         v.col("mode_picks", ui.Box { gap: 4.0 }) { mut v =>
             v.row("all_row", ui.Box {}) { mut v =>
@@ -1681,7 +1739,7 @@ priv fn draw_service_detail<Msg>(
         }
 
         if svc.all_calls || is_asking_all {
-            draw_notice(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, false, look)
+            warning(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, .E2, look)
         }
         if is_asking_all && !svc.all_calls {
             v.row("all_confirm", ui.Box { gap: 6.0, justify: .End }) { mut v =>
@@ -1700,12 +1758,12 @@ priv fn draw_service_detail<Msg>(
             let (lbl, tone) = rule_badge(r.action)
             let is_busy = data.actions.is_named_under_way(.Rule, c.id, r.id)
             v.row_at("srule", ri, ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                ravine.parts.optical_badge(mut v, "act", lbl, tone, look)
+                ravine.parts.badge_on(mut v, "act", lbl, tone, .E2, look)
                 ravine.parts.copyable(mut v, "phrase", r.phrase, mono_font, p.ink, look, .Fill, .None)
                 let srule_owner = ravine.parts.identity_hash("bd_rem_srule") ^ ravine.parts.identity_hash(r.id)
-                ravine.parts.optical_button_guarded(
-                    mut v, "rem", "Remove", .Raised, ask_state(is_busy, data.is_live),
-                    0u8, r.phrase, srule_owner, send(.RemoveServiceRule { pin, service_index: svc_idx, rule_index: ri }), look,
+                quiet_button(
+                    mut v, "rem", "Remove", ask_state(is_busy, data.is_live),
+                    r.phrase, srule_owner, send(.RemoveServiceRule { pin, service_index: svc_idx, rule_index: ri }), look,
                 )
                 ravine.parts.tip(mut v, "rem", ravine.copy.HOSTS_SERVICE_REMOVE_RULE, look)
             }
@@ -1722,15 +1780,15 @@ priv fn draw_service_detail<Msg>(
                 }
                 v.row("mp_row", ui.Box { gap: 6.0 }) { mut v =>
                     v.col("m_col", ui.Box { w: .Fixed(82.0) }) { mut v =>
-                        responsive_field(mut v, TextFieldSpec { key: "method", placeholder: ravine.copy.HOSTS_SERVICE_METHOD, value: draft.rule_draft.method }, rule_enter(data, pin, svc.port, send), look) { move text =>
+                        ravine.parts.field(mut v, "method", ravine.copy.HOSTS_SERVICE_METHOD, draft.rule_draft.method, CODE, "", rule_enter(data, pin, svc.port, send), .None, look) { move text =>
                             send(.Text { field: .RuleMethod, text })
                         }
                     }
-                    responsive_field(mut v, TextFieldSpec { key: "path", placeholder: ravine.copy.HOSTS_SERVICE_PATH, value: draft.rule_draft.path }, rule_enter(data, pin, svc.port, send), look) { move text =>
+                    ravine.parts.field(mut v, "path", ravine.copy.HOSTS_SERVICE_PATH, draft.rule_draft.path, CODE, "", rule_enter(data, pin, svc.port, send), .None, look) { move text =>
                         send(.Text { field: .RulePath, text })
                     }
                 }
-                responsive_field(mut v, TextFieldSpec { key: "fkey", placeholder: ravine.copy.HOSTS_SERVICE_FIELD, value: draft.rule_draft.field_key }, rule_enter(data, pin, svc.port, send), look) { move text =>
+                ravine.parts.field(mut v, "fkey", ravine.copy.HOSTS_SERVICE_FIELD, draft.rule_draft.field_key, CODE, "", rule_enter(data, pin, svc.port, send), .None, look) { move text =>
                     send(.Text { field: .RuleFieldKey, text })
                 }
                 v.row("op_picks", ui.Box { gap: 4.0 }) { mut v =>
@@ -1739,11 +1797,11 @@ priv fn draw_service_detail<Msg>(
                         ravine.parts.optical_choice(mut v, lbl, lbl, draft.rule_draft.field_op == op, .Ready, send(.SetRuleFieldOp(op)), look)
                     }
                 }
-                responsive_field(mut v, TextFieldSpec { key: "fvals", placeholder: ravine.copy.HOSTS_SERVICE_VALUES, value: draft.rule_draft.field_values_text }, rule_enter(data, pin, svc.port, send), look) { move text =>
+                ravine.parts.field(mut v, "fvals", ravine.copy.HOSTS_SERVICE_VALUES, draft.rule_draft.field_values_text, CODE, "", rule_enter(data, pin, svc.port, send), .None, look) { move text =>
                     send(.Text { field: .RuleFieldValues, text })
                 }
                 if !draft.rule_problem.is_empty() {
-                    draw_notice(mut v, "rerr", draft.rule_problem, true, look)
+                    ravine.parts.notice(mut v, "rerr", draft.rule_problem, .Damaged, .E2, "", look)
                 }
                 v.row("add_row", ui.Box { justify: .End }) { mut v =>
                     ravine.parts.optical_button(
@@ -1766,13 +1824,12 @@ priv fn draw_services_section<Msg>(
     send: |move Event| -> Msg,
 ) {
     let p = look.palette
-    let h3_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
     let body_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
 
-    v.col("services_sec", ui.Box { gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
-        ravine.parts.heading(mut v, "svc_head", data.services_title, 3u32, h3_font, p.ink2)
+    v.col("services_sec", section_box()) { mut v =>
+        section_title(mut v, "svc_head", data.services_title, look)
 
         if data.services.is_empty() && data.service_ghosts.is_empty() {
             v.text_box("none", data.services_none, .Fill, .Hug, quiet_ink)
@@ -1788,9 +1845,9 @@ priv fn draw_services_section<Msg>(
                     ravine.parts.copyable(mut v, "addr", svc.address, mono_font, p.ink2, look, .Fill, .End)
                     v.text("cnt", svc.rules_count_text, quiet_ink)
                     let svc_owner = ravine.parts.identity_hash("bd_rev_svc") ^ svc.port.to_u64()
-                    ravine.parts.optical_button_guarded(
-                        mut v, "rev", ravine.copy.HOSTS_SERVICE_REVOKE, .Raised, ask_state(is_busy, data.is_live),
-                        0u8, svc.name, svc_owner, send(.RevokeService { pin, port: svc.port }), look,
+                    quiet_button(
+                        mut v, "rev", ravine.copy.HOSTS_SERVICE_REVOKE, ask_state(is_busy, data.is_live),
+                        svc.name, svc_owner, send(.RevokeService { pin, port: svc.port }), look,
                     )
                     if is_over(mut v, "rev") {
                         ravine.parts.tip(mut v, "rev", ravine.presets.service_copy_on_host(data.remote_host, ravine.copy.HOSTS_SERVICE_REVOKE_WHY), look)
@@ -1810,16 +1867,13 @@ priv fn draw_services_section<Msg>(
         // Custom Service Grant form OR 2-step GrantConfirm box
         if draft.service_grant_confirm is .Some(pending) && pending.computer == c.id {
             let is_busy = data.actions.is_under_way(.Service, c.id, pending.port.to_u64())
-            v.col("grant_confirm", ui.Box {
-                gap: 6.0, pad: ui.Insets.all(8.0)
-                style: v.style(ui.Style { bg: .Some(p.e2), border_w: 1.0, border: .Some(p.line_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-            }) { mut v =>
+            v.col("grant_confirm", card_box(mut v, look)) { mut v =>
                 v.text_box("words", pending.sentence, .Fill, .Hug, body_ink)
                 v.identify("ravine.dock.boundary.service.confirm")
                 if !pending.kept_text.is_empty() {
                     v.text_box("kept", pending.kept_text, .Fill, .Hug, body_ink)
                     if pending.kept_all_calls {
-                        draw_notice(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, false, look)
+                        warning(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, .E2, look)
                     }
                 }
                 v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
@@ -1835,11 +1889,11 @@ priv fn draw_services_section<Msg>(
             let can_add = data.is_live && !draft.service_port_input.is_empty() && !draft.service_name_input.is_empty()
             v.row("svc_form", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                 v.col("port_col", ui.Box { w: .Fixed(72.0) }) { mut v =>
-                    responsive_field(mut v, TextFieldSpec { key: "port", placeholder: ravine.copy.HOSTS_SERVICE_PORT, value: draft.service_port_input, ax_id: "ravine.dock.boundary.service.port" }, if can_add { .Some(send(.AskGrantService)) } else { .None }, look) { move text =>
+                    ravine.parts.field(mut v, "port", ravine.copy.HOSTS_SERVICE_PORT, draft.service_port_input, CODE, "ravine.dock.boundary.service.port", if can_add { .Some(send(.AskGrantService)) } else { .None }, .None, look) { move text =>
                         send(.Text { field: .ServicePort, text })
                     }
                 }
-                responsive_field(mut v, TextFieldSpec { key: "name", placeholder: ravine.copy.HOSTS_SERVICE_NAME, value: draft.service_name_input, ax_id: "ravine.dock.boundary.service.name" }, if can_add { .Some(send(.AskGrantService)) } else { .None }, look) { move text =>
+                ravine.parts.field(mut v, "name", ravine.copy.HOSTS_SERVICE_NAME, draft.service_name_input, CODE, "ravine.dock.boundary.service.name", if can_add { .Some(send(.AskGrantService)) } else { .None }, .None, look) { move text =>
                     send(.Text { field: .ServiceName, text })
                 }
                 ravine.parts.optical_button_id(
@@ -1849,10 +1903,10 @@ priv fn draw_services_section<Msg>(
             }
         }
         if !draft.service_problem.is_empty() {
-            draw_notice(mut v, "svc_err", draft.service_problem, true, look)
+            problem(mut v, "svc_err", draft.service_problem, look)
         }
         if !data.services_problem.is_empty() {
-            draw_notice(mut v, "svcs_prob", data.services_problem, true, look)
+            problem(mut v, "svcs_prob", data.services_problem, look)
         }
     }
 }
@@ -1871,15 +1925,15 @@ priv fn draw_extensions_section<Msg>(
     send: |move Event| -> Msg,
 ) {
     let p = look.palette
-    let h3_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let mono_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
     let caption_mono = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face)
     let body_ink = ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let quiet_ink = ravine.parts.ink(mut v, p.ink2, ravine.theme.FONT_SIZE_SMALL, look.text_face)
 
-    v.col("ext_sec", ui.Box { gap: 8.0, pad: ui.Insets.all(PAD) }) { mut v =>
+    v.col("ext_sec", section_box()) { mut v =>
         v.row("head_row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-            ravine.parts.heading(mut v, "ext_head", ravine.copy.EXTENSIONS_TITLE, 3u32, h3_font, p.ink2)
+            section_title(mut v, "ext_head", ravine.copy.EXTENSIONS_TITLE, look)
+            v.spacer("title_room", .Fill, .Fixed(0.0))
             ravine.parts.flat_button_id(
                 mut v, "open_all", ravine.copy.EXTENSIONS_OPEN_ALL, .Off,
                 "ravine.dock.boundary.extensions", send(.State(.Toggle(.Extensions))), look,
@@ -1919,15 +1973,12 @@ priv fn draw_extensions_section<Msg>(
                         if is_granted {
                             v.text("have", ravine.copy.EXTENSIONS_SERVICE_GRANTED_ALREADY, quiet_ink)
                         } else if is_confirming {
-                            v.col("confirm", ui.Box {
-                                gap: 6.0, pad: ui.Insets.all(8.0)
-                                style: v.style(ui.Style { bg: .Some(p.e2), border_w: 1.0, border: .Some(p.line_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-                            }) { mut v =>
+                            v.col("confirm", card_box(mut v, look)) { mut v =>
                                 v.text_box("why", ravine.copy.EXTENSIONS_SERVICE_GRANT_STEP_WHY, .Fill, .Hug, quiet_ink)
                                 if !data.preset_grant_kept_text.is_empty() {
                                     v.text_box("kept", data.preset_grant_kept_text, .Fill, .Hug, body_ink)
                                     if data.preset_grant_kept_all_calls {
-                                        draw_notice(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, false, look)
+                                        warning(mut v, "all_warn", ravine.copy.HOSTS_SERVICE_ALL_CALLS_WARNING, .E2, look)
                                     }
                                 }
                                 v.row("keys", ui.Box { gap: 6.0, justify: .End }) { mut v =>
@@ -1948,7 +1999,7 @@ priv fn draw_extensions_section<Msg>(
             }
         }
         if !data.extensions_problem.is_empty() {
-            draw_notice(mut v, "ext_prob", data.extensions_problem, true, look)
+            problem(mut v, "ext_prob", data.extensions_problem, look)
         }
     }
 }
@@ -1968,30 +2019,23 @@ pub fn draw<Msg>(
 ) {
     let .Some(c) = data.computer else { return }
     let p = look.palette
-    let pin = ravine.state.Pin.of(s, data.host)
-    let title_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.label_face)
     let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
     let sm = data.scroll_metrics
 
-    v.col("boundary_dock", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.e1) }) }) { mut v =>
+    ravine.parts.dock_frame(mut v, "boundary_dock", look) { mut v =>
         v.landmark("ravine.dock.boundary", "Boundary")
-        v.row("head", ui.Box { h: .Fixed(HEAD_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>
-            v.col("title_col", ui.Box { w: .Hug }) { mut v =>
-                ravine.parts.heading(mut v, "title", "Boundary", 2u32, title_font, p.ink)
-            }
+        ravine.parts.dock_head(mut v, "Boundary", send(.State(.ToggleBoundary)), "Close boundary", "Close (B)", "ravine.dock.boundary.close", look) { mut v =>
             ravine.parts.text_line(mut v, "cname", c.name, name_font, p.ink2, .Middle)
-            ravine.parts.close_button_id(mut v, "close", "Close boundary", "ravine.dock.boundary.close", send(.State(.ToggleBoundary)), look)
-            ravine.parts.tip(mut v, "close", "Close (B)", look)
         }
-        ravine.parts.rule(mut v, "head_edge", p.line)
         v.stack("body_wrap", ui.Box { h: .Fill }) { mut v =>
-            v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets { right: 8.0, bottom: 16.0 } }) { mut v =>
+            v.scroll("body", ui.Box { h: .Fill, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
                 if !data.offline_text.is_empty() || !data.held_text.is_empty() {
-                    v.col("notices", ui.Box { gap: 6.0, pad: ui.Insets { left: PAD, right: PAD, top: PAD } }) { mut v =>
-                        if !data.offline_text.is_empty() { draw_notice(mut v, "offline", data.offline_text, false, look) }
-                        if !data.held_text.is_empty() { draw_notice(mut v, "held", data.held_text, false, look) }
+                    v.col("notices", ui.Box { gap: LINE_GAP, pad: ui.Insets { left: PAD, right: PAD, top: PAD } }) { mut v =>
+                        if !data.offline_text.is_empty() { warning(mut v, "offline", data.offline_text, .E1, look) }
+                        if !data.held_text.is_empty() { warning(mut v, "held", data.held_text, .E1, look) }
                     }
                 }
+                let pin = ravine.state.Pin.of(s, data.host)
                 draw_mode_and_hosts(mut v, data, draft, c, pin, look, send)
                 ravine.parts.rule(mut v, "seen_edge", p.line)
                 draw_seen_section(mut v, data, draft, c, pin, look, send)
