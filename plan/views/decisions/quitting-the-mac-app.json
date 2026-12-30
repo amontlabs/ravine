@@ -6,5 +6,6 @@
     "mac-app",
     "mvp-api-v3"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "quitting-the-app"
 }
