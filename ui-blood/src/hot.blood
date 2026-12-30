@@ -986,7 +986,10 @@ priv fn reconcile_restored_against_fleet(mut app: ravine.app.App) {
         if !has_followed_host(app, app.s.overview_host) {
             app.s.overview_host = first_followed ?? 0u32
         }
-        if followed_count < 2 && (app.s.popover == .Some(.Menu(ravine.state.MENU_OVERVIEW_SERVERS)) || app.s.popover == .Some(.Menu(ravine.state.MENU_SECRETS_HOST))) {
+        if (followed_count < 2 || app.s.place != .Overview) && app.s.popover == .Some(.Menu(ravine.state.MENU_OVERVIEW_SERVERS)) {
+            app.s.popover = .None
+        }
+        if (followed_count < 2 || !(app.s.dock is .Some(.Secrets { .. }))) && app.s.popover == .Some(.Menu(ravine.state.MENU_SECRETS_HOST)) {
             app.s.popover = .None
         }
     }
@@ -1564,15 +1567,20 @@ pub fn after_turn(
                 }
                 if rest.place is .Workspace { host, computer } && has_computer(sess.w.app, host, computer) {
                     sess.w.app.s.place = rest.place
+                    sess.w.app.s.overview_host = host
                     sess.w.app.s.lens = rest.lens
                     sess.w.app.s.span = rest.span
                     sess.w.app.s.rows = rest.rows
                     sess.w.app.s.filter = move rest.filter
                     sess.w.app.s.dock = rest.dock
-                    sess.w.app.s.dock_form = rest.dock_form
-                    sess.w.app.s.secrets_host = if rest.dock is .Some(.Secrets { .. }) && rest.secrets_host is .Some(sh) && has_followed_host(sess.w.app, sh) {
+                    sess.w.app.s.popover = .None
+                    sess.w.app.s.confirm = .None
+                    let kept_secrets_host: Option<u32> = if rest.dock is .Some(.Secrets { .. }) && rest.secrets_host is .Some(sh) && has_followed_host(sess.w.app, sh) {
                         .Some(sh)
                     } else { .None }
+                    let dropped_secrets_host = rest.secrets_host is .Some(_) && kept_secrets_host is .None
+                    sess.w.app.s.secrets_host = kept_secrets_host
+                    sess.w.app.s.dock_form = if dropped_secrets_host { .None } else { rest.dock_form }
                     sess.w.app.s.selected_extension = move rest.selected_extension
                     if rest.extension_computer is .Some((eh, ec)) && (!host_has_live_history(sess.w.app, eh) || has_computer(sess.w.app, eh, ec)) {
                         sess.w.app.s.extension_computer = .Some((eh, ec))

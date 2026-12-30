@@ -46,6 +46,7 @@ priv struct App {
     ssh: str = "ssh atlas"
     ssh_link: ravine.spine.SshLinkState = .On
     toasts: Vec<ravine.toasts.Toast> = []
+    host_badges: Vec<ravine.chrome.HostBadge> = []
     /// The receipts to write to a file, by their format and their checkpoints.
     files: Vec<(ravine.presenter.ExportFormat, u64, u64)> = []
     /// What `reduce` left to do, in order.
@@ -281,6 +282,7 @@ priv fn overview_data(app: App) -> ravine.overview.OverviewData {
         frame: app.frame().stage, fleet: app.fleet, hosts: app.hosts, lanes: app.lanes, counts: app.counts
         from_ns: T0, to_ns: T0 + 60 * MINUTE, history: app.entries, screen: app.overview, preview_chamber: .Some(app.chamber)
         image_words: if app.image.is_empty() { .None } else { .Some(app.image) }
+        host_badges: if app.host_badges.is_empty() { .None } else { .Some(app.host_badges) }
     }
 }
 
@@ -3545,18 +3547,25 @@ test "Overview server filter pills, Servers button, inline empty/offline remote 
     play(mut w, mut app, click(w.rect_of(srv_bar.child("pills").child("all").child("pick")) ?? ui.Rect.zero()))
     assert app.state.overview_host_filter is .None
 
-    // In All view with an offline empty remote server, a quiet inline row surfaces it with Reconnect (Dark & Light).
+    // In All view with a live empty remote server, a quiet inline row surfaces it with New computer (Dark & Light),
+    // while an offline remote server does NOT duplicate HealthStrip's offline banner.
     for appearance in [ravine.theme.Appearance.Dark, .Light] {
         let fresh = App.new(appearance)
         fresh.fleet.hosts[1].computers = []
-        fresh.fleet.hosts[1].phase = .Disconnected
+        fresh.fleet.hosts[1].phase = .Live
         let kept_lanes: Vec<ravine.parts.Lane> = []
         for l in move fresh.lanes { if l.host == 0 { kept_lanes.push(move l) } }
         fresh.lanes = move kept_lanes
         let fw = open(fresh)
         let empty_row = stage().child("overview").child("lanes").child("scroll").child("empty_host").index(1)
         assert fw.rect_of(empty_row) is .Some(_)
-        assert says(fw, "Offline") && says(fw, "Reconnect")
+        assert says(fw, "No computers yet") && says(fw, "New computer")
+        assert findings(fw, fresh.look) == ""
+
+        fresh.fleet.hosts[1].phase = .Disconnected
+        show(mut fw, fresh)
+        assert fw.rect_of(empty_row) is .None
+        assert says(fw, "Offline")
         assert findings(fw, fresh.look) == ""
     }
 
@@ -3615,19 +3624,38 @@ test "Overview empty 2-server header & live-host welcome, scoped History metadat
     assert !says(uw, "docs-site") && !says(uw, "build-box")
     assert findings(uw, unf.look) == ""
 
-    // 4. Long 50-character server names truncate cleanly inside inline pills, empty host rows, counts, and 5-server overflow picker + popover.
+    // 4. Long 50-character server names & verbose host_badges ("Update Ravine on server", "Update failed" .Damaged)
+    //    truncate cleanly inside inline pills, narrow 440pt empty remote host rows, counts, and 5-server overflow picker + popover.
     let long_name = "gpu-cluster-production-eu-west-1-node-042.internal"
     for w_px in [1280.0f32, 800.0f32] {
         let lp = App.new(.Dark)
         lp.size = ui.Size { w: w_px, h: 720.0 }
         lp.fleet.hosts[1].name = .Some(long_name.clone())
         lp.fleet.hosts[1].computers = []
-        lp.fleet.hosts[1].phase = .Disconnected
+        lp.fleet.hosts[1].phase = .Live
         let lp_lanes: Vec<ravine.parts.Lane> = []
         for l in move lp.lanes { if l.host == 0 { lp_lanes.push(move l) } }
         lp.lanes = move lp_lanes
         let lw = open(lp)
         assert findings(lw, lp.look) == ""
+        // Narrow 440pt stage (800pt window minus 360pt Secrets dock) with live empty long-named remote host must never overflow!
+        lp.size = ui.Size { w: 440.0, h: 720.0 }
+        show(mut lw, lp)
+        assert findings(lw, lp.look) == ""
+        lp.size = ui.Size { w: w_px, h: 720.0 }
+
+        // Verbose real host_badges ("Update Ravine on server", "Update failed" .Damaged) compact cleanly without crushing "build-box".
+        let vb = App.new(.Dark)
+        vb.size = ui.Size { w: w_px, h: 720.0 }
+        vb.host_badges = [ravine.chrome.HostBadge { host: 1, text: "Update Ravine on server", tone: .Waiting }]
+        let vbw = open(vb)
+        assert says(vbw, "Update") && !says(vbw, "Update Ravine on server")
+        assert findings(vbw, vb.look) == ""
+        vb.host_badges = [ravine.chrome.HostBadge { host: 1, text: "Update failed", tone: .Damaged }]
+        show(mut vbw, vb)
+        assert says(vbw, "Failed")
+        assert findings(vbw, vb.look) == ""
+
         // Scoped to the long server name + 5 servers triggering picker + popover must also pass strict layout/contrast lint.
         for hid in 2u32..5u32 {
             lp.fleet.hosts.push(ravine.presenter.FleetHost {

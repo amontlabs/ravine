@@ -1655,4 +1655,37 @@ test "cold-start restore syncs filtered Overview lanes/entries immediately and r
             assert sess.w.app.lanes.lanes.any({ l => l.host == 0 }) && sess.w.app.lanes.lanes.any({ l => l.host == 1 })
         }
     }
+
+    // 3. Deferred PendingRestore clears Overview popovers/confirms, sets overview_host, and clears dock_form if secrets_host was unfollowed.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { LateFleetPresenter } {
+            let seed = ravine.app.App.new()
+            seed.s.place = .Workspace { host: 0u32, computer: 7u64 }
+            seed.s.dock = .Some(.Secrets { over_boundary: false })
+            seed.s.dock_form = .Some(.AddSecret)
+            seed.s.secrets_host = .Some(99u32)
+            let buf = ravine.hot.encode_handoff(seed)
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert sess.w.app.s.place == .Overview
+            assert ravine.turn(mut r, mut sess.w)
+            ravine.hot.after_turn(mut r, mut sess)
+            // Open an Overview popover while waiting for host 0 to connect.
+            sess.w.app.s.popover = .Some(.Menu(ravine.state.MENU_OVERVIEW_SERVERS))
+            LateFleetControl.connect()
+            send_msg(mut r, mut sess.w, .Woken)
+            ravine.hot.after_turn(mut r, mut sess)
+            assert sess.w.app.s.place == .Workspace { host: 0u32, computer: 7u64 }
+            assert sess.w.app.s.overview_host == 0u32
+            assert sess.w.app.s.popover is .None && sess.w.app.s.confirm is .None
+            assert sess.w.app.s.secrets_host is .None && sess.w.app.s.dock_form is .None
+        }
+    }
 }

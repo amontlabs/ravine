@@ -3819,6 +3819,36 @@ test "a Mac that is not reached is said once: by the first page of Overview, or 
     behind.fleet.hosts[1].recorder_lag = .Some(700)
     let bb = open(behind)
     assert spoken(bb, bar("recorder").child("shown").child("lag")) == " 1,200 events"
+
+    // Secrets dock `host_bar` leaves `bg` unset (never erasing the dock's 1pt left border),
+    // and `secret_slot` collapses host-pill tray to 1 row at tight 450pt dock height so both slot & Add button fit unclipped.
+    let sd = secrets_dock()
+    sd.s.dock = .Some(.Secrets { over_boundary: true })
+    sd.s.dock_form = .Some(.AddSecret)
+    sd.secrets_model.set_hosts([
+        ravine.secrets_dock.HostOption { host: 0, name: "This Mac", is_live: true, status: "" }
+        ravine.secrets_dock.HostOption { host: 1, name: "build-box", is_live: true, status: "" }
+    ])
+    sd.secrets_model.back_computer_label = "api-refactor"
+    sd.secrets_model.presets = [ravine.secrets_dock.SecretPreset {
+        name: "GitHub", extension_id: "com.ravine.gh", template: "GITHUB_TOKEN", env_var: "GITHUB_TOKEN", hosts: ["api.github.com"]
+    }]
+    sd.secrets_draft.preset_hint = "Env var GITHUB_TOKEN"
+    sd.secrets_draft.host_pills = ["api.github.com", "uploads.github.com", "raw.githubusercontent.com", "gist.github.com"]
+    let tight_data = ravine.secrets_dock.SecretsData {
+        host: 0, is_host_live: true, is_host_read: true, model: sd.secrets_model
+        computers: [], attachments: [], rules: [], actions: sd.engines[0].actions
+        drafts: sd.secrets_draft, viewport_height: 450.0
+    }
+    let tight_slot = ravine.secrets_dock.secret_slot(sd.s, tight_data)
+    assert tight_slot is .Some(sr) && sr.bottom() <= 450.0 && sr.bottom() + 52.0 <= 450.0
+    // Under extreme strip stacking where even 1 row cannot fit, secret_slot returns .None rather than protruding outside the window.
+    let cramped_data = ravine.secrets_dock.SecretsData { viewport_height: 200.0, ..tight_data }
+    assert ravine.secrets_dock.secret_slot(sd.s, cramped_data) is .None
+    // Verify host_bar has no opaque background painting over the dock's left vertical hairline.
+    let sb = open(sd)
+    let hb = dock("secrets").child("host_bar")
+    assert is_drawn(sb, hb) && styled(sb, hb).bg is .None
 }
 
 // The windows themselves, and what their keys do

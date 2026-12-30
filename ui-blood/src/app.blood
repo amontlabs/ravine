@@ -755,7 +755,7 @@ priv fn App.is_open(app: App, within: Within) -> bool {
         .Overlay(overlay) => app.s.overlay == .Some(overlay) && !(overlay == .NewComputer && app.new_comp.is_busy())
         .Popover(popover) => app.s.popover == .Some(popover) && (
             app.is_place_drawn()
-            || popover == .Menu(ravine.overview.MENU_SERVERS)
+            || (popover == .Menu(ravine.overview.MENU_SERVERS) && app.s.place == .Overview)
             || (popover == .Menu(ravine.secrets_dock.MENU_SECRETS_HOST) && app.s.dock is .Some(.Secrets { .. }))
         )
         .ServerAddress => app.s.overlay == .Some(.Servers) && app.servers_draft.page == .Add && app.servers_draft.step == .Address
@@ -1533,12 +1533,12 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
             if app.overview.naming is .Some(n) && n.host != only { app.overview.naming = .None }
         }
         app.overview.history_top = 0.0
+        app.overview.history_paging_from = .None
         app.overview.lit = .None
         app.overview.sweep = .None
         app.overview.let_go()
         if history_filter_pruned {
             app.overview.history_limit = ravine.overview.HISTORY_INITIAL
-            app.overview.history_paging_from = .None
             refresh(mut app, ravine.presenter.TOPIC_HISTORY)
         } else {
             app.entries = ravine.overview.latest_first(app.engines, app.s.overview_host_filter)
@@ -2289,7 +2289,13 @@ priv fn view_of(app: App) -> ravine.presenter.View {
 /// what is looked at now, and what the Mac shows and keeps.
 priv fn settle(mut app: App) needs { Outside } {
     app.workspace.settle(app.s)
+    let prev_hc_len = app.overview.history_computers.len()
     app.overview.settle_at(app.s, app.fleet, app.engines, app.host_ns)
+    if app.overview.history_computers.len() != prev_hc_len {
+        app.overview.history_limit = ravine.overview.HISTORY_INITIAL
+        app.overview.history_paging_from = .None
+        refresh(mut app, ravine.presenter.TOPIC_HISTORY)
+    }
     sync_preview_chamber(mut app)
     let host = app.host()
     let comp_id: Option<u64> = match app.s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None }

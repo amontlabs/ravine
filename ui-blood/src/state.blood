@@ -1334,7 +1334,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
 }
 
 /// The host of what is shown.
-pub fn State.host(s: State) -> u32 { match s.place { .Workspace { host, .. } => host, .Overview => s.overview_host } }
+pub fn State.host(s: State) -> u32 { match s.place { .Workspace { host, .. } => host, .Overview => s.overview_host_filter ?? s.overview_host } }
 
 /// The host targeted by the Secrets dock: explicit server picker choice while Secrets is open, otherwise `s.host()`.
 pub fn State.secrets_target(s: State) -> u32 {
