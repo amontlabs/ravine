@@ -44,6 +44,7 @@
       "hostile test"
     ],
     "at": [
+      "engine/src/io/peer_auth.zig",
       "engine/test/auth_hostile.zig::a peer of another user is closed before one byte of it is read",
       "engine/test/auth_hostile.zig::a frame that claims another origin is refused, and a socket of computers refuses every call"
     ]

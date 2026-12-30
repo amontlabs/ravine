@@ -9,8 +9,6 @@
   "replaces": [
     "who-can-call-the-engine"
   ],
-  "adds": [
-    "every-call-authenticated"
-  ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "who-can-call-the-engine-v3"
 }
