@@ -1,0 +1,17 @@
+{
+  "asks": "What is the API contract between the engine, the app, the gateway and the `ravine` command?",
+  "answer": "One versioned definition in Zig at wire protocol v11 (`run/engine.sock` reads v8–v11; the five origin-scoped sockets `ui.sock`, `confirm.sock`, `web.sock`, `seal.sock` and `preview.sock` accept v11 only; saved state v14 reads v11–v14; log slot v10 reads v6–v10; stored record lines keep `\"v\": 1`) drives every surface: the `ravine` CLI, native desktop hosts, `appcore_core`, and `ravine-gateway`. It keeps all nine concept-named groups from `mvp-api-v3` and adds `approvals` (`propose`, `approve`, `withdraw`, `pair_confirm`, `enroll_begin`, `enroll_submit`, `enroll_confirm`, `unenroll`, `set_web_secrets`, `rotate_hpke_key`, `end_session`, `web_signout`, `pending`, `approvers`, `proposal_get`, `mint_pick`), credit-paced streams (`import_stream`, `setup_recipe`, `export_stream`, `guest_port`, `signin_callback`), `WebAuth`, Phase-1 `.open`-mode preview tickets (`mint_preview_ticket`, `resolve_preview_id`), pure `basisOf` digests, and RFC 9180 P-256/AES-256-GCM HPKE sealed secrets (`secrets.add_sealed`, defaulting fail-closed to `web-secrets=cli-only`). Plaintext secrets and HPKE ciphertexts never enter `core/`, `state`, `log`, `record`, receipts or exports; desktop hosts and the gateway never open `engine.sock`.",
+  "needs": [
+    "mvp-scope-v2",
+    "engine-client",
+    "one-ui-for-every-platform",
+    "ravine-command-reads-the-app",
+    "one-name-per-concept",
+    "computers-are-peers",
+    "who-can-call-the-engine-v3",
+    "record-queried-with-ordinary-tools"
+  ],
+  "replaces": [
+    "mvp-api-v3"
+  ]
+}

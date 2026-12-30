@@ -1,0 +1,24 @@
+{
+  "asks": "What kind is each action Ravine can take?",
+  "answer": "Each action is granting, destructive or protective, as the table in the notes files it; an action whose effect depends on state is filed by that state. Deleting a secret is destructive, since its value is erased and cannot be undone. Detaching a secret and closing a network or any other channel are protective, so a precaution can do them. Every granting or destructive action from `.desktop_ui` or `.web` (including held asks, `computers.start` and `computers.resume`) needs an engine-verified confirmation from a native sheet or Seal, with `computers.stop` as the one-click destructive waiver (R1). Ordinary one-click protective mutations from `.desktop_ui` or `.web` are capped at `<= 8` per `10 s` (keyed once per engine for `.desktop_ui` and per `WebSessionRow` for `.web`), while the four strictly monotone `stop-and-revoke-never-wait` actions (`computers.pause`, `computers.stop`, `secrets.detach` and strictly narrowing `network.set_mode`) are exempt from that cap (R7).",
+  "replaces": [
+    "kinds-of-action-v2"
+  ],
+  "sets": [
+    {
+      "in": "rules/properties",
+      "id": "every-action-has-a-kind",
+      "says": "Every action Ravine can take is filed as granting, destructive or protective.",
+      "kind": "safety",
+      "from": "kind-before-design",
+      "check": [
+        "types"
+      ],
+      "at": [
+        "engine/src/command/table.zig",
+        "engine/src/command/table.zig::an action's group and name are the protocol's",
+        "engine/test/driver_contract_test.zig::comptime exhaustive matrix covers every MutationCall, ReadCall, Effect, PortKind, and NetworkMode"
+      ]
+    }
+  ]
+}

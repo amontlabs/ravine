@@ -1,0 +1,10 @@
+{
+  "asks": "How is a host reached from another network or browser?",
+  "answer": "SSH on a private network the user already runs (such as Tailscale or WireGuard) stays the default, with no vendor relay or cloud. Local browser use (`ravine app` on Linux and `ravine web open`) binds only an ephemeral loopback listener (`127.0.0.1:0`) and opens no LAN or external port. Remote browser access is off by default and runs only through the user's own self-hosted HTTPS `ravine-gateway` using the owner's domain and TLS 1.3 certificates, with a separate Seal origin for confirmations and restricted per-role SSH keys (`--origin web|seal|preview`) to each engine. Engine `web-secrets` defaults fail-closed to `cli-only`, and `ravine engine set web-secrets seal|cli-only` is enforced by the engine (R4).",
+  "needs": [
+    "main-on-several-devices"
+  ],
+  "replaces": [
+    "reaching-a-host"
+  ]
+}

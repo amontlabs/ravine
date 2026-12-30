@@ -1,0 +1,13 @@
+{
+  "asks": "What kind of app is Ravine, and how should it look and feel across macOS, Linux and the browser?",
+  "answer": "A two-level interface (`one-ui-for-every-platform`) sharing `mac-app-design-v4`'s optical hardware palette (Obsidian Graphite dark, Mineral Alabaster light, IBM Plex Sans and Mono, Clay reserved for outside control, receipt calipers and selection crosshairs), Overview first screen, 40pt titlebar, 58pt five-stratum grain bench, three-scale containment aperture, four lenses (`Record`, `Diff`, `Network`, `Traffic`), distinct epistemic rails, automatic integrity banner, and single 360pt right dock across macOS, Linux and web. Plaintext secret values are never typed in the UI document: the Secrets dock's value action opens the native OS secret sheet on desktop (`confirm.sock`) or the separate Seal origin on the web (`seal.sock`). On macOS, 120 Hz ProMotion is requested when available (falling back cleanly to 60 Hz if absent), the `Ravine` binary never carries `com.apple.security.cs.allow-jit`, and WebView egress confinement fails closed on its private WebKit controls (refusing to open the WebView on an incompatible macOS update while keeping the `ravine` CLI working, R5).",
+  "needs": [
+    "one-ui-for-every-platform",
+    "first-screen-overview-v2",
+    "kinds-look-different",
+    "mvp-api-v4"
+  ],
+  "replaces": [
+    "mac-app-design-v4"
+  ]
+}

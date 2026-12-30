@@ -1,6 +1,6 @@
 # Ravine
 
-Ravine is an open-source Mac app and CLI for running AI agents inside reproducible computers you can rewind, fork and share across your Mac and your own Linux servers. Instead of trusting an agent's word, Ravine records disk writes and network traffic from outside the virtual machine so you and your team can verify what happened and run isolated extensions on top.
+Ravine is an open-source app and CLI for running AI agents inside reproducible computers you can rewind, fork and share across your Mac and your own Linux servers. Instead of trusting an agent's word, Ravine records disk writes and network traffic from outside the virtual machine so you and your team can verify what happened and run isolated extensions on top.
 
 This page defines the **intended product** and is owned by the project owner. Any change to what Ravine does for users goes through this page first. For what is actually built today, how to try it and the current roadmap, see [`docs/`](../docs/). For the engineering contract ledger that binds agents (settled decisions, checked properties and scenario tests), see [`plan/README.md`](README.md).
 
@@ -26,14 +26,14 @@ Isolated virtual machines, off-computer secrets and outside network rules form t
 The product sits on top of that base:
 
 - **Solo daily work:** Spin up a Linux (and later macOS) computer from a plain-text recipe, connect your usual terminal, editor or coding agent over SSH, let it work without approval prompts, fork the whole machine for parallel or risky tries (each with its own ports, local databases and display so runs never collide), rewind the entire computer when something breaks, and push a branch or open a PR under your boundary rules.
-- **Across your own machines:** Manage computers on your Mac and on your own Linux servers from the same Mac app and `ravine` CLI, using the same rules, secrets and outside record with no vendor cloud in between.
+- **Across your own machines:** Manage computers on your Mac and on your own Linux servers from the same app, on macOS, on Linux or in your browser, and the `ravine` CLI, using the same rules, secrets and outside record with no vendor cloud in between.
 - **Teams and reviews:** Share plain-text recipes so everyone starts from the same environment, share whole-computer checkpoints or forks, and export outside-recorded receipts showing what actually ran and changed on disk and over the network.
 - **Extensions on top of the record:** Ravine puts only the core primitives into the engine and leaves domain checks and guardrails to extensions that anyone can write and share (e.g. spend budgets, package-age checks, prompt-injection guards, claim-vs-reality audits or dry-running deploys in an offline fork). Because extensions can never widen access beyond what you confirmed at install or erase state, you can inspect and run someone else's extension without trusting it.
 
 ## Core building blocks
 
 ### Computers
-Peer virtual machines managed from one Mac app and CLI across your Mac and your own Linux servers. Every computer has full access inside and zero access to your host files, host ports or local network unless you open an explicit channel. A fork is a peer computer with the same status and controls as the computer it came from.
+Peer virtual machines managed from one app and CLI across your Mac and your own Linux servers. Every computer has full access inside and zero access to your host files, host ports or local network unless you open an explicit channel. A fork is a peer computer with the same status and controls as the computer it came from.
 
 ### Outside record and receipts
 Ravine logs disk writes and network calls (including model calls on the wire) from outside the virtual machine as untamperable, hash-chained facts. It also collects process and command context from inside to help explain what happened, kept strictly separate and marked unverified since anything inside can be altered or spoofed.

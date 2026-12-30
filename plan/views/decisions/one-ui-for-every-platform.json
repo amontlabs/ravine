@@ -1,0 +1,27 @@
+{
+  "asks": "How is the Ravine app built across macOS, Linux and the browser?",
+  "answer": "One zero-logic TypeScript interface (`ui/`) runs inside every host (a thin Zig and Objective-C `WKWebView` shell on macOS, a browser-first loopback desktop host with an optional G6b-gated WebKitGTK 6.0 window on Linux, and an optional self-hosted HTTPS gateway on the web), while all application state, indexing, formatting, classification and action coordination live in one pure sans-IO Zig core (`appcore_core`, compiled natively and to `wasm32` within a 128 MiB budget). Plaintext secrets, preview proxy keys and grant confirmation stay outside the UI process in native OS sheets (`confirm.sock`) or on the separate Seal origin (`ui/seal/`, `seal.sock`). Glossary for locked MVP scenario wording (`mac-app`, `reports-matched-to-facts`, `model-calls-in-the-record`): \"The Swift app\" and \"native Swift Mac app\" mean the app; \"TrafficLensView\" means the Traffic lens; \"RavineStore\", \"TrafficConversation\", \"TrafficFactParser\" and \"EpistemicClassifier\" mean the app core; and \"libravine_client\" means the engine client.",
+  "replaces": [
+    "mac-app-language"
+  ],
+  "sets": [
+    {
+      "in": "views/properties",
+      "id": "ui-holds-no-secret",
+      "says": "The application UI process never receives, stores or handles plaintext secret values or preview proxy keys.",
+      "kind": "safety",
+      "check": [
+        "hostile test"
+      ]
+    },
+    {
+      "in": "views/properties",
+      "id": "ui-alone-grants-nothing",
+      "says": "The application UI alone cannot execute a granting or destructive action (except one-click computer stop) without engine-verified confirmation from a native sheet or Seal.",
+      "kind": "safety",
+      "check": [
+        "hostile test"
+      ]
+    }
+  ]
+}

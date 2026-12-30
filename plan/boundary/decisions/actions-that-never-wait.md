@@ -19,4 +19,4 @@ there. When losing the work in progress matters more, the rule can say pause whe
 
 ## Notes
 
-What kind each of these actions is: `kinds-of-action` and `why-destructive` in `rules`.
+What kind each of these actions is: `kinds-of-action-v3` and `why-destructive` in `rules`. Stopping a computer (`computers.stop`), pausing (`computers.pause`), detaching a secret (`secrets.detach`) and strictly narrowing a network (`network.set_mode`) never wait for an ask or a confirmation sheet and are exempt from the one-click protective rate cap (R7). Deleting a secret's value (`secrets.delete`) is destructive and requires confirmation.

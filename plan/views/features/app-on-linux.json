@@ -1,0 +1,60 @@
+{
+  "name": "Ravine app on Linux desktop",
+  "what": "Runs the single Ravine interface on Linux desktop browser-first via a loopback-only gateway profile (`127.0.0.1:0`, zero LAN ports, zero-argv `0600` file redirect bootstrap, per-tab supervisor-registered `ui_session`) paired with native GTK4 confirmation and locked-RAM secret sheets (`ravine-sheet` over `confirm.sock`) and a fail-closed namespaced preview window (`ravine-preview-linux`), plus an optional native WebKitGTK 6.0 window shipped only if Gate G6b passes. Requires Linux Gate G6a; if G6a is `KILL` or `NOT RUN`, Linux grants, secrets and previews remain CLI-only (R2).",
+  "needs": [
+    "engine-program-and-clients",
+    "mac-app",
+    "mvp-api-v4",
+    "one-ui-for-every-platform",
+    "app-design-v5",
+    "kinds-of-action-v3",
+    "who-can-call-the-engine-v3",
+    "own-cost-targets",
+    "reaching-a-host-v2",
+    "quitting-the-app"
+  ],
+  "keeps": [
+    "every-call-authenticated"
+  ],
+  "scenarios": [
+    {
+      "id": "linux-desktop-loopback-grant-secret-and-preview",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "A Linux desktop with a graphical session runs `ravine app` against a live v11 engine.",
+      "when": "The user opens the loopback tab via the `0600` redirect file, approves a grant in `ravine-sheet`, enters a secret in locked memory, and opens a local preview.",
+      "then": [
+        {
+          "id": "zero-argv-and-loopback-only",
+          "check": "No bootstrap code appears in process argv and only an ephemeral `127.0.0.1:0` loopback socket listens."
+        },
+        {
+          "id": "native-sheet-and-namespaced-preview-complete",
+          "check": "`ravine-sheet` pairs over `confirm.sock`, enforces 700 ms standing and `mlock`, and `ravine-preview-linux` runs inside an empty network namespace."
+        }
+      ]
+    },
+    {
+      "id": "linux-desktop-fails-closed-without-gui-or-mlock",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "cli",
+        "engine"
+      ],
+      "given": "A Linux host runs headless (no display) or denies `mlock`/`madvise` or user namespaces.",
+      "when": "The browser tab requests a grant sheet, a secret entry or a desktop preview window.",
+      "contrast": "With display, `mlock` and user namespaces available, the native sheet and preview window open and complete normally.",
+      "then": [
+        {
+          "id": "no-in-browser-degradation",
+          "check": "The supervisor refuses with `RD_SHEET_NO_GUI`, `memory_not_locked` or exit 71, creates zero unprotected windows, and shows the exact `ravine` CLI command."
+        }
+      ]
+    }
+  ]
+}

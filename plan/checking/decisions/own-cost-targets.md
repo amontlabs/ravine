@@ -28,6 +28,16 @@ maintainer.
 - `speed-budgets` covers fork, start, checkpoint and an idle computer's memory. This covers the
   processes Ravine adds on top, as `ravine-is-light` asks.
 
+## Single interface PASS targets (R6)
+
+| Gate | PASS target |
+|---|---|
+| **G2 (macOS memory)** | Settled `phys_footprint` <= 200 MiB (<= Blood + 120 MiB); fling peak <= 700 MiB, settled within 15 s; tray <= 30 MiB; cycle-100 minus cycle-5 <= 5 MiB; 8 h slope after hour 1 <= 0.5 MiB/h |
+| **G3 (macOS smoothness)** | 120 Hz: >= 115 fps, p99 <= 10 ms; 60 Hz or missing preference: >= 58 fps, p99 <= 18 ms; both: late <= 0.2%, 0 stalls > 33 ms, 0 blank rows |
+| **G4 (start and idle)** | Warm launch <= 400 ms Mac / <= 600 ms Linux; 0 white frames; idle CPU <= 0.1% Mac / <= 0.5% Linux; <= 5 wakeups/s; 0 animation frames at rest |
+| **G6b (optional Linux WebKitGTK)** | <= 320 MiB PSS; p99 <= 20 ms; idle <= 0.5%; overlay error < 1 px |
+| **G7 (`appcore.wasm`)** | <= 1.5 MiB gzipped; 100,000-row index <= 150 ms; hard <= 128 MiB budget (`memory_budget_exceeded` on exhaustion, 0 traps) |
+
 ## From Guillotine
 
 Agent, 22 November 2026. Lessons from Guillotine and guillotine-mini (evmts) that apply to this

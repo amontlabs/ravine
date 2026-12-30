@@ -1,0 +1,64 @@
+{
+  "name": "One Zig core and zero-logic UI across hosts",
+  "what": "Replaces the separate Swift (`app/`) and Blood (`ui-blood/`) interfaces with one pure sans-IO Zig application core (`appcore_core`, native and `wasm32` within a 128 MiB budget), one zero-logic TypeScript interface (`ui/`, `MANIFEST-UI.sha256`), protocol v11 (`approvals`, streams, `basisOf`, six origin-scoped control sockets), and a thin macOS `WKWebView` shell whose native sheets handle grants and secrets out of band over `confirm.sock` while enforcing fail-closed four-layer egress confinement.",
+  "needs": [
+    "engine-program-and-clients",
+    "mac-app",
+    "mvp-api-v4",
+    "one-ui-for-every-platform",
+    "app-design-v5",
+    "kinds-of-action-v3",
+    "who-can-call-the-engine-v3",
+    "own-cost-targets"
+  ],
+  "keeps": [
+    "never-shown-as-a-fact",
+    "app-shows-only-real-states",
+    "every-action-has-a-kind",
+    "every-call-authenticated"
+  ],
+  "scenarios": [
+    {
+      "id": "single-interface-confirms-grant-and-enters-secret-out-of-band",
+      "kind": "use",
+      "surfaces": [
+        "app",
+        "engine"
+      ],
+      "given": "The macOS single-interface app is connected to a live protocol v11 engine with paired `ui.sock` and `confirm.sock` sessions.",
+      "when": "The user triggers a granting action from the UI and adds a secret through the native secret sheet.",
+      "then": [
+        {
+          "id": "native-sheet-approves-canonical-proposal",
+          "check": "The native grant sheet fetches engine-composed lines directly over `confirm.sock`, waits 700 ms unobstructed, and executes the proposal once."
+        },
+        {
+          "id": "secret-never-enters-ui-process",
+          "check": "The secret value goes directly from locked native memory to `confirm.sock` with zero secret bytes in the WebView, bridge, `appcore_core`, log, state or record."
+        }
+      ]
+    },
+    {
+      "id": "single-interface-blocks-unconfirmed-grant-and-egress",
+      "kind": "failure",
+      "surfaces": [
+        "app",
+        "engine",
+        "boundary"
+      ],
+      "given": "Hostile script inside the desktop WebView submits a granting mutation directly over `ui.sock` without proof and attempts outbound HTTP, WebSocket and WebRTC connections.",
+      "when": "The engine and four-layer macOS egress confinement evaluate the requests.",
+      "contrast": "A valid granting action confirmed through the paired native sheet executes once, and local `ravine-app://` UI resources load normally.",
+      "then": [
+        {
+          "id": "unconfirmed-grant-refused",
+          "check": "The engine refuses the unconfirmed mutation with `proof_required` and leaves computer policy and state unchanged."
+        },
+        {
+          "id": "zero-egress-packets",
+          "check": "Zero packets leave the WebView to loopback, LAN or external hosts while the deliberate control packet confirms capture liveness."
+        }
+      ]
+    }
+  ]
+}

@@ -1,11 +1,11 @@
 {
   "asks": "Does stopping a computer or taking back its access wait for an ask?",
-  "answer": "Stopping a computer, taking back a secret or closing a network never waits for an ask.",
+  "answer": "Stopping a computer, detaching a secret or closing a network never waits for an ask or a confirmation (and is exempt from the one-click protective rate cap on `.desktop_ui` and `.web`). Deleting a secret's value is destructive and requires confirmation.",
   "sets": [
     {
       "in": "boundary/properties",
       "id": "stop-and-revoke-never-wait",
-      "says": "Stopping a computer, taking back a secret or closing a network never waits for an ask.",
+      "says": "Stopping a computer, detaching a secret or closing a network never waits for an ask or a confirmation.",
       "kind": "safety",
       "check": [
         "simulator"

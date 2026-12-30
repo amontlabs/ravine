@@ -1,0 +1,28 @@
+{
+  "asks": "Who can call the engine?",
+  "answer": "Seven caller origins (`host_cli`, `computer`, `desktop_ui`, `confirm`, `web`, `seal`, `preview`) talk to the engine over six control Unix sockets (`run/engine.sock`, `run/ui.sock`, `run/confirm.sock`, `run/web.sock`, `run/seal.sock`, `run/preview.sock`), while helper records remain on `run/record.sock`. Origin comes strictly from the listening socket and never from the frame body. Every control socket runs `peer_auth` (`LOCAL_PEERTOKEN` on macOS, `SO_PEERCRED` plus start time and executable on Linux, with per-frame nonce echo and token re-check) and accepts only its origin's calls, with engine-enforced `WebAuth` on `web.sock` and pairing or WebAuthn proofs on `confirm.sock` and `seal.sock`. The application UI and gateway never open `engine.sock`; `engine.sock` keeps v8–v11 compatibility for `host_cli`, while the five new sockets accept protocol v11 only.",
+  "needs": [
+    "engine-client",
+    "engine-own-program",
+    "what-an-agent-inside-may-do"
+  ],
+  "replaces": [
+    "who-can-call-the-engine-v2"
+  ],
+  "sets": [
+    {
+      "in": "engine/properties",
+      "id": "every-call-authenticated",
+      "says": "Every call to the engine is authenticated and carries where it comes from.",
+      "kind": "safety",
+      "check": [
+        "hostile test"
+      ],
+      "at": [
+        "engine/src/io/peer_auth.zig",
+        "engine/test/auth_hostile.zig::a peer of another user is closed before one byte of it is read",
+        "engine/test/auth_hostile.zig::a frame that claims another origin is refused, and a socket of computers refuses every call"
+      ]
+    }
+  ]
+}

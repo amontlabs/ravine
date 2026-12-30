@@ -4,7 +4,7 @@
   "needs": [
     "disk-place",
     "kinds-look-different",
-    "mac-app-language",
+    "one-ui-for-every-platform",
     "file-changes-in-the-record",
     "what-each-run-wrote",
     "which-run-did-it",
