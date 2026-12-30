@@ -151,6 +151,7 @@ priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection:
 priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], host_filter: Option<u32>, is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Lanes needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let lives: Vec<Life> = []
     for host in fleet.hosts {
+        if !host.is_followed { continue }
         if host_filter is .Some(only) && host.index != only { continue }
         let engine = ravine.presenter.engine_of(engines, host.index)
         let whole: Option<ravine.presenter.HistoryRows> = if is_filtered {
@@ -173,6 +174,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
     let columns: Vec<ravine.presenter.GrainColumn> = Vec.filled(LANE_COLUMNS, ravine.presenter.GrainColumn {})
     let at: u64 = 0
     for host in fleet.hosts {
+        if !host.is_followed { continue }
         if host_filter is .Some(only) && host.index != only { continue }
         let engine = ravine.presenter.engine_of(engines, host.index)
         let _ = ravine.overview.visit_host_computers(host, engine) { idx =>
@@ -216,6 +218,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
         }
     }
     for host in fleet.hosts {
+        if !host.is_followed { continue }
         if host_filter is .Some(only) && host.index != only { continue }
         let .Some(engine) = ravine.presenter.engine_of(engines, host.index) else { continue }
         for action in engine.actions.under_way {
@@ -951,7 +954,7 @@ priv fn build_secrets_cache(mut app: App) {
         })
     }
     let model = ravine.secrets_dock.build_model(
-        app.secrets, attachments, computers, app.extensions.extensions, host_name, active_name,
+        app.secrets, attachments, computers, app.secrets_extensions.extensions, host_name, active_name,
     )
     model.set_hosts(move host_opts)
     app.secrets_model = move model

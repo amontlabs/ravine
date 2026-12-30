@@ -43,6 +43,10 @@ pub enum Popover {
     Menu(u64)
 }
 
+/// Menu popover ids whose availability depends on having 2+ followed servers.
+pub const MENU_OVERVIEW_SERVERS: u64 = 201
+pub const MENU_SECRETS_HOST: u64 = 202
+
 /// How wide the window is. Below `Wide`, an open dock leaves no room for the inspector.
 @derive(Copy, Eq, Ord, Show)
 pub enum Breakpoint { ExtraNarrow, Narrow, Medium, Wide }
@@ -650,10 +654,12 @@ priv fn unwind(mut s: State) -> Vec<Effect> {
     } else if s.dock_form is .Some(_) {
         s.dock_form = .None
     } else if s.dock is .Some(.Secrets { over_boundary }) {
+        s.secrets_host = .None
         s.dock = if over_boundary { .Some(.Boundary) } else { .None }
     } else if s.shows_inspector() {
         s.rows[lens].inspector = false
     } else if s.dock is .Some(_) {
+        s.secrets_host = .None
         s.dock = .None
     } else if s.place != .Overview && s.span != .Live {
         // The record as it grows starts at its top: where the receipt was scrolled is no place in it.
@@ -711,6 +717,7 @@ priv fn toggle_inspector(mut s: State) {
         s.dock = .None
         s.dock_form = .None
         s.secrets_host = .None
+        s.popover = .None
         s.rows[lens].inspector = true
     } else {
         s.rows[lens].inspector = !s.rows[lens].inspector
@@ -719,6 +726,7 @@ priv fn toggle_inspector(mut s: State) {
 
 priv fn toggle_secrets(mut s: State) {
     s.dock_form = .None
+    s.popover = .None
     s.dock = match s.dock {
         .Some(.Secrets { over_boundary }) => {
             s.secrets_host = .None
@@ -864,6 +872,12 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
         if s.dock is .Some(.Secrets { .. }) {
             s.dock_form = .None
             s.confirm = .None
+            s.popover = .None
+        }
+    }
+    if followed.len() < 2 {
+        s.overview_host_filter = .None
+        if s.popover == .Some(.Menu(MENU_OVERVIEW_SERVERS)) || s.popover == .Some(.Menu(MENU_SECRETS_HOST)) {
             s.popover = .None
         }
     }
@@ -1188,6 +1202,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         .ToggleBoundary => if in_computer {
             s.dock_form = .None
             s.secrets_host = .None
+            s.popover = .None
             s.dock = if s.dock == .Some(.Boundary) { .None } else { .Some(.Boundary) }
         }
         .ToggleSecrets => toggle_secrets(mut s)
@@ -1234,6 +1249,9 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         .Key(code) => if takes_keys(s) && lens_of_key(code) is .Some(lens) { s.lens = lens }
         .Typed(ch) => if takes_keys(s) {
             if is_letter(ch, ravine.copy.SHORTCUTS_BOUNDARY) {
+                s.dock_form = .None
+                s.secrets_host = .None
+                s.popover = .None
                 s.dock = if s.dock == .Some(.Boundary) { .None } else { .Some(.Boundary) }
             } else if is_letter(ch, ravine.copy.SHORTCUTS_TOGGLE_RECEIPT) {
                 return [.Shortcut(.Receipt)]
@@ -1318,8 +1336,10 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
 /// The host of what is shown.
 pub fn State.host(s: State) -> u32 { match s.place { .Workspace { host, .. } => host, .Overview => s.overview_host } }
 
-/// The host targeted by the Secrets dock: explicit server picker choice when set, otherwise `s.host()`.
-pub fn State.secrets_target(s: State) -> u32 { s.secrets_host ?? s.host() }
+/// The host targeted by the Secrets dock: explicit server picker choice while Secrets is open, otherwise `s.host()`.
+pub fn State.secrets_target(s: State) -> u32 {
+    if s.dock is .Some(.Secrets { .. }) { s.secrets_host ?? s.host() } else { s.host() }
+}
 
 /// Resolved `(host, optional computer)` targeted by the Extensions overlay:
 /// explicit `s.extension_computer` if still present, else active workspace computer if still present,
@@ -1341,11 +1361,10 @@ pub fn State.extension_target(s: State) -> (u32, Option<u64>) {
 /// line looked at, and what the docks read beside. Overview has the record of every computer that runs
 /// read on, and so does the deck.
 pub fn State.view(s: State) -> ravine.presenter.View {
-    let place_host = s.host()
     if s.overlay == .Some(.Extensions) {
         let (ext_host, ext_comp) = s.extension_target()
         let ext_docks: Vec<ravine.presenter.Ask> = []
-        if s.dock is .Some(_) && ext_host == place_host { ext_docks.push(.Secrets) }
+        if s.dock is .Some(_) && ext_host == s.secrets_target() { ext_docks.push(.Secrets) }
         ext_docks.push(.Extensions)
         if s.selected_extension is .Some(id) && !id.is_empty() && id.len() <= 64 {
             ext_docks.push(.Extension(ravine.presenter.ExtensionAsk { id: id.clone(), computer: ext_comp }))

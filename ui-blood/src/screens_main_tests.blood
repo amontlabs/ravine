@@ -3575,3 +3575,70 @@ test "Overview server filter pills, Servers button, inline empty/offline remote 
     assert mw.rect_of(ui.key("window").child("servers_menu")) is .Some(_)
     assert findings(mw, many.look) == ""
 }
+
+test "Overview empty 2-server header & live-host welcome, scoped History metadata, unfollowed host exclusion, and long server-name layout bounds" {
+    // 1. 2+ followed servers with 0 computers total: All view keeps server filter pills + Servers button (without Timeline),
+    //    and prefers live This Mac over disconnected overview_host == 1 so All view is never trapped.
+    let empty_multi = App.new(.Dark)
+    empty_multi.lanes = []
+    for h in mut empty_multi.fleet.hosts { h.computers = [] }
+    empty_multi.fleet.hosts[1].phase = .Disconnected
+    empty_multi.state.overview_host = 1
+    let ew = open(empty_multi)
+    let hdr = stage().child("overview").child("header")
+    assert ew.rect_of(hdr.child("servers_filter")) is .Some(_) && ew.rect_of(hdr.child("servers")) is .Some(_)
+    assert !says(ew, "Timeline") && says(ew, "No computers yet") && says(ew, "New computer")
+    assert findings(ew, empty_multi.look) == ""
+
+    // 2. Scoped History metadata: when host 0 has is_partial & has_more while host 1 has neither,
+    //    scoping Overview to host 1 hides "May be incomplete" and "Load older".
+    let hist = App.new(.Dark)
+    hist.hosts[0].history.is_partial = true
+    hist.hosts[0].history.has_more = true
+    hist.hosts[1].history.is_partial = false
+    hist.hosts[1].history.has_more = false
+    hist.state.overview_host_filter = .Some(1)
+    hist.entries = ravine.overview.latest_first(hist.hosts, .Some(1))
+    let hw = open(hist)
+    assert !says(hw, "May be incomplete") && !says(hw, ravine.copy.HEALTH_LOAD_OLDER)
+    assert !hist.overview.has_more_history(hist.hosts, .Some(1))
+    assert hist.overview.has_more_history(hist.hosts, .None)
+
+    // 3. Unfollowed host is excluded from Overview lanes, History Filters menu, and dropped names.
+    let unf = App.new(.Dark)
+    unf.fleet.hosts[1].is_followed = false
+    let unf_lanes: Vec<ravine.parts.Lane> = []
+    for l in move unf.lanes { if l.host == 0 { unf_lanes.push(move l) } }
+    unf.lanes = move unf_lanes
+    unf.state.popover = .Some(.Menu(ravine.overview.MENU_FILTERS))
+    let uw = open(unf)
+    assert !says(uw, "docs-site") && !says(uw, "build-box")
+    assert findings(uw, unf.look) == ""
+
+    // 4. Long 50-character server names truncate cleanly inside inline pills, empty host rows, counts, and 5-server overflow picker + popover.
+    let long_name = "gpu-cluster-production-eu-west-1-node-042.internal"
+    for w_px in [1280.0f32, 800.0f32] {
+        let lp = App.new(.Dark)
+        lp.size = ui.Size { w: w_px, h: 720.0 }
+        lp.fleet.hosts[1].name = .Some(long_name.clone())
+        lp.fleet.hosts[1].computers = []
+        lp.fleet.hosts[1].phase = .Disconnected
+        let lp_lanes: Vec<ravine.parts.Lane> = []
+        for l in move lp.lanes { if l.host == 0 { lp_lanes.push(move l) } }
+        lp.lanes = move lp_lanes
+        let lw = open(lp)
+        assert findings(lw, lp.look) == ""
+        // Scoped to the long server name + 5 servers triggering picker + popover must also pass strict layout/contrast lint.
+        for hid in 2u32..5u32 {
+            lp.fleet.hosts.push(ravine.presenter.FleetHost {
+                index: hid, name: .Some("$long_name-$hid"), is_followed: true, phase: .Live, reason: .None, code: 0, computers: []
+            })
+        }
+        lp.state.overview_host_filter = .Some(1)
+        lp.state.popover = .Some(.Menu(ravine.overview.MENU_SERVERS))
+        show(mut lw, lp)
+        let pop_rect = lw.rect_of(ui.key("window").child("servers_menu"))
+        assert pop_rect is .Some(pr) && pr.x >= 0.0 && pr.right() <= w_px
+        assert findings(lw, lp.look) == ""
+    }
+}

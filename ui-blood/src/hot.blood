@@ -571,6 +571,7 @@ priv struct DecodedState {
     filter: ravine.presenter.Filter
     dock: Option<ravine.state.Dock>
     dock_form: Option<ravine.state.DockForm>
+    secrets_host: Option<u32>
     overlay: Option<ravine.state.Overlay>
     selected_extension: Option<str>
     extension_computer: Option<(u32, u64)>
@@ -593,7 +594,6 @@ priv struct DecodedState {
     open_previews: Vec<OpenPreviewMeta>
     overview_host: u32
     overview_host_filter: Option<u32>
-    secrets_host: Option<u32>
 }
 
 /// Deferred cold-start workspace restore held until its target host delivers its first live history.
@@ -606,6 +606,7 @@ priv struct PendingRestore {
     filter: ravine.presenter.Filter
     dock: Option<ravine.state.Dock>
     dock_form: Option<ravine.state.DockForm>
+    secrets_host: Option<u32>
     overlay: Option<ravine.state.Overlay>
     selected_extension: Option<str>
     extension_computer: Option<(u32, u64)>
@@ -943,6 +944,10 @@ priv fn is_local_host(app: ravine.app.App, host: u32) -> bool {
     app.fleet.hosts.any { h => h.index == host && h.name is .None }
 }
 
+priv fn has_followed_host(app: ravine.app.App, host: u32) -> bool {
+    app.fleet.hosts.any { h => h.index == host && h.is_followed }
+}
+
 priv fn reset_to_overview(mut app: ravine.app.App) {
     app.s.place = .Overview
     app.s.lens = .Record
@@ -950,6 +955,7 @@ priv fn reset_to_overview(mut app: ravine.app.App) {
     app.s.rows = fresh_rows()
     app.s.dock = .None
     app.s.dock_form = .None
+    app.s.secrets_host = .None
     app.s.popover = .None
     app.s.selected_extension = .None
     app.s.extension_computer = .None
@@ -957,8 +963,33 @@ priv fn reset_to_overview(mut app: ravine.app.App) {
 }
 
 /// Reconciles restored cold-start state against any hosts whose live history is already known,
-/// ensuring deleted computers never leave a blank workspace stage or stale `.Import` overlay.
+/// ensuring deleted computers or unfollowed servers never leave a blank stage, stale filter, or orphaned popover.
 priv fn reconcile_restored_against_fleet(mut app: ravine.app.App) {
+    if !app.fleet.hosts.is_empty() {
+        let followed_count: u64 = 0
+        let first_followed: Option<u32> = .None
+        for h in app.fleet.hosts {
+            if h.is_followed {
+                followed_count += 1
+                if first_followed is .None { first_followed = .Some(h.index) }
+            }
+        }
+        if app.s.overview_host_filter is .Some(f) && (followed_count < 2 || !has_followed_host(app, f)) {
+            app.s.overview_host_filter = .None
+        }
+        if app.s.secrets_host is .Some(sh) && (!(app.s.dock is .Some(.Secrets { .. })) || !has_followed_host(app, sh)) {
+            app.s.secrets_host = .None
+            app.s.dock_form = .None
+            app.s.confirm = .None
+            app.s.popover = .None
+        }
+        if !has_followed_host(app, app.s.overview_host) {
+            app.s.overview_host = first_followed ?? 0u32
+        }
+        if followed_count < 2 && (app.s.popover == .Some(.Menu(ravine.state.MENU_OVERVIEW_SERVERS)) || app.s.popover == .Some(.Menu(ravine.state.MENU_SECRETS_HOST))) {
+            app.s.popover = .None
+        }
+    }
     for place in app.s.kept.keys() {
         if place is .Workspace { host, computer } && host_has_live_history(app, host) && !has_computer(app, host, computer) {
             let _ = app.s.kept.remove(place)
@@ -1384,6 +1415,7 @@ pub fn start_session(
                     filter: w.app.s.filter.clone()
                     dock: w.app.s.dock
                     dock_form: w.app.s.dock_form
+                    secrets_host: w.app.s.secrets_host
                     overlay: w.app.s.overlay
                     selected_extension: w.app.s.selected_extension.clone()
                     extension_computer: w.app.s.extension_computer
@@ -1394,6 +1426,7 @@ pub fn start_session(
             } else {
                 reconcile_restored_against_fleet(mut w.app)
             }
+            ravine.app.sync_after_restore(mut w.app)
             let cmds = ui.Cmds.new<ravine.app.Msg>()
             ravine.app.update(mut w.app, .Woken, mut cmds)
         }
@@ -1537,6 +1570,9 @@ pub fn after_turn(
                     sess.w.app.s.filter = move rest.filter
                     sess.w.app.s.dock = rest.dock
                     sess.w.app.s.dock_form = rest.dock_form
+                    sess.w.app.s.secrets_host = if rest.dock is .Some(.Secrets { .. }) && rest.secrets_host is .Some(sh) && has_followed_host(sess.w.app, sh) {
+                        .Some(sh)
+                    } else { .None }
                     sess.w.app.s.selected_extension = move rest.selected_extension
                     if rest.extension_computer is .Some((eh, ec)) && (!host_has_live_history(sess.w.app, eh) || has_computer(sess.w.app, eh, ec)) {
                         sess.w.app.s.extension_computer = .Some((eh, ec))
@@ -1549,6 +1585,7 @@ pub fn after_turn(
                         }
                         if ok_overlay { sess.w.app.s.overlay = rest.overlay }
                     }
+                    ravine.app.sync_after_restore(mut sess.w.app)
                     let cmds = ui.Cmds.new<ravine.app.Msg>()
                     ravine.app.update(mut sess.w.app, .Woken, mut cmds)
                     r.invalidate_all()

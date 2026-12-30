@@ -3327,3 +3327,79 @@ test "Wave B2: srv1 distinguishes server-older vs app-older, and srv2/srv15 enab
         assert times_asked("server_update") == 0
     }
 }
+
+test "Overview filter prunes cross-host History filters, Escape/b never poison Boundary secrets, Secrets presets isolate from workspace extensions, and NewComputerOnHost keeps All filter" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+
+        // 1. Filtering History to a host-1 computer sets host 0's History query count to 0 (emptying entries);
+        //    switching Overview server filter to host 0 MUST prune the host-1 pill and refresh TOPIC_HISTORY
+        //    so host 0's History rows immediately reload instead of staying empty.
+        send(mut r, mut w, .Overview(.FilterComputer(ravine.overview.HistoryComputer { host: 1, id: 3 })))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.overview.history_computers.len() == 1 && w.app.entries.is_empty()
+        send(mut r, mut w, .State(.FilterOverviewHost(.Some(0))))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.overview.history_computers.is_empty()
+        assert !w.app.entries.is_empty() && w.app.entries.all({ e => w.app.engines[e.host].host == 0 })
+
+        // 2. Clicking New computer on an empty remote row opens NewComputer on host 1 WITHOUT mutating overview_host_filter.
+        send(mut r, mut w, .State(.FilterOverviewHost(.None)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overview_host_filter is .None
+        send(mut r, mut w, .Overview(.NewComputerOnHost(1)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overlay == .Some(.NewComputer) && w.app.new_comp.server == 1 && w.app.s.overview_host_filter is .None
+        send(mut r, mut w, .Escape)
+
+        // 3. Seed distinct extensions on host 0 vs host 1, enter host 0 workspace with Boundary dock,
+        //    open Secrets over Boundary, switch Secrets to host 1, then press Escape ->
+        //    Boundary dock MUST reload host 0's secrets and NEVER lose host 0's workspace extensions.
+        let h0_ext = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionList> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionList {
+                extensions: [ravine.presenter.ExtensionSummary { id: "com.local.ext", origin: .Shipped, name: .Some("LocalExt") }]
+            })
+        }))
+        let h1_ext = v10(std.json.encode(ravine.presenter.Kept<ravine.presenter.ExtensionList> {
+            is_shown: true, code: 0
+            value: .Some(ravine.presenter.ExtensionList {
+                extensions: [ravine.presenter.ExtensionSummary { id: "com.remote.ext", origin: .Shipped, name: .Some("RemoteExt") }]
+            })
+        }))
+        ravine.presenter.PresenterApi.FakeControl.set_extensions_result(.Some(h0_ext))
+        ravine.presenter.PresenterApi.FakeControl.set_host1_extensions_result(.Some(h1_ext))
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.ToggleBoundary))
+        send(mut r, mut w, .Woken)
+        assert w.app.secrets_host() == 0 && w.app.secrets.len() == 2
+        assert w.app.extensions_host == .Some(0) && w.app.extensions.extensions.len() == 1 && w.app.extensions.extensions[0].id == "com.local.ext"
+
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .SecretsDock(.SelectHost(1)))
+        send(mut r, mut w, .Woken)
+        assert w.app.secrets_host() == 1 && w.app.secrets.is_empty()
+        assert w.app.secrets_extensions_host == .Some(1) && w.app.secrets_extensions.extensions[0].id == "com.remote.ext"
+        // Workspace extensions for host 0 MUST stay untouched while Secrets views host 1!
+        assert w.app.extensions_host == .Some(0) && w.app.extensions.extensions[0].id == "com.local.ext"
+
+        // Press Escape from Secrets-over-Boundary -> returns to Boundary on host 0 with host 0's secrets!
+        send(mut r, mut w, .Escape)
+        send(mut r, mut w, .Woken)
+        assert w.app.s.dock == .Some(.Boundary) && w.app.s.secrets_host is .None && w.app.secrets_host() == 0
+        assert w.app.secrets.len() == 2
+
+        // Also test pressing 'b' from standalone Secrets targeting host 1 -> Boundary gets host 0's secrets!
+        send(mut r, mut w, .State(.ToggleBoundary))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .SecretsDock(.SelectHost(1)))
+        send(mut r, mut w, .Woken)
+        assert w.app.secrets_host() == 1 && w.app.secrets.is_empty()
+        send(mut r, mut w, .State(.Typed('b')))
+        send(mut r, mut w, .Woken)
+        assert w.app.s.dock == .Some(.Boundary) && w.app.s.secrets_host is .None && w.app.secrets_host() == 0
+        assert w.app.secrets.len() == 2
+    }
+}

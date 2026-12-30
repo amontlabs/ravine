@@ -3381,7 +3381,7 @@ pub fn menu_row<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: RowState,
         hover_bg: .Some(if state == .Disabled { ui.Color.clear() } else { look.palette.e4 })
         pressed_bg: .Some(if state == .Disabled { ui.Color.clear() } else { sunk(look.palette.e4, look) })
         color: .Some(ink), radius: MENU_ROW_RADIUS, pad: ui.Insets.xy(8.0, 0.0)
-        font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+        font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face), text_cut: .End
     })
     if state != .Disabled { look.menu.record(v.scope_id().child(key), state == .Picked) }
     v.button_box(key, label, .Fill, .Fixed(CONTROL_HEIGHT), style, move msg)

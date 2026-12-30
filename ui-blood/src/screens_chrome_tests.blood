@@ -3801,6 +3801,24 @@ test "a Mac that is not reached is said once: by the first page of Overview, or 
     page.fleet.hosts[0].history = .None
     b.show(page)
     assert !is_drawn(b, offline) && ravine.chrome.strips_height(page.s, page.chrome()) == rect(b, strips()).h
+
+    // Scoping Overview to a disconnected remote server with 0 computers (even with history set) suppresses duplicate HealthStrip.
+    let remote = fake()
+    remote.fleet.hosts[1].phase = .Disconnected
+    remote.fleet.hosts[1].computers.clear()
+    remote.fleet.hosts[1].history = .Some("h1")
+    take(mut remote, [ravine.state.Msg.FilterOverviewHost(.Some(1))])
+    let rb = open(remote)
+    assert !is_drawn(rb, strips().child("offline").index(1))
+
+    // TopBar Recorder behind sums lag across all behind live followed hosts in All view.
+    let behind = fake()
+    behind.fleet.hosts[0].recorder_state = .Some(.Behind)
+    behind.fleet.hosts[0].recorder_lag = .Some(500)
+    behind.fleet.hosts[1].recorder_state = .Some(.Behind)
+    behind.fleet.hosts[1].recorder_lag = .Some(700)
+    let bb = open(behind)
+    assert spoken(bb, bar("recorder").child("shown").child("lag")) == " 1,200 events"
 }
 
 // The windows themselves, and what their keys do

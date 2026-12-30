@@ -1601,3 +1601,58 @@ test "a window that was closed before a reload is not said to have nothing wrong
         }
     }
 }
+
+test "cold-start restore syncs filtered Overview lanes/entries immediately and reconciles unfollowed hosts" {
+    // 1. Restoring overview_host_filter == .Some(1) on cold start syncs lanes and entries to host 1 immediately.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let src = ravine.app.App.new()
+            src.s.place = .Overview
+            src.s.overview_host = 1
+            src.s.overview_host_filter = .Some(1)
+            let buf = ravine.hot.encode_handoff(src)
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert !sess.is_reload
+            assert sess.w.app.s.overview_host_filter == .Some(1)
+            assert !sess.w.app.lanes.lanes.is_empty() && sess.w.app.lanes.lanes.all({ l => l.host == 1 })
+            assert sess.w.app.entries.all({ e => sess.w.app.engines[e.host].host == 1 })
+        }
+    }
+
+    // 2. Restoring deleted/unfollowed host ids in overview_host_filter, secrets_host, and overview_host reconciles cleanly.
+    provide {
+        ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake
+        ravine.presenter.HotHostApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs
+    } {
+        provide { HotFakePresenter } {
+            let src = ravine.app.App.new()
+            src.s.place = .Overview
+            src.s.dock = .Some(.Secrets { over_boundary: false })
+            src.s.dock_form = .Some(.AddSecret)
+            src.s.overview_host = 99
+            src.s.overview_host_filter = .Some(99)
+            src.s.secrets_host = .Some(99)
+            src.s.popover = .Some(.Menu(ravine.state.MENU_SECRETS_HOST))
+            let buf = ravine.hot.encode_handoff(src)
+            ravine.presenter.HotHostApi.FakeControl.seed_handoff(buf.bytes.view_of())
+
+            let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            let sess = ravine.hot.start_session(mut r)?
+            assert sess.w.app.s.overview_host_filter is .None
+            assert sess.w.app.s.secrets_host is .None
+            assert sess.w.app.s.overview_host == 0
+            assert sess.w.app.s.dock_form is .None && sess.w.app.s.popover is .None
+            assert sess.w.app.lanes.lanes.any({ l => l.host == 0 }) && sess.w.app.lanes.lanes.any({ l => l.host == 1 })
+        }
+    }
+}

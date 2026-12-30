@@ -117,6 +117,10 @@ pub struct App {
     pub secrets_scope: Option<(u32, Option<str>)> = .None
     pub extensions: ravine.presenter.ExtensionList = ravine.presenter.ExtensionList { extensions: [] }
     pub extensions_host: Option<u32> = .None
+    /// Extension presets scoped independently to `app.secrets_host()` so switching Secrets server
+    /// never overwrites the workspace's `app.extensions` (Traffic lens / Boundary dock).
+    pub secrets_extensions: ravine.presenter.ExtensionList = ravine.presenter.ExtensionList { extensions: [] }
+    pub secrets_extensions_host: Option<u32> = .None
     /// What Jump to / New Computer / Import panels list.
     pub jump: Vec<ravine.panels.JumpItem> = []
     pub recipe_busy: bool = false
@@ -809,6 +813,15 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             focus_jump(mut app)
         }
         .Overview(event) => {
+            if event is .NewComputerOnHost(target_host) {
+                if app.s.overlay != .Some(.NewComputer) {
+                    tell(mut app, .Toggle(.NewComputer))
+                }
+                if app.s.overlay == .Some(.NewComputer) && !app.new_comp.is_busy() {
+                    app.new_comp.server = target_host
+                }
+                return
+            }
             if event is .Search(_) { app.trace.record(.Msg(.TextEdit)) }
             let is_filter = event is .Search(_) | .Filter(_) | .FilterComputer(_) | .ClearFilters | .LoadMoreHistory
             let height_changed = event is .HistoryHeightChanged(_)
@@ -1510,17 +1523,27 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     // transitions record once on the inner frame instead of duplicating entries on the outer frame.
     for effect in move effects { carry_out(mut app, move effect) }
     if app.s.overview_host_filter != prev_overview_filter {
-        app.entries = ravine.overview.latest_first_for(app.engines, app.s.overview_host_filter)
-        app.overview.history_top = 0.0
-        app.overview.lit = .None
-        app.overview.sweep = .None
-        app.overview.let_go()
+        let history_filter_pruned = false
         if app.s.overview_host_filter is .Some(only) {
+            let before = app.overview.history_computers.len()
+            app.overview.history_computers = [hc for hc in app.overview.history_computers if hc.host == only]
+            history_filter_pruned = app.overview.history_computers.len() != before
             if app.overview.picked is .Some(p) && p.host != only { app.overview.picked = .None }
             if app.overview.restoring is .Some(r) && r.row.host != only { app.overview.restoring = .None }
             if app.overview.naming is .Some(n) && n.host != only { app.overview.naming = .None }
         }
-        if app.s.place == .Overview { look_at_lanes(mut app) }
+        app.overview.history_top = 0.0
+        app.overview.lit = .None
+        app.overview.sweep = .None
+        app.overview.let_go()
+        if history_filter_pruned {
+            app.overview.history_limit = ravine.overview.HISTORY_INITIAL
+            app.overview.history_paging_from = .None
+            refresh(mut app, ravine.presenter.TOPIC_HISTORY)
+        } else {
+            app.entries = ravine.overview.latest_first(app.engines, app.s.overview_host_filter)
+            if app.s.place == .Overview { look_at_lanes(mut app) }
+        }
     }
     if app.secrets_host() != prev_secrets_host {
         app.secrets_draft.clear_add()
@@ -1734,7 +1757,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
         app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, mut app.trace, app.tz)
     }
     if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 {
-        app.entries = ravine.overview.latest_first_for(app.engines, app.s.overview_host_filter)
+        app.entries = ravine.overview.latest_first(app.engines, app.s.overview_host_filter)
     }
     if dirty & ravine.presenter.TOPIC_ACTIONS != 0 {
         tell_ends(mut app)
@@ -1773,6 +1796,16 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
 
 priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     app.lanes = read_lanes(app.fleet, app.engines, app.s.overview_host_filter, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch, mut app.trace)
+}
+
+/// Rebuilds derived Overview lanes, History entries, and side-dock caches after a cold-start or
+/// deferred restore mutates `app.s` outside `tell()`.
+pub fn sync_after_restore(mut app: App) needs { Outside } {
+    app.entries = ravine.overview.latest_first(app.engines, app.s.overview_host_filter)
+    if app.s.place == .Overview {
+        look_at_lanes(mut app)
+    }
+    read_sides(mut app)
 }
 
 /// Says of each action that ended since the last time what the person has to know, once: why it was refused or failed, that
@@ -2118,13 +2151,28 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
             app.secrets = held.rows
             app.secrets_scope = move secrets_scope
         }
-        let dock_exts = ravine.boundary_reads.read_extension_list(sec_host, mut app.scratch, mut app.trace)
-        if dock_exts.value is .Some(list) {
-            app.extensions = list.clone()
-            app.extensions_host = .Some(sec_host)
-        } else if app.extensions_host != .Some(sec_host) {
-            app.extensions = ravine.presenter.ExtensionList { extensions: [] }
-            app.extensions_host = .None
+        if app.s.dock is .Some(.Secrets { .. }) {
+            let sec_exts = ravine.boundary_reads.read_extension_list(sec_host, mut app.scratch, mut app.trace)
+            if sec_exts.value is .Some(list) {
+                app.secrets_extensions = list.clone()
+                app.secrets_extensions_host = .Some(sec_host)
+                if sec_host == host {
+                    app.extensions = list.clone()
+                    app.extensions_host = .Some(host)
+                }
+            } else if app.secrets_extensions_host != .Some(sec_host) {
+                app.secrets_extensions = ravine.presenter.ExtensionList { extensions: [] }
+                app.secrets_extensions_host = .None
+            }
+        } else {
+            let dock_exts = ravine.boundary_reads.read_extension_list(host, mut app.scratch, mut app.trace)
+            if dock_exts.value is .Some(list) {
+                app.extensions = list.clone()
+                app.extensions_host = .Some(host)
+            } else if app.extensions_host != .Some(host) {
+                app.extensions = ravine.presenter.ExtensionList { extensions: [] }
+                app.extensions_host = .None
+            }
         }
     }
     if app.s.overlay == .Some(.Extensions) {
@@ -2135,9 +2183,15 @@ priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.p
             app.ext_loaded_host = .Some(ext_host)
         }
         app.ext_list_kept = ravine.boundary_reads.read_extension_list(ext_host, mut app.scratch, mut app.trace)
-        if ext_host == host && app.ext_list_kept.value is .Some(list) {
-            app.extensions = list.clone()
-            app.extensions_host = .Some(host)
+        if app.ext_list_kept.value is .Some(list) {
+            if ext_host == host {
+                app.extensions = list.clone()
+                app.extensions_host = .Some(host)
+            }
+            if app.s.dock is .Some(.Secrets { .. }) && ext_host == sec_host {
+                app.secrets_extensions = list.clone()
+                app.secrets_extensions_host = .Some(sec_host)
+            }
         }
         let sel_id: Option<str> = if app.s.selected_extension is .Some(id) {
             .Some(id.clone())
@@ -2210,7 +2264,7 @@ priv fn view_of(app: App) -> ravine.presenter.View {
     let view = app.s.view()
     if app.s.overlay == .Some(.JumpTo) {
         view.poll_fleet = true
-        let host = app.host()
+        let host = view.host
         for h in app.fleet.hosts {
             if h.index != host { continue }
             for c in h.computers {

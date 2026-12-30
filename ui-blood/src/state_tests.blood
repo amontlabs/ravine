@@ -2959,3 +2959,85 @@ test "Wave B2: dism11 QuitConfirm preserves overlay, chro2 menus full_name, chro
     let h2 = ravine.app.preview_handle(2, 9)
     assert h0 == 9 && h1 != h0 && h2 != h0 && h2 != h1
 }
+
+test "Secrets host target resets on Escape, boundary shortcut, and dock close; popovers clear when docks close or fleet shrinks" {
+    let s = ravine.state.State.new()
+    let two_hosts: Vec<ravine.state.HostSeen> = [
+        ravine.state.HostSeen {
+            host: 0, history: .Some("a1"), is_local: true, is_live: true
+            computers: [ravine.state.ComputerSeen { host: 0, id: 7, name: "api", state: .Running }]
+        }
+        ravine.state.HostSeen {
+            host: 1, history: .Some("b1"), is_local: false, is_live: true
+            computers: [ravine.state.ComputerSeen { host: 1, id: 3, name: "docs", state: .Running, full_name: "docs on build-box" }]
+        }
+    ]
+    let _ = ravine.state.reduce(mut s, .Fleet(two_hosts.clone()))
+    let _ = ravine.state.reduce(mut s, .Open(.Workspace { host: 0, computer: 7 }))
+
+    // 1. Escape from Secrets-over-Boundary clears secrets_host so Boundary never reads host 1's secrets.
+    let _ = ravine.state.reduce(mut s, .ToggleBoundary)
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .SelectSecretsHost(1))
+    assert s.dock == .Some(.Secrets { over_boundary: true }) && s.secrets_host == .Some(1) && s.secrets_target() == 1
+    let _ = ravine.state.reduce(mut s, .Escape)
+    assert s.dock == .Some(.Boundary) && s.secrets_host is .None && s.secrets_target() == 0
+
+    // 2. Escape from standalone Secrets clears secrets_host.
+    let _ = ravine.state.reduce(mut s, .ToggleBoundary)
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .SelectSecretsHost(1))
+    assert s.secrets_host == .Some(1) && s.secrets_target() == 1
+    let _ = ravine.state.reduce(mut s, .Escape)
+    assert s.dock is .None && s.secrets_host is .None && s.secrets_target() == 0
+
+    // 3. Pressing 'b' while Secrets is open on host 1 transitions to Boundary on host 0 and clears secrets_host;
+    //    ToggleBoundary while a Secrets form is open also clears dock_form and secrets_host.
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .SelectSecretsHost(1))
+    let _ = ravine.state.reduce(mut s, .Typed('b'))
+    assert s.dock == .Some(.Boundary) && s.secrets_host is .None && s.secrets_target() == 0
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .SelectSecretsHost(1))
+    let _ = ravine.state.reduce(mut s, .Form(.Some(.AddSecret)))
+    let _ = ravine.state.reduce(mut s, .ToggleBoundary)
+    assert s.dock == .Some(.Boundary) && s.secrets_host is .None && s.dock_form is .None && s.secrets_target() == 0
+
+    // 4. Defense in depth: secrets_target() ignores stale secrets_host whenever Secrets dock is not open.
+    s.secrets_host = .Some(1)
+    assert s.secrets_target() == 0
+    s.secrets_host = .None
+
+    // 5. Closing or switching dock clears MENU_SECRETS_HOST popover (ToggleSecrets, ToggleBoundary, narrow ToggleInspector).
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .Popover(.Some(.Menu(ravine.state.MENU_SECRETS_HOST))))
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    assert s.popover is .None
+
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .Popover(.Some(.Menu(ravine.state.MENU_SECRETS_HOST))))
+    let _ = ravine.state.reduce(mut s, .ToggleBoundary)
+    assert s.dock == .Some(.Boundary) && s.popover is .None
+
+    s.breakpoint = .Medium
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .Popover(.Some(.Menu(ravine.state.MENU_SECRETS_HOST))))
+    let _ = ravine.state.reduce(mut s, .ToggleInspector)
+    assert s.dock is .None && s.popover is .None && s.secrets_host is .None
+
+    // 6. State.view() under Extensions overlay polls .Secrets when ext_host == secrets_target() (even on remote host 1).
+    let _ = ravine.state.reduce(mut s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut s, .SelectSecretsHost(1))
+    let _ = ravine.state.reduce(mut s, .Toggle(.Extensions))
+    let _ = ravine.state.reduce(mut s, .SelectExtensionComputer(.Some((1, 3))))
+    let ext_v = s.view()
+    assert ext_v.host == 1 && ext_v.docks.contains(.Secrets)
+    let _ = ravine.state.reduce(mut s, .Escape)
+
+    // 7. Dropping to < 2 followed servers clears overview_host_filter and multi-server popovers.
+    let _ = ravine.state.reduce(mut s, .Open(.Overview))
+    let _ = ravine.state.reduce(mut s, .FilterOverviewHost(.Some(0)))
+    let _ = ravine.state.reduce(mut s, .Popover(.Some(.Menu(ravine.state.MENU_OVERVIEW_SERVERS))))
+    let _ = ravine.state.reduce(mut s, .Fleet([two_hosts[0].clone()]))
+    assert s.overview_host_filter is .None && s.popover is .None
+}

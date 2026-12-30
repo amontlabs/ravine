@@ -766,13 +766,18 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
             v.spacer("room", .Fill, .Fixed(0.0))
             if s.place == .Overview {
                 // The spine says it of the computer shown: here nothing else does.
-                let behind_lag: Option<u64> = for h in data.fleet.hosts {
+                let behind_lag: Option<u64> = .None
+                for h in data.fleet.hosts {
                     if !h.is_followed { continue }
                     if s.overview_host_filter is .Some(only) && h.index != only { continue }
                     if h.phase == .Live && h.recorder_state == .Some(.Behind) && !h.computers.is_empty() {
-                        break .Some(h.recorder_lag ?? 0)
+                        let lag = h.recorder_lag ?? 0
+                        behind_lag = match behind_lag {
+                            .Some(cur) => .Some(std.u64.saturating_add(cur, lag))
+                            .None => .Some(lag)
+                        }
                     }
-                } else { .None }
+                }
                 if behind_lag is .Some(lag) {
                     let events = if lag == 0 { "" } else if lag == 1 { "1 event" } else { "${ravine.parts.grouped(lag)} events" }
                     v.stack("recorder", ui.Box { w: .Hug }) { mut v =>
@@ -1178,14 +1183,40 @@ priv fn unknown_suppresses_offline(host: ravine.presenter.FleetHost, data: Chrom
     host.phase == .Resyncing && host.reason == .OutcomeUnknown && unknown_outcome_row(data, host.index) is .Some(_)
 }
 
+/// Host shown by Overview's full-stage welcome when there are no computers in scope.
+/// Mirrors `ravine.overview.welcome_host` so `says_offline` never duplicates the stage's own reconnect banner.
+priv fn welcome_host_index(s: ravine.state.State, fleet: ravine.presenter.Fleet) -> Option<u32> {
+    if s.overview_host_filter is .Some(only) {
+        for h in fleet.hosts { if h.is_followed && h.index == only { return .Some(h.index) } }
+    }
+    for h in fleet.hosts { if h.is_followed && h.name is .None && h.phase == .Live { return .Some(h.index) } }
+    for h in fleet.hosts { if h.is_followed && h.index == s.overview_host && h.phase == .Live { return .Some(h.index) } }
+    for h in fleet.hosts { if h.is_followed && h.phase == .Live { return .Some(h.index) } }
+    for h in fleet.hosts { if h.is_followed && h.index == s.overview_host { return .Some(h.index) } }
+    for h in fleet.hosts { if h.is_followed && h.name is .None { return .Some(h.index) } }
+    for h in fleet.hosts { if h.is_followed { return .Some(h.index) } }
+    .None
+}
+
+priv fn overview_scope_empty(s: ravine.state.State, data: ChromeData) -> bool {
+    for h in data.fleet.hosts {
+        if !h.is_followed { continue }
+        if s.overview_host_filter is .Some(only) && h.index != only { continue }
+        if !h.computers.is_empty() { return false }
+        if ravine.presenter.engine_of(data.engines, h.index) is .Some(e) {
+            if e.actions.under_way.any({ a => e.awaits(a) }) { return false }
+        }
+    }
+    true
+}
+
 /// Whether a strip says that `host` is not reached. The first page of Overview says it of its host itself, with the key
 /// that tries again.
 priv fn says_offline(s: ravine.state.State, data: ChromeData, host: ravine.presenter.FleetHost) -> bool {
     if host.phase == .Live || unknown_suppresses_offline(host, data) { return false }
-    if s.place != .Overview || host.phase != .Disconnected || host.name is .Some(_) || host.history is .Some(_) { return true }
-    if data.fleet.hosts.any({ h => h.is_followed && !h.computers.is_empty() }) { return true }
-    // The page is about the host Overview is of, and about this Mac when that one is not followed.
-    host.index != s.overview_host && data.fleet.hosts.any({ h => h.is_followed && h.index == s.overview_host })
+    if s.place != .Overview || host.phase != .Disconnected { return true }
+    if !overview_scope_empty(s, data) { return true }
+    welcome_host_index(s, data.fleet) != .Some(host.index)
 }
 
 priv fn is_disk_paused(c: ravine.presenter.FleetComputer) -> bool { c.state == .Paused && c.pause_cause is .Some(_) }
