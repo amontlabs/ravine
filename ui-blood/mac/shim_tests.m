@@ -189,12 +189,12 @@ static void test_materials(const char *png) {
     blood_ui_present_frame(host, quads, 4, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
     CHECK(blood_ui_read_pixels(host, &px[0][0][0], sizeof px) == sizeof px);
 #define AT(x, y) px[(int)((y) * 2)][(int)((x) * 2)][1]
-    CHECK(AT(35, 10.5) > AT(35, 25) + 60);                         // the light along the top of rv_raised
-    CHECK(AT(35, 39) == AT(35, 25) && AT(10, 10) == 0);            // none at its bottom, and a round corner
+    CHECK(AT(35, 11.5) > AT(35, 13) + 60);                         // the light along the top of rv_raised, inside its ring
+    CHECK(AT(35, 13) > AT(35, 37) && AT(10, 10) == 0);             // its face darkens toward the foot, and a round corner
     CHECK(AT(95, 11.5) < AT(95, 25) && AT(95, 10) != AT(95, 25));  // the shadow in rv_recess, and its ring
-    int contours = 0;
-    for (int y = 17 * 2; y < 50 * 2; y++) contours += px[y][155 * 2][1] > 120 && px[y - 1][155 * 2][1] <= 120;
-    CHECK(contours == 8 && AT(155, 14) == 0);                      // the eight lines of rv_ridge, and nothing above
+    int lines = 0;
+    for (int y = 17 * 2; y < 50 * 2; y++) lines += px[y][155 * 2][1] > 160 && px[y - 1][155 * 2][1] <= 160;
+    CHECK(lines == 7 && AT(155, 14) == 0);                         // the crest of rv_ridge over six contours, and nothing above
     if (png) {
         CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGContextRef context = CGBitmapContextCreate(px, W * 2, H * 2, 8, W * 8, space, (uint32_t)kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
@@ -265,12 +265,21 @@ static void test_materials_metallib(void) {
     enum { W = 200, H = 60 };
     static uint8_t px_ml[H * 2][W * 2][4];
     static uint8_t px_msl[H * 2][W * 2][4];
+    // Dark and light, round and sharp, see-through and barely there, and ridges flat, steep and on a surface.
     QuadInst quads[] = {
-        quad(0, 0, W, H, 0, 0, 0, 0, 0),
-        quad(10, 10, 50, 30, UI_QUAD_MATERIAL_BASE + 1, 6, 0.5f, 0.05f, 0),
-        quad(70, 10, 50, 30, UI_QUAD_MATERIAL_BASE + 2, 6, 0.9f, 0.5f, 0.3f),
-        quad(130, 10, 50, 40, UI_QUAD_MATERIAL_BASE + 3, 32, 32, 1, 0),
+        quad(0, 0, W, H, 0, 0, 0, 0.2f, 0),
+        quad(4, 4, 40, 24, UI_QUAD_MATERIAL_BASE + 1, 6, 0.5f, 0.05f, 0.3f),
+        quad(4.3f, 32.1f, 40.4f, 24, UI_QUAD_MATERIAL_BASE + 1, 0, 0.001f, 1, 0.8f),
+        quad(50, 4, 40, 24, UI_QUAD_MATERIAL_BASE + 2, 6, 0.9f, 0.5f, 0.3f),
+        quad(50.3f, 32.1f, 40.4f, 24, UI_QUAD_MATERIAL_BASE + 2, 0, 0.15f, 0.8f, 0.6f),
+        quad(94, 4, 1.4f, 1.4f, UI_QUAD_MATERIAL_BASE + 1, 6, 0.5f, 0.5f, 0.3f),
+        quad(94, 32, 1.4f, 1.4f, UI_QUAD_MATERIAL_BASE + 2, 6, 0.5f, 0.5f, 0.3f),
+        quad(100, 10, 40, 40, UI_QUAD_MATERIAL_BASE + 3, 32, 32, 1, 0),
+        quad(145, 10, 20, 40, UI_QUAD_MATERIAL_BASE + 3, 4, 34, 0.7f, 0.1f),
+        quad(170, 10, 20, 12, UI_QUAD_MATERIAL_BASE + 3, 3, 12, 0.7f, 0),
     };
+    enum { QUADS = sizeof quads / sizeof *quads };
+    quads[2].fill[0] = quads[2].fill[1] = quads[2].fill[2] = quads[2].fill[3] = (_Float16)0.6f;
 
     // Host 1: precompiled .metallib via blood_mac_register_material_metallib (0 runtime LLVM compiles).
     uint64_t h_ml = blood_ui_open(W, H, (const uint8_t *)"ml", 2, UI_WINDOW_STANDARD | UI_WINDOW_HEADLESS_DAEMON);
@@ -282,7 +291,7 @@ static void test_materials_metallib(void) {
     CHECK(rv_register_materials_metallib(h_ml, (const uint8_t *)raw_msl, strlen(raw_msl)) == 0);
     CHECK(rv_register_materials_metallib(h_ml, lib_data.bytes, lib_data.length) == 1);
     CHECK(rv_materials_used_metallib());
-    blood_ui_present_frame(h_ml, quads, 4, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
+    blood_ui_present_frame(h_ml, quads, QUADS, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
     CHECK(blood_ui_read_pixels(h_ml, &px_ml[0][0][0], sizeof px_ml) == sizeof px_ml);
     blood_ui_close(h_ml);
 
@@ -291,11 +300,19 @@ static void test_materials_metallib(void) {
     CHECK(h_msl != 0);
     CHECK(rv_register_materials_msl(h_msl) == 1);
     CHECK(!rv_materials_used_metallib());
-    blood_ui_present_frame(h_msl, quads, 4, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
+    blood_ui_present_frame(h_msl, quads, QUADS, 0, 0, 0, 0, 0, 0, (const uint8_t *)"", 0, 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
     CHECK(blood_ui_read_pixels(h_msl, &px_msl[0][0][0], sizeof px_msl) == sizeof px_msl);
     blood_ui_close(h_msl);
 
     CHECK(memcmp(px_ml, px_msl, sizeof px_ml) == 0);
+    // Each quad has drawn something, so none is alike in both for being in neither.
+    for (int i = 1; i < QUADS; i++) {
+        int x0 = (int)(quads[i].rect[0] * 2), y0 = (int)(quads[i].rect[1] * 2), drawn = 0;
+        for (int y = y0; y < y0 + quads[i].rect[3] * 2; y++) for (int x = x0; x < x0 + quads[i].rect[2] * 2; x++) {
+            drawn += memcmp(px_ml[y][x], px_ml[0][0], 4) != 0;
+        }
+        CHECK(drawn > 0);
+    }
 }
 
 // What a frame drew, blue green red alpha, at two pixels a point.
@@ -430,18 +447,126 @@ static void test_material_edges(void) {
     blood_ui_close(host);
 }
 
+// A plate whose ring is an opaque grey, as the app's are.
+static QuadInst plate(float w, float h, uint32_t kind, float radius, float edge, float fill, float ring) {
+    QuadInst q = quad(10, 10, w, h, kind, radius, edge, fill, ring);
+    q.second_ink[3] = 1;
+    return q;
+}
+
+// The middle column of a plate 30 points high whose top is at 10, by the pixel, from its ring down.
+enum { PLATE_TOP = 20, PLATE_INSIDE = 22, PLATE_FOOT = 77, PLATE_X = 70 };
+
+// A key is lit from above: a line of light one point high under its ring, and a face that darkens toward the foot, on a
+// dark key and on a white one, which has no room for more light.
+static void test_material_raised(void) {
+    static Shot bare, shot, flat;
+    static const struct { float fill, lit, foot; } looks[] = {{0.05f, 0.5f, 0.09f}, {0.0185f, 0.0161f, 0.09f}, {1, 0.001f, 0.055f}};
+    uint64_t host = open_canvas();
+    shoot(host, &bare, 0.2f, NULL, 0, NULL, 0);
+    for (int i = 0; i < 3; i++) {
+        float fill = looks[i].fill, top = level(fill);
+        QuadInst q = plate(50, 30, RAISED, 6, looks[i].lit, fill, 0.6f);
+        shoot(host, &shot, 0.2f, &q, 1, NULL, 0);
+#define ROW(y) shot.at[y][PLATE_X][1]
+        CHECK(abs(ROW(PLATE_TOP) - level(0.6f)) <= 1 && abs(ROW(PLATE_TOP + 1) - level(0.6f)) <= 1);
+        CHECK(abs(ROW(PLATE_FOOT + 1) - level(0.6f)) <= 1 && abs(ROW(PLATE_FOOT + 2) - level(0.6f)) <= 1);
+        for (int y = PLATE_INSIDE; y <= PLATE_INSIDE + 1; y++) {
+            CHECK(abs(ROW(y) - level(fill + (1 - fill) * looks[i].lit)) <= 2);
+            if (i < 2) CHECK(ROW(y) >= ROW(PLATE_INSIDE + 2) + 12);
+        }
+        int rises = 0;
+        for (int y = PLATE_INSIDE + 3; y <= PLATE_FOOT; y++) rises += ROW(y) > ROW(y - 1);
+        CHECK(rises == 0);
+        CHECK(fabsf(ROW(PLATE_INSIDE + 2) - top) <= 1.5f);
+        CHECK(fabsf(ROW(PLATE_FOOT) - top * (1 - looks[i].foot * 28.75f / 30)) <= 1.5f && ROW(PLATE_FOOT) < ROW(PLATE_INSIDE + 2));
+#undef ROW
+        CHECK(!memcmp(shot.at[20][20], bare.at[20][20], 4) && !memcmp(shot.at[79][119], bare.at[79][119], 4));
+        // The light follows the ring around a corner, and has left it where the side is straight.
+        int side = shot.at[50][22][1], corner = 0;
+        for (int x = 22; x < 32; x++) corner = MAX(corner, shot.at[25][x][1]);
+        if (i == 0) CHECK(corner > side + 20);
+        // Half as opaque, the light and the darker foot are half as strong over what lies under them.
+        QuadInst half = q;
+        for (int c = 0; c < 4; c++) half.fill[c] *= (_Float16)0.5f, half.second_ink[c] *= (_Float16)0.5f;
+        shoot(host, &flat, 0.2f, &half, 1, NULL, 0);
+        for (int y = PLATE_INSIDE; y <= PLATE_FOOT; y += 11) {
+            CHECK(abs(flat.at[y][PLATE_X][1] - level(0.5f * linear(shot.at[y][PLATE_X][1]) + 0.1f)) <= 1);
+        }
+    }
+    blood_ui_close(host);
+}
+
+// The shadow in a recess begins where its ring ends: that of an edge one point below the ring's, two points soft, which
+// is a normal curve of one point.
+static void test_material_recess(void) {
+    static Shot shot;
+    uint64_t host = open_canvas();
+    for (int i = 0; i < 2; i++) {
+        float fill = i ? 0.83f : 0.5f, strength = i ? 0.15f : 0.9f;
+        QuadInst q = plate(50, 30, RECESS, 6, strength, fill, 0.3f);
+        shoot(host, &shot, 0.2f, &q, 1, NULL, 0);
+#define ROW(y) shot.at[y][PLATE_X][1]
+        CHECK(abs(ROW(PLATE_TOP) - level(0.3f)) <= 1 && abs(ROW(PLATE_TOP + 1) - level(0.3f)) <= 1);
+        for (int y = PLATE_INSIDE; y < 50; y++) {
+            float dim = 0.5f * (1 + erff((12 - y / 2.0f - 0.25f) / sqrtf(2)));
+            CHECK(abs(ROW(y) - level(fill * (1 - strength * dim))) <= 1);
+            CHECK(ROW(y) >= ROW(y - 1) || y == PLATE_INSIDE);
+        }
+        CHECK(ROW(PLATE_INSIDE) < ROW(50) - (i ? 10 : 60) && abs(ROW(50) - level(fill)) <= 1);
+        CHECK(ROW(PLATE_FOOT) > ROW(PLATE_INSIDE) && ROW(PLATE_FOOT) <= ROW(50));
+#undef ROW
+    }
+    blood_ui_close(host);
+}
+
+// A plate too small for its ring, its light or its shadow, or with a radius of nearly nothing, draws only colors
+// between its own, and nothing beside itself.
+static void test_material_small_plates(void) {
+    static const float sizes[] = {0.4f, 1, 1.4f, 2, 3.2f, 20}, radii[] = {0, 0.005f, 0.5f, 1, 6};
+    static Shot bare, shot;
+    uint64_t host = open_canvas();
+    shoot(host, &bare, 0.2f, NULL, 0, NULL, 0);
+    int strange = 0, beside = 0, empty = 0;
+    for (uint32_t kind = RAISED; kind <= RECESS; kind++) for (int w = 0; w < 6; w++) for (int h = 0; h < 6; h++) for (int r = 0; r < 5; r++) {
+        QuadInst q = plate(sizes[w], sizes[h], kind, radii[r], 0.4f, 0.5f, 0.3f);
+        shoot(host, &shot, 0.2f, &q, 1, NULL, 0);
+        bool drawn = false;
+        for (int y = 0; y < SHOT_H * 2; y++) for (int x = 0; x < SHOT_W * 2; x++) {
+            int got = shot.at[y][x][1];
+            bool in = x >= 20 && x < 20 + ceilf(sizes[w] * 2) && y >= 20 && y < 20 + ceilf(sizes[h] * 2);
+            strange += got < level(0.2f) - 1 || got > level(0.7f) + 1;
+            beside += !in && memcmp(shot.at[y][x], bare.at[y][x], 4);
+            drawn = drawn || memcmp(shot.at[y][x], bare.at[y][x], 4);
+        }
+        empty += !drawn && sizes[w] >= 1 && sizes[h] >= 1;
+        QuadInst clear = q;
+        clear.fill = clear.second_ink = (blood_f16x4){0, 0, 0, 0};
+        shoot(host, &shot, 0.2f, &clear, 1, NULL, 0);
+        strange += apart(&shot, &bare) != 0;
+    }
+    CHECK(strange == 0);
+    CHECK(beside == 0);
+    CHECK(empty == 0);
+    blood_ui_close(host);
+}
+
 // The ink of a quad for an sRGB color, given in levels, at an opacity.
 static blood_f16x4 ink_of(const float rgb[3], float alpha) {
     return (blood_f16x4){(_Float16)(linear(rgb[0]) * alpha), (_Float16)(linear(rgb[1]) * alpha), (_Float16)(linear(rgb[2]) * alpha), (_Float16)alpha};
 }
 
+// How strong rv_ridge draws the `k`th contour, and the fill under a crest `h` high in a quad `tall` high.
+static float contour(int k) { return 0.32f + 0.056f * (8 - k); }
+static float body(float h, float tall) { return 0.05f + 0.19f * h / tall; }
+static float over(float a, float b) { return a + b * (1 - a); }
+
 // Given the surface it stands on, rv_ridge blends in sRGB as Core Graphics does: the levels are those of a
-// running computer's lane, its ink at 0.94, where the ridge is 0.09, 0.32 and 0.96 of that ink.
+// running computer's lane, its ink at 0.94, and each part of the ridge moves them by its share of the way to the ink.
 static void test_material_ridge_on_surface(void) {
     static Shot bare, shot;
-    static const struct { float surface[3], ink[3]; int want[3][3]; } looks[] = {
-        {{0x12, 0x14, 0x18}, {0xa1, 0xa8, 0xb5}, {{0x1e, 0x21, 0x25}, {0x3d, 0x41, 0x47}, {0x93, 0x9a, 0xa6}}},
-        {{0xf5, 0xf5, 0xf3}, {0x52, 0x59, 0x65}, {{0xe7, 0xe8, 0xe7}, {0xc4, 0xc6, 0xc8}, {0x62, 0x68, 0x73}}},
+    static const struct { float surface[3], ink[3]; } looks[] = {
+        {{0x12, 0x14, 0x18}, {0xa1, 0xa8, 0xb5}}, {{0xf5, 0xf5, 0xf3}, {0x52, 0x59, 0x65}},
     };
     uint64_t host = open_canvas();
     for (int i = 0; i < 2; i++) {
@@ -450,23 +575,26 @@ static void test_material_ridge_on_surface(void) {
         QuadInst ground = quad(0, 0, SHOT_W, SHOT_H, 0, 0, 0, 0, 0);
         ground.fill = ink_of(looks[i].surface, 1);
         shoot(host, &bare, 0, &ground, 1, NULL, 0);
-        // Flat ridges 32 points high, each placed so that a pixel's centre has one of the opacities: between
-        // two contours, where the soft edge of the crest is a third of it, and in the middle of the crest.
-        static const struct { float y; int row; } at[] = {{10.25f, 72}, {10.79333f, 36}, {10.25f, 36}};
+        // Flat ridges 32 points high, each placed so that a pixel's centre is in the middle of a part: the fill between
+        // two contours, the second contour, the crest, and the soft edge above the crest, where a third of it shows.
+        const struct { float x, y; int row; float share; } at[] = {
+            {10, 10.25f, 72, body(32, 40)}, {10, 10.25f, 80, over(contour(2), body(32, 40))},
+            {10, 10.25f, 36, over(0.96f, body(32, 40) / 2)}, {70, 10.79333f, 36, 0.32f},
+        };
         for (int fades = 0; fades < 2; fades++) {
             float alpha = fades ? 0.5f : 1;
-            QuadInst quads[4] = {ground};
-            for (int k = 0; k < 3; k++) {
-                quads[k + 1] = quad(10 + 60 * (float)k, at[k].y, 50, 40, RIDGE, 32, 32, 0, 0);
+            QuadInst quads[3] = {ground};
+            for (int k = 0; k < 2; k++) {
+                quads[k + 1] = quad(at[k * 3].x, at[k * 3].y, 50, 40, RIDGE, 32, 32, 0, 0);
                 quads[k + 1].fill = ink_of(ink, alpha);
                 quads[k + 1].second_ink = ink_of(looks[i].surface, alpha);
             }
-            shoot(host, &shot, 0, quads, 4, NULL, 0);
-            for (int k = 0; k < 3; k++) {
-                const uint8_t *got = shot.at[at[k].row][70 + 120 * k];
+            shoot(host, &shot, 0, quads, 3, NULL, 0);
+            for (int k = 0; k < 4; k++) {
+                const uint8_t *got = shot.at[at[k].row][(int)at[k].x * 2 + 50];
                 int off = 0;
                 for (int c = 0; c < 3; c++) {
-                    float want = linear((float)looks[i].want[k][c]);
+                    float want = linear(looks[i].surface[c] + at[k].share * (ink[c] - looks[i].surface[c]));
                     off = MAX(off, abs(got[2 - c] - level(want * alpha + linear(looks[i].surface[c]) * (1 - alpha))));
                 }
                 if (off > 1) printf("  look %d, part %d at %.1f: #%02x%02x%02x\n", i, k, (double)alpha, got[2], got[1], got[0]);
@@ -479,23 +607,74 @@ static void test_material_ridge_on_surface(void) {
     blood_ui_close(host);
 }
 
+// The lines of a flat ridge `h` high in a quad 40 high, its crest not counted, and the light of its white ink, a point of
+// its height, below the crest.
+static int ridge_weight(uint64_t host, float h, float *mean) {
+    static Shot shot;
+    QuadInst q = quad(10, 10, 50, 40, RIDGE, h, h, 1, 0);
+    shoot(host, &shot, 0, &q, 1, NULL, 0);
+    int lines = 0, first = (int)ceilf((50 - h + 0.75f) * 2);
+    *mean = 0;
+    for (int y = first; y < 100; y++) {
+        *mean += linear(shot.at[y][70][1]) / (100 - first);
+        lines += y + 2 < 100 && shot.at[y][70][1] > shot.at[y - 2][70][1] + 20 && shot.at[y][70][1] > shot.at[y + 2][70][1] + 20
+            && shot.at[y][70][1] > shot.at[y - 1][70][1];
+    }
+    return lines;
+}
+
 static void test_material_ridge(void) {
     static Shot bare, shot, whole;
     uint64_t host = open_canvas();
     shoot(host, &bare, 0, NULL, 0, NULL, 0);
-    // Each contour of this flat ridge runs through pixel centres, so its middle has its full opacity: that
-    // of OverviewRidgeProfile.contourOpacity, over the fill's 0.09. Blood blends in linear light.
+    // Each contour of this flat ridge runs through pixel centres, so its middle has its full opacity, over the fill's.
+    // They lie 5 points apart, an eighth of the quad. Blood blends in linear light.
     QuadInst flat = quad(10, 10.25f, 50, 40, RIDGE, 32, 32, 1, 0);
     shoot(host, &shot, 0, &flat, 1, NULL, 0);
-    int lines[9] = {0};
-    for (int k = 1; k <= 8; k++) {
-        float line = k == 8 ? 0.96f : 0.32f + 0.056f * (8 - k);
-        lines[k] = shot.at[(50 - 4 * k) * 2][70][1];
-        CHECK(abs(lines[k] - level(line + 0.09f * (1 - line))) <= 1);
+    int lines[7] = {0};
+    for (int k = 1; k <= 6; k++) {
+        lines[k] = shot.at[(50 - 5 * k) * 2][70][1];
+        CHECK(abs(lines[k] - level(over(contour(k), body(32, 40)))) <= 1);
+        CHECK(k == 1 || lines[k] < lines[k - 1]);
+        CHECK(abs(shot.at[(50 - 5 * k + 2) * 2][70][1] - level(body(32, 40))) <= 1);
     }
-    CHECK(lines[1] > lines[7] + 20 && lines[8] > lines[1] + 20);
-    for (int k = 1; k < 7; k++) CHECK(lines[k] > lines[k + 1]);
-    CHECK(abs(shot.at[(50 - 14) * 2][70][1] - level(0.09f)) <= 1);
+    int crest = shot.at[(50 - 32) * 2][70][1];
+    CHECK(abs(crest - level(over(0.96f, body(32, 40) / 2))) <= 1 && crest > lines[1] + 20);
+    for (int y = 0; y < 35; y++) CHECK(!memcmp(shot.at[y][70], bare.at[y][70], 4));
+
+    // The busier, the heavier: a higher crest has more contours under it, and more ink for each point of its height.
+    static const float heights[] = {6, 14, 23, 33};
+    static const int under[] = {0, 2, 4, 6};
+    float was = 0, weight;
+    for (int i = 0; i < 4; i++) {
+        CHECK(ridge_weight(host, heights[i], &weight) == under[i]);
+        CHECK(weight > was + 0.02f);
+        was = weight;
+    }
+
+    // On a slope the crest is as strong and as wide as on the flat, nothing lies above it, and no contour touches it.
+    static const struct { float w, h0, h1; } slopes[] = {{50, 8, 33}, {10, 4, 34}, {10, 34, 4}};
+    for (int i = 0; i < 3; i++) {
+        QuadInst q = quad(10, 10, slopes[i].w, 40, RIDGE, slopes[i].h0, slopes[i].h1, 1, 0);
+        shoot(host, &shot, 0, &q, 1, NULL, 0);
+        float m = (slopes[i].h1 - slopes[i].h0) / slopes[i].w, tilt = sqrtf(1 + m * m);
+        int faint = 0, above = 0, touching = 0;
+        for (int x = 20; x < 20 + slopes[i].w * 2; x++) {
+            float h = slopes[i].h0 + m * (x / 2.0f + 0.25f - 10);
+            int most = 0;
+            for (int y = 0; y < 100; y++) {
+                float up = 50 - y / 2.0f - 0.25f, deep = (h - up) / tilt;
+                int got = shot.at[y][x][1];
+                most = MAX(most, got);
+                above += deep < -0.72f && got != 0;
+                touching += deep > 0.72f && deep <= 0.8f && got > level(body(h, 40)) + 1;
+            }
+            faint += most < level(0.9f);
+        }
+        CHECK(faint == 0);
+        CHECK(above == 0);
+        CHECK(touching == 0);
+    }
 
     // Nothing is drawn beside or above its rect, and nothing at all when it has no width.
     QuadInst tall = quad(10, 20, 50, 20, RIDGE, 20.5f, 20.5f, 1, 0), none = quad(30, 10, 0, 40, RIDGE, 32, 32, 1, 0);
@@ -857,10 +1036,11 @@ static void test_secret(void) {
     NSRect frame = field.frame;
     NSView *root = window().contentView;
     CGFloat top = NSHeight(root.bounds) - NSMaxY(frame);
-    CHECK(field.superview == root && top == 60 + round((28 - NSHeight(frame)) / 2) && NSMinX(frame) == 500 && NSWidth(frame) == 200);
+    CHECK(field.superview == root && top + field.firstBaselineOffsetFromTop == 79 && NSHeight(frame) == field.intrinsicContentSize.height);
+    CHECK(NSMinX(frame) + CELL_MARGIN == 500 && NSWidth(frame) - 2 * CELL_MARGIN == 200);
     NSRect was = window().frame;
     [window() setFrame:NSInsetRect(was, -50, -30) display:NO];
-    CHECK(NSMinX(field.frame) == 600 && NSHeight(root.bounds) - NSMaxY(field.frame) == top);
+    CHECK(NSMinX(field.frame) == NSMinX(frame) + 100 && NSHeight(root.bounds) - NSMaxY(field.frame) == top);
     [window() setFrame:was display:NO];
 
     drain();
@@ -947,6 +1127,86 @@ static void test_secret(void) {
     CHECK(ravine_mac_secret_take(g_host, NULL, 0, NULL) == 0);
 }
 
+static uint32_t srgb_hex(NSColor *color) {
+    NSColor *c = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!c) return 0xffffffffu;
+    uint32_t r = (uint32_t)lround(c.redComponent * 255.0);
+    uint32_t g = (uint32_t)lround(c.greenComponent * 255.0);
+    uint32_t b = (uint32_t)lround(c.blueComponent * 255.0);
+    return (r << 16) | (g << 8) | b;
+}
+
+static uint32_t shown_hex(NSView *view, NSColor *color) {
+    __block uint32_t hex = 0;
+    [view.effectiveAppearance performAsCurrentDrawingAppearance:^{ hex = srgb_hex(color); }];
+    return hex;
+}
+
+// Where the ink of a picture at two pixels a point lies, in pixels, how far its strongest pixel is from the ground, and
+// how much there is.
+typedef struct { int left, top, right, bottom, most; long sum; } Ink;
+static Ink ink_in(int w, int h, int (^away)(int x, int y)) {
+    Ink ink = {w, h, 0, 0, 0, 0};
+    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+        int d = away(x, y);
+        ink.sum += d;
+        ink.most = MAX(ink.most, d);
+        if (d > 24) ink.left = MIN(ink.left, x), ink.right = MAX(ink.right, x), ink.top = MIN(ink.top, y), ink.bottom = MAX(ink.bottom, y);
+    }
+    return ink;
+}
+
+// The words that stand in the empty field are, to the pixel, where Blood sets those of the fields beside it, in the
+// same color and as heavy.
+static void test_secret_placeholder(void) {
+    static Shot shot;
+    enum { X = 10, Y = 16, TALL = 28, WIDE = 180, DOWN = 60, FACE = 16 };
+    const char *words = "Paste the value";
+    bool hc = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+    uint64_t canvas = open_canvas();
+    CHECK(blood_ui_font(canvas, FACE, (const uint8_t *)"IBM Plex Sans", 13, 0) == 1);
+    for (int i = 0; i < 6; i++) {
+        bool dark = i % 2;
+        float part = (float)(i / 2) * 0.25f;
+        // Both put a baseline on a pixel of their own window. This one draws at two pixels a point.
+        if (part > 0 && window().backingScaleFactor != 2) break;
+        uint32_t ink3 = dark ? (hc ? 0xb4bbc8 : 0x848c9b) : (hc ? 0x3f4654 : 0x616976);
+        int ground = dark ? 0x0c : 0xeb;
+        QuadInst well = quad(0, 0, SHOT_W, SHOT_H, 0, 0, 0, linear((float)ground), 0);
+        TextRun run = {.rect = {X, Y + part, WIDE, TALL}, .byte_len = (uint32_t)strlen(words), .size_milli = 13 * 16, .face = FACE,
+            .align = dark ? UI_RUN_ON_DARK : UI_RUN_ON_LIGHT, .rgba = {ink3 >> 16 & 255, ink3 >> 8 & 255, ink3 & 255, 255}};
+        blood_ui_present_frame(canvas, &well, 1, 0, 0, 0, 0, &run, 1, (const uint8_t *)words, strlen(words), 0, 0, 0, 0, 0, 0, 2 | UI_PRESENT_OFFSCREEN, 0);
+        CHECK(blood_ui_read_pixels(canvas, &shot.at[0][0][0], sizeof shot) == sizeof shot);
+        Ink blood = ink_in(SHOT_W * 2, SHOT_H * 2, ^(int x, int y) { return abs(shot.at[y][x][1] - ground); });
+
+        ravine_mac_secret_show(g_host, X, DOWN + part, WIDE, TALL, dark);
+        RavineSecretField *field = field_of(g_host);
+        NSDictionary *look = [field.placeholderAttributedString attributesAtIndex:0 effectiveRange:NULL];
+        CHECK([field.placeholderAttributedString.string isEqualToString:@(words)] && shown_hex(field, look[NSForegroundColorAttributeName]) == ink3);
+        CHECK([[look[NSFontAttributeName] fontName] isEqualToString:@"IBMPlexSans-Regular"] && [look[NSFontAttributeName] pointSize] == 13);
+        int w = (int)NSWidth(field.frame) * 2, h = (int)NSHeight(field.frame) * 2;
+        NSBitmapImageRep *drawn = [[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h bitsPerSample:8
+            samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace bytesPerRow:w * 4 bitsPerPixel:32]
+            bitmapImageRepByRetaggingWithColorSpace:NSColorSpace.sRGBColorSpace];
+        drawn.size = field.bounds.size;
+        [field cacheDisplayInRect:field.bounds toBitmapImageRep:drawn];
+        const uint8_t *px = drawn.bitmapData;
+        Ink ours = ink_in(w, h, ^(int x, int y) {
+            const uint8_t *p = px + (y * w + x) * 4;
+            return abs(p[1] + ground * (255 - p[3]) / 255 - ground);
+        });
+        // From the box's corner in the window to its corner on the canvas.
+        CGFloat top = NSHeight(window().contentView.bounds) - NSMaxY(field.frame);
+        int across = (int)lround(NSMinX(field.frame) * 2), down = (int)lround((top - DOWN + Y) * 2);
+        CHECK(blood.right > blood.left && ours.left + across == blood.left && ours.right + across == blood.right);
+        CHECK(ours.top + down == blood.top && ours.bottom + down == blood.bottom);
+        CHECK(abs(ours.most - blood.most) <= 2);
+        CHECK(labs(ours.sum - blood.sum) * 100 <= blood.sum * 4);
+        ravine_mac_secret_hide(g_host);
+    }
+    blood_ui_close(canvas);
+}
+
 // A secret nobody took goes with the window it was typed in, however that closes, and when the app hides.
 static void test_secret_window_goes(void) {
     enum { CLOSES, CLOSES_WITHOUT_KEYBOARD, CLOSED_BY_BLOOD, APP_HIDES, WAYS };
@@ -983,15 +1243,6 @@ static void test_secret_window_goes(void) {
 
 static void draw(NSView *view) {
     [view cacheDisplayInRect:view.bounds toBitmapImageRep:[view bitmapImageRepForCachingDisplayInRect:view.bounds]];
-}
-
-static uint32_t srgb_hex(NSColor *color) {
-    NSColor *c = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-    if (!c) return 0xffffffffu;
-    uint32_t r = (uint32_t)lround(c.redComponent * 255.0);
-    uint32_t g = (uint32_t)lround(c.greenComponent * 255.0);
-    uint32_t b = (uint32_t)lround(c.blueComponent * 255.0);
-    return (r << 16) | (g << 8) | b;
 }
 
 static uint32_t token_hex(NSTextView *view, NSString *needle) {
@@ -1060,12 +1311,6 @@ static void test_pane(void) {
 }
 
 // The color `color` is in the light or the dark look `view` was put in.
-static uint32_t shown_hex(NSView *view, NSColor *color) {
-    __block uint32_t hex = 0;
-    [view.effectiveAppearance performAsCurrentDrawingAppearance:^{ hex = srgb_hex(color); }];
-    return hex;
-}
-
 static void test_pane_is_opaque(void) {
     Class kind = NSClassFromString(@"RavineTextPane");
     const uint32_t styles[] = { RAVINE_MAC_PANE_WRAP, RAVINE_MAC_PANE_MONO, RAVINE_MAC_PANE_JSON };
@@ -4199,6 +4444,9 @@ int main(int argc, char **argv) {
         RUN(test_material_clips());
         RUN(test_material_fades());
         RUN(test_material_edges());
+        RUN(test_material_raised());
+        RUN(test_material_recess());
+        RUN(test_material_small_plates());
         RUN(test_material_ridge());
         RUN(test_material_ridge_on_surface());
         RUN(test_window());
@@ -4207,6 +4455,7 @@ int main(int argc, char **argv) {
         RUN(test_wake(wake[0]));
         RUN(test_quit());
         RUN(test_secret());
+        RUN(test_secret_placeholder());
         RUN(test_secret_window_goes());
         RUN(test_pane());
         RUN(test_pane_is_opaque());

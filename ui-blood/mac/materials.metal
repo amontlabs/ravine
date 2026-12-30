@@ -2,6 +2,7 @@
 // Compiled offline by `ui-blood/Scripts/build-blood-app.sh` into
 // `RavineBlood.app/Contents/Resources/ravine_materials.metallib` and loaded via
 // `blood_mac_register_material_metallib` with zero runtime LLVM shader compilations.
+// `shell_shim.m` says what each draws, and holds the same functions as text for a program without the metallib.
 // ABI layouts below match Blood's `pkg/ui/mac/ui_types.metal.inc` and `shaders.metal.inc`.
 #include <metal_stdlib>
 using namespace metal;
@@ -208,15 +209,29 @@ static float3 rv_srgb_to_lin(float3 c) {
     return select(pow(max(c + 0.055f, 0.09545f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
 }
 
+// How much of its light a raised face keeps `t` of the way down: the foot of a dark face is 9% darker on screen than
+// its top, that of a light one 5.5%. A share of the level on screen is that share to the power 2.2 of the light.
+static float satin(float4 c, float t) {
+    float luma = dot(c.rgb / max(c.a, 0.0005f), float3(0.2126f, 0.7152f, 0.0722f));
+    return pow(1.0f - mix(0.09f, 0.055f, smoothstep(0.05f, 0.5f, luma)) * t, 2.2f);
+}
+
 fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],
                             constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],
                             constant float2 &target_px [[buffer(4)]]) {
     device const QuadInst &q = qs[in.iid];
     Slab s = slab_of(in.pos, q, u, clips, target_px);
     if (s.cov * s.clip <= 0.0005f) discard_fragment();
-    float lip = cover(-sdf_rrect(s.p - float2(0.0f, 1.0f), s.h, s.r, false), s.aa) * float(q.border.x);
     float4 c = float4(q.fill);
-    return ringed(s, float4(c.rgb * (1.0f - lip) + lip * c.a, c.a), float4(q.second_ink));
+    float lit = float(q.border.x);
+    if (lit > 0.0f) {
+        float t = clamp((s.p.y + s.h.y) / max(2.0f * s.h.y, 1.0f), 0.0f, 1.0f);
+        c.rgb *= satin(c, t);
+        float below = cover(sdf_rrect(s.p - float2(0.0f, 1.0f), max(s.h - 1.0f, 0.0f), max(s.r - 1.0f, 0.0f), false), s.aa);
+        float lip = cover(s.d + 1.0f, s.aa) * (1.0f - below) * lit;
+        c.rgb = c.rgb * (1.0f - lip) + lip * c.a;
+    }
+    return ringed(s, c, float4(q.second_ink));
 }
 
 fragment QuadFOut rv_recess(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],
@@ -225,7 +240,8 @@ fragment QuadFOut rv_recess(QuadVOut in [[stage_in]], device const QuadInst *qs 
     device const QuadInst &q = qs[in.iid];
     Slab s = slab_of(in.pos, q, u, clips, target_px);
     if (s.cov * s.clip <= 0.0005f) discard_fragment();
-    float dim = (1.0f - shadow_rounded_box(s.p - float2(0.0f, 1.0f), s.h, s.r, 1.0f, s.r <= 0.01f)) * float(q.border.x);
+    float r = max(s.r - 1.0f, 0.0f);
+    float dim = (1.0f - shadow_rounded_box(s.p - float2(0.0f, 1.0f), max(s.h - 1.0f, 0.0f), r, 2.0f, r <= 0.01f)) * float(q.border.x);
     float4 c = float4(q.fill);
     return ringed(s, float4(c.rgb * (1.0f - dim), c.a), float4(q.second_ink));
 }
@@ -240,12 +256,12 @@ fragment QuadFOut rv_ridge(QuadVOut in [[stage_in]], device const QuadInst *qs [
     float aa = 0.5f / max(u.scale, 1.0f), clip = clip_of(q, clips, pt, aa);
     float h0 = float(q.radii.x), h1 = float(q.border.x), h = mix(h0, h1, (pt.x - q.rect.x) / w), m = (h1 - h0) / w;
     if (clip <= 0.0005f || h < 0.05f) discard_fragment();
-    float a = 0.09f * cover(y - h, aa) * step(0.0f, y);
-    for (int k = 1; k <= 8; k++) {
-        float f = k / 8.0f, away = abs(y - h * f) / sqrt(1.0f + m * m * f * f);
-        float c = cover(away - 0.46f, aa) * (k == 8 ? 0.96f : 0.32f + 0.056f * (8 - k));
-        a = c + a * (1.0f - c);
-    }
+    float a = mix(0.05f, 0.24f, clamp(h / max(q.rect.w, 1.0f), 0.0f, 1.0f)) * cover(y - h, aa) * step(0.0f, y);
+    float gap = max(q.rect.w / 8.0f, 2.0f), k = clamp(round(y / gap), 1.0f, 7.0f), deep = (h - y) / sqrt(1.0f + m * m);
+    float line = cover(abs(y - k * gap) - 0.46f, aa) * smoothstep(0.8f, 2.0f, deep) * (0.32f + 0.056f * (8.0f - k));
+    a = line + a * (1.0f - line);
+    float crest = cover(abs(deep) - 0.46f, aa) * 0.96f;
+    a = crest + a * (1.0f - crest);
     float4 ink = float4(q.fill), under = float4(q.second_ink);
     if (under.a <= 0.0005f) return quad_over(ink * (a * clip));
     float fade = clamp(ink.a, 0.0f, 1.0f);

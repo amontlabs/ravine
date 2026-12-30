@@ -49,6 +49,13 @@ static void wipe_editor(NSTextView *editor, NSUInteger length) {
 @implementation RavineSecretField
 - (NSTextView *)editor { return (NSTextView *)self.currentEditor; }
 
+// Blood draws its glyphs without font smoothing, which thickens them: with it, the words that stand in this field
+// would look brighter than those in the fields beside it, in the same color.
+- (void)drawRect:(NSRect)dirty {
+    CGContextSetAllowsFontSmoothing(NSGraphicsContext.currentContext.CGContext, false);
+    [super drawRect:dirty];
+}
+
 // The cell keeps what was typed before the field last lost the keyboard, and asking the field for its
 // text would copy the editor's into it: the cell goes first, and the field only once the editor is empty.
 - (void)wipe {
@@ -229,6 +236,21 @@ bool rv_secret_field_is_focused(void) {
     return false;
 }
 
+// `ink3` of theme.blood, the ink of the words that stand in an empty field, as Increase Contrast has it.
+static NSColor *faint_ink(void) {
+    bool more = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+    return more ? rv_color(0x3f4654, 0xb4bbc8) : rv_color(0x616976, 0x848c9b);
+}
+
+// What a text cell keeps free on each side of its text.
+static const CGFloat CELL_MARGIN = 2;
+
+// Where Blood puts the baseline of a field's text: the font's ascent and descent are centred in the box, and the
+// baseline is on a whole pixel.
+static CGFloat baseline_in(NSFont *font, CGFloat y, CGFloat h, CGFloat scale) {
+    return round((y + (h + font.ascender + font.descender) / 2) * scale) / scale;
+}
+
 void ravine_mac_secret_show(uint64_t host, float x, float y, float w, float h, bool dark) {
     @autoreleasepool {
         RavineSecretField *field = field_of(host);
@@ -241,13 +263,15 @@ void ravine_mac_secret_show(uint64_t host, float x, float y, float w, float h, b
             field.textColor = rv_color(0x111318, 0xf3f5f8);
             field.lineBreakMode = NSLineBreakByClipping;
             field.cell.usesSingleLineMode = field.cell.scrollable = YES;
-            NSDictionary *faint = @{NSForegroundColorAttributeName: rv_color(0x616976, 0x848c9b), NSFontAttributeName: field.font};
+            NSDictionary *faint = @{NSForegroundColorAttributeName: faint_ink(), NSFontAttributeName: field.font};
             field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Paste the value" attributes:faint];
             field.accessibilityLabel = @"Paste the value";
             field.accessibilityIdentifier = @"ravine.panel.secrets.valueField";
         }
         CGFloat line = field.intrinsicContentSize.height;
-        rv_place(host, field, NSMakeRect(x, y + round((h - line) / 2), w, line), dark, NSViewMinYMargin);
+        CGFloat scale = MAX(((__bridge NSWindow *)blood_mac_nswindow(host)).backingScaleFactor, 1);
+        CGFloat top = baseline_in(field.font, y, h, scale) - field.firstBaselineOffsetFromTop;
+        rv_place(host, field, NSMakeRect(x - CELL_MARGIN, top, w + 2 * CELL_MARGIN, line), dark, NSViewMinYMargin);
     }
 }
 

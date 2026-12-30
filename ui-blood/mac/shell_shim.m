@@ -257,14 +257,18 @@ uint32_t ravine_mac_register_fonts(const uint8_t *dir, size_t dir_len) {
     }
 }
 
-// Fragment functions over Blood's quads, each cut to the quad's clip as Blood cuts its own. rv_raised: a
-// fill, a ring of one point in `second_ink`, and a top light of strength `border.x` that follows the
-// corners. rv_recess: the same ring over a shadow of strength `border.x` inside the edge. The light and the
-// shadow are as opaque as the fill, so they fade with it. rv_ridge: one column of the timeline, whose crest
-// runs from `radii.x` to `border.x` points above the bottom, drawn as eight contours over a faint fill: the
-// crest is the strongest, and the ones below it grow stronger toward the rail. Given the color it
-// stands on in `second_ink`, it blends its ink over that in sRGB, as Core Graphics does, and draws the
-// result as opaque as the fill. Without one it is a translucent ink, which Blood blends in linear light.
+// Fragment functions over Blood's quads, each cut to the quad's clip as Blood cuts its own. They are those of
+// materials.metal, for a program that has no metallib beside it: both must draw the same pixels.
+//
+// rv_raised: a fill, a ring of one point in `second_ink`, and just inside the ring a top light one point high, of
+// strength `border.x`, that follows the corners. The face darkens toward its foot. With `border.x` at 0 it has neither.
+// rv_recess: the same ring, and inside it a shadow of strength `border.x`, one point down and two points soft. The light
+// and the shadow are as opaque as the fill, so they fade with it.
+// rv_ridge: one column of the timeline, whose crest runs from `radii.x` to `border.x` points above the bottom. Contours
+// lie under it at the same heights in every column, an eighth of the quad apart, so a higher crest shows more of them;
+// they grow stronger toward the rail and stop short of the crest. The fill under the crest is stronger where it is
+// higher. Given the color it stands on in `second_ink`, it blends its ink over that in sRGB, as Core Graphics does, and
+// draws the result as opaque as the fill. Without one it is a translucent ink, which Blood blends in linear light.
 #define RV_MAT_COMMON \
     "static float cover(float d, float aa) { return clamp(0.5f - d / (2 * aa), 0.0f, 1.0f); }\n" \
     "static float clip_of(device const QuadInst &q, device const ClipRect *clips, float2 pt, float aa) {\n" \
@@ -304,45 +308,60 @@ static const char MAT_ALL[] =
     "  c = clamp(c, 0.0f, 1.0f);\n"
     "  return select(pow(max(c + 0.055f, 0.09545f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);\n"
     "}\n"
+    "static float satin(float4 c, float t) {\n"
+    "    float luma = dot(c.rgb / max(c.a, 0.0005f), float3(0.2126f, 0.7152f, 0.0722f));\n"
+    "    return pow(1.0f - mix(0.09f, 0.055f, smoothstep(0.05f, 0.5f, luma)) * t, 2.2f);\n"
+    "}\n"
     "fragment QuadFOut rv_raised(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                            constant float2 &target_px [[buffer(4)]]) {\n"
-    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pos, q, u, clips, target_px);\n"
-    "  if (s.cov * s.clip <= 0.0005f) discard_fragment();\n"
-    "  float lip = cover(-sdf_rrect(s.p - float2(0, 1), s.h, s.r, false), s.aa) * float(q.border.x);\n"
-    "  float4 c = float4(q.fill);\n"
-    "  return ringed(s, float4(c.rgb * (1 - lip) + lip * c.a, c.a), float4(q.second_ink));\n"
+    "    device const QuadInst &q = qs[in.iid];\n"
+    "    Slab s = slab_of(in.pos, q, u, clips, target_px);\n"
+    "    if (s.cov * s.clip <= 0.0005f) discard_fragment();\n"
+    "    float4 c = float4(q.fill);\n"
+    "    float lit = float(q.border.x);\n"
+    "    if (lit > 0.0f) {\n"
+    "        float t = clamp((s.p.y + s.h.y) / max(2.0f * s.h.y, 1.0f), 0.0f, 1.0f);\n"
+    "        c.rgb *= satin(c, t);\n"
+    "        float below = cover(sdf_rrect(s.p - float2(0.0f, 1.0f), max(s.h - 1.0f, 0.0f), max(s.r - 1.0f, 0.0f), false), s.aa);\n"
+    "        float lip = cover(s.d + 1.0f, s.aa) * (1.0f - below) * lit;\n"
+    "        c.rgb = c.rgb * (1.0f - lip) + lip * c.a;\n"
+    "    }\n"
+    "    return ringed(s, c, float4(q.second_ink));\n"
     "}\n"
     "fragment QuadFOut rv_recess(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                            constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                            constant float2 &target_px [[buffer(4)]]) {\n"
-    "  device const QuadInst &q = qs[in.iid]; Slab s = slab_of(in.pos, q, u, clips, target_px);\n"
-    "  if (s.cov * s.clip <= 0.0005f) discard_fragment();\n"
-    "  float dim = (1 - shadow_rounded_box(s.p - float2(0, 1), s.h, s.r, 1, s.r <= 0.01f)) * float(q.border.x);\n"
-    "  float4 c = float4(q.fill);\n"
-    "  return ringed(s, float4(c.rgb * (1 - dim), c.a), float4(q.second_ink));\n"
+    "    device const QuadInst &q = qs[in.iid];\n"
+    "    Slab s = slab_of(in.pos, q, u, clips, target_px);\n"
+    "    if (s.cov * s.clip <= 0.0005f) discard_fragment();\n"
+    "    float r = max(s.r - 1.0f, 0.0f);\n"
+    "    float dim = (1.0f - shadow_rounded_box(s.p - float2(0.0f, 1.0f), max(s.h - 1.0f, 0.0f), r, 2.0f, r <= 0.01f)) * float(q.border.x);\n"
+    "    float4 c = float4(q.fill);\n"
+    "    return ringed(s, float4(c.rgb * (1.0f - dim), c.a), float4(q.second_ink));\n"
     "}\n"
     "fragment QuadFOut rv_ridge(QuadVOut in [[stage_in]], device const QuadInst *qs [[buffer(0)]],\n"
     "                           constant FrameUniforms &u [[buffer(1)]], device const ClipRect *clips [[buffer(2)]],\n"
     "                           constant float2 &target_px [[buffer(4)]]) {\n"
-    "  device const QuadInst &q = qs[in.iid]; float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
-    "  float w = q.rect.z, y = q.rect.y + q.rect.w - pt.y;\n"
-    "  if (!(w > 0.0f && q.rect.w > 0.0f) || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1 || y > q.rect.w) discard_fragment();\n"
-    "  float aa = 0.5f / max(u.scale, 1.0f), clip = clip_of(q, clips, pt, aa);\n"
-    "  float h0 = float(q.radii.x), h1 = float(q.border.x), h = mix(h0, h1, (pt.x - q.rect.x) / w), m = (h1 - h0) / w;\n"
-    "  if (clip <= 0.0005f || h < 0.05f) discard_fragment();\n"
-    "  float a = 0.09f * cover(y - h, aa) * step(0.0f, y);\n"
-    "  for (int k = 1; k <= 8; k++) {\n"
-    "    float f = k / 8.0f, away = abs(y - h * f) / sqrt(1 + m * m * f * f);\n"
-    "    float c = cover(away - 0.46f, aa) * (k == 8 ? 0.96f : 0.32f + 0.056f * (8 - k));\n"
-    "    a = c + a * (1 - c);\n"
-    "  }\n"
-    "  float4 ink = float4(q.fill), under = float4(q.second_ink);\n"
-    "  if (under.a <= 0.0005f) return quad_over(ink * (a * clip));\n"
-    "  float fade = clamp(ink.a, 0.0f, 1.0f);\n"
-    "  if (a <= 0.0005f || fade <= 0.0005f) discard_fragment();\n"
-    "  float3 fg = rv_lin_to_srgb(ink.rgb / max(ink.a, 0.0005f)), bg = rv_lin_to_srgb(under.rgb / under.a);\n"
-    "  return quad_over(float4(rv_srgb_to_lin(mix(bg, fg, a)) * (fade * clip), fade * clip));\n"
+    "    device const QuadInst &q = qs[in.iid];\n"
+    "    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);\n"
+    "    float w = q.rect.z, y = q.rect.y + q.rect.w - pt.y;\n"
+    "    if (!(w > 0.0f && q.rect.w > 0.0f) || pt.x < q.rect.x || pt.x >= q.rect.x + w || y < -1.0f || y > q.rect.w) discard_fragment();\n"
+    "    float aa = 0.5f / max(u.scale, 1.0f), clip = clip_of(q, clips, pt, aa);\n"
+    "    float h0 = float(q.radii.x), h1 = float(q.border.x), h = mix(h0, h1, (pt.x - q.rect.x) / w), m = (h1 - h0) / w;\n"
+    "    if (clip <= 0.0005f || h < 0.05f) discard_fragment();\n"
+    "    float a = mix(0.05f, 0.24f, clamp(h / max(q.rect.w, 1.0f), 0.0f, 1.0f)) * cover(y - h, aa) * step(0.0f, y);\n"
+    "    float gap = max(q.rect.w / 8.0f, 2.0f), k = clamp(round(y / gap), 1.0f, 7.0f), deep = (h - y) / sqrt(1.0f + m * m);\n"
+    "    float line = cover(abs(y - k * gap) - 0.46f, aa) * smoothstep(0.8f, 2.0f, deep) * (0.32f + 0.056f * (8.0f - k));\n"
+    "    a = line + a * (1.0f - line);\n"
+    "    float crest = cover(abs(deep) - 0.46f, aa) * 0.96f;\n"
+    "    a = crest + a * (1.0f - crest);\n"
+    "    float4 ink = float4(q.fill), under = float4(q.second_ink);\n"
+    "    if (under.a <= 0.0005f) return quad_over(ink * (a * clip));\n"
+    "    float fade = clamp(ink.a, 0.0f, 1.0f);\n"
+    "    if (a <= 0.0005f || fade <= 0.0005f) discard_fragment();\n"
+    "    float3 fg = rv_lin_to_srgb(ink.rgb / max(ink.a, 0.0005f)), bg = rv_lin_to_srgb(under.rgb / under.a);\n"
+    "    return quad_over(float4(rv_srgb_to_lin(mix(bg, fg, a)) * (fade * clip), fade * clip));\n"
     "}\n";
 
 static const char *const RV_MAT_NAMES[3] = { "rv_raised", "rv_recess", "rv_ridge" };
