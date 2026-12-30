@@ -12,5 +12,21 @@
       "app/Tests/RavineE2ETests/MockEngineTests.swift::recordReceiptsAndExports",
       "engine/test/command_test.zig::reports and gaps, read live, are marked, wrapped and escaped; a damaged record fails its check"
     ]
+  },
+  {
+    "id": "ui-holds-no-secret",
+    "says": "The application UI process never receives, stores or handles plaintext secret values or preview proxy keys.",
+    "kind": "safety",
+    "check": [
+      "hostile test"
+    ]
+  },
+  {
+    "id": "ui-alone-grants-nothing",
+    "says": "The application UI alone cannot execute a granting or destructive action (except one-click computer stop) without engine-verified confirmation from a native sheet or Seal.",
+    "kind": "safety",
+    "check": [
+      "hostile test"
+    ]
   }
 ]

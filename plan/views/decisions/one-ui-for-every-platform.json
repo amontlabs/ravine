@@ -4,24 +4,9 @@
   "replaces": [
     "mac-app-language"
   ],
-  "sets": [
-    {
-      "in": "views/properties",
-      "id": "ui-holds-no-secret",
-      "says": "The application UI process never receives, stores or handles plaintext secret values or preview proxy keys.",
-      "kind": "safety",
-      "check": [
-        "hostile test"
-      ]
-    },
-    {
-      "in": "views/properties",
-      "id": "ui-alone-grants-nothing",
-      "says": "The application UI alone cannot execute a granting or destructive action (except one-click computer stop) without engine-verified confirmation from a native sheet or Seal.",
-      "kind": "safety",
-      "check": [
-        "hostile test"
-      ]
-    }
-  ]
+  "adds": [
+    "ui-holds-no-secret",
+    "ui-alone-grants-nothing"
+  ],
+  "verdict": "take"
 }
