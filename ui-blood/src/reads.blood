@@ -147,10 +147,11 @@ priv fn life_of(host: u32, computer: ravine.presenter.FleetComputer, projection:
     Life { host, id, from_ns: start, to_ns: std.num.clamp(end, start, now), parent, fork_cp, forked_ns: forked }
 }
 
-/// The lanes at `now`. `is_filtered` says that the History read is not whole: the lanes then read their own.
-priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Lanes needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
+/// The lanes at `now`, scoped to `host_filter` (`.None` = every host). `is_filtered` says that the History read is not whole: the lanes then read their own.
+priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Engine], host_filter: Option<u32>, is_filtered: bool, now: i64, mut scratch: std.bytes.Bytes, mut trace: ravine.trace.Tracer) -> Lanes needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let lives: Vec<Life> = []
     for host in fleet.hosts {
+        if host_filter is .Some(only) && host.index != only { continue }
         let engine = ravine.presenter.engine_of(engines, host.index)
         let whole: Option<ravine.presenter.HistoryRows> = if is_filtered {
             got<ravine.presenter.HistoryRows>(ravine.overview.Screen {}.history_query(host.index), mut scratch, mut trace)
@@ -172,6 +173,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
     let columns: Vec<ravine.presenter.GrainColumn> = Vec.filled(LANE_COLUMNS, ravine.presenter.GrainColumn {})
     let at: u64 = 0
     for host in fleet.hosts {
+        if host_filter is .Some(only) && host.index != only { continue }
         let engine = ravine.presenter.engine_of(engines, host.index)
         let _ = ravine.overview.visit_host_computers(host, engine) { idx =>
             let computer = host.computers[idx]
@@ -214,6 +216,7 @@ priv fn read_lanes(fleet: ravine.presenter.Fleet, engines: [ravine.presenter.Eng
         }
     }
     for host in fleet.hosts {
+        if host_filter is .Some(only) && host.index != only { continue }
         let .Some(engine) = ravine.presenter.engine_of(engines, host.index) else { continue }
         for action in engine.actions.under_way {
             if !engine.awaits(action) { continue }
@@ -919,7 +922,7 @@ priv fn build_extensions_cache(mut app: App) {
 }
 
 priv fn build_secrets_cache(mut app: App) {
-    let host = app.host()
+    let host = app.secrets_host()
     let host_name: Option<str> = match remote_host_of(app.fleet, host) {
         .Some(n) => .Some(n.to_owned())
         .None => .None
@@ -927,11 +930,31 @@ priv fn build_secrets_cache(mut app: App) {
     let active_name: str = if app.engine() is .Some(e) && app.computer() is .Some(cid) && e.projection.computer(cid) is .Some(r) {
         r.name.clone()
     } else { "" }
-    let computers: [ravine.presenter.ComputerRow] = if app.engine() is .Some(e) { e.projection.computers } else { app.no_computers }
-    let attachments: [ravine.presenter.AttachmentRow] = if app.engine() is .Some(e) { e.projection.attachments } else { app.no_attachments }
-    app.secrets_model = ravine.secrets_dock.build_model(
+    let sec_engine = ravine.presenter.engine_of(app.engines, host)
+    let computers: [ravine.presenter.ComputerRow] = if sec_engine is .Some(e) { e.projection.computers } else { app.no_computers }
+    let attachments: [ravine.presenter.AttachmentRow] = if sec_engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
+    let host_opts: Vec<ravine.secrets_dock.HostOption> = []
+    for h in app.fleet.hosts {
+        if !h.is_followed { continue }
+        let name: str = if h.name is .Some(n) { n.clone() } else { ravine.copy.ONBOARDING_THIS_MAC.clone() }
+        let badge_text: str = for b in app.host_badges {
+            if b.host == h.index { break b.text.clone() }
+        } else {
+            match h.phase {
+                .Live => ""
+                .Connecting | .Resyncing => "Connecting…"
+                .Disconnected => if h.code == 2 { "Update" } else { "Offline" }
+            }
+        }
+        host_opts.push(ravine.secrets_dock.HostOption {
+            host: h.index, name, is_live: h.phase == .Live, status: badge_text
+        })
+    }
+    let model = ravine.secrets_dock.build_model(
         app.secrets, attachments, computers, app.extensions.extensions, host_name, active_name,
     )
+    model.set_hosts(move host_opts)
+    app.secrets_model = move model
 }
 
 priv fn to_spine_ssh_link(link: ravine.panels.Link) -> ravine.spine.SshLinkState {

@@ -76,6 +76,11 @@ priv const TAG_UNINSTALLING: u32 = 97u32
 priv const TAG_HAS_UNINSTALLING_HOST: u32 = 98u32
 priv const TAG_UNINSTALLING_HOST: u32 = 99u32
 priv const TAG_OPEN_PREVIEWS: u32 = 100u32
+priv const TAG_OVERVIEW_HOST: u32 = 101u32
+priv const TAG_HAS_OVERVIEW_HOST_FILTER: u32 = 102u32
+priv const TAG_OVERVIEW_HOST_FILTER: u32 = 103u32
+priv const TAG_HAS_SECRETS_HOST: u32 = 104u32
+priv const TAG_SECRETS_HOST: u32 = 105u32
 
 // Nested `OpenPreviewMeta` BUI1 tags (non-secret metadata only; proxy keys never cross handoff).
 priv const TAG_PREVIEW_ID: u32 = 1u32
@@ -586,6 +591,9 @@ priv struct DecodedState {
     uninstalling: bool
     uninstalling_host: Option<u32>
     open_previews: Vec<OpenPreviewMeta>
+    overview_host: u32
+    overview_host_filter: Option<u32>
+    secrets_host: Option<u32>
 }
 
 /// Deferred cold-start workspace restore held until its target host delivers its first live history.
@@ -735,6 +743,25 @@ priv fn encode_handoff_for(app: ravine.app.App, include_previews: bool) -> ui.ha
         std.bytes.Bytes.new()
     }
     let _ = w.put(TAG_OPEN_PREVIEWS, .Bytes(move preview_bytes))
+    let _ = w.put(TAG_OVERVIEW_HOST, .U64(s.overview_host.to_u64()))
+    match s.overview_host_filter {
+        .Some(host) => {
+            let _ = w.put(TAG_HAS_OVERVIEW_HOST_FILTER, .Bool(true))
+            let _ = w.put(TAG_OVERVIEW_HOST_FILTER, .U64(host.to_u64()))
+        }
+        .None => {
+            let _ = w.put(TAG_HAS_OVERVIEW_HOST_FILTER, .Bool(false))
+        }
+    }
+    match s.secrets_host {
+        .Some(host) => {
+            let _ = w.put(TAG_HAS_SECRETS_HOST, .Bool(true))
+            let _ = w.put(TAG_SECRETS_HOST, .U64(host.to_u64()))
+        }
+        .None => {
+            let _ = w.put(TAG_HAS_SECRETS_HOST, .Bool(false))
+        }
+    }
 
     ui.handoff.Writer.finish(move w)
 }
@@ -828,18 +855,34 @@ priv fn decode_state(r: ui.handoff.Reader) -> DecodedState fails { ui.handoff.De
     }
     let preview_bytes = read_bytes(r, TAG_OPEN_PREVIEWS)?
     let open_previews = decode_open_previews(preview_bytes.view_of())?
+    let overview_host = clamp_u32(read_u64(r, TAG_OVERVIEW_HOST, 0u64)?) ?? 0u32
+    let has_overview_filter = read_bool(r, TAG_HAS_OVERVIEW_HOST_FILTER, false)?
+    let overview_host_filter: Option<u32> = if has_overview_filter {
+        clamp_u32(read_u64(r, TAG_OVERVIEW_HOST_FILTER, 0u64)?)
+    } else {
+        .None
+    }
+    let has_secrets_host = read_bool(r, TAG_HAS_SECRETS_HOST, false)?
+    let secrets_host: Option<u32> = if has_secrets_host && (dock is .Some(.Secrets { .. })) {
+        clamp_u32(read_u64(r, TAG_SECRETS_HOST, 0u64)?)
+    } else {
+        .None
+    }
 
     DecodedState {
         place, lens, span, rows, filter, dock, dock_form, overlay, selected_extension, extension_computer
         popover, kept, search, dark, more_contrast, reduced_motion, look, window_visible, deck_open
         settings_open, asks_all, ask_read, viewport_h, size: ui.Size { w: size_w, h: size_h }
-        uninstalling, uninstalling_host, open_previews
+        uninstalling, uninstalling_host, open_previews, overview_host, overview_host_filter, secrets_host
     }
 }
 
 priv fn apply_decoded_state(move decoded: DecodedState, mut app: ravine.app.App) {
     ravine.app.restore_open_previews_meta(mut app, decoded.open_previews)
     app.s.place = decoded.place
+    app.s.overview_host = decoded.overview_host
+    app.s.overview_host_filter = decoded.overview_host_filter
+    app.s.secrets_host = decoded.secrets_host
     app.s.lens = decoded.lens
     app.s.span = decoded.span
     app.s.rows = decoded.rows

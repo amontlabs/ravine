@@ -2372,29 +2372,29 @@ test "a bar is dragged and pressed beside its thumb, and what it stands for scro
         let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
         defer r.close()
         let w = fake_windows(mut r)?
-        // More computers than the column beside Overview has room for.
+        // More computers than Overview's lanes pane has room for.
         let more = "{\"id\":100,\"name\":\"c100\",\"state\":\"stopped\",\"network_mode\":\"limited\"}"
         for id in 101..140u64 { more.push(",{\"id\":$id,\"name\":\"c$id\",\"state\":\"stopped\",\"network_mode\":\"limited\"}") }
         ravine.presenter.PresenterApi.FakeControl.set_one_more_computer(.Some(more))
         send(mut r, mut w, .Woken)
         for _ in 0..3 { assert ravine.turn(mut r, mut w) }
-        let hosts = ui.key("window").child("page").child("body").child("hosts")
-        let .Some(room) = shown(mut r, hosts.child("scroll")).at else { assert false; return }
-        assert shown(mut r, hosts.child("scroll")).offset == 0.0 && shown(mut r, hosts.child("bar")).at is .Some(_)
+        let lanes = ravine.app.stage_id().child("overview").child("lanes")
+        let .Some(room) = shown(mut r, lanes.child("scroll")).at else { assert false; return }
+        assert shown(mut r, lanes.child("scroll")).offset == 0.0 && shown(mut r, lanes.child("bar")).at is .Some(_)
         let (x, y) = (room.right() - 5.0, room.y + 12.0)
         point(mut r, mut w, ui.engine.EV_MOVE, x, y)
         point(mut r, mut w, ui.engine.EV_DOWN, x, y)
         point(mut r, mut w, ui.engine.EV_MOVE, x, y + 60.0)
-        let dragged = shown(mut r, hosts.child("scroll")).offset
+        let dragged = shown(mut r, lanes.child("scroll")).offset
         assert dragged > 30.0
         point(mut r, mut w, ui.engine.EV_MOVE, x, y + 30.0)
-        assert shown(mut r, hosts.child("scroll")).offset < dragged && shown(mut r, hosts.child("scroll")).offset > 0.0
+        assert shown(mut r, lanes.child("scroll")).offset < dragged && shown(mut r, lanes.child("scroll")).offset > 0.0
         point(mut r, mut w, ui.engine.EV_UP, x, y + 30.0)
         // A press far under the thumb goes a page down.
-        let held = shown(mut r, hosts.child("scroll")).offset
+        let held = shown(mut r, lanes.child("scroll")).offset
         point(mut r, mut w, ui.engine.EV_DOWN, x, room.bottom() - 6.0)
         point(mut r, mut w, ui.engine.EV_UP, x, room.bottom() - 6.0)
-        assert shown(mut r, hosts.child("scroll")).offset > held
+        assert shown(mut r, lanes.child("scroll")).offset > held
     }
 }
 
@@ -2507,9 +2507,9 @@ test "every part of the window that scrolls has a bar, and a press on the bar of
         for _ in 0..3 { assert ravine.turn(mut r, mut w) }
         assert scrolls(mut r, w, .Main, mut seen) == 0
         assert paged(mut r, mut w, bd_scroll) > 0.0
-        // The hosts, the lanes, New computer, Servers, the three of Extensions, an ask read whole, the deck, Secrets,
+        // The lanes, New computer, Servers, the three of Extensions, an ask read whole, the deck, Secrets,
         // the Inspector, the Switcher and Boundary.
-        assert seen.len() == 13
+        assert seen.len() == 12
     }
 }
 
@@ -3036,6 +3036,55 @@ test "Overview of another host takes the secret field away with what was typed i
         send(mut r, mut w, .State(.OpenHost(0)))
         for _ in 0..2 { assert ravine.turn(mut r, mut w) }
         assert w.app.s.dock_form is .None && w.app.s.confirm is .None && times_called("secret_hide") == 2
+    }
+}
+
+test "Overview server filter scopes timeline and History, and Secrets dock switches servers without leaking typed values" {
+    provide { ui.WindowHost, ravine.presenter.PresenterApi.Fake, ravine.presenter.MacShellApi.Fake, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let r = ui.app.Runner.open_headless<ravine.Win, ravine.app.Msg>(.Scale1x)
+        defer r.close()
+        let w = fake_windows(mut r)?
+        // Initially All servers are shown (both host 0 and host 1).
+        assert w.app.s.overview_host_filter is .None
+        assert w.app.lanes.lanes.any({ l => l.host == 0 }) && w.app.lanes.lanes.any({ l => l.host == 1 })
+
+        // Scoping Overview to build-box (host 1) filters both lanes and History to host 1 only.
+        send(mut r, mut w, .State(.FilterOverviewHost(.Some(1))))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overview_host_filter == .Some(1) && w.app.s.overview_host == 1
+        assert !w.app.lanes.lanes.is_empty() && w.app.lanes.lanes.all({ l => l.host == 1 })
+        assert w.app.entries.all({ e => w.app.engines[e.host].host == 1 })
+
+        // Returning to All restores both hosts' lanes.
+        send(mut r, mut w, .State(.FilterOverviewHost(.None)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.overview_host_filter is .None
+        assert w.app.lanes.lanes.any({ l => l.host == 0 }) && w.app.lanes.lanes.any({ l => l.host == 1 })
+
+        // Inside a local Workspace (host 0), open Secrets, start typing a secret, then switch Secrets server to host 1:
+        // Workspace stays on host 0 while Secrets targets host 1, wipes the draft/form, and hides the native field.
+        send(mut r, mut w, .State(.Open(.Workspace { host: 0, computer: 7 })))
+        send(mut r, mut w, .State(.ToggleSecrets))
+        send(mut r, mut w, .SecretsDock(.OpenAdd))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        send(mut r, mut w, .SecretsDock(.SecretName("MAC_ONLY_KEY")))
+        assert w.app.host() == 0 && w.app.secrets_host() == 0 && w.app.natives.secret is .Some(_)
+        let hides_before = times_called("secret_hide")
+
+        send(mut r, mut w, .SecretsDock(.SelectHost(1)))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.host() == 0 && w.app.secrets_host() == 1
+        assert w.app.s.dock_form is .None && w.app.secrets_draft.secret_name == ""
+        assert w.app.natives.secret is .None && times_called("secret_hide") > hides_before
+        assert w.app.secrets.is_empty() && local_secrets_shown(mut r) == 0
+
+        // Closing Secrets resets explicit secrets_host so re-opening defaults back to the Workspace's host (0).
+        send(mut r, mut w, .State(.ToggleSecrets))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.s.secrets_host is .None
+        send(mut r, mut w, .State(.ToggleSecrets))
+        for _ in 0..2 { assert ravine.turn(mut r, mut w) }
+        assert w.app.secrets_host() == 0 && w.app.secrets.len() == 2
     }
 }
 

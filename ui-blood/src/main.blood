@@ -166,6 +166,9 @@ priv fn draw_main(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
                     ravine.workspace.draw_workspace_menus(mut v, s, data, look) { move event => .Workspace(event) }
                 }
             }
+            if s.dock is .Some(.Secrets { .. }) {
+                ravine.secrets_dock.draw_secrets_popovers(mut v, s, app.secrets_dock_data(), look) { move event => .SecretsDock(event) }
+            }
             match s.overlay {
                 .Some(.Extensions) => draw_extensions_modal(app, mut v)
                 .Some(.Servers) => ravine.servers_panel.draw_servers_panel(mut v, s, app.servers_panel_data(), look) { move event => .ServersPanel(event) }

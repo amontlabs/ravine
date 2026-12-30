@@ -194,6 +194,10 @@ pub struct State {
     pub place: Place = .Overview
     /// The host whose secrets Overview shows and where it makes a computer: the last one something was opened on.
     pub overview_host: u32 = 0
+    /// Which server Overview is scoped to (`.None` = All servers; `.Some(host)` = that server only).
+    pub overview_host_filter: Option<u32> = .None
+    /// Explicit server chosen inside the Secrets dock when multiple servers exist (`.None` follows `s.host()`).
+    pub secrets_host: Option<u32> = .None
     pub lens: ravine.presenter.Lens = .Record
     pub span: Span = .Live
     /// By lens, in `Lens`'s order.
@@ -272,8 +276,12 @@ pub struct State {
 
 pub enum Msg {
     Open(Place)
-    /// Shows Overview, with what it shows of one host being of this one.
+    /// Shows Overview, scoped to `host` (e.g. after adding a server).
     OpenHost(u32)
+    /// Scopes Overview's timeline and History to one server (`.Some(host)`) or every server (`.None` = All).
+    FilterOverviewHost(Option<u32>)
+    /// Selects which server the open Secrets dock displays and writes to.
+    SelectSecretsHost(u32)
     Lens(ravine.presenter.Lens)
     /// A receipt that ends at no checkpoint, or where it starts, is none.
     Span(Span)
@@ -669,9 +677,10 @@ priv fn open(mut s: State, place: Place) -> Vec<Effect> {
 /// Overview is of `host` from now on. The form, the question and the menu open in it were of the host it leaves, and
 /// the Mac's secret field goes with its form, so that nothing typed for one host is sent to another.
 priv fn look_at(mut s: State, host: u32) {
-    if s.overview_host == host { return }
+    let prev_sec = s.secrets_target()
+    let host_changed = s.overview_host != host
     s.overview_host = host
-    if s.place == .Overview {
+    if (host_changed && s.place == .Overview) || s.secrets_target() != prev_sec {
         s.dock_form = .None
         s.confirm = .None
         s.popover = .None
@@ -683,6 +692,7 @@ priv fn arrive(mut s: State, place: Place) {
     let back = s.kept.remove(place) ?? Kept { lens: .Record, span: .Live, rows: FRESH_ROWS, dock: .None }
     s.place = place
     if place is .Workspace { host, .. } { s.overview_host = host }
+    s.secrets_host = .None
     s.lens = back.lens
     s.span = back.span
     s.rows = back.rows
@@ -700,6 +710,7 @@ priv fn toggle_inspector(mut s: State) {
     if s.dock is .Some(_) && s.breakpoint < .Wide {
         s.dock = .None
         s.dock_form = .None
+        s.secrets_host = .None
         s.rows[lens].inspector = true
     } else {
         s.rows[lens].inspector = !s.rows[lens].inspector
@@ -709,7 +720,10 @@ priv fn toggle_inspector(mut s: State) {
 priv fn toggle_secrets(mut s: State) {
     s.dock_form = .None
     s.dock = match s.dock {
-        .Some(.Secrets { over_boundary }) => if over_boundary { .Some(.Boundary) } else { .None }
+        .Some(.Secrets { over_boundary }) => {
+            s.secrets_host = .None
+            if over_boundary { .Some(.Boundary) } else { .None }
+        }
         .Some(.Boundary) => .Some(.Secrets { over_boundary: true })
         .None => .Some(.Secrets { over_boundary: false })
     }
@@ -844,6 +858,15 @@ priv fn follow(mut s: State, move hosts: Vec<HostSeen>) -> Vec<Effect> {
     // still drop any stale confirm, ask standing, or open ask belonging to an unfollowed host.
     if s.confirm is .Some(confirm) && !followed.contains(confirm.action.host) { s.confirm = .None }
     s.asks.retain { standing => followed.contains(standing.key.host) }
+    if s.overview_host_filter is .Some(f) && !followed.contains(f) { s.overview_host_filter = .None }
+    if s.secrets_host is .Some(sh) && !followed.contains(sh) {
+        s.secrets_host = .None
+        if s.dock is .Some(.Secrets { .. }) {
+            s.dock_form = .None
+            s.confirm = .None
+            s.popover = .None
+        }
+    }
     if !followed.contains(s.overview_host) { look_at(mut s, 0) }
     if s.ask_read is .Some(read) && !followed.contains(read.host) { s.ask_read = .None }
     let was = std.mem.take(mut s.computers)
@@ -1102,8 +1125,39 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
     match move msg {
         .Open(place) => return open(mut s, place)
         .OpenHost(host) => {
-            if !s.uninstalling { look_at(mut s, host) }
+            if !s.uninstalling {
+                let prev_sec = s.secrets_target()
+                s.overview_host_filter = .Some(host)
+                s.secrets_host = .None
+                look_at(mut s, host)
+                if s.secrets_target() != prev_sec {
+                    s.dock_form = .None
+                    s.confirm = .None
+                    s.popover = .None
+                }
+            }
             return open(mut s, .Overview)
+        }
+        .FilterOverviewHost(target) => {
+            if s.uninstalling { return [] }
+            let prev_sec = s.secrets_target()
+            s.overview_host_filter = target
+            if target is .Some(host) { s.overview_host = host }
+            if s.place == .Overview { s.popover = .None }
+            if s.secrets_target() != prev_sec {
+                s.dock_form = .None
+                s.confirm = .None
+                s.popover = .None
+            }
+        }
+        .SelectSecretsHost(host) => {
+            if s.uninstalling || !(s.dock is .Some(.Secrets { .. })) { return [] }
+            let prev_sec = s.secrets_target()
+            s.popover = .None
+            if prev_sec == host { return [] }
+            s.secrets_host = .Some(host)
+            s.dock_form = .None
+            s.confirm = .None
         }
         .Lens(lens) => if in_computer { s.lens = lens }
         .Span(span) => {
@@ -1133,6 +1187,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
         .ToggleInspector => if in_computer { toggle_inspector(mut s) }
         .ToggleBoundary => if in_computer {
             s.dock_form = .None
+            s.secrets_host = .None
             s.dock = if s.dock == .Some(.Boundary) { .None } else { .Some(.Boundary) }
         }
         .ToggleSecrets => toggle_secrets(mut s)
@@ -1263,6 +1318,9 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Effect> {
 /// The host of what is shown.
 pub fn State.host(s: State) -> u32 { match s.place { .Workspace { host, .. } => host, .Overview => s.overview_host } }
 
+/// The host targeted by the Secrets dock: explicit server picker choice when set, otherwise `s.host()`.
+pub fn State.secrets_target(s: State) -> u32 { s.secrets_host ?? s.host() }
+
 /// Resolved `(host, optional computer)` targeted by the Extensions overlay:
 /// explicit `s.extension_computer` if still present, else active workspace computer if still present,
 /// else first followed computer in `s.computers`, else `(active_host, .None)`.
@@ -1312,8 +1370,13 @@ pub fn State.view(s: State) -> ravine.presenter.View {
     }
     let docks: Vec<ravine.presenter.Ask> = []
     if s.dock is .Some(_) { docks.push(.Secrets) }
+    let sec_host = s.secrets_target()
     let .Workspace { host, computer } = s.place else {
-        return ravine.presenter.View { host: s.host(), docks, poll_fleet: s.window_visible || s.deck_open }
+        let overview_view_host = if s.dock is .Some(.Secrets { .. }) { sec_host } else { s.host() }
+        return ravine.presenter.View { host: overview_view_host, docks, poll_fleet: s.window_visible || s.deck_open }
+    }
+    if s.dock is .Some(.Secrets { .. }) && sec_host != host {
+        return ravine.presenter.View { host: sec_host, docks, poll_fleet: s.window_visible || s.deck_open }
     }
     let of = ravine.presenter.OfComputer { computer }
     // The presenter reads the opinions of a line by its number, and has none of one that does not read.

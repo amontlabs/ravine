@@ -533,10 +533,10 @@ test "chrome HealthStrip: ancestor damaged_above, guarded VerifyRecord, ShowDama
     assert spoken(scene, strips.child("outcome_unknown").index(0).child("why")).contains(ravine.copy.HEALTH_OUTCOME_UNKNOWN_DETAIL)
     assert ravine.chrome.strips_height(cb.s, cb.data()) == rect_of(scene, strips).h
 
-    // HostSidebar bottom "Servers" button + fleet waiting badge.
-    let hosts_side = ui.key("window").child("page").child("body").child("hosts").child("scroll")
-    assert spoken(scene, hosts_side.child("servers_foot").child("servers").child("action")) == ravine.copy.ONBOARDING_HOSTS_TITLE
-    assert spoken(scene, hosts_side.child("servers_foot").child("waiting").child("badge").child("text")) == "1 waiting"
+    // Host sidebar is removed: Overview reclaims the full stage width (stage.x == 0).
+    let body = ui.key("window").child("page").child("body")
+    assert scene.rect_of(body.child("hosts")) is .None
+    assert ravine.chrome.frame(cb.s, cb.data(), ui.Size { w: 1280.0, h: 800.0 }).stage.x == 0.0
 
     // VerifyRecord succeeds for unchecked engine record, and is REFUSED for a healthy computer (id 8)!
     let pin = ravine.state.Pin.of(cb.s, 0)
@@ -2368,4 +2368,57 @@ test "Wave 2D: focus restoration stack, initial focus on all 8 surfaces, keyboar
         // Verify no trace invariants were broken across the entire flow!
         assert w.app.trace.broken().is_empty()
     }
+}
+
+test "Secrets dock server switcher shifts secret_slot accurately, handles overflow popover, and passes strict layout lint" {
+    let (s, _, engines) = sample_fleet_state()
+    let model = ravine.secrets_dock.build_model(
+        [], engines[0].projection.attachments, engines[0].projection.computers, [], .None, "api-refactor",
+    )
+    let h = SecretsHarness {
+        s, model
+        computers: engines[0].projection.computers.clone()
+        attachments: engines[0].projection.attachments.clone()
+        rules: engines[0].projection.rules.clone()
+        actions: empty_actions()
+    }
+    let _ = ravine.state.reduce(mut h.s, .ToggleSecrets)
+    let _ = ravine.state.reduce(mut h.s, .Form(.Some(.AddSecret)))
+    let slot_single = ravine.secrets_dock.secret_slot(h.s, h.data())
+    let .Some(r1) = slot_single else { assert false; return }
+
+    // With 2 servers, server bar (36pt) appears below head and shifts secret_slot cleanly by +36pt.
+    h.model.set_hosts([
+        ravine.secrets_dock.HostOption { host: 0, name: ravine.copy.ONBOARDING_THIS_MAC.clone(), is_live: true }
+        ravine.secrets_dock.HostOption { host: 1, name: "build-box", is_live: true }
+    ])
+    let .Some(r2) = ravine.secrets_dock.secret_slot(h.s, h.data()) else { assert false; return }
+    assert r2.y == r1.y + 36.0 && r2.x == r1.x && r2.w == r1.w && r2.h == r1.h
+
+    let scene = ui.Scene.open<ravine.secrets_dock.Event>(1024, ravine.theme.LAYOUT_DOCK_WIDTH, 720.0)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+    let well_id = ui.key("root").child("secrets").child("form").child("value").child("well").child("slot")
+    let .Some(drawn_slot) = scene.rect_of(well_id) else { assert false; return }
+    assert drawn_slot == r2
+    let seg_id = ui.key("root").child("secrets").child("host_bar").child("server_seg")
+    assert scene.rect_of(seg_id) is .Some(_)
+
+    // With 5 servers, collapses cleanly into overflow trigger button + popover without layout violations.
+    h.model.set_hosts([
+        ravine.secrets_dock.HostOption { host: 0, name: ravine.copy.ONBOARDING_THIS_MAC.clone(), is_live: true }
+        ravine.secrets_dock.HostOption { host: 1, name: "build-box", is_live: true }
+        ravine.secrets_dock.HostOption { host: 2, name: "gpu-eu", is_live: true }
+        ravine.secrets_dock.HostOption { host: 3, name: "staging-01", is_live: false, status: "Offline" }
+        ravine.secrets_dock.HostOption { host: 4, name: "ci-runner", is_live: true }
+    ])
+    scene.invalidate()
+    let _ = scene.step_with(h, mut shell, ui.OutlineText {}, draw_secrets_harness)
+    assert scene.rect_of(seg_id) is .None
+    assert scene.rect_of(ui.key("root").child("secrets").child("host_bar").child("picker")) is .Some(_)
+    let applied = provide { ravine.presenter.MacShellApi.Fake } {
+        h.drafts.apply(h.s, 0, h.model, h.computers, h.attachments, h.rules, .SelectHost(3))
+    }
+    assert applied.msgs.len() == 1 && applied.msgs[0] is .SelectSecretsHost(3)
 }

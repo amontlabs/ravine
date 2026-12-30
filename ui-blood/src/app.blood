@@ -294,6 +294,17 @@ pub fn App.any_text_focused(app: App) -> bool {
 /// The host whose secrets, extensions and actions are shown: that of the computer shown, and this Mac in Overview.
 pub fn App.host(app: App) -> u32 { app.s.host() }
 
+/// The host currently targeted by the Secrets dock (explicit picker selection when set, else `app.host()`).
+pub fn App.secrets_host(app: App) -> u32 { app.s.secrets_target() }
+
+priv fn default_new_computer_host(app: App) -> u32 {
+    if app.s.place is .Workspace { host, .. } { return host }
+    if app.s.overview_host_filter is .Some(only) { return only }
+    if app.host_is_live(app.s.overview_host) { return app.s.overview_host }
+    for h in app.fleet.hosts { if h.is_followed && h.phase == .Live { return h.index } }
+    app.s.overview_host
+}
+
 pub fn App.computer(app: App) -> Option<u64> { match app.s.place { .Workspace { computer, .. } => .Some(computer), .Overview => .None } }
 
 pub fn App.engine(app: App) -> Option<view ravine.presenter.Engine> { ravine.presenter.engine_of(app.engines, app.host()) }
@@ -367,6 +378,7 @@ pub fn App.overview_data(app: App) -> ravine.overview.OverviewData {
         image_words: if app.image.compact.is_empty() { .None } else { .Some(app.image.compact) }
         local_start_failed: app.local_start_failed
         local_engine_starting: local_starting
+        host_badges: .Some(app.host_badges)
     }
 }
 
@@ -533,13 +545,19 @@ pub fn App.boundary_dock_data(app: App) -> ravine.boundary_dock.Data {
 
 /// Data for `ravine.secrets_dock.draw_secrets_dock`.
 pub fn App.secrets_dock_data(app: App) -> ravine.secrets_dock.SecretsData {
-    let host = app.host()
+    let host = app.secrets_host()
     let is_host_read = app.secrets_scope is .Some((sh, _)) && sh == host
+    let sec_engine = ravine.presenter.engine_of(app.engines, host)
+    let comps: [ravine.presenter.ComputerRow] = if sec_engine is .Some(e) { e.projection.computers } else { app.no_computers }
+    let atts: [ravine.presenter.AttachmentRow] = if sec_engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
+    let rules: [ravine.presenter.RuleRow] = if sec_engine is .Some(e) { e.projection.rules } else { app.no_rules }
+    let actions: view ravine.presenter.Actions = if sec_engine is .Some(e) { e.actions } else { app.no_actions }
+    let dock_rect = app.frame().dock
     ravine.secrets_dock.SecretsData {
         host, is_host_live: app.host_is_live(host), is_host_read
-        model: app.secrets_model, computers: app.computers()
-        attachments: app.attachments(), rules: app.rules_raw(), actions: app.actions()
-        drafts: app.secrets_draft, now_ns: app.host_ns, viewport_height: app.frame().dock.h
+        model: app.secrets_model, computers: comps
+        attachments: atts, rules, actions
+        drafts: app.secrets_draft, now_ns: app.host_ns, viewport_height: dock_rect.h, dock_rect
     }
 }
 
@@ -731,14 +749,18 @@ priv fn App.is_open(app: App, within: Within) -> bool {
     match within {
         // The form of a computer that is being made stands as it was sent.
         .Overlay(overlay) => app.s.overlay == .Some(overlay) && !(overlay == .NewComputer && app.new_comp.is_busy())
-        .Popover(popover) => app.s.popover == .Some(popover) && app.is_place_drawn()
+        .Popover(popover) => app.s.popover == .Some(popover) && (
+            app.is_place_drawn()
+            || popover == .Menu(ravine.overview.MENU_SERVERS)
+            || (popover == .Menu(ravine.secrets_dock.MENU_SECRETS_HOST) && app.s.dock is .Some(.Secrets { .. }))
+        )
         .ServerAddress => app.s.overlay == .Some(.Servers) && app.servers_draft.page == .Add && app.servers_draft.step == .Address
         .BoundaryDock => is_bare && app.s.dock == .Some(.Boundary) && app.row() is .Some(_)
         .SecretsDockList => is_bare && app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form is .None
         .NewSecret => is_bare && app.s.dock is .Some(.Secrets { .. }) && app.s.dock_form == .Some(.AddSecret)
         .Card { host, computer } => is_bare && app.s.place == .Overview && app.is_place_drawn() && app.overview.mode != .History
             && app.overview.naming is .Some(naming) && naming.host == host && naming.computer == computer
-            && ravine.overview.naming_field(stage(), app.fleet, app.engines, naming) is .Some(_)
+            && ravine.overview.naming_field(stage(), app.s.overview_host_filter, app.fleet, app.engines, naming) is .Some(_)
         .HistoryLine(row) => is_bare && app.s.place == .Overview && app.is_place_drawn() && app.overview.mode == .History
             && app.overview.picked == .Some(row) && ravine.overview.history_row_id(stage(), app.entries, app.engines, row) is .Some(_)
         .LensBar => is_bare && app.workspace_data() is .Some(_)
@@ -775,11 +797,6 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
                     app.focus = .Some(Wanted { id, within: .Popover(popover) })
                 }
                 return
-            }
-            if event is .RailPressed { owner, x, y, at_ns, clicks } {
-                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
-            } else if event is .OpenRailComputer { owner, x, y, at_ns, .. } {
-                app.look.clicks.record_release(at_ns, owner, x, y)
             }
             if event is .Bar(did) { app.look.bars.apply(did) }
             if event is .CloseToast(id) { app.toasts.close(id) }
@@ -823,7 +840,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             if is_filter || app.overview.history_limit != old_limit { refresh(mut app, ravine.presenter.TOPIC_HISTORY) }
             if names && app.overview.naming is .Some(naming) {
                 let within = Within.Card { host: naming.host, computer: naming.computer }
-                app.focus = wanted(ravine.overview.naming_field(stage(), app.fleet, app.engines, naming), within)
+                app.focus = wanted(ravine.overview.naming_field(stage(), app.s.overview_host_filter, app.fleet, app.engines, naming), within)
             }
             if stepped_history is .Some(row) && app.overview.picked == .Some(row) {
                 app.focus = wanted(ravine.overview.history_row_id(stage(), app.entries, app.engines, row), .HistoryLine(row))
@@ -857,7 +874,7 @@ priv fn take(mut app: App, move msg: Msg) needs { Outside } {
             build_boundary_cache(mut app)
         }
         .SecretsDock(event) => {
-            let host = app.host()
+            let host = app.secrets_host()
             let engine = ravine.presenter.engine_of(app.engines, host)
             let comps: [ravine.presenter.ComputerRow] = if engine is .Some(e) { e.projection.computers } else { app.no_computers }
             let atts: [ravine.presenter.AttachmentRow] = if engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
@@ -1256,7 +1273,7 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
     }
     match event {
         .SecretKey(.Return) => {
-            let host = app.host()
+            let host = app.secrets_host()
             let engine = ravine.presenter.engine_of(app.engines, host)
             let comps: [ravine.presenter.ComputerRow] = if engine is .Some(e) { e.projection.computers } else { app.no_computers }
             let atts: [ravine.presenter.AttachmentRow] = if engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
@@ -1325,6 +1342,8 @@ priv fn tell_mac(mut app: App, event: ravine.presenter.MacEvent) needs { Outside
 priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     record_msg(mut app, msg)
     let prev_place = app.s.place
+    let prev_overview_filter = app.s.overview_host_filter
+    let prev_secrets_host = app.secrets_host()
     let prev_dock = app.s.dock
     let prev_dock_form = app.s.dock_form
     let prev_overlay = app.s.overlay
@@ -1351,7 +1370,7 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
         // `dism11`: returning from QuitConfirm Cancel restores New Computer intact without wiping the server pick.
         if !was_asking {
             ask_recipes(mut app)
-            app.new_comp.server = app.s.host()
+            app.new_comp.server = default_new_computer_host(app)
         }
         app.focus = .Some(name_field())
     }
@@ -1490,6 +1509,24 @@ priv fn tell(mut app: App, move msg: ravine.state.Msg) needs { Outside } {
     // Carry out effects after this reduce's focus-stack bookkeeping so recursive `.Shortcut` -> `tell`
     // transitions record once on the inner frame instead of duplicating entries on the outer frame.
     for effect in move effects { carry_out(mut app, move effect) }
+    if app.s.overview_host_filter != prev_overview_filter {
+        app.entries = ravine.overview.latest_first_for(app.engines, app.s.overview_host_filter)
+        app.overview.history_top = 0.0
+        app.overview.lit = .None
+        app.overview.sweep = .None
+        app.overview.let_go()
+        if app.s.overview_host_filter is .Some(only) {
+            if app.overview.picked is .Some(p) && p.host != only { app.overview.picked = .None }
+            if app.overview.restoring is .Some(r) && r.row.host != only { app.overview.restoring = .None }
+            if app.overview.naming is .Some(n) && n.host != only { app.overview.naming = .None }
+        }
+        if app.s.place == .Overview { look_at_lanes(mut app) }
+    }
+    if app.secrets_host() != prev_secrets_host {
+        app.secrets_draft.clear_add()
+        app.secrets_draft.clear_attach()
+        read_sides(mut app)
+    }
 }
 
 priv fn carry_out(mut app: App, move effect: ravine.state.Effect) needs { Outside } {
@@ -1696,7 +1733,9 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
     if app.s.overlay == .Some(.JumpTo) && dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_PROJECTION | ravine.presenter.TOPIC_AUX | ravine.presenter.TOPIC_ACTIONS) != 0 {
         app.jump = jump_items(app.s, app.fleet, app.engines, app.clock, mut app.scratch, mut app.trace, app.tz)
     }
-    if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 { app.entries = ravine.overview.latest_first(app.engines) }
+    if dirty & (ravine.presenter.TOPIC_FLEET | ravine.presenter.TOPIC_HISTORY) != 0 {
+        app.entries = ravine.overview.latest_first_for(app.engines, app.s.overview_host_filter)
+    }
     if dirty & ravine.presenter.TOPIC_ACTIONS != 0 {
         tell_ends(mut app)
         follow_previews(mut app)
@@ -1733,7 +1772,7 @@ priv fn refresh(mut app: App, dirty: u64) needs { Outside } {
 }
 
 priv fn look_at_lanes(mut app: App) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
-    app.lanes = read_lanes(app.fleet, app.engines, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch, mut app.trace)
+    app.lanes = read_lanes(app.fleet, app.engines, app.s.overview_host_filter, app.overview.is_filtered(), app.clock.now_ns, mut app.scratch, mut app.trace)
 }
 
 /// Says of each action that ended since the last time what the person has to know, once: why it was refused or failed, that
@@ -1755,9 +1794,9 @@ priv fn tell_ends(mut app: App) needs { Outside } {
             let is_awaited = app.new_comp.pending_open_host == .Some(engine.host) && app.new_comp.sent == .Some(row.id)
             if row.end is .Some(end) {
                 // One that a form waits on is told even when a later one ended first.
-                let is_waited = (is_awaited && end != .Done) || engine.host == app.host() && (
-                    app.secrets_draft.pending_add_id == .Some(row.id) || app.secrets_draft.pending_attach_id == .Some(row.id) || app.panel.import_pending_id == .Some(row.id)
-                )
+                let is_waited = (is_awaited && end != .Done)
+                    || (engine.host == app.secrets_host() && (app.secrets_draft.pending_add_id == .Some(row.id) || app.secrets_draft.pending_attach_id == .Some(row.id)))
+                    || (engine.host == app.host() && app.panel.import_pending_id == .Some(row.id))
                 if is_waited || (row.id > last && !is_first) { app.trace.ended(engine.host, row.id, end, row.code, app.host_ns) }
             }
             if is_awaited && row.end is .Some(end) && end != .Done {
@@ -1767,7 +1806,7 @@ priv fn tell_ends(mut app: App) needs { Outside } {
                 continue
             }
             // `dism8`: Add Secret / Attach Secret wait for engine confirmation before closing, keeping typed fields on refusal.
-            if engine.host == app.host() && app.secrets_draft.pending_add_id == .Some(row.id) && row.end is .Some(end) {
+            if engine.host == app.secrets_host() && app.secrets_draft.pending_add_id == .Some(row.id) && row.end is .Some(end) {
                 if end == .Done {
                     app.secrets_draft.clear_add()
                     if app.s.dock_form == .Some(.AddSecret) { close_secret_form = true }
@@ -1777,7 +1816,7 @@ priv fn tell_ends(mut app: App) needs { Outside } {
                     continue
                 }
             }
-            if engine.host == app.host() && app.secrets_draft.pending_attach_id == .Some(row.id) && row.end is .Some(end) {
+            if engine.host == app.secrets_host() && app.secrets_draft.pending_attach_id == .Some(row.id) && row.end is .Some(end) {
                 if end == .Done {
                     app.secrets_draft.clear_attach()
                     if app.s.dock_form is .Some(.AttachSecret { .. }) { close_secret_form = true }
@@ -2067,22 +2106,23 @@ priv fn App.extension_target(app: App) -> (u32, Option<u64>) {
 /// What the docks and the panels read of the host shown, and the command that reaches the computer.
 priv fn read_sides(mut app: App) needs { ravine.presenter.PresenterApi, ravine.presenter.MacShellApi } {
     let host = app.host()
-    let secrets_scope: Option<(u32, Option<str>)> = .Some((host, app.host_history(host)))
+    let sec_host = app.secrets_host()
+    let secrets_scope: Option<(u32, Option<str>)> = .Some((sec_host, app.host_history(sec_host)))
     // What another host or another history keeps is not shown while the engine's answer for this one is on its way.
     if app.secrets_scope != secrets_scope {
         app.secrets = []
         app.secrets_scope = .None
     }
     if app.s.dock is .Some(_) {
-        if move app.read_kept<ravine.presenter.Secrets>(aux(host, .Secrets)) is .Some(held) {
+        if move app.read_kept<ravine.presenter.Secrets>(aux(sec_host, .Secrets)) is .Some(held) {
             app.secrets = held.rows
             app.secrets_scope = move secrets_scope
         }
-        let dock_exts = ravine.boundary_reads.read_extension_list(host, mut app.scratch, mut app.trace)
+        let dock_exts = ravine.boundary_reads.read_extension_list(sec_host, mut app.scratch, mut app.trace)
         if dock_exts.value is .Some(list) {
             app.extensions = list.clone()
-            app.extensions_host = .Some(host)
-        } else if app.extensions_host != .Some(host) {
+            app.extensions_host = .Some(sec_host)
+        } else if app.extensions_host != .Some(sec_host) {
             app.extensions = ravine.presenter.ExtensionList { extensions: [] }
             app.extensions_host = .None
         }
@@ -2204,11 +2244,13 @@ priv fn settle(mut app: App) needs { Outside } {
         e.projection.computer(cid)
     } else { .None }
     app.boundary_draft.settle(app.s, host, cur_row)
-    let host_hist: Option<str> = if app.s.histories.get_view(host) is .Some(h) { .Some(h.to_owned()) } else { .None }
-    let comps: [ravine.presenter.ComputerRow] = if engine is .Some(e) { e.projection.computers } else { app.no_computers }
-    let atts: [ravine.presenter.AttachmentRow] = if engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
-    let rules: [ravine.presenter.RuleRow] = if engine is .Some(e) { e.projection.rules } else { app.no_rules }
-    app.secrets_draft.settle(app.s, host, host_hist, app.secrets_model, comps, atts, rules)
+    let sec_host = app.secrets_host()
+    let sec_engine = ravine.presenter.engine_of(app.engines, sec_host)
+    let host_hist: Option<str> = if app.s.histories.get_view(sec_host) is .Some(h) { .Some(h.to_owned()) } else { .None }
+    let comps: [ravine.presenter.ComputerRow] = if sec_engine is .Some(e) { e.projection.computers } else { app.no_computers }
+    let atts: [ravine.presenter.AttachmentRow] = if sec_engine is .Some(e) { e.projection.attachments } else { app.no_attachments }
+    let rules: [ravine.presenter.RuleRow] = if sec_engine is .Some(e) { e.projection.rules } else { app.no_rules }
+    app.secrets_draft.settle(app.s, sec_host, host_hist, app.secrets_model, comps, atts, rules)
     if app.s.overlay == .Some(.Extensions) { build_extensions_cache(mut app) }
     if app.s.overlay == .Some(.Extensions) && app.ext_cache.list_loaded {
         let cur_missing = match app.s.selected_extension {

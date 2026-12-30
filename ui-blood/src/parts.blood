@@ -238,7 +238,7 @@ priv fn fill<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, ink: ui.C
     paint(mut v, ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ink })
 }
 
-priv fn disc<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, radius: f32, ink: ui.Color) {
+pub fn disc<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, radius: f32, ink: ui.Color) {
     paint(mut v, ui.PaintRect { at: ui.Rect.new(x - radius, y - radius, radius * 2.0, radius * 2.0), fill: ink, radius })
 }
 
@@ -402,7 +402,7 @@ priv fn action_area<Msg>(mut v: ui.View<Msg>, label: str, value: str, move msg: 
 }
 
 /// Where `target` is on its way to now, for a part that travels. With Reduce Motion it is there at once.
-priv fn glide<Msg>(mut v: ui.View<Msg>, name: str, target: f32, look: Look) -> f32 {
+pub fn glide<Msg>(mut v: ui.View<Msg>, name: str, target: f32, look: Look) -> f32 {
     if look.reduce_motion { target } else { v.spring(name, target, ravine.theme.MOTION_DOCK) }
 }
 
@@ -504,7 +504,7 @@ pub enum ButtonState {
     Disabled
 }
 
-priv const CONTROL_HEIGHT: f32 = 26.0
+pub const CONTROL_HEIGHT: f32 = 26.0
 
 /// How wide a control is around its label.
 pub fn control_width<Msg>(mut v: ui.View<Msg>, label: str, font: ui.Font) -> f32 { std.f32.ceil(v.measure_text(label, font)) + 22.0 }
@@ -528,7 +528,7 @@ priv fn sunk(surface: ui.Color, look: Look) -> ui.Color {
 }
 
 /// The films over what stands in a recess, pointed at and pressed: it lifts toward the page, and half as far under a press.
-priv fn recess_films(look: Look) -> (ui.Color, ui.Color) {
+pub fn recess_films(look: Look) -> (ui.Color, ui.Color) {
     let p = look.palette
     if look.appearance.is_dark() { (film(p.e0, p.e2), film(p.e0, p.e1)) } else { (film(p.e0, p.e1), film(p.e0, sunk(p.e0, look))) }
 }

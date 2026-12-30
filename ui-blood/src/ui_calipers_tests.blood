@@ -243,6 +243,10 @@ priv fn CaliperApp.new(appearance: ravine.theme.Appearance) -> CaliperApp {
     let secrets_model = ravine.secrets_dock.build_model(
         secrets, engines[0].projection.attachments, engines[0].projection.computers, [], .None, "api-refactor",
     )
+    secrets_model.set_hosts([
+        ravine.secrets_dock.HostOption { host: 0, name: ravine.copy.ONBOARDING_THIS_MAC.clone(), is_live: true }
+        ravine.secrets_dock.HostOption { host: 1, name: "build-box", is_live: true }
+    ])
     let ext_rows: Vec<ravine.boundary_reads.ExtensionCatalogItem> = [
         ravine.boundary_reads.ExtensionCatalogItem {
             id: "ext-git", name: "Git helper", origin: .Shipped, about: "Git helper extension"
@@ -429,6 +433,9 @@ priv fn draw_app(app: CaliperApp, mut v: ui.View<Msg>) {
             } else {
                 ravine.workspace.draw_workspace_menus(mut v, app.s, app.workspace_data(), look) { move e => .Workspace(e) }
                 ravine.spine.draw_spine_popovers(mut v, app.s, app.spine_data(), look) { move e => .Spine(e) }
+            }
+            if app.s.dock is .Some(.Secrets { .. }) {
+                ravine.secrets_dock.draw_secrets_popovers(mut v, app.s, app.secrets_data(), look) { move e => .SecretsDock(e) }
             }
             match app.s.overlay {
                 .Some(.Extensions) => draw_caliper_extensions(app, look, mut v)

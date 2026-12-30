@@ -429,6 +429,10 @@ priv fn base_harness(appearance: ravine.theme.Appearance, screen: ScreenId) -> H
     let secrets_model = ravine.secrets_dock.build_model(
         sample_secrets, hosts[0].projection.attachments, hosts[0].projection.computers, [], .None, "api",
     )
+    secrets_model.set_hosts([
+        ravine.secrets_dock.HostOption { host: 0, name: ravine.copy.ONBOARDING_THIS_MAC.clone(), is_live: true }
+        ravine.secrets_dock.HostOption { host: 1, name: "build-box", is_live: true }
+    ])
     let ext_rows: Vec<ravine.boundary_reads.ExtensionCatalogItem> = [
         ravine.boundary_reads.ExtensionCatalogItem {
             id: "claude-code", name: "Claude Code", origin: .Shipped, about: "Anthropic model & tool decoder"
@@ -757,12 +761,13 @@ priv fn Harness.boundary_data(h: Harness) -> ravine.boundary_dock.Data {
 }
 
 priv fn Harness.secrets_data(h: Harness) -> ravine.secrets_dock.SecretsData {
+    let dock_rect = h.frame().dock
     ravine.secrets_dock.SecretsData {
         host: 0, is_host_live: true, model: h.secrets_model
         computers: h.hosts[0].projection.computers
         attachments: h.hosts[0].projection.attachments
         rules: h.hosts[0].projection.rules, actions: h.hosts[0].actions
-        drafts: h.secrets_draft, viewport_height: h.frame().dock.h
+        drafts: h.secrets_draft, viewport_height: dock_rect.h, dock_rect
     }
 }
 
@@ -833,6 +838,9 @@ priv fn draw_harness(h: Harness, mut v: ui.View<Msg>) {
             } else {
                 ravine.workspace.draw_workspace_menus(mut v, h.s, h.workspace_data(), h.look) { move e => .Workspace(e) }
                 ravine.spine.draw_spine_popovers(mut v, h.s, h.spine_data(), h.look) { move e => .Spine(e) }
+            }
+            if h.s.dock is .Some(.Secrets { .. }) {
+                ravine.secrets_dock.draw_secrets_popovers(mut v, h.s, h.secrets_data(), h.look) { move e => .SecretsDock(e) }
             }
             match h.s.overlay {
                 .Some(.Extensions) => draw_harness_extensions(h, mut v)

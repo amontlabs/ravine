@@ -407,14 +407,7 @@ priv fn App.take(mut app: App, move msg: Msg) {
             }
             app.workspace.apply(app.state, reads, move event)
         }
-        .Chrome(event) => {
-            if event is .RailPressed { owner, x, y, at_ns, clicks } {
-                let _ = app.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
-            } else if event is .OpenRailComputer { owner, x, y, at_ns, .. } {
-                app.look.clicks.record_release(at_ns, owner, x, y)
-            }
-            event.msgs(app.state, app.chrome())
-        }
+        .Chrome(event) => event.msgs(app.state, app.chrome())
     }
     for told in move left { app.told(move told) }
 }
@@ -1148,7 +1141,7 @@ test "a fork takes the place of the name, and is made once it has one" {
     let w = open(app)
     press(mut w, mut app, "Fork from #12…")
     assert app.state.popover is .None && says(w, "New computer name")
-    let field: Option<ui.Id> = if app.overview.naming is .Some(naming) { ravine.overview.naming_field(stage(), app.fleet, app.hosts, naming) } else { .None }
+    let field: Option<ui.Id> = if app.overview.naming is .Some(naming) { ravine.overview.naming_field(stage(), app.state.overview_host_filter, app.fleet, app.hosts, naming) } else { .None }
     assert field is .Some(id) && w.rect_of(id) is .Some(_)
     press(mut w, mut app, "Fork")
     assert asked(app).is_empty() && app.overview.naming is .Some(_)
@@ -3187,10 +3180,10 @@ test "VoiceOver accessibility hygiene on Workspace and Overview: lens CHECKED + 
     // Overview cards expose computer state non-decoratively, and History Revert buttons carry their row title target.
     let ov = App.new(.Dark)
     let ow = open(ov)
-    assert value_of(ow, "atlas") == "Running, 1 waiting"
+    assert value_of(ow, "atlas") == "Running, 1 held, 1 link"
     assert value_of(ow, "borealis") == ravine.copy.STATE_WORDS_PAUSED_DISK_FULL
     assert value_of(ow, "atlas-fork") == "Stopped"
-    assert value_of(ow, "remote") == ravine.copy.STATE_WORDS_NOT_OBSERVED
+    assert value_of(ow, "remote on build-box") == ravine.copy.STATE_WORDS_NOT_OBSERVED
     assert value_of(ow, "Undo") == "Allowed files.pythonhosted.org"
     assert value_of(ow, "Restore…") == "Checkpoint #11 taken"
 }
@@ -3448,9 +3441,8 @@ test "own-DC production carry-over: double-clicking an Overview computer card do
     app.hosts[0].projection.links = []
     let w = open(app)
     assert app.state.place == .Overview
-    // Find BOTH (a) a Hosts sidebar computer row (`h <= 32`) AND (b) a real Overview computer card (`h >= 40`)
-    // whose vertical bands overlap the Workspace Record list, and verify `own-DC` production carry-over on BOTH!
-    let rail_r: Option<ui.Rect> = .None
+    // Find a real Overview computer card (`h >= 40`) whose vertical band overlaps the Workspace Record list,
+    // and verify `own-DC` production carry-over suppresses click 2 on the newly mounted Workspace list.
     let card_r: Option<ui.Rect> = .None
     for ix in topmost(w)..w.slab.v.decl.len() {
         let label = spoken(w, ix)
@@ -3459,45 +3451,12 @@ test "own-DC production carry-over: double-clicking an Overview computer card do
         }
         let .Some(r) = w.rect_of(w.slab.v.decl.id[ix]) else { continue }
         if r.w <= 0.0 || r.y < 250.0 { continue }
-        if rail_r is .None && r.h <= 32.0 { rail_r = .Some(r) }
         if card_r is .None && r.h >= 40.0 { card_r = .Some(r) }
-    }
-    let .Some(rr) = rail_r else {
-        assert false
-        return
     }
     let .Some(cr) = card_r else {
         assert false
         return
     }
-    // (a) Hosts sidebar computer row -> opens Workspace -> carried-over click 2 at exact same spot is suppressed!
-    let (rx, ry) = (rr.x + rr.w * 0.5, rr.y + rr.h * 0.5)
-    for step in [
-        ui.Input.Tick { now_ns: 1_000_000_000u64 }
-        ui.Input.Move { x: rx, y: ry }
-        ui.Input.Down { x: rx, y: ry, click_count: 1u8 }
-        ui.Input.Up { x: rx, y: ry }
-    ] {
-        w.input_with(mut app, step, draw, on)
-        show(mut w, app)
-    }
-    assert app.state.place is .Workspace { .. } && app.state.rows[0].selected is .None
-    let rail_list_r = w.rect_of(ravine.workspace.list_id(stage(), .Record)) ?? ui.Rect.zero()
-    assert rail_list_r.contains(rx, ry)
-    for step in [
-        ui.Input.Tick { now_ns: 1_120_000_000u64 }
-        ui.Input.Down { x: rx, y: ry, click_count: 1u8 }
-        ui.Input.Up { x: rx, y: ry }
-    ] {
-        w.input_with(mut app, step, draw, on)
-        show(mut w, app)
-    }
-    assert app.state.rows[0].selected is .None
-
-    // Return to Overview, wait past CLICK_SERIES_NS, and test (b) the real Overview computer card (`h >= 40`)!
-    app.told(.Open(.Overview))
-    show(mut w, app)
-    assert app.state.place == .Overview
     let cx = cr.x + cr.w * 0.5
     let cy = cr.y + cr.h * 0.5
     // Click 1 on the real Overview computer card at t = 2s -> records card owner into `app.look.clicks` and opens Workspace!
@@ -3554,4 +3513,65 @@ test "own-DC production carry-over: double-clicking an Overview computer card do
         show(mut w, app)
     }
     assert app.state.rows[0].selected is .Some(_) && app.state.shows_inspector()
+}
+
+test "Overview server filter pills, Servers button, inline empty/offline remote rows, and narrow overflow picker" {
+    let app = App.new(.Dark)
+    let w = open(app)
+    let hdr = stage().child("overview").child("header")
+    let srv_bar = hdr.child("servers_filter")
+    assert w.rect_of(srv_bar) is .Some(_)
+    assert w.rect_of(hdr.child("servers")) is .Some(_)
+    assert says(w, "All") && says(w, "This Mac") && says(w, "build-box") && says(w, "Servers")
+    assert findings(w, app.look) == ""
+
+    // Clicking the Servers button in Overview header opens Servers overlay.
+    play(mut w, mut app, click(w.rect_of(hdr.child("servers")) ?? ui.Rect.zero()))
+    assert app.state.overlay == .Some(.Servers)
+    app.told(.Escape)
+    show(mut w, app)
+
+    // Clicking build-box pill scopes overview_host_filter to host 1.
+    let bb = srv_bar.child("pills").child("host").index(1).child("pick")
+    play(mut w, mut app, click(w.rect_of(bb) ?? ui.Rect.zero()))
+    assert app.state.overview_host_filter == .Some(1) && app.state.overview_host == 1
+
+    // Even when a scoped server has 0 computers, the Overview header stays visible so the user can return to All.
+    app.lanes = []
+    app.fleet.hosts[1].computers = []
+    app.fleet.hosts[1].phase = .Disconnected
+    show(mut w, app)
+    assert w.rect_of(srv_bar) is .Some(_) && says(w, "build-box is out of reach.")
+    play(mut w, mut app, click(w.rect_of(srv_bar.child("pills").child("all").child("pick")) ?? ui.Rect.zero()))
+    assert app.state.overview_host_filter is .None
+
+    // In All view with an offline empty remote server, a quiet inline row surfaces it with Reconnect (Dark & Light).
+    for appearance in [ravine.theme.Appearance.Dark, .Light] {
+        let fresh = App.new(appearance)
+        fresh.fleet.hosts[1].computers = []
+        fresh.fleet.hosts[1].phase = .Disconnected
+        let kept_lanes: Vec<ravine.parts.Lane> = []
+        for l in move fresh.lanes { if l.host == 0 { kept_lanes.push(move l) } }
+        fresh.lanes = move kept_lanes
+        let fw = open(fresh)
+        let empty_row = stage().child("overview").child("lanes").child("scroll").child("empty_host").index(1)
+        assert fw.rect_of(empty_row) is .Some(_)
+        assert says(fw, "Offline") && says(fw, "Reconnect")
+        assert findings(fw, fresh.look) == ""
+    }
+
+    // With 5 followed servers, Overview header collapses server filter into a clean dropdown trigger + popover.
+    let many = App.new(.Dark)
+    for hid in 2u32..5u32 {
+        many.fleet.hosts.push(ravine.presenter.FleetHost {
+            index: hid, name: .Some("node-$hid"), is_followed: true, phase: .Live, reason: .None, code: 0, computers: []
+        })
+    }
+    let mw = open(many)
+    let picker = stage().child("overview").child("header").child("servers_picker")
+    assert mw.rect_of(picker) is .Some(_) && mw.rect_of(srv_bar) is .None
+    play(mut mw, mut many, click(mw.rect_of(picker) ?? ui.Rect.zero()))
+    assert many.state.popover == .Some(.Menu(ravine.overview.MENU_SERVERS))
+    assert mw.rect_of(ui.key("window").child("servers_menu")) is .Some(_)
+    assert findings(mw, many.look) == ""
 }

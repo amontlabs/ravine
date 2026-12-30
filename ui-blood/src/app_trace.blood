@@ -7,6 +7,8 @@ priv fn msg_kind(app: App, msg: ravine.state.Msg) -> ravine.trace.MsgKind {
     match msg {
         .Open(_) => .Open
         .OpenHost(_) => .OpenHost
+        .FilterOverviewHost(_) => .FilterOverviewHost
+        .SelectSecretsHost(_) => .SelectSecretsHost
         .Lens(_) => .Lens
         .Span(_) => .Span
         .Filter(filter) => if filter.search == app.s.filter.search { .Filter } else { .TextEdit }
@@ -208,10 +210,12 @@ pub fn App.blank_place(app: App) -> Option<(u32, u64)> {
 
 /// The action a form waits on, when its host has it neither under way nor ended.
 pub fn App.lost_action(app: App) -> Option<(u32, u64)> {
-    let host = app.host()
-    for id in [app.secrets_draft.pending_add_id, app.secrets_draft.pending_attach_id, app.panel.import_pending_id] {
-        if id is .Some(id) && !app.has_action(host, id) { return .Some((host, id)) }
+    let sec_host = app.secrets_host()
+    for id in [app.secrets_draft.pending_add_id, app.secrets_draft.pending_attach_id] {
+        if id is .Some(id) && !app.has_action(sec_host, id) { return .Some((sec_host, id)) }
     }
+    let host = app.host()
+    if app.panel.import_pending_id is .Some(id) && !app.has_action(host, id) { return .Some((host, id)) }
     // Once it is made, a new computer is waited for by its name, for longer than its action is kept.
     if app.new_comp.pending_open_host is .Some(host) && app.new_comp.sent is .Some(id) && !app.has_action(host, id) {
         let is_made = app.fleet.hosts.any { h => h.index == host && (h.computers.any { c => c.name == app.new_comp.pending_open_name }) }

@@ -346,11 +346,6 @@ priv fn on(mut page: Page, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     provide { ravine.presenter.MacShellApi.Fake } {
         match move msg {
             .Chrome(e) => {
-                if e is .RailPressed { owner, x, y, at_ns, clicks } {
-                    let _ = page.look.clicks.takes_at(clicks, at_ns, ravine.parts.CLICK_SERIES_NS, owner, x, y)
-                } else if e is .OpenRailComputer { owner, x, y, at_ns, .. } {
-                    page.look.clicks.record_release(at_ns, owner, x, y)
-                }
                 if e is .HoldToast(id) { page.held_toasts.push(id) }
                 let msgs = e.msgs(page.s, page.chrome())
                 take(mut page, move msgs)
@@ -576,22 +571,24 @@ test "a computer of a server is named with its server wherever computers of seve
     assert spoken(open(server), title) == "Secrets · build-box"
 }
 
-test "the server that Overview shows is lit beside it, picked there or once it was added, and each computer counts what waits" {
+test "Overview has no left host sidebar, and OpenHost scopes Overview while clearing stale server state" {
     let page = fake()
     let b = open(page)
-    let rows = ui.key("window").child("page").child("body").child("hosts").child("scroll")
-    let (mac, server) = (rows.child("host").index(0).child("open"), rows.child("host").index(1).child("open"))
-    assert has_flag(b, mac, ui.SELECTED) && !has_flag(b, server, ui.SELECTED)
-    b.play(mut page, click(rect(b, server)))
-    assert page.s.overview_host == 1 && page.s.place == .Overview
-    assert has_flag(b, server, ui.SELECTED) && !has_flag(b, mac, ui.SELECTED)
+    let body = ui.key("window").child("page").child("body")
+    assert !is_drawn(b, body.child("hosts"))
+    assert page.s.overview_host == 0 && page.s.overview_host_filter is .None
+    take(mut page, [ravine.state.Msg.FilterOverviewHost(.Some(1))])
+    b.show(page)
+    assert page.s.overview_host_filter == .Some(1) && page.s.overview_host == 1 && page.s.place == .Overview
+    take(mut page, [ravine.state.Msg.FilterOverviewHost(.None)])
+    b.show(page)
+    assert page.s.overview_host_filter is .None && page.s.place == .Overview
+    take(mut page, [ravine.state.Msg.OpenHost(1)])
+    b.show(page)
+    assert page.s.overview_host == 1 && page.s.overview_host_filter == .Some(1) && page.s.place == .Overview
     take(mut page, [ravine.state.Msg.OpenHost(0)])
     b.show(page)
-    assert has_flag(b, mac, ui.SELECTED) && !has_flag(b, server, ui.SELECTED)
-
-    let (busy, idle) = (rows.child("computer").index(7), rows.child("computer").index((1 << 32) | 3))
-    assert spoken(b, busy.child("shown").child("waiting").child("text")) == "2" && mark_value(b, busy.child("open")) == "Running, 2 waiting"
-    assert !is_drawn(b, idle.child("shown").child("waiting"))
+    assert page.s.overview_host == 0 && page.s.overview_host_filter == .Some(0) && page.s.place == .Overview
 }
 
 test "Overview says in the titlebar that the recorder is behind, and a computer leaves that to its spine" {
@@ -831,16 +828,21 @@ test "a stop asks first in the strip, ⌘Return says yes, and what loses somethi
     assert page.s.confirm is .None && page.effects.len() == 1
 }
 
-test "the hosts stand beside Overview only when there are several, and open a computer" {
+test "no host sidebar stands beside Overview even with several servers, and New computer stays ready when any server is live" {
     let page = fake()
     let b = open(page)
     let hosts = ui.key("window").child("page").child("body").child("hosts")
-    assert rect(b, hosts).w == 216.0
-    b.play(mut page, click(rect(b, hosts.child("scroll").child("computer").index((1 << 32) | 3))))
-    assert page.s.place == .Workspace { host: 1, computer: 3 }
-    let alone = fake()
-    alone.fleet.hosts.truncate(1)
-    assert !is_drawn(open(alone), hosts)
+    assert !is_drawn(b, hosts)
+    assert ravine.chrome.frame(page.s, page.chrome(), page.size).stage.x == 0.0
+    assert ravine.chrome.frame(page.s, page.chrome(), page.size).stage.w == WIDTH
+    // Viewing All: New computer stays enabled while This Mac is live even if build-box is offline.
+    page.fleet.hosts[1].phase = .Disconnected
+    b.show(page)
+    assert !has_flag(b, bar("new").child("action"), ui.DISABLED)
+    // Scoped to disconnected build-box: New computer disables until build-box answers.
+    take(mut page, [ravine.state.Msg.FilterOverviewHost(.Some(1))])
+    b.show(page)
+    assert has_flag(b, bar("new").child("action"), ui.DISABLED)
 }
 
 test "toasts stand at the bottom right, wrap what is long, and take a click on their close button alone" {
@@ -2030,17 +2032,17 @@ test "the quit question has a tick that makes the answer the policy, and the wai
 
 // The window's own parts
 
-test "the hosts stand beside Overview and nowhere else, and the window gives each part the room it says" {
+test "Overview and Workspace both take full stage width with no left host sidebar, and the dock carves cleanly from the right" {
     let page = fake()
     let b = open(page)
     let body = ui.key("window").child("page").child("body")
     let frame = ravine.chrome.frame(page.s, page.chrome(), page.size)
-    assert rect(b, body.child("hosts")).w == 216.0 && rect(b, body.child("stage")) == frame.stage && frame.dock.w == 0.0
+    assert !is_drawn(b, body.child("hosts")) && frame.stage.x == 0.0 && frame.stage.w == WIDTH && rect(b, body.child("stage")) == frame.stage && frame.dock.w == 0.0
     take(mut page, [ravine.state.Msg.ToggleSecrets])
     b.show(page)
     let docked = ravine.chrome.frame(page.s, page.chrome(), page.size)
     assert rect(b, body.child("stage")) == docked.stage && rect(b, body.child("dock")) == docked.dock && docked.dock.w == 360.0
-    assert docked.stage.right() == docked.dock.x && docked.dock.right() == WIDTH
+    assert docked.stage.x == 0.0 && docked.stage.right() == docked.dock.x && docked.dock.right() == WIDTH
     // In a computer the spine runs across the window, the screen is under it, and no host stands beside it.
     take(mut page, [ravine.state.Msg.Open(.Workspace { host: 0, computer: 7 })])
     take(mut page, [ravine.state.Msg.ToggleBoundary])
@@ -2064,7 +2066,7 @@ test "the window is laid out again as it is when it is resized: it holds no surf
         assert b.w.step_with(page, mut shell, ui.OutlineText {}, draw) is .Relayout
         assert rect(b, ui.key("window")).w == width && rect(b, ui.key("window")).h == 700.0
         assert rect(b, body.child("dock")).w == 360.0 && rect(b, body.child("dock")).right() == width
-        assert rect(b, body.child("stage")).w == width - 360.0 - 216.0 && rect(b, body.child("stage")).bottom() == 700.0
+        assert rect(b, body.child("stage")).w == width - 360.0 && rect(b, body.child("stage")).bottom() == 700.0
         assert rect(b, ui.key("window").child("page").child("top")).w == width
     }
 }
@@ -2779,16 +2781,17 @@ priv fn has_ax_id(ids: [str], want: str) -> bool { ids.any { id => id == want } 
 test "explicit ravine.* AXIdentifiers emit in packed 64-byte A11yNode tree across chrome, docks, panels, deck, and settings" {
     assert std.mem.size_of<ui.engine.A11yNode>() == 64u64
 
-    // 1. Overview chrome + host sidebar + toast overlay.
+    // 1. Overview chrome (no host sidebar) + toast overlay.
     let ov = fake()
     ov.toasts = notices(["Saved"])
     let ov_b = open(ov)
     let ov_ids = packed_ax_ids(ov_b.w)
     for want in [
         "ravine.topBar", "ravine.topBar.overview", "ravine.topBar.newComputer",
-        "ravine.topBar.jumpTo", "ravine.topBar.secrets", "ravine.hosts.sidebar",
+        "ravine.topBar.jumpTo", "ravine.topBar.secrets",
         "ravine.toast.overlay",
     ] { assert has_ax_id(ov_ids, want) }
+    assert !has_ax_id(ov_ids, "ravine.hosts.sidebar")
 
     // 2. Workspace chrome + Boundary dock.
     let ws = in_computer()
@@ -3748,16 +3751,16 @@ test "a dock slides in beside a screen that has its last width at once, and with
     }
 }
 
-test "the hosts beside Overview are narrower in a narrow window, and give their room to a dock that has none" {
+test "Overview reclaims full stage width across breakpoints, even with a dock open" {
     let hosts = ui.key("window").child("page").child("body").child("hosts")
-    for (width, shut, docked) in [(960.0f32, 188.0f32, 0.0f32), (1200.0, 216.0, 0.0), (1400.0, 216.0, 216.0)] {
+    for width in [960.0f32, 1200.0, 1400.0] {
         let page = sized(fake(), ui.Size { w: width, h: 800.0 })
         let b = open(page)
-        assert rect(b, hosts).w == shut
+        assert !is_drawn(b, hosts) && ravine.chrome.frame(page.s, page.chrome(), page.size).stage.w == width
         take(mut page, [ravine.state.Msg.ToggleSecrets])
         b.show(page)
         let stage = ravine.chrome.frame(page.s, page.chrome(), page.size).stage
-        assert rect(b, hosts).w == docked && stage.w == width - 360.0 - docked && stage.w >= 600.0 && findings(b) == ""
+        assert !is_drawn(b, hosts) && stage.w == width - 360.0 && stage.w >= 600.0 && findings(b) == ""
     }
 }
 

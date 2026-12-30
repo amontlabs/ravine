@@ -350,10 +350,13 @@ test "BUI1 handoff round-trips complete non-secret State, uninstalling, and skip
     assert dst.s.uninstalling && dst.links.uninstalling == .Some(1u32)
     assert dst.look.reduce_motion
 
-    // Confirm `QuitConfirm` is NEVER persisted across reload, and `Popover.Menu` + `AttachToComputer` round-trip.
+    // Confirm `QuitConfirm` is NEVER persisted across reload, and `Popover.Menu` + `AttachToComputer` + server scopes round-trip.
     let qsrc = ravine.app.App.new()
     qsrc.s.overlay = .Some(.QuitConfirm)
-    qsrc.s.dock = .Some(.Boundary)
+    qsrc.s.dock = .Some(.Secrets { over_boundary: false })
+    qsrc.s.overview_host = 1u32
+    qsrc.s.overview_host_filter = .Some(1u32)
+    qsrc.s.secrets_host = .Some(2u32)
     qsrc.s.dock_form = .Some(.AttachToComputer { secret: 77u64 })
     qsrc.s.popover = .Some(.Menu(19u64))
     qsrc.s.filter.since_ns = .Some(std.i64.MIN)
@@ -362,7 +365,8 @@ test "BUI1 handoff round-trips complete non-secret State, uninstalling, and skip
     let qdst = ravine.app.App.new()
     assert ravine.hot.decode_handoff(move qbuf, mut qdst)
     assert qdst.s.overlay is .None
-    assert qdst.s.dock == .Some(.Boundary)
+    assert qdst.s.dock == .Some(.Secrets { over_boundary: false })
+    assert qdst.s.overview_host == 1u32 && qdst.s.overview_host_filter == .Some(1u32) && qdst.s.secrets_host == .Some(2u32)
     assert qdst.s.dock_form == .Some(.AttachToComputer { secret: 77u64 })
     assert qdst.s.popover == .Some(.Menu(19u64))
     assert qdst.s.filter.since_ns == .Some(std.i64.MIN)

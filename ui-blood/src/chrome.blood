@@ -1,5 +1,5 @@
-/// The window around what it shows: the titlebar, the strips that say what needs the person, the hosts beside
-/// Overview, the toasts, and three small surfaces: the menu bar's deck, Settings and the quit question.
+/// The window around what it shows: the titlebar, the strips that say what needs the person, the toasts,
+/// and three small surfaces: the menu bar's deck, Settings and the quit question.
 ///
 /// `draw_window` is the one place that lays the window out: a screen fills the room `frame` says it has, and
 /// knows nothing of the titlebar, the strips or the dock. A screen keeps nothing between frames, and what it
@@ -19,7 +19,7 @@ pub struct LinkPlainCheck {
 @derive(Copy, Eq, Show)
 pub struct ToolUnnamed { pub host: u32, pub computer: u64, pub line: u32 }
 
-/// Pre-formatted sidebar status badge for a host (`"Connecting"`, `"Updating…"`, `"Update Mac app"`, `"Offline"`).
+/// Pre-formatted status badge for a host (`"Connecting"`, `"Updating…"`, `"Update Mac app"`, `"Offline"`).
 @derive(Eq, Show)
 pub struct HostBadge { pub host: u32, pub text: str, pub tone: ravine.parts.BadgeTone }
 
@@ -64,7 +64,7 @@ pub struct ChromeData {
     pub natives: [Option<ui.Rect>; 2] = [Option.None, Option.None]
     /// Window height in points for capping expanded non-plain link strips (0 uses default 1/3 cap).
     pub window_h: f32 = 0.0
-    /// Optional per-host status badges for the Overview host sidebar (updating, version mismatch, offline).
+    /// Optional per-host status badges (updating, version mismatch, offline).
     pub host_badges: Option<[HostBadge]> = .None
 }
 
@@ -127,10 +127,6 @@ pub enum Event {
     CopyToast(u64)
     /// The pointer came on the notice of this id, or left the one it was on.
     HoldToast(Option<u64>)
-    /// Pointer press on a Hosts sidebar computer row, syncing `look.clicks` before `.Up` (`own-DC`).
-    RailPressed { owner: u64, x: f32, y: f32, at_ns: u64, clicks: u32 }
-    /// Pointer click on a Hosts sidebar computer row, carrying `(owner, x, y, at_ns)` for cross-screen `ClickSeries` (`own-DC`).
-    OpenRailComputer { host: u32, computer: u64, owner: u64, x: f32, y: f32, at_ns: u64 }
     /// Steps keyboard focus inside an open popover menu (+1 = Down, -1 = Up).
     MenuStep(i32)
 }
@@ -487,8 +483,7 @@ pub fn Event.msgs(e: Event, s: ravine.state.State, data: ChromeData) -> Vec<ravi
             if s.overlay != .Some(.NewComputer) { msgs.push(.Toggle(.NewComputer)) }
             msgs
         }
-        .OpenRailComputer { host, computer, .. } => [.Open(.Workspace { host, computer })]
-        .Bar(_) | .MenuStep(_) | .RailPressed { .. } => []
+        .Bar(_) | .MenuStep(_) => []
     }
 }
 
@@ -560,33 +555,22 @@ priv fn dock_width(s: ravine.state.State) -> f32 {
     }
 }
 
-/// How wide the hosts stand beside Overview: nothing in a computer, and nothing with one host. A narrow window gives
-/// them less, and none while a dock is open there, so that Overview keeps room for its history.
-priv fn sidebar_width(s: ravine.state.State, data: ChromeData) -> f32 {
-    if s.place != .Overview { return 0.0 }
-    if s.breakpoint < .Wide && dock_width(s) > 0.0 { return 0.0 }
-    let followed: u64 = 0
-    for host in data.fleet.hosts { if host.is_followed { followed += 1 } }
-    if followed < 2 { return 0.0 }
-    if s.breakpoint < .Medium { ravine.theme.LAYOUT_OVERVIEW_LABEL_NARROW_WIDTH } else { ravine.theme.LAYOUT_OVERVIEW_LABEL_WIDTH }
-}
-
 /// Where `draw_window` puts everything in a window of `window` points. A screen is given `stage` and draws
 /// nothing wider or taller; the dock is beside it and never over it.
 pub fn frame(s: ravine.state.State, data: ChromeData, window: ui.Size) -> Frame {
     let top = ravine.theme.LAYOUT_TITLEBAR_HEIGHT + strips_height(s, data)
     let under = top + (if s.place == .Overview { 0.0 } else { ravine.theme.LAYOUT_SPINE_HEIGHT })
-    let (side, dock) = (sidebar_width(s, data), dock_width(s))
+    let dock = dock_width(s)
     let height = ui.nonneg_f32(window.h - under)
     Frame {
         window, top
-        stage: ui.Rect.new(side, under, ui.nonneg_f32(window.w - side - dock), height)
+        stage: ui.Rect.new(0.0, under, ui.nonneg_f32(window.w - dock), height)
         dock: ui.Rect.new(ui.nonneg_f32(window.w - dock), under, dock, height)
     }
 }
 
 /// The main window, whole: the titlebar and the strips across the top, in a computer its spine across under
-/// them, then one row with the hosts in Overview, the screen, and the dock when one is open, and over all that
+/// them, then one row with the screen and the dock when one is open, and over all that
 /// what floats. `spine`, `stage`, `dock` and `floats` draw the parts that are not the chrome's, each in the
 /// room `frame` gives it; `floats` fills the window. Every part fills what the window gives it, so a window
 /// that is being resized lays its last frame out again without drawing a new one. A dock that opens comes in from the
@@ -608,7 +592,6 @@ pub fn draw_window<Msg: std.Clone>(
                 let is_open: f32 = if at.dock.w > 0.0 { 1.0 } else { 0.0 }
                 let open = if look.reduce_motion { is_open } else { v.spring(whose, is_open, ravine.theme.MOTION_DOCK) }
                 let comes = at.dock.w > 0.0 && open < 1.0
-                if s.place == .Overview { draw_host_sidebar(mut v, s, data, look, send) }
                 v.col("stage", ui.Box { w: if comes { .Fixed(at.stage.w) } else { .Fill }, h: .Fill }) { mut v => stage(mut v) }
                 if at.dock.w > 0.0 {
                     if comes { v.spacer("dock_room", .Fixed((1.0 - open) * DOCK_SLIDE), .Fixed(0.0)) }
@@ -783,8 +766,14 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
             v.spacer("room", .Fill, .Fixed(0.0))
             if s.place == .Overview {
                 // The spine says it of the computer shown: here nothing else does.
-                if host_of(data.fleet, s.overview_host) is .Some(h) && h.phase == .Live && h.recorder_state == .Some(.Behind) && !h.computers.is_empty() {
-                    let lag = h.recorder_lag ?? 0
+                let behind_lag: Option<u64> = for h in data.fleet.hosts {
+                    if !h.is_followed { continue }
+                    if s.overview_host_filter is .Some(only) && h.index != only { continue }
+                    if h.phase == .Live && h.recorder_state == .Some(.Behind) && !h.computers.is_empty() {
+                        break .Some(h.recorder_lag ?? 0)
+                    }
+                } else { .None }
+                if behind_lag is .Some(lag) {
                     let events = if lag == 0 { "" } else if lag == 1 { "1 event" } else { "${ravine.parts.grouped(lag)} events" }
                     v.stack("recorder", ui.Box { w: .Hug }) { mut v =>
                         v.row("shown", ui.Box { w: .Hug, align: .Center }) { mut v =>
@@ -796,8 +785,12 @@ priv fn draw_top_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Chro
                         ravine.parts.tip_area(mut v, "over", "Newest events not yet recorded", look)
                     }
                 }
-                // The engine of the host shown makes it: none can be asked for while it does not answer.
-                let makes: ravine.parts.ButtonState = if host_of(data.fleet, s.overview_host) is .Some(h) && h.phase != .Live { .Disabled } else { .Ready }
+                // Scoped to one server: ready only while that server answers. Viewing All: ready while any followed server answers.
+                let can_make = match s.overview_host_filter {
+                    .Some(target) => !(host_of(data.fleet, target) is .Some(h) && h.phase != .Live)
+                    .None => !data.fleet.hosts.any({ h => h.is_followed }) || data.fleet.hosts.any({ h => h.is_followed && h.phase == .Live })
+                }
+                let makes: ravine.parts.ButtonState = if can_make { .Ready } else { .Disabled }
                 ravine.parts.optical_button_id(mut v, "new", "New computer", .Raised, makes, "ravine.topBar.newComputer", send(.State(.Toggle(.NewComputer))), look)
                 ravine.parts.tip(mut v, "new", "New computer (⌘N)", look)
             }
@@ -1788,118 +1781,7 @@ priv fn row_ix(host: u32, computer: u64, line: u32) -> u64 { (host.to_u64() << 5
 /// The key of the row of a sign-in: of a host, then of a link.
 priv fn link_ix(host: u32, link: u64) -> u64 { (host.to_u64() << 56) ^ link }
 
-// Hosts and toasts
-
-/// The hosts the window follows, each over its computers, at the left of Overview, with a bottom
-/// `"Servers"` button and fleet waiting count badge. Nothing with one host.
-priv fn draw_host_sidebar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    let width = sidebar_width(s, data)
-    if width == 0.0 { return }
-    let p = look.palette
-    let waiting = fleet_waiting_count(data)
-    v.stack("hosts", ui.Box { w: .Fixed(width), h: .Fill, style: v.style(ui.Style { bg: .Some(p.e0) }) }) { mut v =>
-        v.landmark("ravine.hosts.sidebar", ravine.copy.ONBOARDING_HOSTS_TITLE)
-        v.scroll("scroll", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 10.0) }) { mut v => draw_hosts(mut v, s, data, waiting, look, send) }
-        ravine.parts.scroll_bar(mut v, "scroll", look) { did => send(.Bar(did)) }
-    }
-}
-
-priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: ChromeData, waiting: u64, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    let p = look.palette
-    {
-        let heading_font = ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.label_face)
-        let name_font = ui.Font.sized(ravine.theme.FONT_SIZE_BODY, look.text_face)
-        let plain = ui.Style {
-            pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, bg: .Some(p.e0), hover_bg: .Some(p.e2), pressed_bg: .Some(p.e3)
-            border_w: 1.0, border: .Some(ui.Color.clear())
-            font: ravine.parts.unseen_font()
-        }
-        let (lane, held) = (v.style(plain), v.style(ui.Style {
-            bg: .Some(p.e4), hover_bg: .Some(p.e4), pressed_bg: .Some(p.e3)
-            border_w: 1.0, border: .Some(p.line2_on_e4)
-            ..plain
-        }))
-        for host in data.fleet.hosts {
-            if !host.is_followed { continue }
-            let host_label: view str = if host.name is .Some(n) { n } else { ravine.copy.ONBOARDING_THIS_MAC }
-            // The server Overview shows, of which it makes a new computer and lists the secrets.
-            let is_on = host.index == s.overview_host
-            let is_live = host.phase == .Live
-            let custom_badge: Option<(view str, ravine.parts.BadgeTone)> = if data.host_badges is .Some(badges) {
-                for b in badges { if b.host == host.index { break .Some((b.text, b.tone)) } } else { .None }
-            } else { .None }
-            let (phase_text, phase_tone): (view str, ravine.parts.BadgeTone) = match custom_badge {
-                .Some((t, tone)) => (t, tone)
-                .None => match host.phase {
-                    .Live => ("", .Quiet)
-                    .Connecting | .Resyncing => ("Connecting…", .Quiet)
-                    .Disconnected => if host.code == 2 { ("Update", .Waiting) } else { ("Offline", .Quiet) }
-                }
-            }
-            v.stack_at("host", host.index.to_u64(), ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT) }) { mut v =>
-                v.button_box("open", host_label, .Fill, .Fill, if is_on { held } else { lane }, send(.State(.OpenHost(host.index))))
-                v.first_click(.Acts)
-                v.describe(if is_on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, phase_text)
-                v.row("shown", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-                    v.decorative()
-                    ravine.parts.text_line(mut v, "name", host_label, heading_font, if is_on { p.ink } else { p.ink2 }, .End)
-                    if !phase_text.is_empty() { ravine.parts.optical_badge(mut v, "phase", phase_text, phase_tone, look) }
-                }
-            }
-            for c in host.computers {
-                let place = ravine.state.Place.Workspace { host: host.index, computer: c.id }
-                let (rhost, rcid) = (host.index, c.id)
-                let rail_owner = ((0x7261696cu64 ^ host.index.to_u64()) << 32) | (c.id & 0xffffffffu64)
-                v.stack_at("computer", (host.index.to_u64() << 32) | c.id, ui.Box { h: .Fixed(ravine.theme.LAYOUT_ROW_HEIGHT) }) { mut v =>
-                    v.button_box("open", c.name, .Fill, .Fill, lane, send(.State(.Open(place))))
-                    v.first_click(.Acts)
-                    let status: str = if is_live { ravine.parts.state_word(c) } else { ravine.copy.STATE_WORDS_NOT_OBSERVED }
-                    let waits = c.waiting_asks + c.waiting_links
-                    v.describe(0u8, if waits > 0 { "$status, $waits waiting" } else { status })
-                    v.on_input { move e =>
-                        match e.kind {
-                            .Down { button: .Left, clicks } => {
-                                if !look.clicks.takes_at(clicks, e.time_ns, ravine.parts.CLICK_SERIES_NS, rail_owner, e.rect.x + e.x, e.rect.y + e.y) {
-                                    return .Take
-                                }
-                                .Send(send(.RailPressed { owner: rail_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns, clicks }))
-                            }
-                            .Up { button: .Left } => {
-                                if !look.clicks.accepted_for(rail_owner) { return .Take }
-                                if ui.Rect.new(0.0, 0.0, e.rect.w, e.rect.h).contains(e.x, e.y) {
-                                    .Send(send(.OpenRailComputer { host: rhost, computer: rcid, owner: rail_owner, x: e.rect.x + e.x, y: e.rect.y + e.y, at_ns: e.time_ns }))
-                                } else { .Take }
-                            }
-                            _ => .Pass
-                        }
-                    }
-                    v.row("shown", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-                        v.decorative()
-                        ravine.parts.aperture_glyph_18(mut v, "aperture", ravine.parts.aperture_of(host, c, ravine.presenter.StratumCounts {}), look)
-                        let is_quiet = !is_live || c.state == .Stopped
-                        ravine.parts.text_line(mut v, "name", c.name, name_font, if is_quiet { p.ink3 } else { p.ink }, .End)
-                        if waits > 0 { ravine.parts.optical_badge(mut v, "waiting", "$waits", .Waiting, look) }
-                    }
-                    if v.hover_within(v.scope_id().child("open")) { ravine.parts.tip(mut v, "open", "${c.name} on $host_label", look) }
-                }
-            }
-        }
-        v.spacer("servers_gap", .Fixed(0.0), .Fixed(8.0))
-        ravine.parts.rule(mut v, "servers_edge", p.line_on_e0)
-        v.row("servers_foot", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
-            ravine.parts.optical_button_id(
-                mut v, "servers", ravine.copy.ONBOARDING_HOSTS_TITLE, .Raised, .Ready,
-                "ravine.hosts.sidebar.manage", send(.State(.Toggle(.Servers))), look,
-            )
-            ravine.parts.tip(mut v, "servers", "Manage servers", look)
-            v.spacer("room", .Fill, .Fixed(0.0))
-            if waiting > 0 {
-                let does: str = if v.hover_within(v.scope_id().child("waiting")) { if waiting == 1 { "1 computer needs you" } else { "$waiting computers need you" } } else { "" }
-                ravine.parts.badge_with_tip(mut v, "waiting", if waiting == 1 { "1 waiting" } else { "$waiting waiting" }, .Waiting, does, look)
-            }
-        }
-    }
-}
+// Toasts
 
 /// How far the notices stand from the right and the foot of a window of `size`. The Mac draws its own fields over all
 /// the window draws, so notices that take `height` and would reach under one stand beside it, or over it where that is too

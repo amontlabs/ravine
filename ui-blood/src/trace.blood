@@ -11,7 +11,7 @@ namespace ravine.trace
 pub enum MsgKind {
     /// Something was typed in a field, or a letter was. How often is not told.
     TextEdit
-    Open, OpenHost, Lens, Span, Filter, Select, Scrolled, Arrived, ToggleInspector, ToggleBoundary, ToggleSecrets, Form
+    Open, OpenHost, FilterOverviewHost, SelectSecretsHost, Lens, Span, Filter, Select, Scrolled, Arrived, ToggleInspector, ToggleBoundary, ToggleSecrets, Form
     Toggle, SelectExtension, SelectExtensionComputer, RecipeStarted, RecipeEnded, Popover, Confirm, Confirmed
     ConfirmClicked, Key, Escape, Copy, CopySelection, Act, Fleet, Asks, Pressed, Answer, ReadAsk, AllAsks, Uninstalling
     SetLook, Resized, WindowClosed, Deck, Settings, Mac, Quit, QuitChoice, QuitRemember, QuitPolicy, StopFailed
