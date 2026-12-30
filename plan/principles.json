@@ -32,5 +32,10 @@
     "id": "true-and-readable",
     "says": "What comes back to an agent is true and readable.",
     "asks": "What does the agent get back, and is all of it true?"
+  },
+  {
+    "id": "costs-little",
+    "says": "What Ravine adds on top of the virtual machines costs as little as it can.",
+    "asks": "What does it add in memory, processor, disk and waiting, and what is its target?"
   }
 ]
