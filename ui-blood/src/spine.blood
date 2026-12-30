@@ -290,6 +290,8 @@ pub fn parse_import_row(row: ravine.presenter.ImportRow) -> ImportReport {
 pub struct SpineModel {
     pub computer_name: str = ""
     pub live_detail: str = ""
+    /// What VoiceOver reads of the aperture: the computer, its state, what its boundary lets through, and what a press does.
+    pub aperture_said: str = ""
     pub ends_label: str = ""
     pub restore_label: str = ""
     pub fork_title: str = ""
@@ -450,9 +452,12 @@ pub fn build_model(
         }
     }
     let live_detail = ravine.parts.state_words(computer.state, computer.pause_cause)
+    let reach = match computer.network_mode { .Open => "boundary open", .Limited => "boundary limited", .Closed => "boundary closed" }
+    let aperture_said = "${computer.name}, $live_detail, $reach. Inspect recent activity"
     SpineModel {
         computer_name: computer.name.clone()
         live_detail
+        aperture_said
         ends_label
         restore_label
         fork_title
@@ -801,6 +806,13 @@ priv fn parent_of(checkpoints: [ravine.parts.Checkpoint], number: u64) -> Option
 priv const SPINE_H: f32 = ravine.theme.LAYOUT_SPINE_HEIGHT
 priv const IMPORT_LINE_H: f32 = 34.0
 priv const POPOVER_W: f32 = 300.0
+/// The column of what each line of the SSH card names.
+priv const SSH_LABEL_W: f32 = 88.0
+/// The least of the record the bench shows. Where the keys beside it leave less, `Fork…` goes into the More menu.
+priv const BENCH_LEAST: f32 = 160.0
+/// The widest the key that opens a new fork is: a longer name is cut.
+priv const FORK_PILL_MOST: f32 = 140.0
+priv const BEHIND_SHORT: str = "Behind"
 
 /// Draws the Spine across `data.frame.w` points (`LAYOUT_SPINE_HEIGHT` tall).
 pub fn draw_spine<Msg>(
@@ -818,7 +830,15 @@ pub fn draw_spine<Msg>(
         ravine.theme.LAYOUT_SPINE_LEFT_CAP_WIDTH
     }
     let behind = data.recorder_state == .Some(.Behind)
-    let now_w: f32 = if behind { 216.0 } else { ravine.theme.LAYOUT_SPINE_NOW_WIDTH }
+    let is_narrow = s.breakpoint < .Medium
+    let behind_said: view str = if is_narrow { BEHIND_SHORT } else { data.model.recorder_lag_label }
+    // Room for `NOW`, or for the key that goes back to it, and then for the dot and the words of a recorder that is behind.
+    let now_w: f32 = if behind && !is_narrow { 216.0 } else {
+        let head = ravine.theme.LAYOUT_SPINE_NOW_WIDTH
+        if s.span is .Receipt { .. } { head = std.num.max<f32>(head, ravine.parts.button_width(mut v, "Live", look) + 8.0) }
+        if behind { head += 18.0 + std.f32.ceil(v.measure_text(behind_said, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face))) }
+        head
+    }
     let has_fork_pill = !data.model.open_fork_label.is_empty()
     let is_receipt = s.span is .Receipt { .. }
     let receipt_to: u64 = match s.span { .Receipt { to, .. } => to, .Live => 0 }
@@ -843,16 +863,21 @@ pub fn draw_spine<Msg>(
     let busy_w: f32 = if is_busy { std.f32.ceil(v.measure_text(busy_word, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face))) } else { 0.0 }
     let right_w: f32 = 16.0
     if is_busy { right_w += busy_w + 6.0 }
-    if has_fork_pill { right_w += ravine.parts.pill_width(mut v, data.model.open_fork_label, look) + 6.0 }
+    if has_fork_pill { right_w += std.num.min<f32>(ravine.parts.pill_width(mut v, data.model.open_fork_label, look), FORK_PILL_MOST) + 6.0 }
     if show_copy_receipt { right_w += ravine.parts.button_width(mut v, "Copy receipt", look) + 6.0 }
     if power is .Some(to) { right_w += ravine.parts.button_width(mut v, power_label(to), look) + 6.0 }
     if is_receipt { right_w += ravine.parts.button_width(mut v, "Export", look) + 6.0 }
     if is_up { right_w += ravine.parts.button_width(mut v, "Checkpoint", look) + 6.0 }
-    right_w += ravine.parts.button_width(mut v, "Fork…", look) + 6.0
+    let fork_w = ravine.parts.button_width(mut v, "Fork…", look) + 6.0
+    right_w += fork_w
     if show_restore { right_w += ravine.parts.button_width(mut v, data.model.restore_label, look) + 6.0 }
-    if !is_receipt { right_w += ravine.parts.button_width(mut v, boundary_label, look) + 6.0 }
+    let boundary_shown: view str = if is_narrow { "Boundary" } else { boundary_label }
+    if !is_receipt { right_w += ravine.parts.button_width(mut v, boundary_shown, look) + 6.0 }
     right_w += ravine.parts.button_width(mut v, "SSH", look) + 6.0
     right_w += ravine.parts.button_width(mut v, "…", look)
+    // The More menu of a computer that is live has a way to fork. That of a receipt has none, so its key stays.
+    let is_fork_folded = !is_receipt && data.frame.w - left_w - now_w - right_w < BENCH_LEAST
+    if is_fork_folded { right_w -= fork_w }
     let bench_w = ui.nonneg_f32(data.frame.w - left_w - now_w - right_w)
     let held_span: Option<ravine.parts.Span> = match s.span {
         .Live => .None
@@ -870,8 +895,10 @@ pub fn draw_spine<Msg>(
 
     v.row("spine_bar", ui.Box {
         h: .Fixed(SPINE_H), align: .Center
-        style: v.style(ui.Style { bg: .Some(p.e2), border_w: 1.0, border: .Some(p.line_on_e2) })
+        style: v.style(ui.Style { bg: .Some(p.e2) })
     }) { mut v =>
+        // What stands over the spine draws the line above it.
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, SPINE_H - 1.0, data.frame.w, 1.0), look)
         v.landmark("ravine.spine", "Timeline spine")
         // What a control in one of these says of itself comes after, and stands instead.
         let left_tip: view str = if is_receipt || data.computer.state == .Running {
@@ -885,12 +912,12 @@ pub fn draw_spine<Msg>(
         // Left cap: clickable aperture (opens Aperture chamber) + computer name/count or RECEIPT + clickable `#from → #to` EndsButton.
         v.row("left", ui.Box {
             w: .Fixed(left_w), h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0)
-            style: v.style(ui.Style { bg: .Some(p.e2) })
         }) { mut v =>
             let ap_open = s.popover == .Some(chamber)
+            let said: view str = if data.model.aperture_said.is_empty() { data.model.computer_name } else { data.model.aperture_said }
             v.stack("aperture_btn", ui.Box { w: .Fixed(ravine.geometry.APERTURE_SIZES_SPINE_CAP), h: .Fixed(ravine.geometry.APERTURE_SIZES_SPINE_CAP) }) { mut v =>
                 ravine.parts.pick_area(
-                    mut v, "Aperture", data.model.computer_name,
+                    mut v, "Aperture", said,
                     if ap_open { .Open } else { .Off },
                     send(.State(.Popover(if ap_open { .None } else { .Some(chamber) }))), look,
                 )
@@ -903,15 +930,18 @@ pub fn draw_spine<Msg>(
                         ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), receipt_clay, .End,
                     )
                     let is_open = s.popover == .Some(.Menu(MENU_ENDS))
-                    v.stack("ends", ui.Box { w: .Hug, h: .Fixed(22.0) }) { mut v =>
+                    let ends_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+                    let ends_w = std.num.min<f32>(std.f32.ceil(v.measure_text(data.model.ends_label, ends_font)) + 13.0, left_w - 28.0 - ravine.geometry.APERTURE_SIZES_SPINE_CAP)
+                    v.stack("ends", ui.Box { w: .Fixed(ends_w), h: .Fixed(26.0) }) { mut v =>
+                        if is_open { ravine.parts.plate_raised(mut v, ui.Rect.new(0.0, 0.0, ends_w, 26.0), ravine.theme.RADIUS_CONTROL, look) }
                         v.button_box("action", data.model.ends_label, .Fill, .Fill, v.style(ui.Style {
-                            bg: .Some(if is_open { p.e3 } else { p.e2 }), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
-                            radius: ravine.theme.RADIUS_CONTROL, pad: ui.Insets.zero(), font: ravine.parts.unseen_font()
+                            pad: ui.Insets.zero(), font: ravine.parts.unseen_font(), ..ravine.parts.flat_style(if is_open { .Open } else { .Off }, look)
                         }), send(.State(.Popover(if is_open { .None } else { .Some(.Menu(MENU_ENDS)) }))))
+                        v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "")
                         v.identify("ravine.spine.ends")
-                        v.row("shown", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                        v.row("shown", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
                             v.decorative()
-                            v.text("label", data.model.ends_label, ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_SMALL, look.label_face))
+                            ravine.parts.text_line(mut v, "label", data.model.ends_label, ends_font, p.ink, .End)
                         }
                     }
                     ravine.parts.tip(mut v, "ends", "Change the receipt's ends", look)
@@ -940,17 +970,18 @@ pub fn draw_spine<Msg>(
                 mut v, "bench", "Record over time", bench_w, data.columns, data.checkpoints,
                 receipt, data.damage, data.scale, look,
             ) { cal => send(.Bench(cal)) }
+            draw_bench_frame(mut v, receipt, data.checkpoints, data.damage, bench_w, look)
             if data.selected_line_span is .Some(sel) && bench_w > 16.0 {
                 draw_selected_needle(mut v, sel, bench_w, look)
             }
         }
         // NOW cap + optional Recorder behind lag badge (in Live mode displays NOW; in Receipt mode offers clickable Live).
         v.row("now_cap", ui.Box {
-            w: .Fixed(now_w), h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0)
-            style: v.style(ui.Style { bg: .Some(p.e2) })
+            w: .Fixed(now_w), h: .Fill, gap: 6.0, align: .Center, justify: .Center, pad: ui.Insets.xy(4.0, 0.0)
         }) { mut v =>
             if s.span == .Live {
                 v.text("now", "NOW", ravine.parts.ink(mut v, p.ink, ravine.theme.FONT_SIZE_MICRO, look.mono_face))
+                v.describe(0u8, ravine.copy.SPINE_LIVE_A11Y)
             } else {
                 ravine.parts.flat_button_id(mut v, "live_btn", "Live", .Off, "ravine.spine.live", send(.State(.Span(.Live))), look)
                 ravine.parts.tip(mut v, "live_btn", "Back to Live (R)", look)
@@ -961,7 +992,7 @@ pub fn draw_spine<Msg>(
                     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 6.0, 6.0), fill: p.amber, radius: 3.0 })
                 }
                 ravine.parts.text_line(
-                    mut v, "behind", data.model.recorder_lag_label,
+                    mut v, "behind", behind_said,
                     ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), p.ink, .End,
                 )
             }
@@ -974,10 +1005,7 @@ pub fn draw_spine<Msg>(
         }) { mut v =>
             if is_busy { v.text_box("busy", busy_word, .Fixed(busy_w), .Hug, busy_ink) }
             if has_fork_pill {
-                ravine.parts.optical_pill_id(
-                    mut v, "open_fork", data.model.open_fork_label, "ravine.spine.forked",
-                    send(.OpenForkedComputer), look,
-                )
+                draw_open_fork(mut v, data.model.open_fork_label, send(.OpenForkedComputer), look)
                 ravine.parts.tip(mut v, "open_fork", "Open the fork just made", look)
             }
             if show_copy_receipt {
@@ -1006,7 +1034,6 @@ pub fn draw_spine<Msg>(
             if power is .Some(to) {
                 let ready: ravine.parts.ButtonState = if to != .Start && data.is_turning { .InFlight } else if is_free && state != .NotObserved { .Ready } else { .Disabled }
                 ravine.parts.optical_button_id(mut v, "power", power_label(to), .Raised, ready, power_id(to), send(.Power { pin, to }), look)
-                ravine.parts.tip(mut v, "power", power_label(to), look)
             }
             let receipt_cp: Option<u64> = match s.span {
                 .Receipt { to, .. } if to > 0 => .Some(to)
@@ -1018,11 +1045,13 @@ pub fn draw_spine<Msg>(
             }
             let fork_ready: ravine.parts.ButtonState = if is_live && fork_target is .Some(_) { .Ready } else { .Disabled }
             let fork_cp = fork_target ?? 0
-            ravine.parts.optical_button_id(
-                mut v, "fork", "Fork…", .Raised, fork_ready,
-                "ravine.spine.fork", send(.OpenFork { checkpoint: fork_cp }), look,
-            )
-            ravine.parts.tip(mut v, "fork", if fork_target is .None { "Take a checkpoint first" } else { "Fork from checkpoint" }, look)
+            if !is_fork_folded {
+                ravine.parts.optical_button_id(
+                    mut v, "fork", "Fork…", .Raised, fork_ready,
+                    "ravine.spine.fork", send(.OpenFork { checkpoint: fork_cp }), look,
+                )
+                ravine.parts.tip(mut v, "fork", if fork_target is .None { "Take a checkpoint first" } else { "Fork from checkpoint" }, look)
+            }
             if show_restore {
                 ravine.parts.optical_button_id(
                     mut v, "restore", data.model.restore_label, .Raised, if is_free { .Ready } else { .Disabled },
@@ -1032,8 +1061,8 @@ pub fn draw_spine<Msg>(
             }
             if !is_receipt {
                 let b_flags: u8 = if s.dock == .Some(.Boundary) { ui.CHECKED } else { 0u8 }
-                ravine.parts.optical_button_described_id(
-                    mut v, "boundary", boundary_label, .Raised, .Ready, b_flags, "",
+                ravine.parts.optical_key_id(
+                    mut v, "boundary", boundary_shown, boundary_label, b_flags, "",
                     "ravine.spine.boundary", send(.State(.ToggleBoundary)), look,
                 )
                 ravine.parts.tip(mut v, "boundary", "Boundary (B)", look)
@@ -1046,13 +1075,91 @@ pub fn draw_spine<Msg>(
             )
             ravine.parts.tip(mut v, "ssh", ravine.copy.ONBOARDING_SSH_DETAILS, look)
             let more_open = s.popover == .Some(.Menu(ravine.workspace.MENU_MORE))
-            ravine.parts.optical_key_id(
-                mut v, "more", "…", "More", if more_open { ui.EXPANDED } else { 0u8 }, "", "ravine.spine.more",
+            draw_more_key(
+                mut v, if more_open { ui.EXPANDED } else { 0u8 }
                 send(.State(.Popover(if more_open { .None } else { .Some(.Menu(ravine.workspace.MENU_MORE)) }))), look,
             )
             ravine.parts.tip(mut v, "more", "More", look)
         }
     }
+}
+
+/// The key of the More menu. Its dots are drawn and not written: those of a font stand on the line of its letters, which is
+/// low in a key.
+priv fn draw_more_key<Msg>(mut v: ui.View<Msg>, flags: u8, move msg: Msg, look: ravine.parts.Look) {
+    let width = ravine.parts.button_width(mut v, "…", look)
+    v.stack("more", ui.Box { w: .Fixed(width), h: .Fixed(26.0) }) { mut v =>
+        ravine.parts.plate_raised(mut v, ui.Rect.new(0.0, 0.0, width, 26.0), ravine.theme.RADIUS_CONTROL, look)
+        v.button_box("action", "More", .Fill, .Fill, v.style(ui.Style {
+            pad: ui.Insets.zero(), font: ravine.parts.unseen_font(), ..ravine.parts.flat_style(.On, look)
+        }), move msg)
+        if flags != 0 { v.describe(flags, "") }
+        v.identify("ravine.spine.more")
+        v.row("shown", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.stack("dots", ui.Box { w: .Fixed(MORE_DOTS_W), h: .Fixed(MORE_DOT) }) { mut v =>
+                for i in 0..3u64 {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(i.to_f32() * 5.0, 0.0, MORE_DOT, MORE_DOT), fill: look.palette.ink, radius: MORE_DOT / 2.0 })
+                }
+            }
+        }
+    }
+}
+
+priv const MORE_DOT: f32 = 2.5
+priv const MORE_DOTS_W: f32 = 12.5
+
+/// The key that opens the fork just made. A name too long for it is cut, and VoiceOver reads the whole of it.
+priv fn draw_open_fork<Msg>(mut v: ui.View<Msg>, label: str, move msg: Msg, look: ravine.parts.Look) {
+    if ravine.parts.pill_width(mut v, label, look) <= FORK_PILL_MOST {
+        ravine.parts.optical_pill_id(mut v, "open_fork", label, "ravine.spine.forked", move msg, look)
+        return
+    }
+    let p = look.palette
+    let radius: f32 = 13.0
+    v.stack("open_fork", ui.Box { w: .Fixed(FORK_PILL_MOST), h: .Fixed(26.0) }) { mut v =>
+        ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, FORK_PILL_MOST, 26.0), radius, look)
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.ink.with_alpha(0.06)), pressed_bg: .Some(p.ink.with_alpha(0.03))
+            radius, pad: ui.Insets.zero(), font: ravine.parts.unseen_font()
+        }), move msg)
+        v.identify("ravine.spine.forked")
+        v.row("shown", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+            v.decorative()
+            ravine.parts.text_line(mut v, "words", label, ui.Font.sized(ravine.theme.FONT_SIZE_CAPTION, look.mono_face), p.ink, .End)
+        }
+    }
+}
+
+/// Draws over the bench what makes one frame of it and the spine: a line down each side, the line under the spine, and no
+/// line at its top, where what stands over the spine has one. What the record no longer holds runs on to its right side.
+priv fn draw_bench_frame<Msg>(mut v: ui.View<Msg>, receipt: ravine.parts.Receipt, checkpoints: [ravine.parts.Checkpoint], damage: Option<f32>, width: f32, look: ravine.parts.Look) {
+    if width < 8.0 { return }
+    let p = look.palette
+    // The calipers of a receipt close at the top of the bench: nothing covers them.
+    let (a, b): (f32, f32) = if receipt.shown() is .Some(span) {
+        (bench_place(checkpoints, span.from, width) - 4.0, bench_place(checkpoints, span.to, width) + 4.0)
+    } else { (width, width) }
+    let end = width - ravine.geometry.GRAIN_BENCH_PAD_RIGHT
+    v.stack("frame", ui.Box.fill()) { mut v =>
+        v.decorative()
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(1.0, 0.0, ui.nonneg_f32(std.num.min<f32>(a, width - 1.0) - 1.0), 1.0), fill: p.e2 })
+        if b < width - 1.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(b, 0.0, width - 1.0 - b, 1.0), fill: p.e2 }) }
+        if damage is .Some(_) && (receipt.shown() is .None || b <= end) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(end, 1.0, width - 1.0 - end, ravine.geometry.GRAIN_BENCH_SCALE_TOP - 1.0), fill: p.carmine_wash_on_e2 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(end, ravine.geometry.GRAIN_BENCH_RAIL_BASELINE, width - 1.0 - end, 1.0), fill: p.bad })
+        }
+        for x in [0.0f32, width - 1.0] { ravine.parts.hairline(mut v, ui.Rect.new(x, 0.0, 1.0, SPINE_H), look) }
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, SPINE_H - 1.0, width, 1.0), look)
+    }
+}
+
+/// Where checkpoint `number` stands on a bench `width` wide, or the start of the record for none.
+priv fn bench_place(checkpoints: [ravine.parts.Checkpoint], number: u64, width: f32) -> f32 {
+    let left = ravine.geometry.GRAIN_BENCH_PAD_LEFT
+    let at: f32 = 0.0
+    for c in checkpoints { if c.number == number { at = ui.clamp01(c.at) } }
+    std.f32.round(left + at * ui.nonneg_f32(width - left - ravine.geometry.GRAIN_BENCH_PAD_RIGHT))
 }
 
 priv fn power_label(to: ravine.chrome.Power) -> str {
@@ -1119,8 +1226,9 @@ pub fn draw_import_line<Msg>(
     let small_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
     v.row("import_line", ui.Box {
         h: .Fixed(IMPORT_LINE_H), gap: 8.0, align: .Center, pad: ui.Insets { left: 14.0, right: 10.0 }
-        style: v.style(ui.Style { bg: .Some(bg), border_w: 1.0, border: .Some(p.line) })
+        style: v.style(ui.Style { bg: .Some(bg) })
     }) { mut v =>
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, IMPORT_LINE_H - 1.0, data.frame.w, 1.0), look)
         let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, IMPORT_LINE_H), fill: edge_color })
         v.landmark("ravine.import.line", "Import status")
         v.stack("said", ui.Box {}) { mut v =>
@@ -1312,20 +1420,20 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
                 let alias_text: view str = if !data.model.ssh_alias_shown.is_empty() { data.model.ssh_alias_shown } else { info.ssh_alias }
                 if !alias_text.is_empty() {
                     v.row("alias", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        v.text("k", "Alias", label_ink)
+                        v.text_box("k", "Alias", .Fixed(SSH_LABEL_W), .Hug, label_ink)
                         ravine.parts.copyable(mut v, "v", alias_text, mono_font, p.ink, look, .Fill, .End)
                     }
                 }
                 if !info.user.is_empty() {
                     v.row("user", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        v.text("k", "User", label_ink)
+                        v.text_box("k", "User", .Fixed(SSH_LABEL_W), .Hug, label_ink)
                         ravine.parts.copyable(mut v, "v", info.user, mono_font, p.ink, look, .Fill, .End)
                     }
                 }
                 // Remote computers route through this Mac's `~/.ssh/config`, regardless of remote `info.config_installed` (`spin-M1`).
                 let config_on = if data.model.ssh_is_remote { data.ssh_link == .On } else { info.config_installed && data.ssh_link == .On }
                 v.row("config", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.text("k", "Config", label_ink)
+                    v.text_box("k", "Config", .Fixed(SSH_LABEL_W), .Hug, label_ink)
                     v.text("v", if config_on { ravine.copy.ONBOARDING_SSH_ENABLED } else { ravine.copy.ONBOARDING_SSH_ABSENT }, quiet)
                 }
                 let shown_cmd: view str = data.model.ssh_command
@@ -1342,7 +1450,7 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
                     v.text_box("refused", data.model.ssh_refused_reason, .Fill, .Hug, quiet)
                 }
             } else {
-                v.text_box("reading", "reading…", .Fill, .Hug, quiet)
+                v.text_box("reading", "Reading…", .Fill, .Hug, quiet)
             }
             if !data.model.ssh_note.is_empty() {
                 v.text_box("note", data.model.ssh_note, .Fill, .Hug, quiet)
@@ -1370,7 +1478,7 @@ priv fn draw_ssh_popover<Msg: std.Clone>(
                             }) { mut v =>
                                 ravine.parts.copyable(mut v, "line", data.model.ssh_include_line, mono_font, p.ink, look, .Fill, .None)
                                 ravine.parts.flat_button(mut v, "copy_inc", ravine.copy.ONBOARDING_COPY, .Off, send(.CopySshInclude), look)
-                                ravine.parts.tip(mut v, "copy_inc", "Copy the line for your SSH configuration", look)
+                                ravine.parts.tip(mut v, "copy_inc", "Copy SSH Include line", look)
                             }
                         }
                     } else {

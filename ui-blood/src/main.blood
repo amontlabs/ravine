@@ -27,7 +27,6 @@ pub struct Windows {
 pub fn Windows.new() -> Windows { Windows { app: ravine.app.App.new() } }
 
 priv const MAIN_MIN: ui.app.Size = ui.app.Size { w: ravine.theme.LAYOUT_MIN_WINDOW_WIDTH, h: 620.0 }
-priv const DECK_HEIGHT: f32 = 460.0
 
 /// The faces the windows draw with: IBM Plex Sans for words and for names, and IBM Plex Mono, upright and leaning.
 priv const FACE_TEXT: u8 = ui.FACE_USER
@@ -52,7 +51,7 @@ pub fn declare(w: Windows, mut sh: ui.app.Shell<Win, ravine.app.Msg>) {
     if s.deck_open {
         sh.window_with(.Deck, "Ravine", ui.app.WindowSpec {
             theme, motion, first_click: .Acts, capacity: 1024
-            kind: .FloatingPanel { size: ui.app.Size { w: ravine.chrome.DECK_WIDTH, h: DECK_HEIGHT }, visible: w.is_deck_placed }
+            kind: .FloatingPanel { size: ui.app.Size { w: ravine.chrome.DECK_WIDTH, h: ravine.chrome.deck_height(s, w.app.chrome()) }, visible: w.is_deck_placed }
         })
         sh.on_close(.State(.Deck(false)))
         sh.on_change { window => .DeckFocus(window.focused) }
@@ -89,8 +88,10 @@ pub fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
         .Deck => {
             ravine.parts.begin_tips(mut v, app.look)
             ravine.chrome.draw_deck_window(mut v, app.s, app.chrome(), app.look) { move event => .Chrome(event) }
-            ravine.parts.draw_tip(mut v, ui.Size { w: ravine.chrome.DECK_WIDTH, h: DECK_HEIGHT }, app.look)
-            v.key(.Escape, ui.Mods {}, .State(.Deck(false)))
+            ravine.parts.draw_tip(mut v, ui.Size { w: ravine.chrome.DECK_WIDTH, h: ravine.chrome.deck_height(app.s, app.chrome()) }, app.look)
+            // Escape takes back what the deck asks before it closes the deck. What floats in the window is not the deck's.
+            let asks = app.s.confirm is .Some(confirm) && confirm.origin == .Deck
+            v.key(.Escape, ui.Mods {}, .State(if asks { .Confirm(.None) } else { .Deck(false) }))
         }
         .Settings => {
             ravine.chrome.draw_settings_window(mut v, app.s, app.look) { move event => .Chrome(event) }
@@ -99,13 +100,23 @@ pub fn draw(win: Win, app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
     }
 }
 
+/// How far over its place a card is in its first frame: the same as `ravine.parts.floating`.
+priv const CARD_RISE: f32 = -3.0
+
+/// The extensions, over a scrim that takes every click meant for what is behind. The two are groups side by side: the scrim
+/// fades where it is, and the card comes down over it.
 priv fn draw_extensions_modal(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
-    let veil = ui.Color.from_rgb(0x000000, if app.look.appearance.is_dark() { 0.45 } else { 0.25 })
-    v.stack("extensions_overlay", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(veil) }) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .Escape)
+    let shown = ravine.chrome.arrived(mut v, v.scope_id().child("extensions_overlay").child("arrived"))
+    v.stack_at("extensions_overlay", 1, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, opacity: shown, bg: .Some(ravine.parts.scrim(app.look)) }) }) { mut v =>
         v.rect("scrim", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(.Escape)
         v.decorative()
+    }
+    // It fills the window and takes no input itself, so that a press beside the card reaches the scrim.
+    v.stack("extensions_overlay", ui.Box { h: .Fill, style: v.style(ui.Style {
+        overlay: true, blocks_input: false, opacity: shown, enter_dy: CARD_RISE, transition: .Curve(ravine.theme.MOTION_SELECT.enter)
+    }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Escape)
         v.row("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
             let _ = ravine.extensions_panel.draw(
                 mut v, app.s, app.extensions_panel_data(), app.ext_draft, app.look,
@@ -174,17 +185,24 @@ priv const LETTERS: [str; 9] = [
 ]
 priv const LENS_CODES: [u32; 4] = [ravine.state.KEY_LENS_1, ravine.state.KEY_LENS_2, ravine.state.KEY_LENS_3, ravine.state.KEY_LENS_4]
 
+priv fn bind_letter(mut v: ui.View<ravine.app.Msg>, letter: str) {
+    let upper = letter.byte(0).to_u32()
+    for ch in [upper, upper + 32] { v.key(.Char { ch }, ui.Mods {}, .State(.Typed(ch))) }
+    v.key(.Char { ch: upper }, ui.Mods { shift: true }, .State(.Typed(upper)))
+}
+
 /// The letters of a computer, in either case, peer-switching arrows, and the four keys that pick a lens,
 /// whatever they type in the keyboard's layout. Never binds window-level Space or bare arrows (`v.key`
 /// precedence), and never binds ANY shortcut while a modal/popover/confirm/dock form is open or ANY text
-/// field / selectable text holds focus (`takes_keys(app.s) && !app.any_text_focused()`).
+/// field / selectable text holds focus (`takes_keys(app.s) && !app.any_text_focused()`). While a dock is open the letters
+/// are of the dock, and only the one that opens and closes the boundary is bound.
 priv fn bind_letters(app: ravine.app.App, mut v: ui.View<ravine.app.Msg>) {
     if !ravine.state.takes_keys(app.s) || app.any_text_focused() { return }
-    for letter in LETTERS {
-        let upper = letter.byte(0).to_u32()
-        for ch in [upper, upper + 32] { v.key(.Char { ch }, ui.Mods {}, .State(.Typed(ch))) }
-        v.key(.Char { ch: upper }, ui.Mods { shift: true }, .State(.Typed(upper)))
+    if app.s.dock is .Some(_) {
+        bind_letter(mut v, ravine.copy.SHORTCUTS_BOUNDARY)
+        return
     }
+    for letter in LETTERS { bind_letter(mut v, letter) }
     v.key(.Up, ui.Mods { opt: true }, .Workspace(.Shortcut(.PeerPrev)))
     v.key(.Down, ui.Mods { opt: true }, .Workspace(.Shortcut(.PeerNext)))
     for i in 0..LENS_CODES.len() {
