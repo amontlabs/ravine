@@ -1848,8 +1848,9 @@ test "Wave 2D: Spotlight Jump To top-anchored layout, 620pt cap, Overview ⌘1, 
     assert spoken(sc_many, card.child("search").child("field")) == "Computer, checkpoint, or #from #to"
     assert spoken(sc_many, card.child("search").child("esc").child("action")) == "Close Jump to"
     assert spoken(sc_many, card.child("search").child("esc").child("shown").child("text")) == "Esc"
-    // No em-dash "N more — scroll or type to filter" footer!
-    assert sc_many.rect_of(card.child("more")) is .None
+    // Clean whole-row clipping with a quiet dot-separated scroll cue (never an em-dash footer!).
+    let more_text = spoken(sc_many, card.child("more").child("text"))
+    assert !more_text.is_empty() && !more_text.contains("—") && more_text.contains("more · scroll or type to filter")
     // Overview shortcut renders inside a decorative parts.keycap!
     let first_keys = card.child("place").child("items").child("item").index(0).child("words").child("shortcut")
     assert spoken(sc_many, first_keys.child("text")) == "⌘1" && sc_many.a11y.node(first_keys) is .None
@@ -1870,7 +1871,8 @@ test "Wave 2D: Spotlight Jump To top-anchored layout, 620pt cap, Overview ⌘1, 
     let _ = sc_short.step_with(h_short, mut shell, ui.OutlineText {}, draw_panels_harness)
     let card_short = rect_of(sc_short, card)
     assert stands_in(card_short, 620.0) && strict_findings(sc_short) == ""
-    assert sc_short.rect_of(card.child("more")) is .None
+    let short_more = spoken(sc_short, card.child("more").child("text"))
+    assert !short_more.is_empty() && !short_more.contains("—") && short_more.contains("more · scroll or type to filter")
 
     // 4. All 4 appearances pass strict layout + WCAG contrast, and warm frames allocate 0!
     for appearance in APPEARANCES {

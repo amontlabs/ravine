@@ -579,17 +579,18 @@ priv fn jump_prev(items: [JumpItem], cur: u64) -> u64 {
     cur
 }
 
-/// Layout metrics for Jump to's list: viewport height `list_h` capped by `jump_list_cap(window_h)`
-/// (clipping naturally on a partial row when overflowing so scrollability is visually obvious), total
+/// Height reserved under an overflowing Jump to list for the card gap plus quiet scroll cue.
+priv const JUMP_MORE_H: f32 = 28.0
+
+/// Layout metrics for Jump to's list: viewport height `list_h` snapped cleanly to whole row edges
+/// within `jump_list_cap(window_h)` (leaving room for the quiet scroll cue when overflowing), total
 /// content height `total_h`, total direct children (section headings + rows) `children`, and whether
 /// the list overflows.
 priv fn jump_metrics(items: [JumpItem], window_h: f32) -> (f32, f32, u64, bool) {
     if items.is_empty() { return (0.0, 0.0, 0, false) }
     let cap = jump_list_cap(window_h)
     let total: f32 = 0.0
-    let last_fit: f32 = 0.0
     let children: u64 = 0
-    let fits_all = true
     for i in 0..items.len() {
         if i == 0 || items[i - 1].section != items[i].section {
             total += JUMP_SECTION_H
@@ -597,16 +598,31 @@ priv fn jump_metrics(items: [JumpItem], window_h: f32) -> (f32, f32, u64, bool) 
         }
         total += ROW
         children += 1
-        if fits_all && total <= cap {
-            last_fit = total
-        } else {
-            fits_all = false
-        }
     }
-    if fits_all { return (total, total, children, false) }
-    // If `cap` lands within a tiny sliver of a whole row boundary, trim half a row so the partial row reads clearly.
-    let list_h = if last_fit > ROW && cap - last_fit < 8.0 { last_fit - ROW * 0.5 } else { cap }
+    if total <= cap { return (total, total, children, false) }
+    let avail = ui.nonneg_f32(cap - JUMP_MORE_H)
+    let y: f32 = 0.0
+    let last_fit: f32 = 0.0
+    for i in 0..items.len() {
+        if i == 0 || items[i - 1].section != items[i].section { y += JUMP_SECTION_H }
+        y += ROW
+        if y <= avail { last_fit = y } else { break }
+    }
+    let list_h = if last_fit > 0.0 { last_fit } else { avail }
     (list_h, total, children, true)
+}
+
+/// How many Jump to rows sit below the visible viewport `[scroll_y, scroll_y + list_h]`.
+priv fn jump_hidden_below(items: [JumpItem], scroll_y: f32, list_h: f32) -> u64 {
+    let y: f32 = 0.0
+    let hidden: u64 = 0
+    let edge = scroll_y + list_h + 0.5
+    for i in 0..items.len() {
+        if i == 0 || items[i - 1].section != items[i].section { y += JUMP_SECTION_H }
+        y += ROW
+        if y > edge { hidden += 1 }
+    }
+    hidden
 }
 
 /// Scrolls `d.jump_scroll` so `items[at]` (including its section heading when stepping up to the first
@@ -783,6 +799,19 @@ priv fn draw_jump<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, da
         } }
         if overflows {
             ravine.parts.scroller(mut v, "bar", data.drafts.jump_bar, scroll_y, list_h, total_h, now_ns, look) { did => send(.JumpBar(did)) }
+        }
+    }
+    if overflows {
+        let hidden = jump_hidden_below(data.jump, scroll_y, list_h)
+        let ink = ravine.parts.ink(mut v, p.ink3, ravine.theme.FONT_SIZE_MICRO, look.text_face)
+        v.row("more", ui.Box { h: .Fixed(16.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            if hidden > 0 {
+                // Keep each segment under SSO or static literal for 0-alloc warm frames.
+                v.text("count", "$hidden", ink)
+                v.text("text", " more · scroll or type to filter", ink)
+            } else {
+                v.text("text", "End of list", ink)
+            }
         }
     }
 }

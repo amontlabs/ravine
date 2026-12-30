@@ -1651,7 +1651,7 @@ test "the hosts and presets of a new secret stay in the form, and the Mac's fiel
         ["a.io", "b.io", "c.io", "d.io", "e.io", "f.io", "g.io"]
     ]
     let form = ui.key("secrets").child("form")
-    let (left, right) = (14.0f32, ravine.theme.LAYOUT_DOCK_WIDTH - 14.0)
+    let (left, right) = (12.0f32, ravine.theme.LAYOUT_DOCK_WIDTH - 12.0)
     for appearance in APPEARANCES {
         for hosts in pills {
             for with_presets in [false, true] {

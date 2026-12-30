@@ -1288,11 +1288,8 @@ test "a receipt with a recorder that is behind and a fork just made passes the a
                     if lens == .Record {
                         faults.push(unsaid(app, [if width < 1120.0 { "Behind" } else { app.spine_model.recorder_lag_label.clone() }, "Open api-refactor-try-another-way"]))
                         if span != .Live { faults.push(unsaid(app, ["RECEIPT", "#1 → #2", "Export"])) }
-                        // From 1120 on the spine says how many lines the recorder is behind. A receipt that wide is measured by itself.
-                        if span == .Live || width < 1120.0 {
-                            let room = bench_width(app)
-                            if !(room >= BENCH_LEAST) { faults.push("$name at $width: the bench is $room wide\n") }
-                        }
+                        let room = bench_width(app)
+                        if !(room >= BENCH_LEAST) { faults.push("$name at $width: the bench is $room wide\n") }
                     }
                 }
             }
@@ -1301,8 +1298,6 @@ test "a receipt with a recorder that is behind and a fork just made passes the a
     assert faults == ""
 }
 
-@tag("known-bug")
-@skip("known layout defect: the bench of a receipt is 145 wide at 1120, as its Fork key does not make room for it")
 test "the bench of a receipt keeps its least width at 1120, with a recorder that is behind and a fork just made" {
     assert bench_width(behind_app(.Dark, .Record, .Receipt { from: 1, to: 2 }, 1120.0)) >= BENCH_LEAST
 }
@@ -1535,8 +1530,6 @@ test "the form of a new secret passes the audit with long hosts, over secrets wi
     assert faults == ""
 }
 
-@tag("known-bug")
-@skip("known layout defect: the form of a new secret has no bound, so four hosts at 960 by 620 leave its list no room")
 test "the form of a new secret with four hosts leaves room for the secrets under it in a computer at 960 by 620" {
     assert add_secret_faults(960.0, 620.0, true, 4) == ""
 }

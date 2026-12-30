@@ -833,10 +833,13 @@ pub fn draw_spine<Msg>(
     let is_narrow = s.breakpoint < .Medium
     let behind_said: view str = if is_narrow { BEHIND_SHORT } else { data.model.recorder_lag_label }
     // Room for `NOW`, or for the key that goes back to it, and then for the dot and the words of a recorder that is behind.
-    let now_w: f32 = if behind && !is_narrow { 216.0 } else {
+    let now_w: f32 = {
         let head = ravine.theme.LAYOUT_SPINE_NOW_WIDTH
         if s.span is .Receipt { .. } { head = std.num.max<f32>(head, ravine.parts.button_width(mut v, "Live", look) + 8.0) }
-        if behind { head += 18.0 + std.f32.ceil(v.measure_text(behind_said, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face))) }
+        if behind {
+            let need = 18.0 + std.f32.ceil(v.measure_text(behind_said, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)))
+            head += std.num.min<f32>(need, ui.nonneg_f32(216.0 - head))
+        }
         head
     }
     let has_fork_pill = !data.model.open_fork_label.is_empty()
@@ -864,7 +867,8 @@ pub fn draw_spine<Msg>(
     let right_w: f32 = 16.0
     if is_busy { right_w += busy_w + 6.0 }
     if has_fork_pill { right_w += std.num.min<f32>(ravine.parts.pill_width(mut v, data.model.open_fork_label, look), FORK_PILL_MOST) + 6.0 }
-    if show_copy_receipt { right_w += ravine.parts.button_width(mut v, "Copy receipt", look) + 6.0 }
+    let copy_receipt_w: f32 = if show_copy_receipt { ravine.parts.button_width(mut v, "Copy receipt", look) + 6.0 } else { 0.0 }
+    if show_copy_receipt { right_w += copy_receipt_w }
     if power is .Some(to) { right_w += ravine.parts.button_width(mut v, power_label(to), look) + 6.0 }
     if is_receipt { right_w += ravine.parts.button_width(mut v, "Export", look) + 6.0 }
     if is_up { right_w += ravine.parts.button_width(mut v, "Checkpoint", look) + 6.0 }
@@ -875,9 +879,14 @@ pub fn draw_spine<Msg>(
     if !is_receipt { right_w += ravine.parts.button_width(mut v, boundary_shown, look) + 6.0 }
     right_w += ravine.parts.button_width(mut v, "SSH", look) + 6.0
     right_w += ravine.parts.button_width(mut v, "…", look)
-    // The More menu of a computer that is live has a way to fork. That of a receipt has none, so its key stays.
+    // Fold secondary keys when the bench would squeeze below `BENCH_LEAST`: live computers fold `Fork…` into More,
+    // while receipts fold `Copy receipt` (still reachable via Export and ⌘⇧C) so `Fork…` and the bench both stay clear.
     let is_fork_folded = !is_receipt && data.frame.w - left_w - now_w - right_w < BENCH_LEAST
     if is_fork_folded { right_w -= fork_w }
+    if show_copy_receipt && data.frame.w - left_w - now_w - right_w < BENCH_LEAST {
+        show_copy_receipt = false
+        right_w -= copy_receipt_w
+    }
     let bench_w = ui.nonneg_f32(data.frame.w - left_w - now_w - right_w)
     let held_span: Option<ravine.parts.Span> = match s.span {
         .Live => .None

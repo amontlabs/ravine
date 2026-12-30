@@ -977,7 +977,7 @@ priv fn deck_row(host: u64, computer: u64) -> ui.Id { ui.key("deck").child("comp
 test "the deck answers asks under the same guard, Deny first, from rows of its own" {
     let page = deck()
     let b = open(page)
-    assert b.rows.len() == 2 && b.rows[0].y == 40.0 && b.rows[1].y == 132.0
+    assert b.rows.len() == 2 && b.rows[0].y == 40.0 && b.rows[1].y == 138.0
     let ask = ui.key("deck").child("ask").index((7 << 32) | 6)
     let keys = ask.child("line").child("keys")
     assert b.rows[1].y == rect(b, ask).y && rect(b, keys.child("deny")).w > 0.0 && rect(b, keys.child("deny")).x < rect(b, keys.child("allow")).x
@@ -1042,7 +1042,7 @@ test "the quit question keeps running, stops or cancels, and says why a stop fai
     let b = open(page)
     let says = quit_card().child("says")
     assert spoken(b, says.child("active").child("names")) == page.s.active_names && spoken(b, says.child("active").child("are")) == "are still active."
-    assert spoken(b, quit_card().child("head").child("title")) == "Quit Ravine?" && spoken(b, says.child("stop")) == ravine.copy.CONSEQUENCES_STOP
+    assert spoken(b, quit_card().child("head").child("title")) == "Quit Ravine?" && spoken(b, says.child("stop")) == "Keep them running in the background, or stop them before quitting Ravine."
     assert !is_drawn(b, quit_card().child("failure"))
     assert spoken(b, quit_card().child("later")) == "You can change this anytime in Settings (⌘,)."
     let at = rect(b, quit_card())
@@ -1240,7 +1240,7 @@ test "the room for the Mac's secret field is held at the top of the dock, over t
     b.play(mut page, click(rect(b, dock("secrets").child("head").child("rest").child("add"))))
     let .Some(slot) = ravine.secrets_dock.secret_slot(page.s, page.secrets_data()) else { assert false; return }
     // The Mac's field stands inside the well Blood draws for it, as far in as the words of the other fields.
-    assert slot.w == 316.0 && slot.h == 28.0
+    assert slot.w == 320.0 && slot.h == 28.0
     let well = dock("secrets").child("form").child("value").child("well")
     let (at, room) = (rect(b, dock("secrets")), rect(b, well.child("slot")))
     assert room == ui.Rect.new(at.x + slot.x, at.y + slot.y, slot.w, slot.h)
@@ -2434,7 +2434,7 @@ test "HIGH #1 & #2 + MEDIUM chrome: Deck wraps OAuth sign-in URL with clickable 
     let allow = link.child("line").child("keys").child("allow")
     assert is_drawn(b, allow) && rect(b, allow).w > 40.0
     assert (rect(b, link.child("who").child("what")).x - rect(b, link.child("who").child("name")).right()) <= 16.0
-    assert b.rows[0].y == 40.0 && b.rows[1].y == 132.0
+    assert b.rows[0].y == 40.0 && b.rows[1].y == 138.0
     for appearance in APPEARANCES {
         let p = dressed(deck(), appearance)
         p.engines[0].projection.links[0].url = "https://github.com/login/device?user_code=ABCD-1234"
