@@ -54,5 +54,6 @@
     "verdict": "take",
     "why": "Splits solo multi-host scaling cleanly away from multi-user teams without adding any distributed state to the engine core."
   },
-  "verdict": "take"
+  "verdict": "take",
+  "built": "2026-12-14"
 }
