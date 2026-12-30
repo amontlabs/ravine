@@ -1105,8 +1105,10 @@ export function writeCrashReport({
   sinceMs = 0,
 }) {
   const ips = findMatchingIpsCrash({ pid, bundleId, diagnosticReportsDir, sinceMs });
-  const appTail = tailTextLines(appLogPath, 40).lines;
-  const traceTail = readRotatedTraceEvents(eventsFile).events.slice(-50);
+  const appTailRes = tailRunLog(appLogPath, runDir, 40);
+  const appTail = appTailRes.ok ? appTailRes.lines : [];
+  const traceTailRes = readRotatedTraceEvents(eventsFile, { noFollow: true });
+  const traceTail = traceTailRes.ok ? traceTailRes.events.slice(-50) : [];
 
   const report = {
     v: 1,

@@ -79,7 +79,7 @@ ui-blood/Scripts/dev-ctl.sh restart engine   # Restart app, host, or engine clea
 ui-blood/Scripts/dev-ctl.sh bundle           # Save a self-contained diagnostic bundle & summary.md
 ```
 
-Fatal signals (`SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`, and `SIGFPE`) write a `ravine_mac.crash` line to the trace and re-raise on the default disposition so macOS generates a `.ips` crash report. A Blood panic raises no signal: it exits with status 101 (`_exit(101)`) and leaves no such line, so look for its message in `logs app` and for `code: 101` in `crash-<n>.json`.
+Fatal signals (`SIGABRT`, `SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGTRAP`, and `SIGFPE`) write a `ravine_mac.crash` line to the trace and re-raise on the default disposition so macOS generates a `.ips` crash report (note: macOS caps stored `.ips` reports per process name at 25, past which `ips` in `crash-<n>.json` stays `null` until macOS resets the limit). A Blood panic raises no signal: it exits with status 101 (`_exit(101)`) and leaves no such line, so look for its message in `logs app` and for `code: 101` in `crash-<n>.json`.
 
 For live GUI clicks and screenshots via LCU, approve `ui-blood/dist/RavineBloodDev.app` once with Touch ID (`~/.local/share/lcu/current/bin/lcu apps allow ui-blood/dist/RavineBloodDev.app`), check `dev-ctl.sh status` confirms `session.app.pid` is alive, and target `ravine.*` accessibility identifiers.
 
