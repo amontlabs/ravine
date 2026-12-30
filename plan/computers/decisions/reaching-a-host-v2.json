@@ -6,5 +6,6 @@
   ],
   "replaces": [
     "reaching-a-host"
-  ]
+  ],
+  "verdict": "take"
 }

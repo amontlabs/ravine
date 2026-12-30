@@ -4,5 +4,6 @@
   "needs": [
     "main-on-several-devices"
   ],
-  "verdict": "take"
+  "verdict": "take",
+  "replaced_by": "reaching-a-host-v2"
 }
