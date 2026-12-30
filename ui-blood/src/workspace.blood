@@ -425,6 +425,11 @@ pub struct Screen {
     pub row_standing: LensStanding = LensStanding {}
     /// Host to highlight in the Boundary dock after clicking `"Boundary"` in Record/Network Inspector.
     pub highlighted_boundary_host: Option<str> = .None
+    /// Whether the inspector was open when the state last changed, whether it is on its way in, and when it is there. The
+    /// time is 0 until the first tick after it starts, which is the first to know what time it is.
+    priv inspector_open: bool = false
+    priv inspector_moves: bool = false
+    priv inspector_there_ns: u64 = 0u64
     /// The computer all this is of.
     priv place: ravine.state.Place = .Overview
     priv last_lens: ravine.presenter.Lens = .Record
@@ -666,13 +671,26 @@ pub fn Screen.take_pending_window(mut screen: Screen) -> Option<Window> {
     .Some(move next)
 }
 
-/// Advances timers (250 ms scroll-hold idle flush and 1.2 s `"Copied"` feedback expiry).
+/// How long the inspector takes to slide in and stand still.
+priv fn inspector_slide_ns() -> u64 { (ui.motion.settling(ravine.theme.MOTION_SELECT.enter, 0.001).to_f64() * 1_000_000_000.0).to_u64() }
+
+/// Whether the inspector is still on its way in.
+pub fn Screen.inspector_slides(screen: Screen) -> bool { screen.inspector_moves }
+
+/// Advances timers (250 ms scroll-hold idle flush, 1.2 s `"Copied"` feedback expiry, and the inspector on its way in).
 pub fn Screen.tick(mut screen: Screen, s: ravine.state.State, now_ns: u64) -> Vec<ravine.state.Msg> {
     if now_ns > screen.now_ns { screen.now_ns = now_ns }
     screen.row_standing.reconcile_clock(screen.now_ns)
     if screen.copied_target is .Some(_) && screen.now_ns >= screen.copied_until_ns {
         screen.copied_target = .None
         screen.copied_until_ns = 0u64
+    }
+    if screen.inspector_moves {
+        if screen.inspector_there_ns == 0u64 {
+            screen.inspector_there_ns = std.u64.saturating_add(screen.now_ns, inspector_slide_ns())
+        } else if screen.now_ns >= screen.inspector_there_ns {
+            screen.inspector_moves = false
+        }
     }
     if screen.live_scroll_paused && screen.now_ns >= screen.last_scroll_event_ns
         && screen.now_ns - screen.last_scroll_event_ns >= SCROLL_HOLD_TIMEOUT_NS
@@ -682,7 +700,8 @@ pub fn Screen.tick(mut screen: Screen, s: ravine.state.State, now_ns: u64) -> Ve
     []
 }
 
-/// Next monotonic wakeup timestamp for scroller fades, scroll-hold idle timeout, or `"Copied"` expiry.
+/// Next monotonic wakeup timestamp for scroller fades, scroll-hold idle timeout, `"Copied"` expiry, or the inspector on its
+/// way in.
 pub fn Screen.next_wake_ns(screen: Screen, now_ns: u64, reduce_motion: bool) -> Option<u64> {
     let best: Option<u64> = .None
     for sc in screen.list_scrollers {
@@ -699,6 +718,10 @@ pub fn Screen.next_wake_ns(screen: Screen, now_ns: u64, reduce_motion: bool) -> 
     }
     if screen.copied_target is .Some(_) && screen.copied_until_ns > now_ns {
         let t = screen.copied_until_ns
+        best = .Some(if best is .Some(b) { std.num.min(b, t) } else { t })
+    }
+    if screen.inspector_moves {
+        let t = std.num.max(now_ns, screen.inspector_there_ns)
         best = .Some(if best is .Some(b) { std.num.min(b, t) } else { t })
     }
     if screen.row_standing.pending_shift_arm {
@@ -757,7 +780,13 @@ pub fn Screen.settle(mut screen: Screen, s: ravine.state.State) {
         screen = Screen {
             place: s.place, now_ns: saved_now, last_lens: s.lens, last_span: s.span
             last_filter: s.filter.clone(), last_selected: s.rows[lens_index(s.lens)].selected
+            inspector_open: s.shows_inspector()
         }
+    }
+    if screen.inspector_open != s.shows_inspector() {
+        screen.inspector_open = s.shows_inspector()
+        screen.inspector_moves = screen.inspector_open && !s.reduced_motion
+        screen.inspector_there_ns = 0u64
     }
     if s.popover != .Some(.Menu(MENU_NAMING)) { screen.naming = .None }
     if s.rows[1].selected is .None { screen.selected_diff = .None }
@@ -2020,6 +2049,10 @@ pub struct WorkspaceData {
     pub conversations: Option<[TrafficConversation]> = .None
     /// Full 3-widget (`summary`, `table`, `list`) Extension Strip cards above Traffic rows.
     pub panel_cards: Option<[PanelCard]> = .None
+    /// Whether `hosts` and `exchanges` were read for the computer and span shown. An empty list that nobody read is
+    /// unknown, not zero.
+    pub hosts_read: bool = false
+    pub exchanges_read: bool = false
 }
 
 /// The numbers of the workspace's menus in `ravine.state.Popover.Menu`.
@@ -2038,7 +2071,7 @@ priv const LENS_KINDS: [ravine.presenter.Lens; 4] = [.Record, .Diff, .Network, .
 /// The styles of the rows, made once a frame for all of them.
 @derive(Copy)
 priv struct Inks {
-    number: ui.StyleId, mono: ui.StyleId, soft: ui.StyleId, right: ui.StyleId, right_cut: ui.StyleId, bad: ui.StyleId, bad_left: ui.StyleId, bad_label: ui.StyleId, added: ui.StyleId, word: ui.StyleId, quiet: ui.StyleId, muted_mono: ui.StyleId, muted_sans: ui.StyleId
+    number: ui.StyleId, figure: ui.StyleId, unit: ui.StyleId, mono: ui.StyleId, soft: ui.StyleId, right: ui.StyleId, right_cut: ui.StyleId, bad: ui.StyleId, bad_left: ui.StyleId, bad_label: ui.StyleId, added: ui.StyleId, word: ui.StyleId, quiet: ui.StyleId, muted_mono: ui.StyleId, muted_sans: ui.StyleId
     /// What a program says and nobody checked.
     report: ui.StyleId
 }
@@ -2048,12 +2081,14 @@ priv fn inks_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Inks {
     let (mono, sans) = (ui.Font.sized(small, look.mono_face), ui.Font.sized(small, look.text_face))
     let right = ui.Font.aligned(small, look.mono_face, .Right)
     Inks {
-        number: v.style(ui.Style { color: .Some(look.palette.ink3), font: right })
+        number: v.style(ui.Style { color: .Some(look.palette.ink3), font: right, text_cut: .End })
+        figure: v.style(ui.Style { color: .Some(look.palette.ink), font: right, text_cut: .End })
+        unit: v.style(ui.Style { color: .Some(look.palette.ink3), font: mono })
         mono: v.style(ui.Style { color: .Some(look.palette.ink), font: mono })
         soft: v.style(ui.Style { color: .Some(look.palette.ink2), font: mono })
         right: v.style(ui.Style { color: .Some(look.palette.ink2), font: right })
         right_cut: v.style(ui.Style { color: .Some(look.palette.ink2), font: right, text_cut: .End })
-        bad: v.style(ui.Style { color: .Some(look.palette.bad), font: right })
+        bad: v.style(ui.Style { color: .Some(look.palette.bad), font: right, text_cut: .End })
         bad_left: v.style(ui.Style { color: .Some(look.palette.bad), font: mono })
         bad_label: v.style(ui.Style { color: .Some(look.palette.bad), font: ui.Font.sized(small, look.label_face) })
         added: v.style(ui.Style { color: .Some(look.palette.emerald), font: mono })
@@ -2068,20 +2103,28 @@ priv fn inks_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Inks {
 /// The lenses of the computer of `s.place`, in the room `data.frame` says they have: the lens bar, what stands
 /// over every lens, the rows of the one shown and its inspector. It fills what it is drawn in, and holds no
 /// surface of the Mac's: a window that is being resized lays this frame out again live without clipping or stale widths.
-pub fn draw_workspace<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, look: ravine.parts.Look, send: |move Event| -> Msg) {
+pub fn draw_workspace<Msg: std.Clone>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let room = data.frame.w
     let inks = inks_of(mut v, look)
     v.stack("workspace", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(look.palette.e1) }) }) { mut v =>
         v.landmark("ravine.workspace", data.computer.name)
-        v.row("lens", ui.Box { h: .Fill, pad: ui.Insets { top: LENSBAR } }) { mut v =>
-            v.col("rows", ui.Box { h: .Fill }) { mut v =>
-                draw_notices(mut v, s, data, inks, look, send)
-                draw_lens(mut v, s, data, inks, look, send)
+        // The inspector slides in from the edge of the window at its whole width, over room the list has left already: the
+        // list is laid out once on the way in, and once after the way out.
+        let shows = s.shows_inspector()
+        let open = ui.clamp01(v.spring("inspector", if shows { 1.0 } else { 0.0 }, ravine.theme.MOTION_SELECT))
+        let is_there = shows || open > 0.0
+        let slides = is_there && open < 1.0
+        let list_w = ui.nonneg_f32(room - if is_there { ravine.theme.LAYOUT_INSPECTOR_WIDTH } else { 0.0 })
+        v.row("lens", ui.Box { h: .Fill, pad: ui.Insets { top: LENSBAR }, style: v.style(ui.Style { clip_children: slides }) }) { mut v =>
+            v.col("rows", ui.Box { w: if slides { .Fixed(list_w) } else { .Fill }, h: .Fill }) { mut v =>
+                draw_notices(mut v, s, data, list_w, look, send)
+                draw_lens(mut v, s, data, list_w, inks, look, send)
             }
-            if s.shows_inspector() { ravine.inspector.draw_inspector(mut v, s, data, look, send) }
+            if slides { v.spacer("slide", .Fixed(ravine.theme.LAYOUT_INSPECTOR_WIDTH * (1.0 - open)), .Fill) }
+            if is_there { ravine.inspector.draw_inspector(mut v, s, data, look, send) }
         }
         draw_lensbar(mut v, s, data, room, look, send)
-        ravine.inspector.draw_inspector_scroller(mut v, s, data, look, send)
+        if !slides { ravine.inspector.draw_inspector_scroller(mut v, s, data, look, send) }
         if s.span is .Receipt { .. } && s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None {
             if data.host.phase == .Live {
                 let copy_keys: [u32; 2] = ['c', 'C']
@@ -2378,7 +2421,8 @@ priv fn lines_above(s: ravine.state.State, data: WorkspaceData) -> u64 {
 /// count in the button to the newest line. The room of that button is kept while there is none, so that no lens moves
 /// under the pointer as lines come.
 /// Live counts displayed in the four lens bar tabs (`lens15`, zero-alloc SSO strings; never `"≥ "` on Diff or 0).
-priv fn lens_counts_of(data: WorkspaceData) -> [str; 4] {
+/// A lens nobody has read has no count: "0" is said only of an answer that came back empty.
+priv fn lens_counts_of(s: ravine.state.State, data: WorkspaceData) -> [str; 4] {
     let rec = if data.window.answer.is_read {
         let n = if data.window.is_paged() { data.window.count } else { data.window.answer.rows.len() }
         at_least_count(data.window.may_lack_lines(), n)
@@ -2389,13 +2433,13 @@ priv fn lens_counts_of(data: WorkspaceData) -> [str; 4] {
     let net_gap = data.window.may_lack_lines() || data.hosts.any({ h => h.may_lack_lines })
     let net = if !data.hosts.is_empty() {
         at_least_count(net_gap, data.hosts.len())
-    } else if data.window.answer.is_read {
+    } else if data.hosts_read || (s.lens == .Network && data.window.answer.is_read) {
         "0"
     } else { "" }
     let tr_gap = data.window.may_lack_lines() || data.exchanges.any({ ex => ex.may_lack_lines })
     let tr = if !data.exchanges.is_empty() {
         at_least_count(tr_gap, data.exchanges.len())
-    } else if data.window.answer.is_read {
+    } else if data.exchanges_read || (s.lens == .Traffic && data.window.answer.is_read) {
         "0"
     } else { "" }
     [rec, diff, net, tr]
@@ -2404,7 +2448,7 @@ priv fn lens_counts_of(data: WorkspaceData) -> [str; 4] {
 priv fn fit_bar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, room: f32, look: ravine.parts.Look) -> BarFit {
     let is_record = s.lens == .Record
     let alert: Option<u64> = if data.bench.damage is .Some(_) { .Some(0) } else { .None }
-    let counts = lens_counts_of(data)
+    let counts = lens_counts_of(s, data)
     let lenses = ravine.parts.segments_width(mut v, LENSES, LENS_SHORTCUTS[0..0], alert, look)
     let keys = ravine.parts.segments_width(mut v, LENSES, counts, alert, look) - lenses
     let hint = std.f32.ceil(v.measure_text(FIELD_HINT, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face))) + 2.0 * BAR_PAD
@@ -2465,7 +2509,7 @@ priv fn draw_lensbar<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
         v.landmark("ravine.lens.bar", "Lens bar")
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, LENSBAR - 1.0, room, 1.0), look)
         let alert: Option<u64> = if data.bench.damage is .Some(_) { .Some(0) } else { .None }
-        let counts = lens_counts_of(data)
+        let counts = lens_counts_of(s, data)
         let keys: [str] = if fit.has_keys { counts } else { LENS_SHORTCUTS[0..0] }
         ravine.parts.optical_segments_keys(mut v, "lenses", LENSES, keys, LENS_IDS, lens_index(s.lens), alert, look) { i => send(.App(.Lens(LENS_KINDS[i]))) }
         let names = v.scope_id().child("lenses").child("names")
@@ -2579,11 +2623,97 @@ priv fn guarded_flat_button<Msg>(
     }
 }
 
-/// What stands over every lens for as long as it is so: damage, receipt diagnostics / cross-fork summary,
-/// stale read errors (`"Try again"`), recorded gaps, unreadable lines (`"Show"`), trimmed/cut lines,
-/// and disk reading / limit / older-lines notices (`lens4`, `lens8`, `lens18`, `lens19`).
-priv fn draw_notices<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
-    let _ = inks
+/// The strip that says what the record lacks: where it is damaged, how many lines are missing and how many cannot be
+/// read, each behind the rail its rows have in the list. All three share one row, so that a poor record costs the list
+/// no more room than a gap does (`lens4`, `lens8`). Alone, a part says the whole of it. Beside another it is short, and
+/// its tip and VoiceOver say the rest.
+priv fn draw_integrity<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, list_w: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
+    let is_damaged = data.bench.damage is .Some(_)
+    // Real recorded gaps only: lines the app let go of are no gap (`lens4`).
+    let is_missing = data.window.has_gap
+    let unreadable = data.window.unreadable_count
+    let parts_n = (if is_damaged { 1u64 } else { 0u64 }) + (if is_missing { 1u64 } else { 0u64 }) + (if unreadable > 0 { 1u64 } else { 0u64 })
+    if parts_n == 0 { return }
+    let is_shared = parts_n > 1
+    let own_break = data.bench.own_break()
+    let p = look.palette
+    let wash = if is_damaged { p.carmine_wash } else if is_missing { p.amber_wash } else { p.e2 }
+    v.row("integrity", ui.Box {
+        h: .Fixed(ROW), align: .Center, gap: 8.0, pad: ui.Insets { right: 8.0 }
+        style: v.style(ui.Style { bg: .Some(wash) })
+    }) { mut v =>
+        if is_damaged {
+            let short: str = if is_shared && own_break is .Some(seq) { "Damaged at ${ravine.parts.grouped(seq)}" } else { "" }
+            let said: view str = if short.is_empty() { "" } else { data.bench.notice }
+            let ax_id = if own_break is .Some(_) { "ravine.workspace.remark.damage" } else { "ravine.workspace.remark.above" }
+            // A computer's name can be of any length: what stands beside it keeps its room.
+            let most = ui.nonneg_f32(list_w - INTEGRITY_BESIDE)
+            integrity_part(mut v, "damage", ax_id, .Fact, .Damaged, if short.is_empty() { data.bench.notice } else { short }, said, data.bench.notice, true, most, look)
+        }
+        if is_missing {
+            if is_damaged { integrity_dot(mut v, "damage_dot", look) }
+            let n = data.window.missing
+            let words: str = if n == 0 { if is_damaged { "lines missing" } else { "Lines missing" } }
+                else if is_shared { "${ravine.parts.grouped(n)} missing" }
+                else if n == 1 { "1 line missing" } else { "${ravine.parts.grouped(n)} lines missing" }
+            integrity_part(mut v, "gap", "ravine.workspace.remark.gap", .Gap, .Whole, words, "", GAP_WHY, !is_damaged, list_w, look)
+        }
+        if unreadable > 0 {
+            if is_shared { integrity_dot(mut v, "unreadable_dot", look) }
+            let words: str = if is_shared { "${ravine.parts.grouped(unreadable)} unreadable" }
+                else if unreadable == 1 { "1 unreadable line" } else { "${ravine.parts.grouped(unreadable)} unreadable lines" }
+            integrity_part(mut v, "unreadable", "ravine.workspace.remark.unreadable", .Unreadable, .Whole, words, "", UNREADABLE_WHY, !is_shared, list_w, look)
+        }
+        v.space()
+        if own_break is .Some(seq) {
+            guarded_flat_button(mut v, "show", "Show line", .Off, .ShowLine(seq), look, send)
+        }
+        let whole_filter = ravine.presenter.Filter {}
+        if unreadable > 0 && s.lens == .Record && s.filter != whole_filter {
+            let label: str = if own_break is .Some(_) { "Show unreadable" } else { ravine.copy.HEALTH_SHOW }
+            ravine.parts.flat_button(mut v, "show_unreadable", label, .Off, send(.ShowUnreadable), look)
+        }
+    }
+}
+
+/// What the parts and buttons beside a damage take of the integrity strip at most.
+priv const INTEGRITY_BESIDE: f32 = 420.0
+
+/// One part of `draw_integrity`: its rail and its words, then what VoiceOver adds to them. The first stands where the
+/// rail and the words of the rows under it do.
+priv fn integrity_part<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    ax_id: str,
+    rail: ravine.parts.Rail,
+    holds: Holds,
+    words: str,
+    said: str,
+    why: str,
+    is_first: bool,
+    most: f32,
+    look: ravine.parts.Look,
+) {
+    v.row(key, ui.Box { w: .Hug, h: .Fill, max_w: most, align: .Center, gap: if is_first { 10.0 } else { 4.0 } }) { mut v =>
+        v.identify(ax_id)
+        draw_mark(mut v, rail, holds, ROW, look)
+        let ink = if rail is .Unreadable { look.palette.ink2 } else { look.palette.ink }
+        let face = if rail is .Unreadable { look.text_face } else { look.label_face }
+        ravine.parts.text_line(mut v, "lead", words, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, face), ink, .End)
+        if !said.is_empty() { v.describe(0u8, said) }
+    }
+    ravine.parts.tip_over(mut v, key, why, look)
+}
+
+priv fn integrity_dot<Msg>(mut v: ui.View<Msg>, key: str, look: ravine.parts.Look) {
+    v.text(key, "·", ravine.parts.ink(mut v, look.palette.ink3, ravine.theme.FONT_SIZE_SMALL, look.text_face))
+    v.decorative()
+}
+
+/// What stands over every lens for as long as it is so: what the record lacks, receipt diagnostics / cross-fork summary,
+/// stale read errors (`"Try again"`), trimmed/cut lines, and disk reading / limit / older-lines notices
+/// (`lens4`, `lens8`, `lens18`, `lens19`).
+priv fn draw_notices<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, list_w: f32, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let line = ui.Box { h: .Fixed(NOTICE), align: .Center, gap: 10.0, pad: ui.Insets { right: 8.0 } }
     let (carmine, amber, quiet_bg) = (
         v.style(ui.Style { bg: .Some(look.palette.carmine_wash) }),
@@ -2592,18 +2722,7 @@ priv fn draw_notices<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
     )
     let lead_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
     let sans_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    let lead = v.style(ui.Style { color: .Some(look.palette.ink), font: lead_font })
-    if data.bench.damage is .Some(_) {
-        v.row("damage", ui.Box { style: carmine, ..line }) { mut v =>
-            v.identify(if data.bench.own_break() is .Some(_) { "ravine.workspace.remark.damage" } else { "ravine.workspace.remark.above" })
-            draw_mark(mut v, .Fact, .Damaged, 20.0, look)
-            ravine.parts.text_line(mut v, "lead", data.bench.notice, lead_font, look.palette.ink, .End)
-            if data.bench.own_break() is .Some(seq) {
-                guarded_flat_button(mut v, "show", "Show line", .Off, .ShowLine(seq), look, send)
-            }
-        }
-        ravine.parts.tip_over(mut v, "damage", data.bench.notice, look)
-    }
+    draw_integrity(mut v, s, data, list_w, look, send)
     // Show stale read error banner only when previous data is already shown; unread failures show in blank state (`lens18`).
     let stale_diff_err = s.lens == .Diff && data.diff.code != 0 && data.diff.is_shown && data.diff.value is .Some(_)
     let stale_rec_err = data.window.answer.code != 0 && data.window.answer.is_read
@@ -2649,31 +2768,7 @@ priv fn draw_notices<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
             ravine.parts.tip_over(mut v, "fork_segments", data.window.fork_notice, look)
         }
     }
-    // 1. Real recorded gaps ONLY (`lens4`: never triggered by trimmed/evicted lines!).
-    if data.window.has_gap {
-        v.row("gap", ui.Box { style: amber, ..line }) { mut v =>
-            v.identify("ravine.workspace.remark.gap")
-            draw_mark(mut v, .Gap, .Whole, 20.0, look)
-            let missing = data.window.missing
-            v.text("lead", if missing == 0 { "Lines missing" } else if missing == 1 { "1 line missing" } else { "${ravine.parts.grouped(missing)} lines missing" }, lead)
-        }
-        ravine.parts.tip_over(mut v, "gap", GAP_WHY, look)
-    }
-    // 2. Unreadable lines (`lens4`, `lens8`): neutral notice with `"Show"` button.
-    if data.window.unreadable_count > 0 {
-        let u = data.window.unreadable_count
-        let u_text = if u == 1 { "1 line cannot be read" } else { "${ravine.parts.grouped(u)} lines cannot be read" }
-        v.row("unreadable_notice", ui.Box { style: quiet_bg, ..line }) { mut v =>
-            v.identify("ravine.workspace.remark.unreadable")
-            draw_mark(mut v, .Unreadable, .Whole, 20.0, look)
-            ravine.parts.text_line(mut v, "lead", u_text, sans_font, look.palette.ink2, .End)
-            let whole_filter = ravine.presenter.Filter {}
-            if s.lens == .Record && s.filter != whole_filter {
-                ravine.parts.flat_button(mut v, "show_unreadable", ravine.copy.HEALTH_SHOW, .Off, send(.ShowUnreadable), look)
-            }
-        }
-    }
-    // 3. Trimmed/cut intact record notice (`lens4`): quiet neutral text, never amber `"Lines missing"`.
+    // Trimmed/cut intact record notice (`lens4`): quiet neutral text, never amber `"Lines missing"`.
     let disk = data.window.answer.disk
     if data.window.is_cut && !data.window.has_gap && !(s.lens == .Record && (disk.has_older || disk.is_reading || disk.is_full)) {
         v.row("cut_notice", ui.Box { style: quiet_bg, ..line }) { mut v =>
@@ -2682,7 +2777,7 @@ priv fn draw_notices<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
             ravine.parts.text_line(mut v, "lead", "Older lines are past what the app holds.", sans_font, look.palette.ink2, .End)
         }
     }
-    // 4. Disk reading / limit / older-lines notices (`lens19`).
+    // Disk reading / limit / older-lines notices (`lens19`).
     if s.lens == .Record {
         if disk.is_reading {
             let reading_text = if has_search(s.filter.search) { "Searching full record on disk…" } else { "Loading older lines from disk…" }
@@ -2711,7 +2806,8 @@ priv fn draw_notices<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
     }
 }
 
-priv const GAP_WHY: str = "Ravine missed part of this span, so this total may be short"
+priv const GAP_WHY: str = "Part of span missing; totals incomplete"
+priv const UNREADABLE_WHY: str = "Some lines could not be read"
 
 /// Whether the record still holds at a line.
 @derive(Copy, Eq)
@@ -2728,6 +2824,8 @@ priv fn draw_mark<Msg>(mut v: ui.View<Msg>, rail: ravine.parts.Rail, holds: Hold
 // Lenses
 
 priv const ROW: f32 = ravine.theme.LAYOUT_ROW_HEIGHT
+/// Where the words of every row and heading of a lens start: after the rail and one gap.
+priv const TEXT_X: f32 = RAIL + CELL_GAP
 priv const LINE: f32 = 16.0
 
 priv fn record_list_count(window: view Window, entries: [RecordEntry]) -> u64 {
@@ -2770,7 +2868,7 @@ priv fn diff_pair_of(s: ravine.state.State, data: WorkspaceData) -> Option<ravin
 
 priv fn diff_no_pair_words(s: ravine.state.State, data: WorkspaceData) -> str {
     if !data.window.answer.is_read && data.bench.checkpoints.is_empty() {
-        return "Reading the checkpoints of this computer"
+        return "Reading the checkpoints of this computer…"
     }
     if s.span is .Receipt { to, .. } {
         return "#$to is the first checkpoint of this computer, so there is none before it to compare."
@@ -2781,20 +2879,27 @@ priv fn diff_no_pair_words(s: ravine.state.State, data: WorkspaceData) -> str {
     "Save two checkpoints to compare their files."
 }
 
-/// Counts non-duplicate `diff.gaps` entries that do not repeat an already-shown `diff_gaps` summary (`lens25`),
-/// staying zero-alloc on the fast path when `diff_gaps` is empty or `fg.text` is default.
-priv fn extra_diff_fact_gaps(data: WorkspaceData, diff: ravine.presenter.Diff) -> u64 {
-    if data.diff_gaps.is_empty() { return diff.gaps.len() }
-    let n: u64 = 0
-    for fg in diff.gaps {
-        let is_dup = if diff_gap_is_default(fg.text) {
-            data.diff_gaps.any({ g => g.summary == "Disk changes may be missing here" })
-        } else {
-            let txt = diff_gap_text(fg.text)
-            data.diff_gaps.any({ g => g.summary == txt })
-        }
-        if !is_dup { n += 1 }
+/// Whether the gap `k` that the engine names says what a row above it says already: a gap of the record in `diff_gaps`
+/// (`lens25`), or one named before it. Naming none of what is missing twice says nothing more than once.
+priv fn repeats_gap(data: WorkspaceData, diff: ravine.presenter.Diff, k: u64) -> bool {
+    let text: view str = diff.gaps[k].text
+    let is_default = diff_gap_is_default(text)
+    for j in 0..k {
+        if diff.gaps[j].text == text || (is_default && diff_gap_is_default(diff.gaps[j].text)) { return true }
     }
+    if data.diff_gaps.is_empty() { return false }
+    if is_default { return data.diff_gaps.any({ g => g.summary == DISK_GAP }) }
+    let words = diff_gap_text(text)
+    data.diff_gaps.any({ g => g.summary == words })
+}
+
+/// What a gap that names nothing says.
+priv const DISK_GAP: str = "Disk changes may be missing here"
+
+/// How many of the gaps the engine names have a row of their own.
+priv fn extra_diff_fact_gaps(data: WorkspaceData, diff: ravine.presenter.Diff) -> u64 {
+    let n: u64 = 0
+    for k in 0..diff.gaps.len() { if !repeats_gap(data, diff, k) { n += 1 } }
     n
 }
 
@@ -2833,7 +2938,7 @@ priv fn diff_blank_words(s: ravine.state.State, data: WorkspaceData) -> (str, bo
         return (host_phase_words(data.host), false)
     }
     if diff_pair_of(s, data) is .Some(pair) {
-        return ("Reading the diff of #${pair.from} → #${pair.to}", false)
+        return ("Reading the diff of #${pair.from} → #${pair.to}…", false)
     }
     (diff_no_pair_words(s, data), false)
 }
@@ -2864,14 +2969,14 @@ priv fn rows_of(s: ravine.state.State, data: WorkspaceData) -> (u64, str) {
                 } else if data.host.phase != .Live {
                     host_phase_words(data.host)
                 } else {
-                    "Reading the record"
+                    "Reading the record…"
                 }
             } else if s.filter.kinds is .Some(_) || s.filter.shown == .Report || !s.filter.search.is_empty()
                 || s.filter.since_ns is .Some(_) || s.filter.until_ns is .Some(_)
             {
                 "No lines match"
             } else if s.filter.shown == .Fact && reports_in(s, data).0 > 0 {
-                "No outside facts yet"
+                "No facts yet"
             } else {
                 "No lines yet"
             }
@@ -2907,7 +3012,7 @@ priv fn rows_of(s: ravine.state.State, data: WorkspaceData) -> (u64, str) {
             } else if !data.window.answer.is_read && data.hosts.is_empty() {
                 if data.window.answer.code != 0 { ravine.boundary_reads.read_error_message(data.window.answer.code) }
                 else if data.host.phase != .Live { host_phase_words(data.host) }
-                else { "Reading the record" }
+                else { "Reading the record…" }
             } else {
                 "No hosts yet"
             }
@@ -2917,7 +3022,7 @@ priv fn rows_of(s: ravine.state.State, data: WorkspaceData) -> (u64, str) {
             let empty_base = if !data.window.answer.is_read && data.exchanges.is_empty() {
                 if data.window.answer.code != 0 { ravine.boundary_reads.read_error_message(data.window.answer.code) }
                 else if data.host.phase != .Live { host_phase_words(data.host) }
-                else { "Reading the record" }
+                else { "Reading the record…" }
             } else {
                 ravine.copy.PANELS_EMPTY
             }
@@ -2949,13 +3054,14 @@ priv fn selected_fold_anchor_of(s: ravine.state.State, data: WorkspaceData) -> O
 /// while staying strictly inactive inside docks, overlays, popovers, dialogs, and live text/copyable fields.
 priv fn draw_lens_keys<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, send: |move Event| -> Msg) {
     if s.overlay is .None && s.popover is .None && s.confirm is .None && s.dock_form is .None && !has_live_text_focus_data(s, data) {
-        v.key(.Down, ui.Mods {}, send(.Step(1)))
-        v.key(.Up, ui.Mods {}, send(.Step(-1)))
-        v.key(.PageDown, ui.Mods {}, send(.Move(.PageDown)))
-        v.key(.PageUp, ui.Mods {}, send(.Move(.PageUp)))
-        v.key(.Home, ui.Mods {}, send(.Move(.First)))
-        v.key(.End, ui.Mods {}, send(.Move(.Last)))
+        // A dock beside the list has rows and scrolls of its own: the arrows are for it while it is open.
         if s.dock is .None {
+            v.key(.Down, ui.Mods {}, send(.Step(1)))
+            v.key(.Up, ui.Mods {}, send(.Step(-1)))
+            v.key(.PageDown, ui.Mods {}, send(.Move(.PageDown)))
+            v.key(.PageUp, ui.Mods {}, send(.Move(.PageUp)))
+            v.key(.Home, ui.Mods {}, send(.Move(.First)))
+            v.key(.End, ui.Mods {}, send(.Move(.Last)))
             v.key(.Left, ui.Mods {}, send(.Shortcut(.SpanPrev)))
             v.key(.Right, ui.Mods {}, send(.Shortcut(.SpanNext)))
             v.key(.Left, ui.Mods { shift: true }, send(.Shortcut(.SpanTrimPrev)))
@@ -3077,6 +3183,10 @@ priv fn draw_lens_scroller<Msg>(
     }
 }
 
+/// What the words of every read under way start with, and how many rows stand in for those it will bring.
+priv const READING: str = "Reading "
+priv const READING_ROWS: u64 = 8
+
 /// `words` in the place of the rows of a lens that has none, with recovery action buttons (`lens17`).
 priv fn draw_blank<Msg>(
     mut v: ui.View<Msg>,
@@ -3087,6 +3197,19 @@ priv fn draw_blank<Msg>(
     look: ravine.parts.Look,
     send: |move Event| -> Msg,
 ) {
+    if words.starts_with(READING) {
+        // Rows will come: what stands for them is where they will be, under what is being read.
+        v.col("none", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.landmark("ravine.workspace.blank", words)
+            v.row("reading", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
+                v.text("words", words, inks.quiet)
+            }
+            v.col("skeleton", ui.Box { pad: ui.Insets { left: CELL_GAP } }) { mut v =>
+                for i in 0..READING_ROWS { ravine.parts.skeleton_row(mut v, "row", i, .E1, look) }
+            }
+        }
+        return
+    }
     v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
         v.landmark("ravine.workspace.blank", words)
         v.text("words", words, inks.quiet)
@@ -3151,7 +3274,7 @@ priv fn draw_since_panel<Msg>(
     let small_sans = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
     let head_style = v.style(ui.Style { color: .Some(look.palette.ink), font: small_sans, text_cut: .End })
     v.col("since_panel", ui.Box {}) { mut v =>
-        v.row("since_head", ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0, pad: ui.Insets { left: RAIL + 10.0, right: 12.0 } }) { mut v =>
+        v.row("since_head", ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
             v.landmark("ravine.workspace.diff.since", "Files changed since the last checkpoint")
             v.text_box("heading", since.heading, .Hug, .Hug, head_style)
             v.heading(3u32)
@@ -3166,8 +3289,8 @@ priv fn draw_since_panel<Msg>(
             v.text_box("count", since.count_words, .Fixed(84.0), .Fixed(LINE), inks.right)
         }
         let tip_words: view str = if since.has_recorded_gap { GAP_WHY }
-            else if since.unreadable_count > 0 { "Some lines since the last checkpoint could not be read." }
-            else if since.is_cut { "Older lines since the last checkpoint are past what the app holds." }
+            else if since.unreadable_count > 0 { UNREADABLE_WHY }
+            else if since.is_cut { "Older lines rolled off memory" }
             else { "Changes recorded since the last checkpoint" }
         ravine.parts.tip_over(mut v, "since_head", tip_words, look)
         v.scroll("since_scroll", ui.Box { max_h: SINCE_MAX_VISIBLE.to_f32() * ROW }) { mut v =>
@@ -3179,7 +3302,7 @@ priv fn draw_since_panel<Msg>(
             }
             if matched == 0 {
                 let words: view str = if has_search(search) && !since.files.is_empty() { "No files match" } else { since.empty_words }
-                v.row("since_empty", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: RAIL + 10.0, right: 12.0 } }) { mut v =>
+                v.row("since_empty", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
                     ravine.parts.text_line(mut v, "words", words, small_sans, look.palette.ink3, .End)
                 }
             }
@@ -3188,7 +3311,7 @@ priv fn draw_since_panel<Msg>(
     }
 }
 
-priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: WorkspaceData, list_w: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let slot = lens_index(s.lens)
     let rows = s.rows[slot]
     let (count, none) = rows_of(s, data)
@@ -3196,7 +3319,6 @@ priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
     let overscroll = data.screen.list_overscroll[slot]
     let at = ui.ListAt { top: raw_at.top - overscroll, ..raw_at }
 
-    let list_w = ui.nonneg_f32(data.frame.w - if s.shows_inspector() { ravine.theme.LAYOUT_INSPECTOR_WIDTH } else { 0.0 })
     match s.lens {
         .Record => {
             v.stack(LENSES[slot], ui.Box { h: .Fill }) { mut v =>
@@ -3249,8 +3371,8 @@ priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
             let has_panel_cards = data.panel_cards is .Some(cards) && !cards.is_empty()
             let has_panels = s.span == .Live && s.lens == .Traffic && (has_panel_cards || !data.panels.is_empty())
             v.col(LENSES[slot], ui.Box { h: .Fill }) { mut v =>
-                if s.lens == .Network { draw_network_head(mut v, inks, look) }
-                if has_panels { draw_panels(mut v, data, inks, look, send) }
+                if s.lens == .Network { draw_network_head(mut v, list_w, inks, look) }
+                if has_panels { draw_panels(mut v, data, list_w, inks, look, send) }
                 v.stack("body", ui.Box { h: .Fill }) { mut v =>
                     if count == 0 {
                         draw_blank(mut v, s, data, none, inks, look, send)
@@ -3259,7 +3381,7 @@ priv fn draw_lens<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Workspa
                     }
                     v.list("rows", ui.Box.fill(), at) { mut v =>
                         match s.lens {
-                            .Network => draw_hosts(mut v, data, rows, at, s.filter.search, inks, look, send)
+                            .Network => draw_hosts(mut v, data, rows, at, list_w, s.filter.search, inks, look, send)
                             .Traffic => draw_exchanges(mut v, data, rows, at, list_w, s.filter.search, inks, look, send)
                             _ => {}
                         }
@@ -3333,7 +3455,7 @@ priv fn draw_record_entries<Msg>(
             .Segment { title, .. } => {
                 let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
                 v.row_ix(key, ui.Box {
-                    h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: RAIL + 10.0, right: 12.0 }
+                    h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: TEXT_X, right: 12.0 }
                     style: v.style(ui.Style { bg: .Some(look.palette.e2) })
                 }) { mut v =>
                     ravine.parts.heading(mut v, "seg", title, 3u32, micro, look.palette.ink2, .End)
@@ -3341,17 +3463,80 @@ priv fn draw_record_entries<Msg>(
             }
             .Day { label, .. } => {
                 let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
-                v.row_ix(key, ui.Box { h: .Fixed(ROW), align: .Center, gap: 10.0, pad: ui.Insets { left: RAIL + 10.0, right: 12.0 } }) { mut v =>
+                v.row_ix(key, ui.Box { h: .Fixed(ROW), align: .Center, gap: 10.0, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
                     ravine.parts.heading(mut v, "day", label, 3u32, micro, look.palette.ink3, .End)
                 }
             }
-            .Folded(run) => draw_folded_entry(mut v, data, rows, run, key, i, inks, look, send)
+            .Folded(run) => draw_folded_entry(mut v, data, rows, run, key, i, list_w, inks, look, send)
             .Line { row_idx, bracket, anchor, fold_badge, .. } => {
                 draw_line(mut v, data, rows, row_idx, key, i, list_w, bracket, anchor, fold_badge, inks, look, send)
             }
         }
     }
 }
+
+/// The widths of a Record row that depend on the room its list has.
+@derive(Copy)
+priv struct RecordFit {
+    seq: f32
+    /// What is left for the summary and what follows it.
+    summary: f32
+    /// None of it when the row has no metric, or no room for one.
+    metric: f32
+}
+
+/// Under this the numbers of the lines and the metrics give up some of their width, and under the next a metric beside
+/// two badges is left to the inspector.
+priv const RECORD_NARROW: f32 = 720.0
+priv const RECORD_NARROWEST: f32 = 640.0
+/// The gap between two cells of a row, and between two words of one phrase.
+priv const CELL_GAP: f32 = 10.0
+priv const PHRASE_GAP: f32 = 6.0
+/// The least a summary and what follows it are cut to.
+priv const SUMMARY_LEAST: f32 = 48.0
+priv const TAIL_LEAST: f32 = 64.0
+/// What a metric takes at least, and what it leaves to the summary before it takes more.
+priv const METRIC_WIDE: f32 = 170.0
+priv const METRIC_NARROW: f32 = 110.0
+priv const SUMMARY_WANTED: f32 = 240.0
+
+/// Shares the width of a Record row: every cell and every gap is counted, so that the summary is cut before anything
+/// leaves the list. `shown_as` and `folded` are the words of the badges the row has, empty for none.
+priv fn fit_record_row<Msg>(
+    mut v: ui.View<Msg>,
+    list_w: f32,
+    has_bracket: bool,
+    shown_as: str,
+    is_break: bool,
+    folded: str,
+    metric: str,
+    look: ravine.parts.Look,
+) -> RecordFit {
+    let is_narrow = list_w < RECORD_NARROW
+    let seq: f32 = if is_narrow { 44.0 } else { 56.0 }
+    // The rail, the number, the time, the kind and the summary have four gaps between them, and the row an inset.
+    let taken = RAIL + seq + 64.0 + 48.0 + 4.0 * CELL_GAP + 12.0
+    if has_bracket { taken += 12.0 + CELL_GAP }
+    let badges_n = (if shown_as.is_empty() { 0u64 } else { 1u64 }) + (if is_break { 1u64 } else { 0u64 }) + (if folded.is_empty() { 0u64 } else { 1u64 })
+    taken += badge_room(mut v, shown_as, look) + badge_room(mut v, folded, look)
+    if is_break { taken += badge_room(mut v, ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED, look) }
+    let left = ui.nonneg_f32(list_w - taken)
+    if metric.is_empty() || (list_w < RECORD_NARROWEST && badges_n >= 2) { return RecordFit { seq, summary: left, metric: 0.0 } }
+    let width = if is_narrow { METRIC_NARROW } else {
+        let natural = std.f32.ceil(v.measure_text(metric, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face))) + 1.0
+        std.num.max<f32>(METRIC_WIDE, std.num.min<f32>(natural, left - CELL_GAP - SUMMARY_WANTED))
+    }
+    RecordFit { seq, summary: ui.nonneg_f32(left - CELL_GAP - width), metric: width }
+}
+
+/// What a badge takes of a row with the gap before it: none for one with no words.
+priv fn badge_room<Msg>(mut v: ui.View<Msg>, words: str, look: ravine.parts.Look) -> f32 {
+    if words.is_empty() { return 0.0 }
+    std.f32.ceil(v.measure_text(words, ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face))) + 2.0 * BADGE_INSET + CELL_GAP
+}
+
+/// The padding at each side of the words of a badge.
+priv const BADGE_INSET: f32 = 6.0
 
 /// One collapsed `FoldedRun` row (`×N folded`) with row-local `Space` toggle, `first_click(.Acts)`, and standing guard.
 priv fn draw_folded_entry<Msg>(
@@ -3361,6 +3546,7 @@ priv fn draw_folded_entry<Msg>(
     run: FoldedRun,
     key: u64,
     i: u64,
+    list_w: f32,
     inks: Inks,
     look: ravine.parts.Look,
     send: |move Event| -> Msg,
@@ -3379,10 +3565,12 @@ priv fn draw_folded_entry<Msg>(
     let summary_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, if run.is_report { look.italic_face } else { look.mono_face })
     let summary_color = if run.is_report { look.palette.ink2 } else { look.palette.ink }
     let target = GuardedTarget.FoldedRun { anchor: run.anchor, newest_seq: run.newest_seq }
+    let shown_as: view str = if run.is_report { ravine.copy.EPISTEMIC_BADGES_REPORT } else { "" }
+    let fit = fit_record_row(mut v, list_w, false, shown_as, any_break, run.count_badge, run.metric, look)
     v.stack_ix(key, ui.Box { h: .Fixed(ROW) }) { mut v =>
         guarded_pick_area(mut v, run.summary, said, held, target, look, send)
         draw_row_cells(mut v, i, rail, whole, look) { mut v =>
-            v.text_box("seq", ravine.parts.grouped(run.newest_seq), .Fixed(56.0), .Fixed(LINE), inks.number)
+            v.text_box("seq", ravine.parts.grouped(run.newest_seq), .Fixed(fit.seq), .Fixed(LINE), inks.number)
             v.text_box("time", run.to_time, .Fixed(64.0), .Fixed(LINE), inks.soft)
             v.text_box("kind", run.kind, .Fixed(48.0), .Fixed(LINE), inks.word)
             if run.is_report {
@@ -3393,7 +3581,7 @@ priv fn draw_folded_entry<Msg>(
             }
             ravine.parts.text_line(mut v, "summary", run.summary, summary_font, summary_color, .End)
             ravine.parts.optical_badge(mut v, "folded", run.count_badge, .Quiet, look)
-            if !run.metric.is_empty() { v.text_box("metric", run.metric, .Fixed(170.0), .Fixed(LINE), inks.right_cut) }
+            if fit.metric > 0.0 { v.text_box("metric", run.metric, .Fixed(fit.metric), .Fixed(LINE), inks.right_cut) }
         }
         row_meaning(mut v, rail, whole, any_break, "Show each (Space)", look)
     }
@@ -3424,19 +3612,17 @@ priv fn draw_line<Msg>(
     let summary_color = match rail { .Fact => look.palette.ink, .Report | .Gap | .Unreadable => look.palette.ink2 }
     let held = picked(rows, id)
     let target = GuardedTarget.RecordLine { seq: line.seq, sub: line.sub }
-    // Compute the exact room left for `summary_runs` so short summaries/hosts hug inline beside
-    // `"refused"` and `words.tail` (reading as one phrase), while long ones truncate cleanly at `max_w`.
-    let fixed_w: f32 = RAIL + 12.0 + 56.0 + 64.0 + 48.0 + 40.0
-    if bracket is .Some(_) { fixed_w += 22.0 }
-    if tag_of(rail) is .Some(_) { fixed_w += 130.0 }
-    if is_break { fixed_w += 114.0 }
-    if !fold_badge.is_empty() { fixed_w += 86.0 }
-    if !words.metric.is_empty() { fixed_w += 180.0 }
-    let summary_room = ui.nonneg_f32(list_w - fixed_w)
+    let shown_as: view str = match rail {
+        .Fact => ""
+        .Report => ravine.copy.EPISTEMIC_BADGES_REPORT
+        .Gap => ravine.copy.EPISTEMIC_BADGES_GAP
+        .Unreadable => ravine.copy.EPISTEMIC_BADGES_UNREADABLE
+    }
+    let fit = fit_record_row(mut v, list_w, bracket is .Some(_), shown_as, is_break, fold_badge, words.metric, look)
     v.stack_ix(key, ui.Box { h: .Fixed(ROW) }) { mut v =>
         guarded_pick_area(mut v, words.summary, said, held, target, look, send)
         draw_row_cells(mut v, i, rail, whole, look) { mut v =>
-            v.text_box("seq", ravine.parts.grouped(line.seq), .Fixed(56.0), .Fixed(LINE), inks.number)
+            v.text_box("seq", ravine.parts.grouped(line.seq), .Fixed(fit.seq), .Fixed(LINE), inks.number)
             if bracket is .Some(b) {
                 let glyph = match b { .Top => "┌", .Mid => "│", .Bot => "└" }
                 v.text_box("bracket", glyph, .Fixed(12.0), .Fixed(LINE), inks.soft)
@@ -3446,31 +3632,33 @@ priv fn draw_line<Msg>(
             if tag_of(rail) is .Some((tag, tone)) { ravine.parts.optical_badge(mut v, "tag", tag, tone, look) }
             if is_break { ravine.parts.optical_badge(mut v, "failed", ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED, .Damaged, look) }
             let primary: view str = if !words.row_text.is_empty() { words.row_text } else { words.summary }
+            // What follows the summary is one phrase with it: it stands one gap behind, and a long summary leaves it room.
+            let tail: view str = if words.tail.starts_with(" ") { words.tail[1..] } else { words.tail }
+            let tail_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
+            let tail_least: f32 = if tail.is_empty() { 0.0 } else { PHRASE_GAP + std.num.min<f32>(std.f32.ceil(v.measure_text(tail, tail_font)) + 1.0, TAIL_LEAST) }
             if words.is_refused_host {
-                let tail_min: f32 = if words.tail.is_empty() { 0.0 } else { 48.0 }
-                let host_cap = std.num.max<f32>(48.0, ui.nonneg_f32(summary_room - 56.0 - tail_min))
-                v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
-                    v.row("host_wrap", ui.Box { w: .Hug, max_w: host_cap, align: .Center }) { mut v =>
+                let refused_w = PHRASE_GAP + std.f32.ceil(v.measure_text("refused", ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face))) + 1.0
+                let host_most = std.num.max<f32>(SUMMARY_LEAST, fit.summary - refused_w - tail_least)
+                v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: PHRASE_GAP }) { mut v =>
+                    v.row("host_wrap", ui.Box { w: .Hug, max_w: host_most, align: .Center }) { mut v =>
                         ravine.parts.text_line(mut v, "host", primary, summary_font, summary_color, .End)
                     }
                     v.text("refused", "refused", inks.bad_label)
-                    if !words.tail.is_empty() {
-                        ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
-                    }
+                    if !tail.is_empty() { ravine.parts.text_line(mut v, "tail", tail, tail_font, look.palette.ink3, .End) }
                 }
-            } else if !words.tail.is_empty() {
-                let sum_cap = std.num.max<f32>(48.0, ui.nonneg_f32(summary_room - 64.0))
-                v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: 0.0 }) { mut v =>
-                    v.row("sum_wrap", ui.Box { w: .Hug, max_w: sum_cap, align: .Center }) { mut v =>
+            } else if !tail.is_empty() {
+                let summary_most = std.num.max<f32>(SUMMARY_LEAST, fit.summary - tail_least)
+                v.row("summary_runs", ui.Box { w: .Fill, align: .Center, gap: PHRASE_GAP }) { mut v =>
+                    v.row("sum_wrap", ui.Box { w: .Hug, max_w: summary_most, align: .Center }) { mut v =>
                         ravine.parts.text_line(mut v, "summary", primary, summary_font, summary_color, .End)
                     }
-                    ravine.parts.text_line(mut v, "tail", words.tail, ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), look.palette.ink3, .End)
+                    ravine.parts.text_line(mut v, "tail", tail, tail_font, look.palette.ink3, .End)
                 }
             } else {
                 ravine.parts.text_line(mut v, "summary", primary, summary_font, summary_color, .End)
             }
             if !fold_badge.is_empty() { ravine.parts.optical_badge(mut v, "fold_open", fold_badge, .Quiet, look) }
-            if !words.metric.is_empty() { v.text_box("metric", words.metric, .Fixed(170.0), .Fixed(LINE), inks.right_cut) }
+            if fit.metric > 0.0 { v.text_box("metric", words.metric, .Fixed(fit.metric), .Fixed(LINE), inks.right_cut) }
         }
         row_meaning(mut v, rail, whole, is_break, if anchor is .Some(_) { "Fold (Space)" } else { "" }, look)
     }
@@ -3596,7 +3784,7 @@ priv fn draw_diff_unloaded<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data
     if i >= at.first && i < at.end {
         let show_retry = is_err && data.host.phase == .Live
         let retry_msg = send(.TryAgain)
-        v.row("disk_status", ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+        v.row("disk_status", ui.Box { h: .Fixed(ROW), align: .Center, gap: 8.0, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
             ravine.parts.text_line(mut v, "words", status_msg, small_sans, if is_err { look.palette.bad } else { look.palette.ink3 }, .End)
             if show_retry {
                 ravine.parts.flat_button(mut v, "try_again", ravine.copy.HEALTH_TRY_AGAIN, .Off, retry_msg, look)
@@ -3606,7 +3794,7 @@ priv fn draw_diff_unloaded<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data
     i += 1
     if data.diff_lines is .Some(dlines) {
         if i >= at.first && i < at.end {
-            v.row("rec_files_head", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+            v.row("rec_files_head", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
                 v.text("label", "File changes in the record", inks.quiet)
                 v.heading(3u32)
             }
@@ -3631,7 +3819,7 @@ priv fn draw_diff_recorded_line<Msg>(mut v: ui.View<Msg>, fl: DiffFileLine, key:
         draw_row_cells(mut v, i, .Fact, .Whole, look) { mut v =>
             v.text_box("op", fl.op, .Fixed(56.0), .Fixed(LINE), inks.soft)
             ravine.parts.text_line(mut v, "path", path_shown, small_mono, look.palette.ink, .Middle)
-            v.text_box("time", fl.time, .Fixed(84.0), .Fixed(LINE), inks.soft)
+            v.text_box("time", fl.time, .Fixed(84.0), .Fixed(LINE), inks.right)
         }
     }
 }
@@ -3639,9 +3827,11 @@ priv fn draw_diff_recorded_line<Msg>(mut v: ui.View<Msg>, fl: DiffFileLine, key:
 priv fn draw_diff_file_rows<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.state.Rows, at: ui.ListAt, start_i: u64, search: str, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let i = start_i
     let .Some(diff) = data.diff.value else { return }
+    let most: u64 = 0
+    for row in diff.rows { if diff_growth(row) is .Some(by) { most = std.num.max(most, by.abs().to_u64()) } }
     for row_idx in 0..diff.rows.len() {
         if !contains_ci(diff.rows[row_idx].path, search) { continue }
-        if i >= at.first && i < at.end { draw_change(mut v, data, diff.rows[row_idx], row_idx, rows, inks, look, send) }
+        if i >= at.first && i < at.end { draw_change(mut v, data, diff.rows[row_idx], row_idx, most, rows, inks, look, send) }
         i += 1
     }
 }
@@ -3654,11 +3844,11 @@ priv fn draw_diff_named_gaps<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, da
         .None => false
     }
     for k in 0..diff.gaps.len() {
-        let is_default = diff_gap_is_default(diff.gaps[k].text)
-        let formatted = if is_default { "" } else { diff_gap_text(diff.gaps[k].text) }
-        let why_text: view str = if is_default { "Disk changes may be missing here" } else { formatted }
-        if !data.diff_gaps.is_empty() && data.diff_gaps.any({ g => g.summary == why_text }) { continue }
+        if repeats_gap(data, diff, k) { continue }
         if i >= at.first && i < at.end {
+            let is_default = diff_gap_is_default(diff.gaps[k].text)
+            let formatted = if is_default { "" } else { diff_gap_text(diff.gaps[k].text) }
+            let why_text: view str = if is_default { DISK_GAP } else { formatted }
             v.row_ix(3_500_000 + k, ui.Box { h: .Fixed(ROW), align: .Center, gap: 10.0, pad: ui.Insets { right: 12.0 } }) { mut v =>
                 ravine.parts.epistemic_rail(mut v, .Gap, gap_damaged, 0.0, ROW, look)
                 v.spacer("rail", .Fixed(RAIL), .Fixed(1.0))
@@ -3697,7 +3887,7 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
     let has_files = data.diff.value is .Some(d) && d.rows.any({ r => contains_ci(r.path, search) })
     if data.diff.value is .Some(_) {
         if i >= at.first && i < at.end {
-            v.row("disk_head", ui.Box { h: .Fixed(ROW), align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+            v.row("disk_head", ui.Box { h: .Fixed(ROW), align: .Center, gap: 6.0, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
                 v.text("label", "Disk at", inks.quiet)
                 v.heading(3u32)
                 let span_text = diff_span_label(s, data)
@@ -3705,14 +3895,14 @@ priv fn draw_changes<Msg>(mut v: ui.View<Msg>, s: ravine.state.State, data: Work
                 v.space()
                 v.text_box("delta", "Δ size", .Fixed(110.0), .Fixed(LINE), inks.number)
             }
-            ravine.parts.tip_over(mut v, "disk_head", "What the two checkpoints hold on disk", look)
+            ravine.parts.tip_over(mut v, "disk_head", "Disk diff between checkpoints", look)
         }
         i += 1
     }
     if !has_gaps && !has_files {
         if i >= at.first && i < at.end {
             let (empty_msg, _) = diff_blank_words(s, data)
-            v.row("disk_empty", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+            v.row("disk_empty", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
                 ravine.parts.text_line(mut v, "words", empty_msg, small_sans, look.palette.ink3, .End)
             }
         }
@@ -3756,7 +3946,7 @@ priv fn draw_diff_gap<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, gap: DiffGa
             ravine.parts.optical_badge(mut v, "tag", ravine.copy.EPISTEMIC_BADGES_GAP, .Waiting, look)
             if is_break { ravine.parts.optical_badge(mut v, "failed", ravine.copy.EPISTEMIC_BADGES_VERIFY_FAILED, .Damaged, look) }
             ravine.parts.text_line(mut v, "summary", gap.summary, sans_font, look.palette.ink, .End)
-            v.text_box("time", gap.time, .Fixed(64.0), .Fixed(LINE), inks.soft)
+            v.text_box("time", gap.time, .Fixed(64.0), .Fixed(LINE), inks.right)
         }
         row_meaning(mut v, .Gap, whole, is_break, "", look)
     }
@@ -3765,7 +3955,46 @@ priv fn draw_diff_gap<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, gap: DiffGa
 /// What is said of a row that stands for more than one line: whether the record it was read from still holds.
 priv fn said_of(whole: Holds) -> str { if whole == .Damaged { "record damaged" } else { "" } }
 
-priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravine.presenter.DiffRow, row_idx: u64, rows: ravine.state.Rows, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+/// How many bytes a file grew or shrank by. None when a size it takes is unknown.
+priv fn diff_growth(change: ravine.presenter.DiffRow) -> Option<i64> {
+    match change.kind {
+        .Added => if change.size_after is .Some(n) { .Some(n.to_i64()) } else { .None }
+        .Removed => if change.size_before is .Some(n) { .Some(-n.to_i64()) } else { .None }
+        .Changed => match (change.size_before, change.size_after) {
+            (.Some(b), .Some(a)) => .Some(a.to_i64() - b.to_i64())
+            _ => .None
+        }
+    }
+}
+
+/// How far `n` reaches of a bar that `most` fills, from 0 to 1. The sizes of one list differ a thousandfold, so the
+/// scale is a logarithm: each still shows beside the largest.
+priv fn log_share(n: u64, most: u64) -> f32 {
+    if n == 0 || most == 0 { return 0.0 }
+    ui.clamp01((std.f64.ln(n.to_f64() + 1.0) / std.f64.ln(most.to_f64() + 1.0)).to_f32())
+}
+
+priv fn paint<Msg>(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, ink: ui.Color, radius: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ink, radius })
+}
+
+/// The column of the bars of a list: how much each file changed, or how much each host moved.
+priv const BAR_W: f32 = 64.0
+
+/// How much a file grew, to the right of the middle of its column, or shrank, to the left. The middle alone says that
+/// it kept its size, or that nobody knows.
+priv fn draw_size_bar<Msg>(mut v: ui.View<Msg>, growth: Option<i64>, most: u64, look: ravine.parts.Look) {
+    v.stack("size_bar", ui.Box { w: .Fixed(BAR_W), h: .Fixed(LINE) }) { mut v =>
+        let middle = BAR_W / 2.0
+        paint(mut v, middle - 0.5, 4.0, 1.0, LINE - 8.0, look.palette.line2, 0.0)
+        let .Some(by) = growth else { return }
+        let length = std.f32.ceil((middle - 1.0) * log_share(by.abs().to_u64(), most))
+        if by > 0 { paint(mut v, middle + 0.5, 6.0, length, 4.0, look.palette.emerald, 1.0) }
+        else if by < 0 { paint(mut v, middle - 0.5 - length, 6.0, length, 4.0, look.palette.bad, 1.0) }
+    }
+}
+
+priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravine.presenter.DiffRow, row_idx: u64, most: u64, rows: ravine.state.Rows, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let is_picked = match data.screen.selected_diff {
         .Some(sel) => sel == change.path
         .None => rows.selected == .Some(ravine.state.LineSelection.at(row_idx))
@@ -3777,7 +4006,7 @@ priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravin
     let path_shown: view str = if path_unsafe { path_esc } else { change.path }
     v.stack_ix(4_000_000 + row_idx, ui.Box { h: .Fixed(ROW) }) { mut v =>
         guarded_pick_area(mut v, path_shown, "", held, .DiffRow(row_idx), look, send)
-        v.row("cells", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 12.0 } }) { mut v =>
+        v.row("cells", ui.Box { h: .Fill, align: .Center, gap: CELL_GAP, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
             v.decorative()
             let (letter, kind_ink) = match change.kind {
                 .Added => ("A", inks.added)
@@ -3786,6 +4015,7 @@ priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravin
             }
             v.text_box("kind", letter, .Fixed(14.0), .Fixed(LINE), kind_ink)
             ravine.parts.text_line(mut v, "path", path_shown, mono_font, look.palette.ink, .Middle)
+            draw_size_bar(mut v, diff_growth(change), most, look)
             v.text_box("delta", diff_delta_words(change), .Fixed(110.0), .Fixed(LINE), inks.right)
         }
     }
@@ -3793,27 +4023,69 @@ priv fn draw_change<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, change: ravin
 
 priv const HEAD: f32 = 24.0
 priv const FIGURE: f32 = 88.0
+/// The slots of a figure, from its left: the mark of a total that is at least so much, five digits, and a unit of two
+/// letters after its gap.
+priv const LEAST_W: f32 = 10.0
+priv const DIGITS_W: f32 = 38.0
+priv const UNIT_GAP: f32 = 4.0
+priv const UNIT_W: f32 = 16.0
+/// How wide the list of hosts is before it has room for the bars.
+priv const HOSTS_WIDE: f32 = 760.0
 
-priv fn draw_network_head<Msg>(mut v: ui.View<Msg>, inks: Inks, look: ravine.parts.Look) {
+priv fn draw_network_head<Msg>(mut v: ui.View<Msg>, list_w: f32, inks: Inks, look: ravine.parts.Look) {
     let sans = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face)
-    v.row("network_head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: 10.0, pad: ui.Insets { left: RAIL + 10.0, right: 12.0 } }) { mut v =>
+    v.row("network_head", ui.Box { h: .Fixed(HEAD), align: .Center, gap: CELL_GAP, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
         ravine.parts.heading(mut v, "host", "Host", 3u32, sans, look.palette.ink3, .End)
+        if list_w >= HOSTS_WIDE { v.text_box("bars", "↑ ↓", .Fixed(BAR_W), .Fixed(LINE), inks.unit) }
         for title in ["reached", "↑ out", "↓ in", "refused"] { v.text_box(title, title, .Fixed(FIGURE), .Fixed(LINE), inks.number) }
     }
 }
 
+/// A figure in its column. The mark of a total that is at least so much, the digits and the unit each have a slot, so
+/// that digits stand under digits whatever is around them. The slots stand together at the right of the column, which
+/// keeps the mark nearer its own digits than the column before, and more than five digits take the room at the left.
+priv fn draw_figure<Msg>(mut v: ui.View<Msg>, key: str, text: str, has_unit: bool, ink: ui.StyleId, inks: Inks) {
+    let is_least = text.starts_with("≥ ")
+    let rest: view str = if is_least { text["≥ ".len()..] } else { text }
+    let split = if has_unit { rest.find(" ") ?? rest.len() } else { rest.len() }
+    let lead = if split > 5 { 0.0 } else { FIGURE - LEAST_W - DIGITS_W - (if has_unit { UNIT_GAP + UNIT_W } else { 0.0 }) }
+    v.row(key, ui.Box { w: .Fixed(FIGURE), h: .Fixed(LINE), align: .Center }) { mut v =>
+        v.spacer("lead", .Fixed(lead), .Fixed(1.0))
+        v.text_box("least", if is_least { "≥" } else { "" }, .Fixed(LEAST_W), .Fixed(LINE), inks.unit)
+        v.text_box("digits", rest[0..split], .Fill, .Fixed(LINE), ink)
+        if has_unit {
+            v.spacer("unit_gap", .Fixed(UNIT_GAP), .Fixed(1.0))
+            v.text_box("unit", if split < rest.len() { rest[split + 1..] } else { "" }, .Fixed(UNIT_W), .Fixed(LINE), inks.unit)
+        }
+    }
+}
+
+/// What a host was sent over what it sent back, against `most`, the largest of either in the list, and a notch at the
+/// end when it was refused.
+priv fn draw_host_bars<Msg>(mut v: ui.View<Msg>, total: HostTotal, most: u64, look: ravine.parts.Look) {
+    v.stack("bars", ui.Box { w: .Fixed(BAR_W), h: .Fixed(LINE) }) { mut v =>
+        let room = BAR_W - 6.0
+        let (out, back) = (std.f32.ceil(room * log_share(total.sent, most)), std.f32.ceil(room * log_share(total.received, most)))
+        if out > 0.0 { paint(mut v, 0.0, 5.0, out, 2.0, look.palette.ink2, 1.0) }
+        if back > 0.0 { paint(mut v, 0.0, 9.0, back, 2.0, look.palette.ink2, 1.0) }
+        if total.refused > 0 { paint(mut v, BAR_W - 2.0, 3.0, 2.0, 10.0, look.palette.bad, 0.0) }
+    }
+}
+
 /// Each host whose name holds `search`.
-priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.state.Rows, at: ui.ListAt, search: str, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_hosts<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravine.state.Rows, at: ui.ListAt, list_w: f32, search: str, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let i: u64 = 0
+    let most: u64 = 0
+    for total in data.hosts { most = std.num.max(most, std.num.max(total.sent, total.received)) }
     for host_idx in 0..data.hosts.len() {
         let total = data.hosts[host_idx]
         if !host_matches(total, search) { continue }
-        if i >= at.first && i < at.end { draw_host(mut v, data, total, host_idx, rows, i, inks, look, send) }
+        if i >= at.first && i < at.end { draw_host(mut v, data, total, host_idx, most, rows, i, list_w, inks, look, send) }
         i += 1
     }
 }
 
-priv fn draw_host<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, total: HostTotal, host_idx: u64, rows: ravine.state.Rows, i: u64, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_host<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, total: HostTotal, host_idx: u64, most: u64, rows: ravine.state.Rows, i: u64, list_w: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let is_picked = match data.screen.selected_host {
         .Some(sel) => sel == total.host
         .None => rows.selected == .Some(ravine.state.LineSelection.at(host_idx))
@@ -3829,10 +4101,12 @@ priv fn draw_host<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, total: HostTota
         guarded_pick_area(mut v, host_shown, said_of(whole), held, .HostRow(host_idx), look, send)
         draw_row_cells(mut v, i, .Fact, whole, look) { mut v =>
             ravine.parts.text_line(mut v, "host", host_shown, mono_font, look.palette.ink, .End)
-            v.text_box("reached", at_least_count(net_gap, total.reached), .Fixed(FIGURE), .Fixed(LINE), inks.right)
-            v.text_box("out", network_bytes_text(net_gap, total.sent, total.uncounted), .Fixed(FIGURE), .Fixed(LINE), inks.right)
-            v.text_box("in", network_bytes_text(net_gap, total.received, total.uncounted), .Fixed(FIGURE), .Fixed(LINE), inks.right)
-            v.text_box("refused", at_least_count(net_gap, total.refused), .Fixed(FIGURE), .Fixed(LINE), if total.refused > 0 { inks.bad } else { inks.number })
+            if list_w >= HOSTS_WIDE { draw_host_bars(mut v, total, most, look) }
+            let (sent, received) = (network_bytes_text(net_gap, total.sent, total.uncounted), network_bytes_text(net_gap, total.received, total.uncounted))
+            draw_figure(mut v, "reached", at_least_count(net_gap, total.reached), false, inks.figure, inks)
+            draw_figure(mut v, "out", sent, true, if sent == "—" { inks.number } else { inks.figure }, inks)
+            draw_figure(mut v, "in", received, true, if received == "—" { inks.number } else { inks.figure }, inks)
+            draw_figure(mut v, "refused", at_least_count(net_gap, total.refused), false, if total.refused > 0 { inks.bad } else { inks.number }, inks)
         }
         row_meaning(mut v, .Fact, whole, false, "", look)
     }
@@ -3850,7 +4124,7 @@ priv fn draw_exchanges<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravi
             if !has_match { continue }
             if i >= at.first && i < at.end {
                 v.row_ix(traffic_conv_key(cidx), ui.Box {
-                    h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: RAIL + 10.0, right: 12.0 }
+                    h: .Fixed(ROW), align: .Center, pad: ui.Insets { left: TEXT_X, right: 12.0 }
                     style: v.style(ui.Style { bg: .Some(look.palette.e2) })
                 }) { mut v =>
                     ravine.parts.heading(mut v, "conv", conv.header, 3u32, micro, look.palette.ink2, .End)
@@ -3875,6 +4149,11 @@ priv fn draw_exchanges<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, rows: ravi
     }
 }
 
+priv const REQUEST: str = "request "
+/// What a call that was not read in full keeps for saying so, and for the count of its tool calls, in a narrow list.
+priv const UNREAD_LEAST: f32 = 88.0
+priv const TOOLS_LEAST: f32 = 64.0
+
 priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: Exchange, key: u64, rows: ravine.state.Rows, i: u64, list_w: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     let is_picked = if rows.selected is .Some(sel) { exchange_is_selected(data.screen, sel, exchange) } else { false }
     let held: ravine.parts.Held = if is_picked { .On } else { .Off }
@@ -3896,14 +4175,16 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
     let is_narrow = list_w < 760.0
     let metric_w: f32 = if is_narrow { 104.0 } else { 184.0 }
     let model_min: f32 = if is_narrow { 44.0 } else { 56.0 }
-    let model_max: f32 = if is_narrow { if !exchange.unread.is_empty() { 48.0 } else { 96.0 } } else { 160.0 }
+    let model_max: f32 = if is_narrow { 108.0 } else { 160.0 }
     let status_max: f32 = if is_narrow { 70.0 } else { 112.0 }
     v.stack_ix(key, ui.Box { h: .Fixed(ROW) }) { mut v =>
         guarded_pick_area(mut v, exchange.call, said_of(whole), held, .ExchangeRow { computer: exchange.computer, seq: exchange.seq }, look, send)
         draw_row_cells(mut v, i, .Fact, whole, look) { mut v =>
             v.text_box("time", time_shown, .Fixed(64.0), .Fixed(LINE), inks.soft)
             if !exchange.request_label.is_empty() {
-                v.text_box("req", exchange.request_label, .Fixed(110.0), .Fixed(LINE), inks.muted_sans)
+                // The word is the same in every row: where room is short its number alone stays.
+                let label: view str = if is_narrow && exchange.request_label.starts_with(REQUEST) { exchange.request_label[REQUEST.len()..] } else { exchange.request_label }
+                v.text_box("req", label, .Fixed(if is_narrow { 56.0 } else { 110.0 }), .Fixed(LINE), inks.muted_sans)
             }
             v.row("model_box", ui.Box { w: .Fill, min_w: model_min, max_w: model_max, align: .Center }) { mut v =>
                 ravine.parts.text_line(mut v, "model", if exchange.model.is_empty() { "—" } else { exchange.model }, mono_font, look.palette.ink, .End)
@@ -3911,13 +4192,15 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
             v.row("status_box", ui.Box { w: .Fill, min_w: 68.0, max_w: status_max, align: .Center }) { mut v =>
                 ravine.parts.text_line(mut v, "status", exchange.reply_text, mono_font, look.palette.ink2, .End)
             }
-            v.row("detail_box", ui.Box { w: .Fill, align: .Center, gap: if is_narrow { 4.0 } else { 6.0 } }) { mut v =>
+            let detail_gap: f32 = if is_narrow { 4.0 } else { PHRASE_GAP }
+            let detail_least: f32 = if exchange.unread.is_empty() { TOOLS_LEAST } else { UNREAD_LEAST + TOOLS_LEAST + 2.0 * detail_gap + 5.0 }
+            v.row("detail_box", ui.Box { w: .Fill, min_w: detail_least, align: .Center, gap: detail_gap }) { mut v =>
                 if !exchange.unread.is_empty() {
-                    v.row("unread_box", ui.Box { w: .Fill, min_w: if is_narrow { 88.0 } else { 0.0 }, align: .Center }) { mut v =>
+                    v.row("unread_box", ui.Box { w: .Fill, min_w: UNREAD_LEAST, align: .Center }) { mut v =>
                         ravine.parts.text_line(mut v, "unread", exchange.unread, sans_font, look.palette.bad, .End)
                     }
                     v.text("sep", "·", inks.quiet)
-                    v.row("tools_box", ui.Box { w: .Fill, max_w: if is_narrow { 48.0 } else { 96.0 }, align: .Center }) { mut v =>
+                    v.row("tools_box", ui.Box { w: .Fill, min_w: TOOLS_LEAST, max_w: if is_narrow { TOOLS_LEAST } else { 96.0 }, align: .Center }) { mut v =>
                         ravine.parts.text_line(mut v, "tools", tools_text, sans_font, look.palette.ink3, .End)
                     }
                 } else {
@@ -3930,29 +4213,38 @@ priv fn draw_exchange<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, exchange: E
     }
 }
 
+/// The gaps between two chips of a summary, and between the words of one.
+priv const CHIP_GAP: f32 = 14.0
+priv const CHIP_INNER_GAP: f32 = 5.0
+
+priv fn chip_width<Msg>(mut v: ui.View<Msg>, chip: PanelSummaryChip, look: ravine.parts.Look) -> f32 {
+    let (sans, mono) = (ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face))
+    let width = std.f32.ceil(v.measure_text(chip.label, sans)) + CHIP_INNER_GAP + std.f32.ceil(v.measure_text(chip.value, mono))
+    if chip.unpriced_note.is_empty() { width } else { width + CHIP_INNER_GAP + std.f32.ceil(v.measure_text(chip.unpriced_note, sans)) }
+}
+
 /// Maximum height of the live Traffic Extension Strip (`ext3`: capped at 260 pt with internal scroll).
 pub const PANEL_STRIP_MAX_H: f32 = 260.0
 
 /// Renders the Traffic Extension Strip above calls: full 3-widget (`summary`, `table`, `list`) `PanelCard`s
 /// capped at `260 pt` height with internal scroll (`ext3`), falling back cleanly to compact `data.panels` chips.
-priv fn draw_panels<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
+priv fn draw_panels<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, list_w: f32, inks: Inks, look: ravine.parts.Look, send: |move Event| -> Msg) {
     if data.panel_cards is .Some(cards) && !cards.is_empty() {
         let title_font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
         let micro_mono = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.mono_face)
         let small_mono = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
         let notes_style = v.style(ui.Style { color: .Some(look.palette.amber), font: micro_mono })
-        let col_left = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face) })
-        let col_right = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.aligned(ravine.theme.FONT_SIZE_MICRO, look.label_face, .Right) })
+        let col_left = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face), text_cut: .End })
+        let col_right = v.style(ui.Style { color: .Some(look.palette.ink3), font: ui.Font.aligned(ravine.theme.FONT_SIZE_MICRO, look.label_face, .Right), text_cut: .End })
         let cell_right = v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.aligned(ravine.theme.FONT_SIZE_SMALL, look.mono_face, .Right), text_cut: .Middle })
         v.col("panels", ui.Box {}) { mut v =>
             v.landmark("ravine.workspace.panels", "Panels")
-            v.scroll("panels_scroll", ui.Box { max_h: PANEL_STRIP_MAX_H, gap: 8.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+            // The cards are part of the page: their words start where those of the calls under them do.
+            let inner = ui.nonneg_f32(list_w - TEXT_X - 12.0)
+            v.scroll("panels_scroll", ui.Box { max_h: PANEL_STRIP_MAX_H, gap: 12.0, pad: ui.Insets { left: TEXT_X, top: 8.0, right: 12.0, bottom: 8.0 } }) { mut v =>
                 for ci in 0..cards.len() {
                     let card = cards[ci]
-                    v.col_ix(ci, ui.Box {
-                        gap: 6.0, pad: ui.Insets.all(8.0)
-                        style: v.style(ui.Style { bg: .Some(look.palette.e2), border_w: 1.0, border: .Some(look.palette.line_on_e2), radius: ravine.theme.RADIUS_CONTROL })
-                    }) { mut v =>
+                    v.col_ix(ci, ui.Box { gap: 6.0 }) { mut v =>
                         v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
                             ravine.parts.heading(mut v, "title", card.title, 3u32, title_font, look.palette.ink, .End)
                             if !card.badge.is_empty() { ravine.parts.optical_badge(mut v, "badge", card.badge, .Quiet, look) }
@@ -3974,13 +4266,23 @@ priv fn draw_panels<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, inks: Inks, l
                                             let row_ix: u64 = 0
                                             let pos: u64 = 0
                                             while pos < items.len() {
-                                                let end = std.num.min(pos + 3, items.len())
-                                                v.row_ix(row_ix, ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+                                                // As many chips as the row has room for, and one at least.
+                                                let end = pos + 1
+                                                let used = chip_width(mut v, items[pos], look)
+                                                while end < items.len() {
+                                                    let next = CHIP_GAP + chip_width(mut v, items[end], look)
+                                                    if used + next > inner { break }
+                                                    used += next
+                                                    end += 1
+                                                }
+                                                v.row_ix(row_ix, ui.Box { align: .Center, gap: CHIP_GAP }) { mut v =>
                                                     for ii in pos..end {
                                                         let chip = items[ii]
-                                                        v.row_ix(ii, ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                                                        // One that is wider than the row is cut in its value.
+                                                        let is_cut = chip_width(mut v, chip, look) > inner
+                                                        v.row_ix(ii, ui.Box { w: if is_cut { .Fill } else { .Hug }, align: .Center, gap: CHIP_INNER_GAP }) { mut v =>
                                                             v.text("label", chip.label, inks.quiet)
-                                                            ravine.parts.copyable(mut v, "value", chip.value, small_mono, if chip.is_null { look.palette.ink3 } else { look.palette.ink }, look, .Hug, .None)
+                                                            ravine.parts.copyable(mut v, "value", chip.value, small_mono, if chip.is_null { look.palette.ink3 } else { look.palette.ink }, look, if is_cut { .Fill } else { .Hug }, if is_cut { .End } else { .None })
                                                             v.on_input { move e => match e.kind {
                                                                 .Focus => .Send(send(.TextFocus { target: .PanelChip { card: ci, widget: wi, item: ii }, focused: true }))
                                                                 .Blur => .Send(send(.TextFocus { target: .PanelChip { card: ci, widget: wi, item: ii }, focused: false }))
@@ -3996,10 +4298,10 @@ priv fn draw_panels<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, inks: Inks, l
                                         }
                                     }
                                     .Table { columns, rows, truncated, more_badge, .. } => {
-                                        draw_panel_grid(mut v, wi, columns, rows, 0, false, truncated, more_badge, col_left, col_right, cell_right, small_mono, inks, look)
+                                        draw_panel_grid(mut v, wi, columns, rows, inner, 0, false, truncated, more_badge, col_left, col_right, cell_right, small_mono, inks, look)
                                     }
                                     .List { columns, rows, seen, truncated, more_badge, .. } => {
-                                        draw_panel_grid(mut v, wi, columns, rows, seen, true, truncated, more_badge, col_left, col_right, cell_right, small_mono, inks, look)
+                                        draw_panel_grid(mut v, wi, columns, rows, inner, seen, true, truncated, more_badge, col_left, col_right, cell_right, small_mono, inks, look)
                                     }
                                 }
                             }
@@ -4011,8 +4313,8 @@ priv fn draw_panels<Msg>(mut v: ui.View<Msg>, data: WorkspaceData, inks: Inks, l
         }
         return
     }
-    v.row("panels", ui.Box { h: .Fixed(NOTICE), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        ravine.parts.hairline(mut v, ui.Rect.new(0.0, NOTICE - 1.0, data.frame.w, 1.0), look)
+    v.row("panels", ui.Box { h: .Fixed(NOTICE), align: .Center, gap: 8.0, pad: ui.Insets { left: TEXT_X, right: 12.0 } }) { mut v =>
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, NOTICE - 1.0, list_w, 1.0), look)
         for i in 0..data.panels.len() {
             v.row_ix(i, ui.Box { w: .Hug, gap: 6.0, pad: ui.Insets { right: 12.0 } }) { mut v =>
                 v.text("title", data.panels[i].title, inks.quiet)
@@ -4030,14 +4332,21 @@ priv fn panel_col_width<Msg>(mut v: ui.View<Msg>, ci: u64, col: PanelGridColumn,
             if w > best { best = w }
         }
     }
-    std.num.clamp<f32>(best, 64.0, 240.0)
+    std.num.clamp<f32>(best, PANEL_COL_LEAST, 240.0)
 }
+
+/// The least a column of a panel is wide while there is room for all of them, what the first keeps when there is not, and
+/// how many are measured: one past those is as wide as the least.
+priv const PANEL_COL_LEAST: f32 = 64.0
+priv const PANEL_FIRST_LEAST: f32 = 96.0
+priv const GRID_COLS: u64 = 16
 
 priv fn draw_panel_grid<Msg>(
     mut v: ui.View<Msg>,
     wi: u64,
     columns: [PanelGridColumn],
     rows: [Vec<str>],
+    inner: f32,
     seen: u64,
     is_list: bool,
     truncated: bool,
@@ -4055,10 +4364,19 @@ priv fn draw_panel_grid<Msg>(
             v.text("empty", ravine.copy.PANELS_EMPTY, inks.quiet)
             return
         }
+        // The first column takes what the others leave. When they would leave it too little, each gives way in proportion.
+        let widths: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let taken: f32 = 0.0
+        for ci in 1..columns.len() {
+            if ci < GRID_COLS { widths[ci] = panel_col_width(mut v, ci, columns[ci], rows, head_font, small_mono) }
+            taken += if ci < GRID_COLS { widths[ci] } else { PANEL_COL_LEAST }
+        }
+        let gaps = 10.0 * columns.len().saturating_sub(1).to_f32()
+        let share = if taken > 0.0 { std.num.min<f32>(1.0, ui.nonneg_f32(inner - gaps - PANEL_FIRST_LEAST) / taken) } else { 1.0 }
         v.row("cols", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
             for ci in 0..columns.len() {
                 let col = columns[ci]
-                let w: ui.Sizing = if ci == 0 { .Fill } else { .Fixed(panel_col_width(mut v, ci, col, rows, head_font, small_mono)) }
+                let w: ui.Sizing = if ci == 0 { .Fill } else { .Fixed(std.f32.floor(share * if ci < GRID_COLS { widths[ci] } else { PANEL_COL_LEAST })) }
                 v.text_box("$ci", col.label, w, .Fixed(14.0), if col.right_align { col_right } else { col_left })
             }
         }
@@ -4074,7 +4392,7 @@ priv fn draw_panel_grid<Msg>(
                         }
                         ravine.parts.tip_over(mut v, "$ci", cell, look)
                     } else {
-                        let cw = panel_col_width(mut v, ci, col, rows, head_font, small_mono)
+                        let cw = std.f32.floor(share * if ci < GRID_COLS { widths[ci] } else { PANEL_COL_LEAST })
                         if col.right_align {
                             v.text_box("$ci", cell, .Fixed(cw), .Fixed(LINE), cell_right)
                             ravine.parts.tip_over(mut v, "$ci", cell, look)

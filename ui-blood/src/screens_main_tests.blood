@@ -1076,7 +1076,7 @@ test "the lens bar lists reports or leaves them out, counts them, and agrees wit
     assert says(w, "No lines yet")
     app.meta.reports = 3
     show(mut w, app)
-    assert says(w, "No outside facts yet")
+    assert says(w, "No facts yet")
     app.told(.Filter(ravine.presenter.Filter { shown: .Fact, search: "pytest" }))
     show(mut w, app)
     assert says(w, "No lines match")
@@ -1399,7 +1399,7 @@ test "the four lenses are a press away, each with its own rows" {
     press(mut w, mut app, "Diff")
     assert app.state.lens == .Diff && draws(w, "src/app/server/legacy.py") && draws(w, "−90 KB") && draws(w, "Disk changes may be missing here")
     press(mut w, mut app, "Network")
-    assert app.state.lens == .Network && draws(w, "telemetry.example.com") && draws(w, "≥ 7") && draws(w, "≥ 6")
+    assert app.state.lens == .Network && draws(w, "telemetry.example.com") && figures(w, "reached").contains("≥7") && figures(w, "refused").contains("≥6")
     press(mut w, mut app, "Traffic")
     assert app.state.lens == .Traffic && draws(w, "claude-opus-5-6") && draws(w, "1 tool call") && draws(w, "Spend today")
     press(mut w, mut app, "Record")
@@ -1433,6 +1433,19 @@ priv fn drawn(w: ui.Scene<Msg>, words: str) -> u64 {
     n
 }
 
+/// The figures of the Network lens under `column`, each with the mark before its digits.
+priv fn figures(w: ui.Scene<Msg>, column: str) -> Vec<str> {
+    let rows = ravine.workspace.list_id(stage(), .Network)
+    let shown: Vec<str> = []
+    for i in 0..16u64 {
+        let figure = rows.index(i).child("cells").child(column)
+        if w.slab.v.decl.find(figure.child("least")) is .Some(least) && w.slab.v.decl.find(figure.child("digits")) is .Some(digits) {
+            shown.push("${spoken(w, least.to_u64())}${spoken(w, digits.to_u64())}")
+        }
+    }
+    shown
+}
+
 /// Takes what stands in the filter away and types `text`.
 priv fn search(mut w: ui.Scene<Msg>, mut app: App, text: str) {
     app.take(.Workspace(.Search("")))
@@ -1458,7 +1471,7 @@ test "the filter narrows the hosts of Network, however they are written, and a r
     let w = open(app)
     assert drawn(w, "telemetry.example.com") == 1 && drawn(w, "pypi.org") == 1
     search(mut w, mut app, " TELEMETRY ")
-    assert drawn(w, "telemetry.example.com") == 1 && drawn(w, "pypi.org") == 0 && draws(w, "≥ 6")
+    assert drawn(w, "telemetry.example.com") == 1 && drawn(w, "pypi.org") == 0 && figures(w, "refused").contains("≥6")
     press(mut w, mut app, "telemetry.example.com")
     assert app.workspace.selected_host == .Some("telemetry.example.com") && app.state.rows[2].selected is .Some(_)
     search(mut w, mut app, "nowhere")
@@ -1606,7 +1619,7 @@ test "damage stands over every lens until it is gone, with no way to check it by
     let w = open(app)
     for lens in ["Diff", "Network", "Traffic", "Record"] {
         press(mut w, mut app, lens)
-        assert draws(w, "Record damaged at line 1,190")
+        assert draws(w, "Damaged at 1,190")
     }
     assert draws(w, "VERIFY FAILED") && !says(w, "Verify") && !says(w, "Verify record")
     press(mut w, mut app, "Show line")
@@ -1643,6 +1656,9 @@ test "the inspector opens on a line, and the well of its raw text is where the M
     assert raw_pane(app) is .None
     app.inspected = .Some(inspected(1203))
     show(mut w, app)
+    // It waits for the inspector to stand still: the Mac's view would lie over the list on the way.
+    assert raw_pane(app) is .None
+    for now_ns in [1_000_000_000u64, 2_000_000_000] { let _ = app.workspace.tick(app.state, now_ns) }
     for width in [960.0f32, 1280.0] {
         app.resize(width, 700.0)
         let w = open(app)
@@ -1658,6 +1674,7 @@ test "the inspector opens on a line, and the well of its raw text is where the M
     app.state.overlay = .Some(.JumpTo)
     assert raw_pane(app) is .None
     app.state.overlay = .None
+    let w = open(app)
     press(mut w, mut app, "Copy JSON")
     assert app.effects.len() == 1 && app.effects[0] is .Copy(text) && text.contains("pytest")
     press(mut w, mut app, "Inspector")

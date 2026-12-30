@@ -3519,7 +3519,7 @@ priv fn conversation_summary(
     let n = exs.len()
     let prefix = if (has_gap || is_partial) && n > 0 { "≥ " } else { "" }
     let count_word = if n == 1 { "${prefix}1 request" } else { "$prefix${ravine.parts.grouped(n)} requests" }
-    let parts: Vec<str> = [if is_named { "Conversation $conversation" } else { "Conversation —" }, count_word]
+    let parts: Vec<str> = if is_named { ["Conversation $conversation", count_word] } else { [count_word] }
     if !shared_provider.is_empty() { parts.push(shared_provider.clone()) }
     if !computer_name.is_empty() { parts.push(escape_display(computer_name)) }
     if !m_asked.is_empty() { parts.push("asks for $m_asked") }

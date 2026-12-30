@@ -77,7 +77,9 @@ priv struct P2Harness {
     diff_gaps: Vec<ravine.workspace.DiffGap> = []
     since: Option<ravine.workspace.Since> = .None
     hosts: Vec<ravine.workspace.HostTotal> = []
+    hosts_read: bool = false
     exchanges: Vec<ravine.workspace.Exchange> = []
+    exchanges_read: bool = false
     panels: Vec<ravine.workspace.Panel> = []
     diff_lines: Vec<ravine.workspace.DiffFileLine> = []
     diff_lines_loaded: bool = true
@@ -142,6 +144,7 @@ priv fn P2Harness.data(h: P2Harness) -> ravine.workspace.WorkspaceData {
         diff_has_gap: h.diff_has_gap
         conversations: .Some(h.conversations)
         panel_cards: .Some(h.panel_cards)
+        hosts_read: h.hosts_read, exchanges_read: h.exchanges_read
     }
 }
 
@@ -231,6 +234,14 @@ priv fn step_scene(h: P2Harness) -> (ui.Scene<ravine.workspace.Event>, ui.FakeSh
     let shell = ui.FakeShell {}
     let _ = w.step_with(h, mut shell, ui.OutlineText {}, draw_p2)
     (w, shell)
+}
+
+/// Lets the inspector finish its way in, which is when its raw text gets a place on the Mac.
+priv fn settle_inspector(mut h: P2Harness) {
+    let from = h.screen.now_ns
+    let _ = h.screen.tick(h.s, from + 1)
+    let _ = h.screen.tick(h.s, from + 1_000_000_001)
+    assert !h.screen.inspector_slides()
 }
 
 priv fn redraw(mut w: ui.Scene<ravine.workspace.Event>, h: P2Harness, mut shell: ui.FakeShell) {
@@ -324,7 +335,7 @@ test "P2 MatcherOpinion decodes all 7 verdict shapes, target, and never styles o
     assert ravine.workspace.opinion_fields(fact_line, op5).is_empty()
 
     // Render Report + Mismatch in real ui.Scene across all 4 appearances:
-    // verify "Opinion · unverified" heading, "MISMATCH" badge, and NO text inside opinion card uses Fact style (mono_face + palette.ink)
+    // verify "OPINION · UNVERIFIED" heading, "MISMATCH" badge, and NO text inside opinion card uses Fact style (mono_face + palette.ink)
     let rep_line = make_line(12, T_DAY1 + 10_000_000_000, .Report, .Report, r#"{"kind":"report","is":"report","say":"edited src/a.zig"}"#)
     let rep_insp = ravine.workspace.Inspected.of(
         make_inspected_line(rep_line, r#"{"classifier":"tool-match","version":3,"process":44,"report_index":2,"opinion":"mismatch"}"#),
@@ -341,7 +352,7 @@ test "P2 MatcherOpinion decodes all 7 verdict shapes, target, and never styles o
         let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(12))))
         h.inspected = .Some(rep_insp.clone())
         let (w, _) = step_scene(h)
-        assert scene_has_heading(w, ravine.copy.INSPECTOR_OPINION_UNVERIFIED, 3u32)
+        assert scene_has_heading(w, "OPINION · UNVERIFIED", 3u32)
         assert scene_has_text(w, "MISMATCH")
         assert scene_has_text(w, "MISMATCH · disagrees with facts")
         assert scene_has_text(w, "tool-match v3")
@@ -671,6 +682,7 @@ test "P2 Traffic lens renders Summary/Table/List cards, Conversations, Request/R
     // Toggle Raw JSON pane in Traffic Inspector -> raw_pane appears with TextPaneWrap.Json
     assert ravine.workspace.raw_pane(h.s, h.data()) is .None
     let _ = h.apply_event(.ToggleRawPane)
+    settle_inspector(mut h)
     assert ravine.workspace.raw_pane(h.s, h.data()) is .Some(_)
     let (raw_txt, raw_wrap) = ravine.workspace.raw_pane_content(h.s, h.data())
     assert raw_txt.contains("claude-3-7") && raw_wrap == .Json
@@ -725,7 +737,7 @@ test "P2 Diff lens shows Recorded changes jump to Record, gap caveat, and raw JS
     let _ = h.apply_event(.PickDiff(0))
 
     let (w, _) = step_scene(h)
-    assert scene_has_heading(w, ravine.copy.INSPECTOR_RECORDED_CHANGES, 3u32)
+    assert scene_has_heading(w, "RECORDED CHANGES", 3u32)
     assert scene_has_text(w, ravine.copy.INSPECTOR_DIFF_GAP_CAVEAT)
     assert scene_has_text(w, "routes.zig")
     assert scene_lint_findings(w, h.look) == ""
@@ -2083,15 +2095,13 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     // Verify `request 112·2` box is 110 pt wide!
     let req0 = tw.rect_of(tlist.index(1u64).child("cells").child("req"))
     assert req0 is .Some(rr0) && (rr0.w - 110.0).abs() < 0.01
-    // Verify Inspector `took` field (index 25) displays `"—"`, NEVER `"5.1K in · 640 out"`,
-    // AND clicking `"took"` to copy (`CopyField { target: .TrafficDuration }`) copies nothing when duration is absent!
+    // An exchange without a duration has no `took` field (index 25) in the Inspector, never `"5.1K in · 640 out"` under
+    // that name, AND copying it (`CopyField { target: .TrafficDuration }`) copies nothing!
     let facts = ravine.workspace.inspector_facts_id(ui.Id.root())
     let took_id = facts.index(25u64).child("value")
-    let took_ix = tw.slab.v.decl.find(took_id)
     assert th.s.shows_inspector()
     assert tw.slab.v.decl.find(facts) is .Some(_)
-    assert tw.slab.v.decl.find(facts.index(25u64)) is .Some(_)
-    assert took_ix is .Some(ti) && spoken(tw, ti.to_u64()) == "—"
+    assert tw.slab.v.decl.find(facts.index(25u64)) is .None && tw.slab.v.decl.find(took_id) is .None
     let _ = th.apply_event(.CopyField { target: .TrafficDuration })
     assert th.copied.is_empty()
 
@@ -2104,7 +2114,7 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     let _ = th.apply_event(.CopyField { target: .TrafficDuration })
     assert th.copied.len() == 1 && th.copied[0] == "420 ms"
 
-    // 4b. Judge 1 Finding 2: Traffic at narrow 960×620 with Inspector open keeps `req` (110 pt),
+    // 4b. Judge 1 Finding 2: Traffic at narrow 960×620 with Inspector open keeps `req` (56 pt, the call alone),
     //     `status` (>= 68 pt for `reply 200`), and `unread` (>= 84 pt for `not read in full`) readable,
     //     with flush-right aligned metrics and 0 strict layout/contrast lint findings!
     let th_narrow = P2Harness.base(.Dark, empty_win)
@@ -2120,10 +2130,10 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     assert scene_lint_findings(twn, th_narrow.look) == ""
     let tn_row0 = tlist.index(1u64).child("cells")
     let tn_row1 = tlist.index(0u64).child("cells")
-    assert twn.rect_of(tn_row0.child("req")) is .Some(nr) && (nr.w - 110.0).abs() < 0.01
+    assert twn.rect_of(tn_row0.child("req")) is .Some(nr) && (nr.w - 56.0).abs() < 0.01 && scene_has_text(twn, "112·2") && !scene_has_text(twn, "request 112·2")
     assert twn.rect_of(tn_row0.child("status_box")) is .Some(ns) && ns.w >= 68.0
     assert twn.rect_of(tn_row0.child("detail_box").child("unread_box")) is .Some(nu) && nu.w >= 84.0
-    assert twn.rect_of(tn_row0.child("detail_box").child("tools_box")) is .Some(nt) && nt.w >= 36.0
+    assert twn.rect_of(tn_row0.child("detail_box").child("tools_box")) is .Some(nt) && nt.w >= 64.0
     assert twn.rect_of(tn_row0.child("metric")) is .Some(nm0) && twn.rect_of(tn_row1.child("metric")) is .Some(nm1)
         && (nm0.right() - nm1.right()).abs() < 0.01
 
@@ -2169,7 +2179,7 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     let ok_runs = rlist.index(0u64).child("cells").child("summary_runs")
     let ok_sum_r = iscene.rect_of(ok_runs.child("sum_wrap").child("summary"))
     let ok_tail_r = iscene.rect_of(ok_runs.child("tail"))
-    assert ok_sum_r is .Some(sr) && ok_tail_r is .Some(otr) && (otr.x - sr.right()).abs() <= 2.0
+    assert ok_sum_r is .Some(sr) && ok_tail_r is .Some(otr) && (otr.x - sr.right() - 6.0).abs() < 0.01
 
     let rw = ravine.workspace.Window.of(0, 1, make_rows([long_ref.clone()]), 0)
     let rh = P2Harness.base(.Dark, rw)
@@ -2229,4 +2239,509 @@ test "Round-3 Judge 1 parity fixes: Traffic layout & took, disk_gap written_back
     ])
     assert dch.s.rows[0].selected == .Some(ravine.state.LineSelection.at(60))
     assert dch.s.shows_inspector()
+}
+
+// Live pretty JSON and the counts of the lenses nobody has read
+
+/// The words under `id`, none when it is not drawn.
+priv fn words_at(w: ui.Scene<ravine.workspace.Event>, id: ui.Id) -> Option<str> {
+    let .Some(ix) = w.slab.v.decl.find(id) else { return .None }
+    .Some(spoken(w, ix.to_u64()))
+}
+
+priv fn lens_count_id(lens: u64) -> ui.Id {
+    ui.key("workspace").child("lensbar").child("lenses").child("names").index(lens).child("shown").child("shortcut")
+}
+
+test "the raw JSON of a Record line is laid out over many lines, and an unreadable line stays as the presenter gave it" {
+    let stored = "{\"kind\":\"file_change\",\"is\":\"fact\",\"op\":\"write\",\"path\":\"src/\u{202E}a.zig\"}"
+    let fact = make_line(7, T_DAY1, .Fact, .FileChange, stored)
+    let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([fact.clone()]), 0))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(7))))
+    if !h.s.shows_inspector() { let _ = ravine.state.reduce(mut h.s, .ToggleInspector) }
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(fact, ""), 0))
+    let (shown, wrap) = ravine.workspace.raw_pane_content(h.s, h.data())
+    assert wrap == .Json
+    assert shown == "{\n  \"is\": \"fact\",\n  \"kind\": \"file_change\",\n  \"op\": \"write\",\n  \"path\": \"src/\\u{202e}a.zig\"\n}"
+    // Copy JSON still copies the line as it is stored.
+    assert h.inspected is .Some(insp) && insp.shown() == stored
+
+    // A line over the cap is not laid out, and one that does not read is never parsed nor shown as it is stored.
+    let long = make_line(8, T_DAY1, .Fact, .FileChange, "{\"kind\":\"file_change\",\"is\":\"fact\",\"path\":\"${"a".repeat(17_000)}\"}")
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(long, ""), 0))
+    let (long_shown, long_wrap) = ravine.workspace.raw_pane_content(h.s, h.data())
+    assert long_wrap == .Mono && !long_shown.contains("\n")
+    let bad = make_unreadable(9, "{\"secret\":\"DO_NOT_LEAK\"}", "{\"v\":1,\"seq\":…")
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(bad, ""), 0))
+    let (bad_shown, bad_wrap) = ravine.workspace.raw_pane_content(h.s, h.data())
+    assert bad_wrap == .Wrap && bad_shown == "{\"v\":1,\"seq\":…"
+}
+
+test "Network and Traffic have no count until somebody has read them, and 0 only once they are read and empty" {
+    let fact = make_line(7, T_DAY1, .Fact, .FileChange, raw_fc("src/a.zig"))
+    let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([fact]), 0))
+    let (w, shell) = step_scene(h)
+    assert words_at(w, lens_count_id(0)) == .Some("1")
+    assert words_at(w, lens_count_id(2)) is .None && words_at(w, lens_count_id(3)) is .None
+
+    h.hosts_read = true
+    redraw(mut w, h, mut shell)
+    assert words_at(w, lens_count_id(2)) == .Some("0") && words_at(w, lens_count_id(3)) is .None
+    h.hosts_read = false
+    h.exchanges_read = true
+    redraw(mut w, h, mut shell)
+    assert words_at(w, lens_count_id(2)) is .None && words_at(w, lens_count_id(3)) == .Some("0")
+
+    // The lens that is open is the one whose answer is read.
+    h.exchanges_read = false
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Network))
+    redraw(mut w, h, mut shell)
+    assert words_at(w, lens_count_id(2)) == .Some("0") && words_at(w, lens_count_id(3)) is .None
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Traffic))
+    redraw(mut w, h, mut shell)
+    assert words_at(w, lens_count_id(2)) is .None && words_at(w, lens_count_id(3)) == .Some("0")
+}
+
+/// What `id` painted itself.
+priv fn paints_of(w: ui.Scene<ravine.workspace.Event>, id: ui.Id) -> Vec<ui.PaintRect> {
+    let .Some(ix) = w.slab.v.decl.find(id) else { return [] }
+    [p.mark for p in w.slab.v.decl.paints if p.node == ix]
+}
+
+/// Where `id` stands, which it must.
+priv fn placed(w: ui.Scene<ravine.workspace.Event>, id: ui.Id) -> ui.Rect {
+    let found = w.rect_of(id)
+    assert found is .Some(_)
+    found ?? ui.Rect.zero()
+}
+
+priv fn ink_of(w: ui.Scene<ravine.workspace.Event>, id: ui.Id) -> Option<ui.Color> {
+    let .Some(ix) = w.slab.v.decl.find(id) else { return .None }
+    w.slab.v.decl.styles[w.slab.v.decl.style[ix.to_u64()].to_u64()].color
+}
+
+priv fn P2Harness.sized(mut h: P2Harness, width: f32, height: f32) {
+    h.size = ui.Size { w: width, h: height }
+    let _ = ravine.state.reduce(mut h.s, .Resized(ui.WindowInfo { w: width, h: height, scale: 2.0, focused: true }))
+    h.screen.settle(h.s)
+}
+
+/// Opens or closes the inspector of the lens shown: only that of Record starts closed.
+priv fn P2Harness.inspects(mut h: P2Harness, is_open: bool) {
+    if h.s.shows_inspector() != is_open { let _ = ravine.state.reduce(mut h.s, .ToggleInspector) }
+    h.screen.settle(h.s)
+}
+
+priv fn click_at(r: ui.Rect) -> Vec<ui.Input> {
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    [.Move { x, y }, .Down { x, y, click_count: 1u8 }, .Up { x, y }]
+}
+
+/// A record that is damaged at 141, lacks three lines and holds one that cannot be read.
+priv fn troubled() -> ravine.workspace.Window {
+    ravine.workspace.Window.of(0, 5, make_rows([
+        make_line(142, T_DAY1 + 42_000_000_000, .Fact, .FileChange, raw_fc("src/a.zig"))
+        make_line(141, T_DAY1 + 41_000_000_000, .Fact, .FileChange, raw_fc("src/deep/b.zig"))
+        make_line(140, T_DAY1 + 40_000_000_000, .Report, .Report, r#"{"kind":"report","is":"report","text":"ran the tests"}"#)
+        make_line(139, T_DAY1 + 39_000_000_000, .Gap, .Gap, r#"{"kind":"gap","is":"gap","missing":3}"#)
+        make_unreadable(137, "{\"secret\":\"DO_NOT_LEAK\"}", "{\"v\":1,\"seq\":…")
+    ]), 0)
+}
+
+priv fn damaged_at(seq: u64) -> ravine.workspace.Bench {
+    let stretch = ravine.workspace.Stretch { computer: 1, name: "atlas", from_ns: T_DAY1, to_ns: T_DAY1 + 100_000_000_000, damage: .Some(ravine.workspace.Damage { seq, at_ns: T_DAY1 + 41_000_000_000 }) }
+    ravine.workspace.Bench.of([stretch], .None)
+}
+
+test "what the record lacks stands in one strip of 28 points over every lens, each part behind its own rail" {
+    let strip = ui.key("workspace").child("lens").child("rows").child("integrity")
+    for appearance in [ravine.theme.Appearance.Dark, .DarkHighContrast, .Light, .LightHighContrast] {
+        for width in [620.0f32, 1440.0] {
+            let h = P2Harness.base(appearance, troubled())
+            h.bench = damaged_at(141)
+            h.sized(width, 620.0)
+            let (w, shell) = step_scene(h)
+            for lens in [ravine.presenter.Lens.Record, .Diff, .Network, .Traffic] {
+                let _ = ravine.state.reduce(mut h.s, .Lens(lens))
+                h.inspects(false)
+                redraw(mut w, h, mut shell)
+                let bar = placed(w, strip)
+                assert bar.h == 28.0 && bar.w == width
+                assert words_at(w, strip.child("damage").child("lead")) == .Some("Damaged at 141")
+                assert words_at(w, strip.child("gap").child("lead")) == .Some("3 missing")
+                assert words_at(w, strip.child("unreadable").child("lead")) == .Some("1 unreadable")
+                let (damage, gap, unreadable) = (placed(w, strip.child("damage")), placed(w, strip.child("gap")), placed(w, strip.child("unreadable")))
+                assert damage.x == bar.x && damage.right() < gap.x && gap.right() < unreadable.x
+                let show = placed(w, strip.child("show"))
+                assert unreadable.right() < show.x && show.right() <= bar.right()
+                // The words start where those of the rows do.
+                assert placed(w, strip.child("damage").child("lead")).x == 22.0
+                assert scene_lint_findings(w, h.look) == ""
+            }
+            let p = h.look.palette
+            let (fact, dashes, lines) = (paints_of(w, strip.child("damage").child("rail")), paints_of(w, strip.child("gap").child("rail")), paints_of(w, strip.child("unreadable").child("rail")))
+            assert !fact.is_empty() && fact.all({ m => m.fill == p.bad })
+            assert dashes.len() == 2 && dashes.all({ m => m.fill == p.amber && m.at.w == 2.0 && m.at.h < 28.0 })
+            assert lines.len() == 2 && lines.all({ m => m.at.w == 1.0 })
+            assert !scene_has_text(w, "DO_NOT_LEAK")
+        }
+    }
+}
+
+test "both ways out of the integrity strip still lead where they did" {
+    let strip = ui.key("workspace").child("lens").child("rows").child("integrity")
+    let h = P2Harness.base(.Dark, troubled())
+    h.bench = damaged_at(141)
+    let _ = ravine.state.reduce(mut h.s, .Filter(ravine.presenter.Filter { shown: .Fact }))
+    let (w, shell) = step_scene(h)
+    play_p2(mut w, mut h, mut shell, click_at(placed(w, strip.child("show"))))
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(141))
+    play_p2(mut w, mut h, mut shell, click_at(placed(w, strip.child("show_unreadable"))))
+    assert h.s.filter == ravine.presenter.Filter {} && w.rect_of(strip.child("show_unreadable")) is .None
+
+    // Alone, a part says itself in full, and a record that lacks nothing has no strip.
+    h.bench = P2Harness.base(.Dark, h.window).bench
+    h.window = ravine.workspace.Window.of(0, 1, make_rows([make_line(7, T_DAY1, .Gap, .Gap, r#"{"kind":"gap","is":"gap","missing":3}"#)]), 0)
+    redraw(mut w, h, mut shell)
+    assert words_at(w, strip.child("gap").child("lead")) == .Some("3 lines missing")
+    h.window = ravine.workspace.Window.of(0, 1, make_rows([make_line(7, T_DAY1, .Fact, .FileChange, raw_fc("src/a.zig"))]), 0)
+    redraw(mut w, h, mut shell)
+    assert w.rect_of(strip) is .None
+}
+
+test "a Record row shares a narrow list so that its summary is cut before anything leaves it" {
+    let long = "src/a/very/long/path/that/no/list/of/six/hundred/points/has/room/for/in/one/line/of/words.zig"
+    let raw_r = r#"{"kind":"model_call","is":"fact","call":"req-9","side":"reply","status":200,"tokens_in":2500,"tokens_out":690,"duration_ms":1100}"#
+    let refused = ravine.presenter.RecordLine {
+        seq: 1203, sub: 0, computer: .Some(1)
+        row: .Some(ravine.presenter.RecordRow { seq: 1203, time_ns: T_DAY1 + 50_000_000_000, shown: .Fact, query: .HostReached, outcome: .Some(.Refused) })
+        raw: r#"{"kind":"host_reached","is":"fact","host":"very-long-subdomain-of-telemetry.collector.us-east-1.example.com","outcome":"refused","rule":"unlisted","denied":true}"#
+    }
+    let rows = make_rows([
+        make_line(1204, T_DAY1 + 60_000_000_000, .Fact, .ModelCall, raw_r)
+        refused
+        make_line(1202, T_DAY1 + 40_000_000_000, .Fact, .FileChange, raw_fc(long))
+        make_line(1201, T_DAY1 + 30_000_000_000, .Report, .Report, r#"{"kind":"report","is":"report","text":"All 214 tests pass and the server is ready to ship to everybody who waits for it"}"#)
+    ])
+    let list = ravine.workspace.list_id(ui.Id.root(), .Record)
+    for width in [600.0f32, 660.0, 719.0, 720.0, 1100.0] {
+        let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 4, rows.clone(), 0))
+        h.bench = damaged_at(1201)
+        h.sized(width, 620.0)
+        let (w, _) = step_scene(h)
+        assert scene_lint_findings(w, h.look) == ""
+        for i in 0..4u64 {
+            let cells = list.index(i).child("cells")
+            assert placed(w, cells.child("seq")).w == (if width < 720.0 { 44.0 } else { 56.0 })
+            let words: ui.Rect = if w.rect_of(cells.child("summary_runs")) is .Some(runs) { runs } else { placed(w, cells.child("summary")) }
+            assert words.w >= 48.0 && words.right() <= width - 12.0
+            if w.rect_of(cells.child("metric")) is .Some(metric) {
+                assert metric.w == 110.0 || width >= 720.0
+                assert (metric.right() - (width - 12.0)).abs() < 0.01 && words.right() <= metric.x
+            }
+        }
+        // The host of a refusal stays readable, and the word after it stands in the list.
+        let runs = list.index(2).child("cells").child("summary_runs")
+        assert placed(w, runs.child("host_wrap")).w >= 48.0 && placed(w, runs.child("refused")).right() <= width - 12.0
+    }
+    // Where there is room a metric is as wide as its words.
+    let wide = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 4, rows, 0))
+    let (w, _) = step_scene(wide)
+    let metric = list.index(3).child("cells").child("metric")
+    assert words_at(w, metric) is .Some(said) && said.contains("2.5k in") && said.contains("1.1 s")
+    assert placed(w, metric).w >= 170.0
+}
+
+test "every section of Diff starts on one line, ends on another, and shows how much each file grew" {
+    let fact = make_line(22, T_DAY1 + 22_000_000_000, .Fact, .FileChange, raw_fc("src/api/routes.zig"))
+    let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([fact.clone()]), 0))
+    h.since = ravine.workspace.Since.of(ravine.presenter.SinceCheckpoint {
+        checkpoint: .Some(3), file_changes: [fact], file_gaps: [], file_gap_count: 1, unreadable_count: 0, is_cut: false, other_counts: []
+    }, 0)
+    h.diff = ravine.presenter.Kept<ravine.presenter.Diff> { is_shown: true, code: 0, value: .Some(ravine.presenter.Diff { rows: [
+        ravine.presenter.DiffRow { path: "src/grown.zig", kind: .Changed, size_before: .Some(1000), size_after: .Some(5000) }
+        ravine.presenter.DiffRow { path: "src/gone.zig", kind: .Removed, size_before: .Some(9000) }
+        ravine.presenter.DiffRow { path: "src/new.zig", kind: .Added, size_after: .Some(300) }
+        ravine.presenter.DiffRow { path: "src/same.zig", kind: .Changed, size_before: .Some(700), size_after: .Some(700) }
+    ] }) }
+    let _ = ravine.state.reduce(mut h.s, .Lens(.Diff))
+    h.inspects(false)
+    let (w, _) = step_scene(h)
+    assert scene_lint_findings(w, h.look) == ""
+    let root = ui.key("workspace").child("lens").child("rows").child("Diff")
+    let since_head = root.child("since_panel").child("since_head")
+    assert placed(w, since_head.child("heading")).x == 22.0
+    let right = placed(w, since_head.child("count")).right()
+    let list = ravine.workspace.list_id(ui.Id.root(), .Diff)
+    let bars: Vec<f32> = []
+    for i in 0..4u64 {
+        let cells = list.index(4_000_000 + i).child("cells")
+        assert placed(w, cells.child("kind")).x == 22.0 && placed(w, cells.child("delta")).right() == right
+        let bar = placed(w, cells.child("size_bar"))
+        assert bar.w == 64.0
+        bars.push(bar.x)
+    }
+    assert bars.all { x => x == bars[0] }
+    let p = h.look.palette
+    // The first mark is the middle: what is added stands at its right, what is taken away at its left.
+    let grown = paints_of(w, list.index(4_000_000).child("cells").child("size_bar"))
+    let gone = paints_of(w, list.index(4_000_001).child("cells").child("size_bar"))
+    let new = paints_of(w, list.index(4_000_002).child("cells").child("size_bar"))
+    let same = paints_of(w, list.index(4_000_003).child("cells").child("size_bar"))
+    assert grown.len() == 2 && grown[1].fill == p.emerald && grown[1].at.x >= 32.0
+    assert gone.len() == 2 && gone[1].fill == p.bad && gone[1].at.right() <= 32.0
+    assert new.len() == 2 && new[1].fill == p.emerald && new[1].at.w < grown[1].at.w
+    assert gone[1].at.w > grown[1].at.w && gone[1].at.w <= 32.0
+    assert same.len() == 1
+}
+
+test "a figure of Network keeps its mark, its digits and its unit in slots of their own, beside a bar where there is room" {
+    let hosts: Vec<ravine.workspace.HostTotal> = [
+        ravine.workspace.HostTotal { host: "api.anthropic.com", reached: 7, refused: 0, sent: 2_400_000, received: 900, last_seq: 9 }
+        ravine.workspace.HostTotal { host: "pypi.org", reached: 1204, refused: 0, sent: 812, received: 2_048_000, last_seq: 8 }
+        ravine.workspace.HostTotal { host: "telemetry.example.com", reached: 0, refused: 6, sent: 0, received: 0, last_seq: 7 }
+    ]
+    let list = ravine.workspace.list_id(ui.Id.root(), .Network)
+    for width in [620.0f32, 759.0, 760.0, 1200.0] {
+        let h = P2Harness.base(.Dark, troubled())
+        h.hosts = hosts.clone()
+        let _ = ravine.state.reduce(mut h.s, .Lens(.Network))
+        h.inspects(false)
+        h.sized(width, 620.0)
+        let (w, _) = step_scene(h)
+        assert scene_lint_findings(w, h.look) == ""
+        let p = h.look.palette
+        for column in ["reached", "out", "in", "refused"] {
+            let first = list.index(0).child("cells").child(column)
+            for i in 0..3u64 {
+                let figure = list.index(i).child("cells").child(column)
+                assert placed(w, figure.child("least")).x == placed(w, first.child("least")).x
+                assert placed(w, figure.child("digits")).right() == placed(w, first.child("digits")).right()
+                assert ink_of(w, figure.child("least")) == .Some(p.ink3)
+            }
+        }
+        let (sent, reached) = (list.index(0).child("cells").child("out"), list.index(1).child("cells").child("reached"))
+        assert words_at(w, sent.child("least")) == .Some("≥") && words_at(w, sent.child("digits")) == .Some("2.4") && words_at(w, sent.child("unit")) == .Some("MB")
+        assert ink_of(w, sent.child("digits")) == .Some(p.ink) && ink_of(w, sent.child("unit")) == .Some(p.ink3)
+        assert words_at(w, reached.child("digits")) == .Some("1,204")
+
+        let talks = paints_of(w, list.index(0).child("cells").child("bars"))
+        let downloads = paints_of(w, list.index(1).child("cells").child("bars"))
+        let refused = paints_of(w, list.index(2).child("cells").child("bars"))
+        if width < 760.0 { assert talks.is_empty() && downloads.is_empty() && refused.is_empty(); continue }
+        assert talks.len() == 2 && talks[0].fill == p.ink2 && talks[0].at.w > talks[1].at.w
+        assert downloads.len() == 2 && downloads[0].at.w < downloads[1].at.w
+        assert talks[0].at.w >= downloads[1].at.w
+        assert refused.len() == 1 && refused[0].fill == p.bad
+    }
+}
+
+test "the panels of Traffic are part of the page: their words start with the calls and nothing reaches the inspector" {
+    let exchange = ravine.workspace.Exchange {
+        seq: 146, time_ns: T_DAY1, call: "14·1", conversation: "—", model: "claude-opus-5-6", status: "200", reply_text: "reply 200"
+        request_label: "request 14·1", tools: 1, metric: "5.1K in · 640 out", computer: .Some(1), req_seq: .Some(141), rep_seq: .Some(146), row_key: 146
+    }
+    let table = ravine.presenter.PanelView {
+        id: "spend", title: "Spend", skipped: 0, counted: 1, calls_split: 0, widgets: [
+            ravine.presenter.PanelWidget { kind: "summary", id: .Some("s"), items: [ravine.presenter.PanelItem { id: .Some("i$i"), label: "Total of part $i", value: std.json.Value.Str("$$${i}4.20 so far") } for i in 0..7u64] }
+            ravine.presenter.PanelWidget {
+                kind: "table", id: .Some("t"), groups: 1
+                columns: [ravine.presenter.PanelColumn { id: .Some("c$i"), label: "Column $i" } for i in 0..6u64]
+                rows: [[std.json.Value.Str("a value of column $i") for i in 0..6u64]]
+            }
+        ]
+    }
+    for width in [940.0f32, 1000.0, 1440.0] {
+        let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 0, make_rows([]), 0))
+        h.exchanges = [exchange.clone()]
+        h.panel_cards = [ravine.workspace.PanelCard.of(table, "cost-ext", "cost")]
+        let _ = ravine.state.reduce(mut h.s, .Lens(.Traffic))
+        h.inspects(true)
+        h.sized(width, 760.0)
+        let (w, _) = step_scene(h)
+        assert scene_lint_findings(w, h.look) == ""
+        let list_w = width - 340.0
+        let panels = ui.key("workspace").child("lens").child("rows").child("Traffic").child("panels")
+        assert placed(w, panels).w == list_w
+        let card = panels.child("panels_scroll").index(0)
+        assert placed(w, card).x == 22.0 && placed(w, card.child("head").child("title")).x == 22.0
+        // The chips go on in a row of their own, and the columns share what there is.
+        let d = w.slab.v.decl
+        let seen: u64 = 0
+        for ix in 0..d.len() {
+            let words = spoken(w, ix)
+            if !words.starts_with("Total of part") && !words.starts_with("a value of column") { continue }
+            seen += 1
+            assert w.rect_of(d.id[ix]) is .Some(r) && r.w > 0.0 && r.x >= 22.0 && r.right() <= list_w - 12.0 + 0.01
+        }
+        assert seen >= 13
+        // The word before a call is the same in every row, and leaves it where room is short.
+        let req = ravine.workspace.list_id(ui.Id.root(), .Traffic).index(0).child("cells").child("req")
+        assert words_at(w, req) == .Some(if list_w < 760.0 { "14·1" } else { "request 14·1" })
+        assert placed(w, req).w == (if list_w < 760.0 { 56.0 } else { 110.0 })
+    }
+}
+
+test "the arrows step through the list only while no dock is open beside it" {
+    let h = P2Harness.base(.Dark, troubled())
+    let (w, shell) = step_scene(h)
+    play_p2(mut w, mut h, mut shell, [.Key { key: .Down }])
+    assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(142))
+    let _ = ravine.state.reduce(mut h.s, .ToggleBoundary)
+    assert h.s.dock is .Some(_)
+    redraw(mut w, h, mut shell)
+    for key in [ui.KeyIn.Down, .Up, .PageDown, .PageUp, .Home, .End] {
+        play_p2(mut w, mut h, mut shell, [.Key { key }])
+        assert h.s.rows[0].selected == .Some(ravine.state.LineSelection.at(142)) && h.s.rows[0].top == 0
+    }
+}
+
+test "Copy JSON is as wide once it says Copied, and nothing beside it moves" {
+    let fact = make_line(7, T_DAY1, .Fact, .FileChange, raw_fc("src/a.zig"))
+    let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([fact.clone()]), 0))
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(fact, ""), 0))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(7))))
+    let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+    h.screen.settle(h.s)
+    let (w, shell) = step_scene(h)
+    let head = ui.key("workspace").child("lens").child("inspector").child("raw_head")
+    let copy = head.child("copy").child("action")
+    let before = (placed(w, copy), placed(w, head.child("toggle_raw")), placed(w, head.child("title")))
+    assert words_at(w, copy) == .Some("Copy JSON")
+    play_p2(mut w, mut h, mut shell, click_at(before.0))
+    assert h.copied.len() == 1 && words_at(w, copy) == .Some("Copied")
+    assert (placed(w, copy), placed(w, head.child("toggle_raw")), placed(w, head.child("title"))) == before
+    assert scene_lint_findings(w, h.look) == ""
+}
+
+test "the inspector of Traffic leaves out what is not known, in its head and in its facts" {
+    let known = ravine.workspace.Exchange {
+        seq: 146, time_ns: T_DAY1, call: "14·1", conversation: "Refactor", model: "claude-opus-5-6", status: "200", reply_text: "reply 200", request_label: "request 14·1"
+        computer: .Some(1), req_seq: .Some(141), rep_seq: .Some(146), duration_ms: .Some(420), row_key: 146
+    }
+    let inspector = ui.key("workspace").child("lens").child("inspector")
+    for conversation in ["", "—", "Refactor"] {
+        let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 0, make_rows([]), 0))
+        h.exchanges = [ravine.workspace.Exchange { conversation: conversation.clone(), ..known.clone() }]
+        let _ = ravine.state.reduce(mut h.s, .Lens(.Traffic))
+        h.inspects(true)
+        let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(146))))
+        h.screen.selected_traffic = .Some((.Some(1), 146))
+        h.screen.settle(h.s)
+        let (w, _) = step_scene(h)
+        assert scene_lint_findings(w, h.look) == ""
+        let d = w.slab.v.decl
+        let (has_conversation, dashes) = (false, 0u64)
+        for ix in 0..d.len() {
+            if w.rect_of(d.id[ix]) is .Some(r) && r.x >= h.size.w - 340.0 {
+                if spoken(w, ix) == "—" { dashes += 1 }
+                if spoken(w, ix) == "Refactor" { has_conversation = true }
+            }
+        }
+        assert dashes == 0 && has_conversation == (conversation == "Refactor")
+        assert words_at(w, inspector.child("facts").index(25).child("value")) == .Some("420 ms")
+    }
+}
+
+test "a note over the facts is as tall as its words, and its rail is that of its line" {
+    let report = make_line(12, T_DAY1, .Report, .Report, r#"{"kind":"report","is":"report","text":"edited src/a.zig"}"#)
+    let tallest = 0.0
+    for appearance in [ravine.theme.Appearance.Dark, .Light] {
+        let h = P2Harness.base(appearance, ravine.workspace.Window.of(0, 1, make_rows([report.clone()]), 0))
+        h.bench = damaged_at(12)
+        h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(report, ""), 0))
+        let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(12))))
+        let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+        let (w, _) = step_scene(h)
+        for key in ["report", "damaged"] {
+            let note = ui.key("workspace").child("lens").child("inspector").child(key)
+            let (whole, words) = (placed(w, note), placed(w, note.child("words")))
+            assert whole.h == std.num.max<f32>(34.0, words.h + 12.0)
+            assert words.y >= whole.y + 6.0 && words.bottom() <= whole.bottom() - 6.0 && words.right() <= whole.right()
+            assert !paints_of(w, note.child("rail")).is_empty()
+            tallest = std.num.max<f32>(tallest, whole.h)
+        }
+    }
+    assert tallest > 34.0
+}
+
+test "a field and its value stand on one line, and a value that goes on starts there too" {
+    let fact = make_line(7, T_DAY1, .Fact, .FileChange, raw_fc("src/a/path/that/is/much/too/long/for/one/line/of/the/inspector/main.zig"))
+    let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([fact.clone()]), 0))
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(fact, ""), 0))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(7))))
+    let _ = ravine.state.reduce(mut h.s, .ToggleInspector)
+    let (w, _) = step_scene(h)
+    let facts = ravine.workspace.inspector_facts_id(ui.Id.root())
+    let (seen, wrapped) = (0u64, false)
+    let (offset, line) = (0.0f32, 0.0f32)
+    for i in 0..8u64 {
+        let field = facts.index(i)
+        let (.Some(name), .Some(value)) = (w.rect_of(field.child("name").child("shown")), w.rect_of(field.child("value"))) else { continue }
+        seen += 1
+        // Letters stand in the middle of a name, and at the top of a value.
+        let drop = value.y - name.y
+        if seen == 1 { offset = drop; line = value.h }
+        assert drop == offset
+        if value.h > line { wrapped = true }
+    }
+    assert seen >= 4 && wrapped && (offset + line / 2.0 - 12.0).abs() < 0.51
+}
+
+test "the inspector slides in over room the list left at once, and the Mac's text waits until it stands" {
+    let fact = make_line(7, T_DAY1, .Fact, .FileChange, raw_fc("src/a.zig"))
+    let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 1, make_rows([fact.clone()]), 0))
+    h.inspected = .Some(ravine.workspace.Inspected.of(make_inspected_line(fact, ""), 0))
+    let _ = ravine.state.reduce(mut h.s, .Select(.Some(ravine.state.LineSelection.at(7))))
+    h.screen.settle(h.s)
+    let lens = ui.key("workspace").child("lens")
+    for pref in [ui.MotionPref.Full, .Reduced, .Instant] {
+        if h.s.shows_inspector() { let _ = h.apply_event(.App(.ToggleInspector)) }
+        let (w, shell) = step_scene(h)
+        w.prefer(pref)
+        redraw(mut w, h, mut shell)
+        play_p2(mut w, mut h, mut shell, [.Tick { now_ns: 1_000_000_000u64 }])
+        assert placed(w, lens.child("rows")).w == 1440.0 && w.rect_of(lens.child("inspector")) is .None
+
+        let _ = h.apply_event(.App(.ToggleInspector))
+        redraw(mut w, h, mut shell)
+        if pref is .Full {
+            let edge = 1441.0
+            let steps: u64 = 0
+            for i in 1..60u64 {
+                play_p2(mut w, mut h, mut shell, [.Tick { now_ns: 1_000_000_000u64 + i * 8_000_000 }])
+                redraw(mut w, h, mut shell)
+                let pane = placed(w, lens.child("inspector"))
+                // It is whole all the way, and comes nearer with every frame.
+                assert pane.w == 340.0 && pane.x <= edge && placed(w, lens.child("rows")).w == 1100.0
+                if pane.x < edge && pane.x > 1100.0 { steps += 1 }
+                edge = pane.x
+            }
+            assert steps >= 4
+        }
+        assert placed(w, lens.child("inspector")).x == 1100.0 && placed(w, lens.child("rows")).w == 1100.0
+        assert scene_lint_findings(w, h.look) == ""
+    }
+    // The screen tells the Mac where its text goes once the way in is over, and wakes for that.
+    let _ = h.apply_event(.App(.ToggleInspector))
+    let _ = h.apply_event(.App(.ToggleInspector))
+    assert h.screen.inspector_slides() && ravine.workspace.raw_pane(h.s, h.data()) is .None
+    let from = h.screen.now_ns
+    assert h.screen.next_wake_ns(from, false) == .Some(from)
+    let _ = h.screen.tick(h.s, from + 1)
+    assert h.screen.next_wake_ns(from + 1, false) is .Some(due) && due > from + 1 && due < from + 1_000_000_000
+    settle_inspector(mut h)
+    assert ravine.workspace.raw_pane(h.s, h.data()) is .Some(well) && well.x > 1100.0 && well.right() < 1440.0
+}
+
+test "a lens that is being read shows where its rows will be, and says so" {
+    for lens in [ravine.presenter.Lens.Record, .Network] {
+        let h = P2Harness.base(.Dark, ravine.workspace.Window.of(0, 0, ravine.presenter.RecordRows {
+            rows: [], has_more: false, is_read: false, code: 0, held: 0, may_lack_lines: false, total_lines: 0, total_reports: 0, disk: ravine.presenter.DiskReading {}
+        }, 0))
+        let _ = ravine.state.reduce(mut h.s, .Lens(lens))
+        let (w, _) = step_scene(h)
+        assert scene_has_text(w, "Reading") && scene_has_text(w, "…")
+        assert scene_lint_findings(w, h.look) == ""
+    }
 }

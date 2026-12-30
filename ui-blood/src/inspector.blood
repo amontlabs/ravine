@@ -6,11 +6,18 @@ namespace ravine.inspector
 
 priv const INSPECTOR: f32 = ravine.theme.LAYOUT_INSPECTOR_WIDTH
 priv const INSPECTOR_PAD: f32 = 14.0
+/// How tall the well of the raw line is, and the least it is cut to in a low window, where the facts over it need room too.
 priv const RAW_HEIGHT: f32 = 180.0
+priv const RAW_LEAST: f32 = 96.0
 priv const LENSBAR: f32 = ravine.theme.LAYOUT_LENSBAR_HEIGHT
 priv const ROW: f32 = ravine.theme.LAYOUT_ROW_HEIGHT
 priv const RAIL: f32 = ravine.geometry.EPISTEMIC_RAIL_COLUMN_WIDTH
 priv const FIELD_NAME_W: f32 = 86.0
+/// How tall a field is, and so the target that copies it.
+priv const FIELD_H: f32 = 24.0
+/// How tall a line of a list here is, and the column of its number, which holds "999,999 ↗".
+priv const MEMBER_H: f32 = 26.0
+priv const SEQ_W: f32 = 58.0
 priv const LINKS_SHOWN: u64 = 60
 priv const MEMBERS_SHOWN: u64 = 40
 priv const JSON_HIGHLIGHT_CAP: u64 = 16_384
@@ -24,9 +31,12 @@ priv struct Inks {
     bad_sans: ui.StyleId
     word: ui.StyleId
     quiet: ui.StyleId
+    unpicked: ui.StyleId
     report: ui.StyleId
-    field_btn: ui.StyleId
+    field_name: ui.StyleId
+    field_lit: ui.StyleId
     field_copied: ui.StyleId
+    field_btn: ui.StyleId
     link_btn: ui.StyleId
 }
 
@@ -43,17 +53,12 @@ priv fn inks_of<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look) -> Inks {
         bad_sans: v.style(ui.Style { color: .Some(look.palette.bad), font: sans })
         word: v.style(ui.Style { color: .Some(look.palette.ink), font: sans })
         quiet: v.style(ui.Style { color: .Some(look.palette.ink3), font: sans })
+        unpicked: v.style(ui.Style { color: .Some(look.palette.ink2), font: sans })
         report: v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(small, look.italic_face) })
-        field_btn: v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(look.palette.e2)
-            color: .Some(look.palette.ink3), hover_color: .Some(look.palette.ink)
-            pad: ui.Insets.zero(), font: sans, text_cut: .End
-        })
-        field_copied: v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(look.palette.e2)
-            color: .Some(look.palette.ink), hover_color: .Some(look.palette.ink)
-            pad: ui.Insets.zero(), font: ui.Font.sized(small, look.label_face), text_cut: .End
-        })
+        field_name: v.style(ui.Style { color: .Some(look.palette.ink3), font: sans, text_cut: .End })
+        field_lit: v.style(ui.Style { color: .Some(look.palette.ink), font: sans, text_cut: .End })
+        field_copied: v.style(ui.Style { color: .Some(look.palette.ink), font: ui.Font.sized(small, look.label_face), text_cut: .End })
+        field_btn: v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero(), font: ravine.parts.unseen_font() })
         link_btn: v.style(ui.Style {
             bg: .Some(ui.Color.clear()), hover_bg: .Some(look.palette.e2)
             color: .Some(look.palette.ink), hover_color: .Some(look.palette.clay)
@@ -216,14 +221,19 @@ pub fn shows_raw_well(s: ravine.state.State, data: ravine.workspace.WorkspaceDat
     }
 }
 
-/// Where the Mac's native text pane sits at the foot of the inspector across all 4 lenses.
+/// How tall the well of the raw line is in this window.
+priv fn raw_height(data: ravine.workspace.WorkspaceData) -> f32 { std.num.clamp<f32>(std.f32.floor(0.3 * data.frame.h), RAW_LEAST, RAW_HEIGHT) }
+
+/// Where the Mac's native text pane sits at the foot of the inspector across all 4 lenses. None while the inspector
+/// slides in: the Mac's pane does not move with it, so it would stand over the rows until the inspector is there.
 pub fn raw_pane(s: ravine.state.State, data: ravine.workspace.WorkspaceData) -> Option<ui.Rect> {
-    if !shows_raw_well(s, data) { return .None }
+    if !shows_raw_well(s, data) || data.screen.inspector_slides() { return .None }
+    let height = raw_height(data)
     let well = ui.Rect.new(
         data.frame.right() - INSPECTOR + INSPECTOR_PAD,
-        data.frame.bottom() - INSPECTOR_PAD - RAW_HEIGHT,
+        data.frame.bottom() - INSPECTOR_PAD - height,
         INSPECTOR - 2.0 * INSPECTOR_PAD,
-        RAW_HEIGHT,
+        height,
     )
     .Some(ui.Rect.new(well.x + 8.0, well.y + 6.0, well.w - 16.0, well.h - 12.0))
 }
@@ -245,9 +255,9 @@ pub fn raw_pane_content(s: ravine.state.State, data: ravine.workspace.WorkspaceD
             if inspected.line.row is .None {
                 return (text, .Wrap)
             }
-            let wrap: ravine.presenter.TextPaneWrap = if text.len() <= JSON_HIGHLIGHT_CAP { .Json } else { .Mono }
+            if text.len() <= JSON_HIGHLIGHT_CAP { return format_raw_pane(text) }
             let shown = if ravine.workspace.has_unsafe_shown(text) { ravine.workspace.escape_display(text) } else { text }
-            (shown, wrap)
+            (shown, .Mono)
         }
         .Diff => {
             let .Some(fl) = stored_diff_line(s, data) else { return ("", .Wrap) }
@@ -278,8 +288,8 @@ pub fn estimate_content_h(s: ravine.state.State, data: ravine.workspace.Workspac
                 }
             }
             let .Some(inspected) = data.inspected else { return 40.0 }
-            let h = 24.0 + inspected.fields.len().to_f32() * 24.0
-            if !inspected.opinion_fields.is_empty() { h += 52.0 + inspected.opinion_fields.len().to_f32() * 24.0 }
+            let h = 24.0 + inspected.fields.len().to_f32() * ROW
+            if !inspected.opinion_fields.is_empty() { h += 52.0 + inspected.opinion_fields.len().to_f32() * ROW }
             if !inspected.jump_diff_path.is_empty() || !inspected.jump_network_host.is_empty() || inspected.jump_traffic { h += 38.0 }
             if !inspected.words.call.is_empty() { h += 36.0 + LINKS_SHOWN.to_f32() * ROW }
             h
@@ -311,12 +321,12 @@ pub fn estimate_content_h(s: ravine.state.State, data: ravine.workspace.Workspac
 /// Estimates visible viewport height of the inspector's scrollable `"facts"` pane.
 pub fn estimate_viewport_h(s: ravine.state.State, data: ravine.workspace.WorkspaceData) -> f32 {
     if data.screen.inspector_viewport_h > 0.0 { return data.screen.inspector_viewport_h }
-    let raw_h: f32 = if shows_raw_well(s, data) { RAW_HEIGHT + 42.0 } else { 36.0 }
+    let raw_h: f32 = if shows_raw_well(s, data) { raw_height(data) + 42.0 } else { 36.0 }
     ui.nonneg_f32(data.frame.h - LENSBAR - 64.0 - raw_h)
 }
 
 /// Draws the Shared Inspector column inside `workspace -> lens`.
-pub fn draw_inspector<Msg>(
+pub fn draw_inspector<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
     data: ravine.workspace.WorkspaceData,
@@ -325,7 +335,7 @@ pub fn draw_inspector<Msg>(
 ) {
     let inks = inks_of(mut v, look)
     let pad = ui.Insets { left: INSPECTOR_PAD, right: INSPECTOR_PAD, top: 10.0, bottom: INSPECTOR_PAD }
-    v.col("inspector", ui.Box { w: .Fixed(INSPECTOR), h: .Fill, pad, gap: 8.0 }) { mut v =>
+    v.col("inspector", ui.Box { w: .Fixed(INSPECTOR), h: .Fill, pad, gap: PART_GAP }) { mut v =>
         v.landmark("ravine.workspace.inspector", "Inspector")
         ravine.parts.hairline(mut v, ui.Rect.new(0.0, 0.0, 1.0, ui.nonneg_f32(data.frame.h - LENSBAR)), look)
         match s.lens {
@@ -342,7 +352,8 @@ pub fn draw_inspector<Msg>(
                     draw_inspected(mut v, s, data, inspected, inks, look, send)
                 } else {
                     draw_inspector_head(mut v, "Inspector", "", look, send)
-                    v.text("reading", "Reading the line", inks.quiet)
+                    v.text("reading", "Reading the line…", inks.quiet)
+                    for i in 0..READING_ROWS { ravine.parts.skeleton_row(mut v, "skeleton", i, .E1, look) }
                 }
             }
             .Diff => draw_diff_inspector(mut v, s, data, inks, look, send)
@@ -352,9 +363,13 @@ pub fn draw_inspector<Msg>(
     }
 }
 
+/// How many fields stand in for those of a line that is being read.
+priv const READING_ROWS: u64 = 5
+
 priv fn draw_nothing_picked<Msg>(mut v: ui.View<Msg>, inks: Inks) {
-    v.col("none_wrap", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-        v.text("none", "Nothing picked", inks.quiet)
+    v.col("none_wrap", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 4.0 }) { mut v =>
+        v.text("none", "Nothing picked", inks.unpicked)
+        v.text("how", "Click a line or press ↑ ↓", inks.quiet)
     }
 }
 
@@ -375,7 +390,7 @@ pub fn draw_inspector_scroller<Msg>(
         estimate_content_h(s, data)
     }
     if !(content_h > viewport_h) && !data.screen.inspector_scroller.dragging { return }
-    let bottom_pad: f32 = if shows_raw_well(s, data) { INSPECTOR_PAD + RAW_HEIGHT + 36.0 } else { INSPECTOR_PAD + 36.0 }
+    let bottom_pad: f32 = if shows_raw_well(s, data) { INSPECTOR_PAD + raw_height(data) + 36.0 } else { INSPECTOR_PAD + 36.0 }
     v.row("inspector_scroller", ui.Box {
         h: .Fill, align: .Start, justify: .End
         pad: ui.Insets { top: LENSBAR + 42.0, bottom: bottom_pad }
@@ -388,30 +403,14 @@ pub fn draw_inspector_scroller<Msg>(
     }
 }
 
-/// Close inspector button with button-local `Space` and `Enter` bindings so focusing it + pressing Space
-/// always closes the inspector rather than triggering workspace-level row keys (`shor1`).
-priv fn draw_close_inspector_btn<Msg>(mut v: ui.View<Msg>, look: ravine.parts.Look, send: |move ravine.workspace.Event| -> Msg) {
-    let p = look.palette
-    let size: f32 = 24.0
-    v.stack("close", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
-        v.button_box("action", "Close inspector", .Fill, .Fill, v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(p.e3), pressed_bg: .Some(p.e4)
-            pad: ui.Insets.zero(), radius: ravine.theme.RADIUS_CONTROL, font: ravine.parts.unseen_font()
-        }), send(.App(.ToggleInspector)))
-        v.identify("ravine.workspace.inspector.close")
-        v.on_key(.Space, ui.Mods {}, send(.App(.ToggleInspector)))
-        v.on_key(.Enter, ui.Mods {}, send(.App(.ToggleInspector)))
-        v.row("shown", ui.Box { h: .Fill, align: .Center }) { mut v =>
-            v.decorative()
-            v.text_box("glyph", "×", .Fill, .Hug, v.style(ui.Style {
-                color: .Some(p.ink2), font: ui.Font.aligned(ravine.theme.FONT_SIZE_BODY, look.label_face, .Center)
-            }))
-        }
-    }
-    ravine.parts.tip(mut v, "close", "Close", look)
+/// Closes the inspector. While the keyboard is on it, Space and Return press it rather than do what they do to the row
+/// picked (`shor1`).
+priv fn draw_close_inspector_btn<Msg: std.Clone>(mut v: ui.View<Msg>, look: ravine.parts.Look, send: |move ravine.workspace.Event| -> Msg) {
+    ravine.parts.close_button_with_keys(mut v, "close", "Close inspector", "ravine.workspace.inspector.close", send(.App(.ToggleInspector)), look)
+    ravine.parts.tip(mut v, "close", "Close (⌘I)", look)
 }
 
-priv fn draw_inspector_head<Msg>(
+priv fn draw_inspector_head<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     label: str,
     detail: str,
@@ -428,10 +427,25 @@ priv fn draw_inspector_head<Msg>(
 }
 
 priv fn draw_section_head<Msg>(mut v: ui.View<Msg>, key: str, title: str, look: ravine.parts.Look) {
-    let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
-    v.row(key, ui.Box { pad: ui.Insets { top: 8.0, bottom: 3.0 } }) { mut v =>
-        ravine.parts.heading(mut v, "title", title, 3u32, micro, look.palette.ink3, .End)
+    v.row(key, ui.Box { pad: ui.Insets { top: 8.0, bottom: 3.0 } }) { mut v => ravine.parts.section_label(mut v, "title", title, look) }
+}
+
+/// A field: its name, and its value over as many lines as it needs. The first of them stands on the line of the name.
+priv const FIELD_BOX: ui.Box = ui.Box { gap: 10.0, min_h: FIELD_H, align: .Baseline }
+
+/// The name of a field, whose whole height is the button that copies its value. VoiceOver reads what the press does, and
+/// passes over the name drawn on it.
+priv fn draw_field_name<Msg>(mut v: ui.View<Msg>, name: str, copied: bool, inks: Inks, look: ravine.parts.Look, move copy: Msg) {
+    v.stack("name", ui.Box { w: .Fixed(FIELD_NAME_W), h: .Fixed(FIELD_H) }) { mut v =>
+        let is_lit = v.is_hovered(v.scope_id().child("copy"))
+        if is_lit { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, FIELD_NAME_W, FIELD_H), fill: look.palette.e2, radius: ravine.theme.RADIUS_BADGE }) }
+        // It comes first, as the part whose baseline the row takes.
+        v.text_box("shown", if copied { "Copied" } else { name }, .Fill, .Fixed(FIELD_H), if copied { inks.field_copied } else if is_lit { inks.field_lit } else { inks.field_name })
+        v.decorative()
+        v.button_box("copy", "Copy $name", .Fill, .Fill, inks.field_btn, move copy)
+        if copied { v.describe(0u8, "copied") }
     }
+    ravine.parts.tip(mut v, "name", "Copy value", look)
 }
 
 /// Key-value detail row: clicking the field name copies the value with 1.2s `"Copied"` feedback,
@@ -453,9 +467,8 @@ priv fn draw_field<Msg>(
     let shown: view str = if value.is_empty() { "—" } else { value }
     let font = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, if is_mono { look.mono_face } else { look.text_face })
     let color = if is_alert { look.palette.bad } else if is_mono { look.palette.ink } else { look.palette.ink2 }
-    v.row_ix(i, ui.Box { gap: 10.0, pad: ui.Insets { bottom: 5.0 } }) { mut v =>
-        v.button_box("name", if copied { "Copied" } else { name }, .Fixed(FIELD_NAME_W), .Fixed(18.0), if copied { inks.field_copied } else { inks.field_btn }, send(.CopyField { target }))
-        ravine.parts.tip(mut v, "name", "Copy value", look)
+    v.row_ix(i, FIELD_BOX) { mut v =>
+        draw_field_name(mut v, name, copied, inks, look, send(.CopyField { target }))
         ravine.parts.copyable(mut v, "value", shown, font, color, look, .Fill, .None)
         v.on_input { move e => match e.kind {
             .Focus => .Send(send(.TextFocus { target: .Inspector, focused: true }))
@@ -480,10 +493,9 @@ priv fn draw_link_field<Msg>(
     send: |move ravine.workspace.Event| -> Msg,
 ) {
     let copied = data.screen.is_copied(target)
-    v.row_ix(i, ui.Box { gap: 10.0, pad: ui.Insets { bottom: 5.0 } }) { mut v =>
-        v.button_box("name", if copied { "Copied" } else { name }, .Fixed(FIELD_NAME_W), .Fixed(18.0), if copied { inks.field_copied } else { inks.field_btn }, send(.CopyField { target }))
-        ravine.parts.tip(mut v, "name", "Copy value", look)
-        v.button_box("value", value, .Fill, .Fixed(18.0), inks.link_btn, send(move on_jump))
+    v.row_ix(i, FIELD_BOX) { mut v =>
+        draw_field_name(mut v, name, copied, inks, look, send(.CopyField { target }))
+        v.button_box("value", value, .Fill, .Fixed(FIELD_H), inks.link_btn, send(move on_jump))
         v.role(.Link)
     }
 }
@@ -495,6 +507,8 @@ priv fn draw_mark<Msg>(mut v: ui.View<Msg>, rail: ravine.parts.Rail, damaged: bo
     }
 }
 
+/// What is said over the facts of what is picked, as tall as its words. It has the look of `ravine.parts.notice`, but its
+/// bar is the rail its line has in the list: the bar of a notice is that of a fact, and what this says is of no fact.
 priv fn draw_note<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -504,9 +518,13 @@ priv fn draw_note<Msg>(
     inks: Inks,
     look: ravine.parts.Look,
 ) {
-    v.row(key, ui.Box { h: .Fixed(34.0), align: .Center, gap: 6.0, pad: ui.Insets { right: 8.0 } }) { mut v =>
-        ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INSPECTOR - 28.0, 34.0), ravine.theme.RADIUS_CONTROL, look)
-        v.spacer("inset", .Fixed(4.0), .Fixed(1.0))
+    let p = look.palette
+    let wash = if damaged { p.carmine_wash } else if rail is .Gap { p.amber_wash } else { p.e2 }
+    let corner = ravine.theme.RADIUS_BADGE
+    v.row(key, ui.Box {
+        h: .Hug, min_h: 34.0, align: .Center, gap: 4.0, pad: ui.Insets { top: 6.0, right: 10.0, bottom: 6.0 }
+        style: v.style(ui.Style { bg: .Some(wash), radii: .Some(ui.CornerRadii.new(0.0, corner, corner, 0.0)), clip_children: true })
+    }) { mut v =>
         draw_mark(mut v, rail, damaged, 22.0, look)
         v.text_box("words", words, .Fill, .Hug, if rail == .Report && !damaged { inks.report } else { inks.word })
     }
@@ -522,18 +540,31 @@ priv fn draw_raw_footer<Msg>(
     look: ravine.parts.Look,
     send: |move ravine.workspace.Event| -> Msg,
 ) {
-    let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
     let copied = data.screen.is_copied(.RawJson)
-    v.row("raw_head", ui.Box { h: .Fixed(26.0), align: .Center, gap: 6.0 }) { mut v =>
-        ravine.parts.heading(mut v, "title", heading_title, 3u32, micro, look.palette.ink3, .End)
+    v.row("raw_head", ui.Box { h: .Fixed(CONTROL_H), align: .Center, gap: 6.0 }) { mut v =>
+        // The facts end in a line, and fade into it, so that one cut by it reads as going on.
+        let width = INSPECTOR - 2.0 * INSPECTOR_PAD
+        for i in 0..FADE_STEPS {
+            let y = -PART_GAP - FADE_H + i.to_f32() * FADE_STEP
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, width, FADE_STEP), fill: look.palette.e1.with_alpha((i + 1).to_f32() / (FADE_STEPS + 1).to_f32()) })
+        }
+        ravine.parts.hairline(mut v, ui.Rect.new(0.0, -PART_GAP, width, 1.0), look)
+        ravine.parts.section_label(mut v, "title", heading_title, look)
+        v.space()
         if show_toggle {
             ravine.parts.flat_button_id(mut v, "toggle_raw", if show_well { "Hide JSON" } else { "Show JSON" }, if show_well { .On } else { .Off }, "ravine.workspace.inspector.toggleJson", send(move toggle_event), look)
         }
-        ravine.parts.flat_button_id(mut v, "copy", if copied { "Copied" } else { ravine.copy.INSPECTOR_COPY_JSON }, .Off, "ravine.workspace.inspector.copyJson", send(.CopyRaw), look)
+        // As wide for either of its words, so that nothing beside it moves when it is pressed.
+        let copy_w = std.num.max<f32>(ravine.parts.button_width(mut v, ravine.copy.INSPECTOR_COPY_JSON, look), ravine.parts.button_width(mut v, "Copied", look))
+        v.stack("copy", ui.Box { w: .Fixed(copy_w), h: .Fixed(CONTROL_H) }) { mut v =>
+            v.button_box("action", if copied { "Copied" } else { ravine.copy.INSPECTOR_COPY_JSON }, .Fill, .Fill, v.style(ravine.parts.flat_style(.Off, look)), send(.CopyRaw))
+            v.identify("ravine.workspace.inspector.copyJson")
+        }
     }
     if show_well {
-        v.stack("raw", ui.Box { h: .Fixed(RAW_HEIGHT) }) { mut v =>
-            ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INSPECTOR - 2.0 * INSPECTOR_PAD, RAW_HEIGHT), ravine.theme.RADIUS_CONTROL, look)
+        let height = raw_height(data)
+        v.stack("raw", ui.Box { h: .Fixed(height) }) { mut v =>
+            ravine.parts.plate_recess(mut v, ui.Rect.new(0.0, 0.0, INSPECTOR - 2.0 * INSPECTOR_PAD, height), ravine.theme.RADIUS_CONTROL, look)
             v.col("inset", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
                 v.spacer("text", .Fill, .Fill)
             }
@@ -541,11 +572,20 @@ priv fn draw_raw_footer<Msg>(
     }
 }
 
-priv const FACTS_SCROLL_BOX: ui.Box = ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { right: 14.0 } }
+/// The parts of the inspector stand this far from each other, and its facts fade over so much of their end, in strips.
+priv const PART_GAP: f32 = 8.0
+priv const FADE_H: f32 = 12.0
+priv const FADE_STEPS: u64 = 6
+priv const FADE_STEP: f32 = 2.0
+priv const CONTROL_H: f32 = 26.0
+
+/// The facts scroll. Their right edge leaves room for the scrollbar, and stands with the words of Copy JSON and the cross
+/// over them. The last can scroll clear of the fade.
+priv const FACTS_SCROLL_BOX: ui.Box = ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets { right: 6.0, bottom: FADE_H } }
 
 // 1. Record Inspector (Single Line + Matcher Opinion + Cross-Lens Jumps + Same Request)
 
-priv fn draw_inspected<Msg>(
+priv fn draw_inspected<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
     data: ravine.workspace.WorkspaceData,
@@ -564,7 +604,7 @@ priv fn draw_inspected<Msg>(
     match rail {
         .Fact => {}
         .Report => draw_note(mut v, "report", .Report, false, "A program said this. Nobody checked it.", inks, look)
-        .Gap => draw_note(mut v, "gap", .Gap, false, "Lines are missing here. No total over it is whole.", inks, look)
+        .Gap => draw_note(mut v, "gap", .Gap, false, "Lines are missing here, so totals may be incomplete.", inks, look)
         .Unreadable => draw_note(mut v, "unreadable", .Unreadable, false, "This app cannot read the line.", inks, look)
     }
     if is_damaged(data, inspected.line) {
@@ -590,19 +630,19 @@ priv fn draw_inspected<Msg>(
             || inspected.jump_traffic
             || unfolded_info is .Some(_)
         if has_jumps {
-            v.row("jumps", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets { top: 4.0, bottom: 2.0 } }) { mut v =>
+            v.row("jumps", ui.Box { align: .Center, gap: 16.0, pad: ui.Insets { top: 4.0, bottom: 2.0 } }) { mut v =>
                 if !inspected.jump_diff_path.is_empty() {
-                    ravine.parts.flat_button_id(mut v, "diff", ravine.copy.INSPECTOR_SHOW_IN_DIFF, .Off, "ravine.workspace.inspector.showDiff", send(.JumpRecordToDiff), look)
+                    draw_jump(mut v, "diff", ravine.copy.INSPECTOR_SHOW_IN_DIFF, "ravine.workspace.inspector.showDiff", send(.JumpRecordToDiff), look)
                 }
                 if !inspected.jump_network_host.is_empty() {
-                    ravine.parts.flat_button_id(mut v, "network", ravine.copy.INSPECTOR_SHOW_IN_NETWORK, .Off, "ravine.workspace.inspector.showNetwork", send(.JumpRecordToNetwork), look)
-                    ravine.parts.flat_button_id(mut v, "boundary", "Boundary", .Off, "ravine.workspace.inspector.boundary", send(.OpenBoundaryForRecord), look)
+                    draw_jump(mut v, "network", ravine.copy.INSPECTOR_SHOW_IN_NETWORK, "ravine.workspace.inspector.showNetwork", send(.JumpRecordToNetwork), look)
+                    draw_jump(mut v, "boundary", "Boundary", "ravine.workspace.inspector.boundary", send(.OpenBoundaryForRecord), look)
                 }
                 if inspected.jump_traffic {
-                    ravine.parts.flat_button_id(mut v, "traffic", ravine.copy.INSPECTOR_SHOW_IN_TRAFFIC, .Off, "ravine.workspace.inspector.showTraffic", send(.JumpToTraffic(inspected.line.seq)), look)
+                    draw_jump(mut v, "traffic", ravine.copy.INSPECTOR_SHOW_IN_TRAFFIC, "ravine.workspace.inspector.showTraffic", send(.JumpToTraffic(inspected.line.seq)), look)
                 }
                 if unfolded_info is .Some((anchor, count)) {
-                    ravine.parts.flat_button_id(mut v, "fold", "Fold ×${ravine.parts.grouped(count)}", .Off, "ravine.workspace.inspector.fold", send(.ToggleFold(anchor)), look)
+                    draw_jump(mut v, "fold", "Fold ×${ravine.parts.grouped(count)}", "ravine.workspace.inspector.fold", send(.ToggleFold(anchor)), look)
                 }
             }
         }
@@ -622,6 +662,18 @@ priv fn draw_inspected<Msg>(
     draw_raw_footer(mut v, "RAW LINE", true, !data.screen.record_raw_hidden, .ToggleRecordRawPane, data, look, send)
 }
 
+/// A button that leads from the line to where else it shows. It has no plate, so that its words start on the margin the
+/// fields have.
+priv fn draw_jump<Msg>(mut v: ui.View<Msg>, key: str, label: str, ax_id: str, move msg: Msg, look: ravine.parts.Look) {
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(FIELD_H) }) { mut v =>
+        v.button_box("action", label, .Hug, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink)
+            pad: ui.Insets.zero(), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.label_face)
+        }), move msg)
+        v.identify(ax_id)
+    }
+}
+
 /// Renders `"Opinion · unverified"` with amber/opinion badge (and carmine mismatch emphasis), strictly never
 /// styled as a verified fact (`never-shown-as-a-fact`).
 priv fn draw_opinion_section<Msg>(
@@ -637,15 +689,10 @@ priv fn draw_opinion_section<Msg>(
     } else {
         inspected.opinion_fields.any { f => f.is_mismatch }
     }
-    let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
     let card_bg = if has_mismatch { look.palette.carmine_wash } else { look.palette.amber_wash }
     let card_border = if has_mismatch { look.palette.bad } else { look.palette.amber }
     let wash_inks = Inks {
-        field_btn: v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(look.palette.e2)
-            color: .Some(look.palette.ink2), hover_color: .Some(look.palette.ink)
-            pad: ui.Insets.zero(), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), text_cut: .End
-        })
+        field_name: v.style(ui.Style { color: .Some(look.palette.ink2), font: ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.text_face), text_cut: .End })
         ..inks
     }
     v.col("opinion", ui.Box {
@@ -653,7 +700,8 @@ priv fn draw_opinion_section<Msg>(
         style: v.style(ui.Style { bg: .Some(card_bg), border_w: 1.0, border: .Some(card_border), radius: ravine.theme.RADIUS_CONTROL })
     }) { mut v =>
         v.row("opinion_head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            ravine.parts.heading(mut v, "title", ravine.copy.INSPECTOR_OPINION_UNVERIFIED, 3u32, micro, look.palette.ink, .End)
+            ravine.parts.section_label(mut v, "title", ravine.copy.INSPECTOR_OPINION_UNVERIFIED, look)
+            v.space()
             ravine.parts.optical_badge(
                 mut v, "badge",
                 if has_mismatch { "MISMATCH" } else { "OPINION" },
@@ -669,7 +717,7 @@ priv fn draw_opinion_section<Msg>(
 }
 
 /// Renders the `FoldedRun` Inspector: summary fields, `"Unfold"` action, and clickable member seq links.
-priv fn draw_folded_run<Msg>(
+priv fn draw_folded_run<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
     data: ravine.workspace.WorkspaceData,
@@ -706,12 +754,12 @@ priv fn draw_folded_run<Msg>(
             let m = run.members[idx]
             shown += 1
             let row_said: view str = if run.is_report { "unverified report" } else { m.time }
-            v.stack_ix(100_000 + ravine.workspace.scoped_row_key(m.computer, m.seq), ui.Box { h: .Fixed(ROW) }) { mut v =>
+            v.stack_ix(100_000 + ravine.workspace.scoped_row_key(m.computer, m.seq), ui.Box { h: .Fixed(MEMBER_H) }) { mut v =>
                 ravine.parts.pick_area(mut v, m.summary, row_said, .Off, send(.JumpToFoldMember { anchor, seq: m.seq, sub: m.sub }), look)
                 v.first_click(.Acts)
                 v.row("link", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                     v.decorative()
-                    v.text_box("seq", ravine.parts.grouped(m.seq), .Fixed(52.0), .Fixed(18.0), inks.number)
+                    v.text_box("seq", ravine.parts.grouped(m.seq), .Fixed(SEQ_W), .Fixed(18.0), inks.number)
                     ravine.parts.text_line(mut v, "summary", m.summary, member_font, member_color, .End)
                     v.text_box("time", if m.metric.is_empty() { m.time } else { m.metric }, .Fixed(68.0), .Fixed(18.0), inks.number)
                 }
@@ -725,7 +773,7 @@ priv fn draw_folded_run<Msg>(
 
 // 2. Diff Inspector ("Recorded changes" + Gap Caveat + Raw JSON only when stored line exists)
 
-priv fn draw_diff_inspector<Msg>(
+priv fn draw_diff_inspector<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
     data: ravine.workspace.WorkspaceData,
@@ -773,12 +821,12 @@ priv fn draw_diff_inspector<Msg>(
                 total_matched += 1
                 if shown >= MEMBERS_SHOWN { continue }
                 shown += 1
-                v.stack_ix(100_000 + ravine.workspace.scoped_row_key(fl.computer, fl.seq), ui.Box { h: .Fixed(ROW) }) { mut v =>
+                v.stack_ix(100_000 + ravine.workspace.scoped_row_key(fl.computer, fl.seq), ui.Box { h: .Fixed(MEMBER_H) }) { mut v =>
                     ravine.parts.pick_area(mut v, fl.summary, fl.time, .Off, send(.JumpToRecord { seq: fl.seq, sub: fl.sub }), look)
                     v.first_click(.Acts)
                     v.row("link", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                         v.decorative()
-                        v.text_box("seq", ravine.parts.grouped(fl.seq), .Fixed(52.0), .Fixed(18.0), inks.number)
+                        v.text_box("seq", ravine.parts.grouped(fl.seq), .Fixed(SEQ_W), .Fixed(18.0), inks.number)
                         ravine.parts.text_line(mut v, "summary", fl.summary, small_mono, look.palette.ink, .End)
                         v.text_box("time", fl.time, .Fixed(68.0), .Fixed(18.0), inks.number)
                     }
@@ -800,7 +848,7 @@ priv fn draw_diff_inspector<Msg>(
 
 // 3. Network Inspector ("Boundary" Jump + Damage/Gap Notes + Matching host_reached Lines + Real Stored JSON)
 
-priv fn draw_network_inspector<Msg>(
+priv fn draw_network_inspector<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
     data: ravine.workspace.WorkspaceData,
@@ -822,7 +870,7 @@ priv fn draw_network_inspector<Msg>(
         || total.lines.any({ hl => data.bench.is_damaged(hl.computer, hl.seq) })
     let net_gap = data.window.may_lack_lines() || total.may_lack_lines
     if any_damaged {
-        draw_note(mut v, "damaged", .Fact, true, "Holds lines after the break; not verified.", inks, look)
+        draw_note(mut v, "damaged", .Fact, true, "Includes lines after the break; record damaged.", inks, look)
     }
     if net_gap {
         draw_note(mut v, "gap", .Gap, false, "Lines may be missing. Totals may be short.", inks, look)
@@ -851,12 +899,12 @@ priv fn draw_network_inspector<Msg>(
                 let hl = total.lines[k]
                 shown += 1
                 let word_ink = if hl.is_refused || hl.is_failed { look.palette.bad } else { look.palette.ink }
-                v.stack_ix(100_000 + ravine.workspace.scoped_row_key(hl.computer, hl.seq), ui.Box { h: .Fixed(ROW) }) { mut v =>
+                v.stack_ix(100_000 + ravine.workspace.scoped_row_key(hl.computer, hl.seq), ui.Box { h: .Fixed(MEMBER_H) }) { mut v =>
                     ravine.parts.pick_area(mut v, hl.word, hl.trail, .Off, send(.JumpToRecord { seq: hl.seq, sub: hl.sub }), look)
                     v.first_click(.Acts)
                     v.row("link", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                         v.decorative()
-                        v.text_box("seq", ravine.parts.grouped(hl.seq), .Fixed(52.0), .Fixed(18.0), inks.number)
+                        v.text_box("seq", ravine.parts.grouped(hl.seq), .Fixed(SEQ_W), .Fixed(18.0), inks.number)
                         ravine.parts.text_line(mut v, "word", hl.word, small_mono, word_ink, .End)
                         v.text_box("trail", hl.trail, .Fixed(124.0), .Fixed(18.0), inks.number)
                     }
@@ -874,7 +922,7 @@ priv fn draw_network_inspector<Msg>(
 
 // 4. Traffic Inspector (Request Side + Reply Side + Tool Calls + Damage Note + Scoped Same Request + Stored JSON)
 
-priv fn draw_traffic_inspector<Msg>(
+priv fn draw_traffic_inspector<Msg: std.Clone>(
     mut v: ui.View<Msg>,
     s: ravine.state.State,
     data: ravine.workspace.WorkspaceData,
@@ -888,14 +936,14 @@ priv fn draw_traffic_inspector<Msg>(
         return
     }
     let head_title = if ex.request_text.is_empty() { "Inspector" } else { "Request ${ex.request_text}" }
-    draw_inspector_head(mut v, head_title, ex.conversation, look, send)
+    draw_inspector_head(mut v, head_title, if ex.conversation == "—" { "" } else { ex.conversation }, look, send)
 
     let any_damaged = data.bench.is_damaged(ex.computer, ex.seq)
         || (ex.req_seq is .Some(rs) && data.bench.is_damaged(ex.computer, rs))
         || (ex.rep_seq is .Some(ps) && data.bench.is_damaged(ex.computer, ps))
         || ex.tool_calls.any({ tc => data.bench.is_damaged(tc.computer, tc.seq) })
     if any_damaged {
-        draw_note(mut v, "damaged", .Fact, true, "Holds lines after the break; not verified.", inks, look)
+        draw_note(mut v, "damaged", .Fact, true, "Includes lines after the break; record damaged.", inks, look)
     }
     if !ex.unread.is_empty() {
         draw_note(mut v, "unread", .Gap, false, ex.unread, inks, look)
@@ -905,15 +953,12 @@ priv fn draw_traffic_inspector<Msg>(
     let has_rep = ex.rep_seq is .Some(_) || !ex.status.is_empty() || !ex.model_answered.is_empty()
         || ex.tokens_in is .Some(_) || ex.tokens_out is .Some(_) || ex.duration_ms is .Some(_)
 
-    let model_asked: view str = if !ex.model_asked.is_empty() { ex.model_asked } else if !ex.model.is_empty() { ex.model } else { "—" }
-    let model_answered: view str = if !ex.model_answered.is_empty() { ex.model_answered } else { "—" }
-    let provider: view str = if !ex.provider.is_empty() { ex.provider } else { "—" }
-    let bytes_out = if ex.bytes_out is .Some(n) { ravine.workspace.size_words(n) } else { "—" }
-    let req_time: view str = if !ex.req_time.is_empty() { ex.req_time } else { "—" }
-    let status: view str = if !ex.status.is_empty() { ex.status } else { "—" }
-    let tok_in = if ex.tokens_in is .Some(n) { ravine.parts.grouped(n) } else { "—" }
-    let tok_out = if ex.tokens_out is .Some(n) { ravine.parts.grouped(n) } else { "—" }
-    let took = if ex.duration_ms is .Some(ms) { ravine.workspace.time_words(ms) } else { "—" }
+    // A field the record says nothing of has no row: a dash would only say that there is nothing to say.
+    let model_asked: view str = if !ex.model_asked.is_empty() { ex.model_asked } else { ex.model }
+    let bytes_out = if ex.bytes_out is .Some(n) { ravine.workspace.size_words(n) } else { "" }
+    let tok_in = if ex.tokens_in is .Some(n) { ravine.parts.grouped(n) } else { "" }
+    let tok_out = if ex.tokens_out is .Some(n) { ravine.parts.grouped(n) } else { "" }
+    let took = if ex.duration_ms is .Some(ms) { ravine.workspace.time_words(ms) } else { "" }
 
     v.scroll("facts", FACTS_SCROLL_BOX) { mut v =>
         draw_field(mut v, 0, "call", ex.call, .TrafficCall, true, false, data, inks, look, send)
@@ -925,10 +970,10 @@ priv fn draw_traffic_inspector<Msg>(
             if ex.req_seq is .Some(rseq) {
                 draw_link_field(mut v, 10, "seq", "${ravine.parts.grouped(rseq)} ↗", .TrafficReqSeq, .JumpToRecord { seq: rseq, sub: 0 }, data, inks, look, send)
             }
-            draw_field(mut v, 11, "provider", provider, .TrafficProvider, true, false, data, inks, look, send)
-            draw_field(mut v, 12, "model", model_asked, .TrafficModelAsked, true, false, data, inks, look, send)
-            draw_field(mut v, 13, "↑ out", bytes_out, .TrafficBytesOut, true, false, data, inks, look, send)
-            draw_field(mut v, 14, "time", req_time, .TrafficReqTime, true, false, data, inks, look, send)
+            draw_known_field(mut v, 11, "provider", ex.provider, .TrafficProvider, data, inks, look, send)
+            draw_known_field(mut v, 12, "model", model_asked, .TrafficModelAsked, data, inks, look, send)
+            draw_known_field(mut v, 13, "↑ out", bytes_out, .TrafficBytesOut, data, inks, look, send)
+            draw_known_field(mut v, 14, "time", ex.req_time, .TrafficReqTime, data, inks, look, send)
         }
 
         draw_section_head(mut v, "rep_head", "REPLY SIDE", look)
@@ -938,11 +983,11 @@ priv fn draw_traffic_inspector<Msg>(
             if ex.rep_seq is .Some(pseq) {
                 draw_link_field(mut v, 20, "seq", "${ravine.parts.grouped(pseq)} ↗", .TrafficRepSeq, .JumpToRecord { seq: pseq, sub: 0 }, data, inks, look, send)
             }
-            draw_field(mut v, 21, "status", status, .TrafficStatus, true, false, data, inks, look, send)
-            draw_field(mut v, 22, "model", model_answered, .TrafficModelAnswered, true, false, data, inks, look, send)
-            draw_field(mut v, 23, "tokens in", tok_in, .TrafficTokensIn, true, false, data, inks, look, send)
-            draw_field(mut v, 24, "tokens out", tok_out, .TrafficTokensOut, true, false, data, inks, look, send)
-            draw_field(mut v, 25, "took", took, .TrafficDuration, true, false, data, inks, look, send)
+            draw_known_field(mut v, 21, "status", ex.status, .TrafficStatus, data, inks, look, send)
+            draw_known_field(mut v, 22, "model", ex.model_answered, .TrafficModelAnswered, data, inks, look, send)
+            draw_known_field(mut v, 23, "tokens in", tok_in, .TrafficTokensIn, data, inks, look, send)
+            draw_known_field(mut v, 24, "tokens out", tok_out, .TrafficTokensOut, data, inks, look, send)
+            draw_known_field(mut v, 25, "took", took, .TrafficDuration, data, inks, look, send)
         }
 
         draw_section_head(mut v, "tools_head", "TOOL CALLS", look)
@@ -955,12 +1000,12 @@ priv fn draw_traffic_inspector<Msg>(
                 if shown >= MEMBERS_SHOWN { break }
                 shown += 1
                 let label_color = if tc.is_alert { look.palette.bad } else { look.palette.ink }
-                v.stack_ix(100_000 + ravine.workspace.scoped_row_key(tc.computer, tc.seq), ui.Box { h: .Fixed(ROW) }) { mut v =>
+                v.stack_ix(100_000 + ravine.workspace.scoped_row_key(tc.computer, tc.seq), ui.Box { h: .Fixed(MEMBER_H) }) { mut v =>
                     ravine.parts.pick_area(mut v, tc.summary, tc.trail, .Off, send(.JumpToRecord { seq: tc.seq, sub: tc.sub }), look)
                     v.first_click(.Acts)
                     v.row("link", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                         v.decorative()
-                        v.text_box("seq", "${ravine.parts.grouped(tc.seq)} ↗", .Fixed(58.0), .Fixed(18.0), inks.number)
+                        v.text_box("seq", "${ravine.parts.grouped(tc.seq)} ↗", .Fixed(SEQ_W), .Fixed(18.0), inks.number)
                         ravine.parts.text_line(mut v, "summary", tc.summary, small_mono, label_color, .End)
                         v.text_box("trail", tc.trail, .Fixed(68.0), .Fixed(18.0), inks.number)
                     }
@@ -977,6 +1022,22 @@ priv fn draw_traffic_inspector<Msg>(
     if !ex.raw.is_empty() {
         draw_raw_footer(mut v, "RAW LINE", true, data.screen.show_raw_pane, .ToggleRawPane, data, look, send)
     }
+}
+
+/// A field of a call, none when its value is not known.
+priv fn draw_known_field<Msg>(
+    mut v: ui.View<Msg>,
+    i: u64,
+    name: str,
+    value: str,
+    target: ravine.workspace.CopyTarget,
+    data: ravine.workspace.WorkspaceData,
+    inks: Inks,
+    look: ravine.parts.Look,
+    send: |move ravine.workspace.Event| -> Msg,
+) {
+    if value.is_empty() || value == "—" { return }
+    draw_field(mut v, i, name, value, target, true, false, data, inks, look, send)
 }
 
 /// Lines belonging to the exact same `(computer, run, id, request)` call (`spin-M0`, `spin30`).
@@ -997,11 +1058,11 @@ priv fn draw_links<Msg>(
         if data.window.words[i].call_key == call_key { match_count += 1 }
     }
     if match_count == 0 { return }
-    let micro = ui.Font.sized(ravine.theme.FONT_SIZE_MICRO, look.label_face)
     let small_mono = ui.Font.sized(ravine.theme.FONT_SIZE_SMALL, look.mono_face)
-    v.col("same", ui.Box { gap: 2.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+    v.col("same", ui.Box { gap: 4.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
         v.row("same_head", ui.Box { h: .Fixed(16.0), align: .Center, gap: 6.0 }) { mut v =>
-            ravine.parts.heading(mut v, "title", "SAME REQUEST", 3u32, micro, look.palette.ink3, .End)
+            ravine.parts.section_label(mut v, "title", "SAME REQUEST", look)
+            v.space()
             v.text("count", ravine.parts.grouped(match_count), inks.number)
         }
         let shown: u64 = 0
@@ -1017,12 +1078,12 @@ priv fn draw_links<Msg>(
                 ravine.parts.clock(r.time_ns, data.utc_offset_s, data.tz)
             } else { "" }
             let trail: view str = if !w.metric.is_empty() { w.metric } else { clock_buf }
-            v.stack_ix(ravine.workspace.scoped_row_key(line.computer, seq), ui.Box { h: .Fixed(22.0) }) { mut v =>
+            v.stack_ix(ravine.workspace.scoped_row_key(line.computer, seq), ui.Box { h: .Fixed(MEMBER_H) }) { mut v =>
                 ravine.parts.pick_area(mut v, w.summary, trail, if is_cur { .On } else { .Off }, send(.Read(.Open { at: seq })), look)
                 v.first_click(.Acts)
                 v.row("link", ui.Box { h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                     v.decorative()
-                    v.text_box("seq", ravine.parts.grouped(seq), .Fixed(52.0), .Hug, inks.number)
+                    v.text_box("seq", ravine.parts.grouped(seq), .Fixed(SEQ_W), .Fixed(18.0), inks.number)
                     ravine.parts.text_line(mut v, "summary", w.summary, small_mono, look.palette.ink, .End)
                     if !trail.is_empty() {
                         v.text_box("trail", trail, .Fixed(68.0), .Fixed(18.0), inks.number)
